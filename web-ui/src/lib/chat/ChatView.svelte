@@ -7,9 +7,11 @@
     closeThreadSuggestion,
     displayName,
     forkSession,
+    isMastermind,
     rewindSession,
     renameSession,
     sendToParent,
+    switchSessionView,
     type Session,
   } from "../workspace/sessions";
   import ThreadSuggestionCard from "./ThreadSuggestionCard.svelte";
@@ -106,6 +108,7 @@
   import { openItemReveal } from "./openReveal.svelte";
   import { planShows } from "./planCard";
   import { openSettingsAt } from "../settings/jump";
+  import { chimaeraMcpSettingId } from "../settings/schema";
   import { ACCOUNT_USAGE_IN_CHAT, getAgentUsage, type AgentUsage } from "../settings/agentUsage";
   import WakeRequestBar from "./WakeRequestBar.svelte";
   import { commsStore, wakeRequestFor } from "../workspace/comms.svelte";
@@ -166,7 +169,7 @@
   } from "./transcriptWindow";
   import { measureShift, rowsInReach, selectAnchor, type ReadingAnchor } from "./readingAnchor";
   import { HistoryWeights, tailWeights, unfoldedFrom, weightAt } from "./heightModel";
-  import { activeTheme, getSetting, setSetting, threadsEnabled } from "../settings/store.svelte";
+  import { activeTheme, flushSettings, getSetting, setSetting, threadsEnabled } from "../settings/store.svelte";
   import { hostCanDictate, voiceProblem } from "./voice.svelte";
   import { keyHint } from "../shared/keybindings";
   import { SvelteSet } from "svelte/reactivity";
@@ -3233,6 +3236,32 @@
    *  subagent view, or a session that ended, degraded or failed. */
   const composerDisabled = $derived(chatSendBlocked(store, { readOnly, signInNeeded }));
   const incompatibleRuntime = $derived(/GLIBC_[\d.]+[^\n]*not found/.test(store.fatalError ?? ""));
+  const enterpriseMcpConflict = $derived(agentKind === "claude" &&
+    store.fatalError?.includes("You cannot dynamically configure MCP servers when an enterprise MCP config is present") === true);
+  const requiredChimaeraMcpFailed = $derived(agentKind === "codex" &&
+    /required MCP servers failed to initialize:\s*chimaera:/i.test(store.fatalError ?? ""));
+  const mcpSetting = chimaeraMcpSettingId(agentKind);
+  const mastermindNeedsMcp = $derived(isMastermind(session));
+  let mcpRetrying = $state(false);
+  let mcpRetryError = $state<string | null>(null);
+
+  async function retryWithoutChimaeraMcp(): Promise<void> {
+    if (mcpSetting === null || mastermindNeedsMcp) return;
+    mcpRetrying = true;
+    mcpRetryError = null;
+    try {
+      setSetting(mcpSetting, "off");
+      if (!(await flushSettings())) {
+        mcpRetryError = "Couldn’t save the setting. Try again.";
+        return;
+      }
+      await switchSessionView(session.id, "chat");
+    } catch (error) {
+      mcpRetryError = error instanceof Error ? error.message : "Couldn’t restart the chat.";
+    } finally {
+      mcpRetrying = false;
+    }
+  }
 
   /** The selection reply box's selection, published for the reference
    *  chord (App quotes it into this view's draft as a tag). A drag fires
@@ -3882,7 +3911,28 @@
         }} onDismiss={signInRequested ? () => { signInRequested = false; } : undefined} />
       </div>
     {/if}
-    {#if store.fatalError !== null && signInNeeded}
+    {#if store.fatalError !== null && mcpSetting !== null && (enterpriseMcpConflict || requiredChimaeraMcpFailed)}
+      <div class="notice error runtime-error">
+        <strong>{enterpriseMcpConflict ? "Claude Code requires your organization’s MCP configuration" : "Codex couldn’t start the required Chimaera MCP server"}</strong>
+        {#if mastermindNeedsMcp}
+          <p>Mastermind needs Chimaera’s MCP tools. Restore access to them, or reset this Mastermind and choose another provider.</p>
+        {:else}
+          <p>Retry with Chimaera’s MCP tools turned off for {agentName} on this host. The agent still uses its own MCP configuration.</p>
+        {/if}
+        {#if !readOnly}
+          <div class="mcp-recovery-actions">
+            {#if !mastermindNeedsMcp}
+              <button class="mcp-settings-action" disabled={mcpRetrying} onclick={retryWithoutChimaeraMcp}>
+                {mcpRetrying ? "Retrying…" : getSetting(mcpSetting) === "off" ? "Retry chat" : "Turn off and retry"}
+              </button>
+            {/if}
+            <button class="mcp-settings-action" class:quiet={!mastermindNeedsMcp} onclick={() => openSettingsAt(mcpSetting)}>Open MCP settings</button>
+          </div>
+          {#if mcpRetryError}<p role="alert">{mcpRetryError}</p>{/if}
+        {/if}
+        <details><summary>Startup details</summary><pre>{store.fatalError}</pre></details>
+      </div>
+    {:else if store.fatalError !== null && signInNeeded}
       <!-- The startup failed because the CLI is signed out: the card is the
            whole story, the raw error stays in the journal. -->
     {:else if store.fatalError !== null && incompatibleRuntime}
@@ -4693,6 +4743,38 @@
   .runtime-error p {
     color: var(--fg);
     margin: 8px 0 12px;
+  }
+  .mcp-recovery-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 10px;
+  }
+  .mcp-settings-action {
+    width: fit-content;
+    padding: 4px 10px;
+    border: 1px solid var(--edge);
+    border-radius: 6px;
+    background: var(--bg);
+    color: var(--fg);
+    font: inherit;
+    cursor: pointer;
+  }
+  .mcp-settings-action.quiet {
+    background: transparent;
+    border-color: transparent;
+    color: var(--muted);
+  }
+  .mcp-settings-action:hover:enabled {
+    background: var(--row-hover);
+  }
+  .mcp-settings-action:disabled {
+    color: var(--muted);
+    cursor: wait;
+  }
+  .mcp-settings-action:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 2px;
   }
   .runtime-error details {
     color: var(--muted);

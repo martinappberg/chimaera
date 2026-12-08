@@ -529,6 +529,150 @@ async fn create_agent_spawns_command_with_generated_settings() {
     state.sessions.kill(&id).ok();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_mcp_respects_enterprise_policy_and_opt_out_on_launch() {
+    let state = test_state();
+    preset_agent(
+        &state,
+        agents::AgentKind::Claude,
+        Ok(write_fake_claude("claude-mcp-policy")),
+        Some("9.9.9-fake"),
+    );
+    let workspace = make_workspace(&state, "claude-mcp-policy").await;
+    let managed = state.claude_managed_mcp_path.as_ref().unwrap();
+    let runtime = state.runtime_dir();
+
+    for (ui, enterprise, setting, enabled) in [
+        ("chat", false, "auto", true),
+        ("chat", true, "auto", false),
+        ("term", true, "auto", false),
+        ("chat", false, "off", false),
+        ("term", false, "auto", true),
+    ] {
+        if enterprise {
+            std::fs::write(managed, r#"{"mcpServers":{}}"#).unwrap();
+        } else if managed.exists() {
+            std::fs::remove_file(managed).unwrap();
+        }
+        let (status, _) = request(
+            &state,
+            Method::PUT,
+            "/api/v1/settings",
+            Some(serde_json::json!({"agents.claude.mcp": setting})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, row) = request(
+            &state,
+            Method::POST,
+            "/api/v1/sessions",
+            Some(serde_json::json!({"workspace_id": workspace, "kind": "agent", "ui": ui})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{row}");
+        let id = row["id"].as_str().unwrap();
+        let settings: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(agents::settings_path(&runtime, id)).unwrap())
+                .unwrap();
+        assert!(settings["hooks"]["SessionStart"].is_array());
+        assert_eq!(settings.get("permissions").is_some(), enabled);
+        assert_eq!(agents::mcp_config_path(&runtime, id).exists(), enabled);
+        let (status, _) = request(
+            &state,
+            Method::DELETE,
+            &format!("/api/v1/sessions/{id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_mcp_retry_preserves_the_failed_chat_and_its_resume_handle() {
+    let store = test_dir("claude-mcp-retry-store");
+    let state = test_state_with_claude_store(store.clone());
+    let workspace = make_workspace(&state, "claude-mcp-retry").await;
+    let root = lock(&state.workspaces).get(&workspace).unwrap().root;
+    let native = "00000000-0000-4000-8000-000000000055";
+    let transcript = claude_store::derived(&store, &root, native);
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    std::fs::write(
+        transcript,
+        concat!(
+            r#"{"type":"user","message":{"role":"user","content":"Previous conversation"}}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+
+    let bin = write_fake_claude("claude-mcp-retry-bin");
+    let handshake = std::fs::read_to_string(&bin).unwrap();
+    std::fs::write(
+        &bin,
+        format!(
+            "#!/bin/sh\nfor arg do\n  if [ \"$arg\" = --mcp-config ]; then\n    \
+             printf '%s\\n' 'You cannot dynamically configure MCP servers when an enterprise MCP config is present' >&2\n    \
+             exit 1\n  fi\ndone\n{}",
+            handshake.strip_prefix("#!/bin/sh\n").unwrap()
+        ),
+    )
+    .unwrap();
+    preset_agent(
+        &state,
+        agents::AgentKind::Claude,
+        Ok(bin),
+        Some("9.9.9-fake"),
+    );
+    let (status, row) = request(
+        &state,
+        Method::POST,
+        "/api/v1/sessions",
+        Some(serde_json::json!({
+            "workspace_id": workspace, "kind": "agent", "ui": "chat", "resume": native,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    let id = row["id"].as_str().unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let dead = state.chat.get(id).is_some_and(|chat| !chat.alive);
+            let errored = lock(&state.agents)[id].state == agent_state::AgentState::Errored;
+            if dead && errored {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("enterprise refusal should settle");
+
+    let (status, _) = request(
+        &state,
+        Method::PUT,
+        "/api/v1/settings",
+        Some(serde_json::json!({"agents.claude.mcp": "off"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let settings = agents::settings_path(&state.runtime_dir(), id);
+    std::fs::remove_file(&settings).unwrap();
+    std::fs::create_dir(&settings).unwrap();
+    let retry = format!("/api/v1/sessions/{id}/view");
+    let body = serde_json::json!({"ui": "chat"});
+    let (status, row) = request(&state, Method::POST, &retry, Some(body.clone())).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{row}");
+    assert!(state.chat.get(id).is_some_and(|chat| !chat.alive));
+
+    std::fs::remove_dir(&settings).unwrap();
+    let (status, row) = request(&state, Method::POST, &retry, Some(body)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{row}");
+    let recipes = lock(&state.chat_recipes);
+    assert_eq!(recipes[id].resume.as_deref(), Some(native));
+    assert!(recipes[id].mcp_config.is_none());
+}
+
 /// A session's runtime files (settings, MCP config, hook and statusline
 /// scripts, the key's header) go when its identity ends, and not before.
 #[tokio::test]
@@ -775,6 +919,7 @@ async fn agents_endpoint_lists_catalog_with_installed_and_missing() {
     // A known-newer upstream release marks it update_available.
     let claude = &list[0];
     assert_eq!(claude["name"], "Claude Code");
+    assert_eq!(claude["enterprise_mcp"], false);
     assert_eq!(claude["installed"], true);
     assert_eq!(claude["path"], "/bin/echo");
     assert_eq!(claude["version"], "2.1.196 (Claude Code)");

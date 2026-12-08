@@ -28,6 +28,9 @@ Parent map: repo-root [AGENTS.md](../../../../AGENTS.md).
 
 ## Invariants / gotchas
 
+- A bound Mastermind with an errored chat row shows its journaled diagnostic and reset
+  action in `MastermindDock`. Prompt shortcuts require a live session.
+
 - **Each section is absent when it has nothing** — no heading, placeholder or
   prompt to set something up. The page shows work and never starts it: the only
   turns it causes are the user's own Allow/Deny/Wake clicks.

@@ -128,6 +128,12 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
   managed. Cursor's custom executable is `agents.cursor.path`; a dated Cursor
   build reads as its date and is "Up to date" only when the installed build is the latest one.
   See [agents.md](agents.md).
+- **Chimaera MCP tools** has an **Automatic** or **Off** choice per provider on the
+  connected workspace host. **Off** starts that provider without Chimaera’s tools.
+  The provider’s own MCP configuration still applies. Changes take effect when the
+  agent starts or resumes. When Automatic detects Claude Code’s exclusive enterprise
+  `managed-mcp.json`, Settings shows that Claude will use the organization’s servers.
+  See [the MCP server](linked-terminals.md#the-mcp-server).
 - **Theme palettes** (`themes.ts`) — each theme carries its own hand-tuned 16-color terminal ANSI
   palette alongside the UI tokens; a UI theme without a terminal palette is "half a theme". UI quality
   (curated light/dark) is an acceptance criterion, per [rules/web-ui.md](../../.claude/rules/web-ui.md).

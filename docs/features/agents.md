@@ -34,6 +34,10 @@ before Claude and Codex compact on their own (Agent default, or 50–90%), from 
 next start or resume; a chat's usage popover marks where it compacts. A CLI's identity does not
 establish its upstream provider; launcher subtitles describe installation provenance.
 
+**Settings → Agents → Chimaera MCP tools** controls Chimaera’s workspace tools for
+each provider on this host. Claude Code’s **Automatic** setting detects its exclusive
+enterprise MCP configuration. See [the MCP server](linked-terminals.md#the-mcp-server).
+
 Claude Code 2.1.277+ reads `AGENTS.md` as a fallback when `CLAUDE.md` is absent.
 Existing explicit `CLAUDE.md` → `AGENTS.md` bridges remain useful for older
 runtimes and Claude-specific additions; Chimaera does not rewrite them at launch.

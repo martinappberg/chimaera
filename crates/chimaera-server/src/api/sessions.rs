@@ -783,37 +783,29 @@ async fn spawn_chat_ui(
     // Hook injection + theme (claude-only), unless the user's settings pick a
     // theme themselves. A resumed recent is never a Mastermind (masterminds
     // never retire into recents), so no mastermind gating here.
-    let settings = if agent_kind == crate::agents::AgentKind::Claude {
-        let (theme_set, user_statusline) =
-            crate::runtimes::claude_settings_gates(&state.claude_settings_path, &workspace.root)
-                .await;
-        let settings_theme = (!theme_set).then_some(theme);
-        let plugin_tools = crate::plugins::spawn_allow(state, &workspace.id).await;
+    let (settings, mcp_config) = if agent_kind == crate::agents::AgentKind::Claude {
         let compaction = crate::chat::claude_compaction(state, body.resume.as_deref());
-        match crate::agents::write_settings(
-            &state.runtime_dir(),
+        match crate::agents::write_claude_launch_files(
+            state,
             &id,
             &key,
-            state.port,
-            settings_theme,
-            user_statusline.as_ref(),
+            &workspace.id,
+            &workspace.root,
+            theme,
             None,
-            &plugin_tools,
             compaction,
-        ) {
-            Ok(path) => Some(path),
-            Err(err) => return internal(err),
+            crate::agents::chimaera_mcp_enabled(state, agent_kind).await,
+        )
+        .await
+        {
+            Ok((settings, mcp)) => (Some(settings), mcp),
+            Err(err) => {
+                crate::agents::remove_session_files_later(state.runtime_dir_later(), &id);
+                return internal(err);
+            }
         }
     } else {
-        None
-    };
-    let mcp_config = if agent_kind == crate::agents::AgentKind::Claude {
-        match crate::agents::write_mcp_config(&state.runtime_dir(), &id, &key, state.port) {
-            Ok(path) => Some(path),
-            Err(err) => return internal(err),
-        }
-    } else {
-        None
+        (None, None)
     };
 
     let mut record = crate::agents::AgentRecord::new(key, agent_kind);

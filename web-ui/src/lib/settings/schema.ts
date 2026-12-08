@@ -76,6 +76,18 @@ export interface SettingDef {
 /** `keys.<action>` ids, generated from the keys.ts registry. */
 type KeyBindingId = `keys.${(typeof ACTIONS)[number]["id"]}`;
 
+const MCP_AGENTS = ["claude", "codex", "grok", "agy", "cursor"] as const;
+type ChimaeraMcpSettingId = `agents.${(typeof MCP_AGENTS)[number]}.mcp`;
+
+export function chimaeraMcpSettingId(agent: string): ChimaeraMcpSettingId | null {
+  const kind = MCP_AGENTS.find((known) => known === agent);
+  return kind === undefined ? null : `agents.${kind}.mcp`;
+}
+
+export function isChimaeraMcpSetting(id: string): id is ChimaeraMcpSettingId {
+  return MCP_AGENTS.some((agent) => `agents.${agent}.mcp` === id);
+}
+
 /**
  * Typed view of the settings map: ids -> value types. Kept adjacent to DEFS
  * (same file, same order) — the `satisfies` check below guarantees every
@@ -158,7 +170,7 @@ export type SettingsMap = {
   "plugins.allowUnverified": boolean;
   "plugins.toolsDir": string;
   "keys.modifier": "auto" | "cmd" | "ctrl-shift" | "alt";
-} & Record<KeyBindingId, string>;
+} & Record<KeyBindingId, string> & Record<ChimaeraMcpSettingId, "auto" | "off">;
 
 export type SettingId = keyof SettingsMap;
 
@@ -169,6 +181,21 @@ function themeOptions(kind: "light" | "dark"): EnumOption[] {
     label: t.label,
     swatch: [t.tokens["--term-bg"], t.tokens["--rail-bg"], t.tokens["--fg"], t.tokens["--accent"]],
   }));
+}
+
+function chimaeraMcpSetting(title: string, description: string) {
+  return {
+    title,
+    description,
+    category: "Agents",
+    type: "enum",
+    default: "auto",
+    options: [
+      { value: "auto", label: "Automatic" },
+      { value: "off", label: "Off" },
+    ],
+    scope: "daemon",
+  } as const;
 }
 
 const DEFS = {
@@ -254,6 +281,14 @@ const DEFS = {
     ],
     scope: "client",
   },
+  "agents.claude.mcp": chimaeraMcpSetting(
+    "Claude Code",
+    "Chat and terminal. Automatic respects an exclusive enterprise MCP configuration (managed-mcp.json).",
+  ),
+  "agents.codex.mcp": chimaeraMcpSetting("Codex", "Chat and terminal."),
+  "agents.grok.mcp": chimaeraMcpSetting("Grok Build", "Chat."),
+  "agents.agy.mcp": chimaeraMcpSetting("Antigravity", "Chat."),
+  "agents.cursor.mcp": chimaeraMcpSetting("Cursor CLI", "Chat."),
   // Agent communication (docs/design/agent-communication-plan.md §7): one global
   // switch, on by default; the daemon reads both from its cached map.
   "agents.communication.enabled": {

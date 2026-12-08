@@ -207,6 +207,32 @@ fn needs_sign_in(error: &Value) -> bool {
     }
 }
 
+/// Known registration errors from the session RPC itself. A timeout, denial
+/// of an unrelated operation, or a generic invalid-params reply may have
+/// already opened a conversation and must not be retried here.
+fn rejects_mcp_registration(error: &Value) -> bool {
+    match error["code"].as_i64() {
+        Some(-32602) => error["data"].as_str().is_some_and(|data| {
+            data.contains("did not match any variant of untagged enum McpServer")
+        }),
+        Some(-32603) => error["data"].as_array().is_some_and(|issues| {
+            !issues.is_empty()
+                && issues.iter().all(|issue| {
+                    issue["code"] == "invalid_union" && issue["path"][0] == "mcpServers"
+                })
+        }),
+        _ => false,
+    }
+}
+
+fn without_chimaera_mcp(params: &mut Value) -> bool {
+    params["mcpServers"].as_array_mut().is_some_and(|servers| {
+        let before = servers.len();
+        servers.retain(|server| server["name"] != CHIMAERA_SERVER);
+        servers.len() != before
+    })
+}
+
 impl AcpAdapter {
     /// The words the host and the UI act on (`model::sign_in_failure`): the
     /// chat shows this agent's sign-in card, never a terminal instruction.
@@ -284,7 +310,19 @@ impl Driver for AcpAdapter {
             "session/new"
         };
         crate::driver::startup_progress(progress, "Opening conversation and loading tools…").await;
-        let session = rpc(sink, stream, 3, method, params).await?;
+        // agy acp omits the capability even when it supports HTTP. An
+        // explicit false is a refusal, but omission alone is inconclusive.
+        let mut mcp_skipped = init["agentCapabilities"]["mcpCapabilities"]["http"] == false
+            && without_chimaera_mcp(&mut params);
+        let session = match rpc(sink, stream, 3, method, params.clone()).await {
+            Err(err)
+                if rejects_mcp_registration(&err.error) && without_chimaera_mcp(&mut params) =>
+            {
+                mcp_skipped = true;
+                rpc(sink, stream, 4, method, params).await?
+            }
+            result => result?,
+        };
         let native = session["sessionId"]
             .as_str()
             .or(spec.pinned_native_id.as_deref())
@@ -293,7 +331,9 @@ impl Driver for AcpAdapter {
             return Err("Invalid ACP sessionId".into());
         }
         let mut mapper = AcpMapper::new(native.to_owned(), &init, &session, self.kind);
-        mapper.mcp_auto_approve = spec.mcp_auto_approve.clone();
+        if !mcp_skipped {
+            mapper.mcp_auto_approve = spec.mcp_auto_approve.clone();
+        }
         mapper.cwd = spec.cwd.clone();
         mapper.adopt(self);
         mapper.offer_grok_modes(self.kind);
@@ -301,6 +341,17 @@ impl Driver for AcpAdapter {
         // until a real user send: opening a fork must stay idle and unbilled.
         mapper.portable_context = spec.portable_context.clone();
         let mut initial = vec![mapper.config_state(false)];
+        if mcp_skipped {
+            initial.push(DriverStep {
+                events: vec![AgentEvent::Notice {
+                    text: format!(
+                        "{} opened this chat without Chimaera MCP tools because it did not accept their configuration.",
+                        self.name
+                    ),
+                }],
+                ..Default::default()
+            });
+        }
         // Settings use the same acknowledged protocol path as user changes,
         // but restoring one is not a pick: its ack must not overwrite the
         // remembered preference with this conversation's own value.
@@ -464,6 +515,7 @@ pub struct AcpMapper {
     /// The embedder's standing consent (`SpawnSpec.mcp_auto_approve`),
     /// applied at the permission request — ACP has no pre-allow config.
     mcp_auto_approve: Option<crate::driver::McpAutoApprove>,
+    mcp_unavailable: bool,
     /// Cursor names the MCP server and tool only on the `tool_call_update`
     /// that precedes its permission request (whose `toolCall` carries no
     /// `rawInput`): `toolCallId` → (provider, tool), dropped when the call
@@ -807,6 +859,7 @@ impl AcpMapper {
             deferred_effort: None,
             kind,
             mcp_auto_approve: None,
+            mcp_unavailable: false,
             mcp_calls: HashMap::new(),
             hidden_calls: HashSet::new(),
             open_rows: HashMap::new(),
@@ -2240,6 +2293,21 @@ impl Mapper for AcpMapper {
             return step;
         }
         let params = &frame["params"];
+        if frame["method"] == "_x.ai/mcp/server_status"
+            && params["sessionId"] == self.native
+            && params["name"] == CHIMAERA_SERVER
+            && self.mcp_auto_approve.is_some()
+        {
+            if params["status"] == "unavailable" && !self.mcp_unavailable {
+                self.mcp_unavailable = true;
+                step.events.push(AgentEvent::Notice {
+                    text: "Grok Build couldn’t connect to Chimaera MCP tools.".into(),
+                });
+            } else if params["status"] == "ready" {
+                self.mcp_unavailable = false;
+            }
+            return step;
+        }
         if frame["method"] == "session/request_permission" && frame.get("id").is_some() {
             self.flush_into(&mut step);
             let request_id = frame["id"].to_string();
@@ -4878,5 +4946,85 @@ mod tests {
             )
         };
         assert_eq!(ANTIGRAVITY_CLI.kind, ANTIGRAVITY.kind);
+    }
+
+    #[tokio::test]
+    async fn mcp_registration_retry_preserves_resume_and_the_other_server() {
+        let refusals = [
+            (
+                GROK,
+                json!({"code":-32602,"message":"Invalid params",
+                    "data":"data did not match any variant of untagged enum McpServer at line 1 column 256"}),
+            ),
+            (
+                CURSOR,
+                json!({"code":-32603,"message":"Internal error",
+                    "data":[{"code":"invalid_union","path":["mcpServers",0]}]}),
+            ),
+        ];
+        let cwd = chimaera_core::test_support::temp_path("chimaera-acp-mcp-retry");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let fake = r#"
+            read -r request
+            printf '%s\n' '{"id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}'
+            read -r request
+            printf '%s\n' '{"id":2,"result":{}}'
+            read -r request
+            case "$request" in *'"name":"chimaera"'*) ;; *) exit 1 ;; esac
+            printf '%s\n' "$1"
+            read -r request
+            case "$request" in *'"name":"chimaera"'*) exit 2 ;; esac
+            case "$request" in *'"method":"session/load"'*'"name":"other"'*'"sessionId":"native"'*) ;; *) exit 3 ;; esac
+            printf '%s\n' '{"id":4,"result":{"sessionId":"native"}}'
+        "#;
+        for (driver, error) in refusals {
+            let child = crate::ndjson::JsonlChild::spawn(
+                "/bin/sh",
+                &[
+                    "-c".into(),
+                    fake.into(),
+                    "fake-acp".into(),
+                    json!({"id":3,"error":error}).to_string(),
+                ],
+                &cwd,
+                &[],
+                &[],
+            )
+            .unwrap();
+            let (mut sink, mut stream, guard) = child.split();
+            let mut spec = SpawnSpec::new("mcp", Vec::new(), cwd.to_path_buf());
+            spec.pinned_native_id = Some("native".into());
+            spec.mcp_servers = vec![
+                json!({"type":"http","name":"chimaera","url":"http://127.0.0.1:1","headers":[]}),
+                json!({"name":"other","command":"other","args":[],"env":[]}),
+            ];
+            spec.mcp_auto_approve = Some(consent(None));
+            let (progress, _events) = tokio::sync::mpsc::channel(8);
+            let opened = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                driver.handshake(&mut sink, &mut stream, &spec, &progress),
+            )
+            .await
+            .expect("ACP handshake stalled")
+            .unwrap();
+            assert!(opened.mapper.mcp_auto_approve.is_none());
+            assert!(opened.initial.iter().flat_map(|step| &step.events).any(|event| {
+                matches!(event, AgentEvent::Notice { text } if text.contains("opened this chat without Chimaera MCP tools"))
+            }));
+            drop(sink);
+            guard.shutdown(std::time::Duration::from_secs(1)).await;
+        }
+    }
+
+    #[test]
+    fn mcp_registration_rejects_only_request_errors_about_mcp() {
+        for unrelated in [
+            json!({"code":-32602,"message":"Invalid params","data":"invalid cwd"}),
+            json!({"code":-32603,"data":[{"code":"invalid_union","path":["cwd"]}]}),
+            json!({"code":-32603,"data":[{"code":"invalid_union","path":["mcpServers",0]},
+                {"code":"invalid_union","path":["cwd"]}]}),
+        ] {
+            assert!(!rejects_mcp_registration(&unrelated));
+        }
     }
 }

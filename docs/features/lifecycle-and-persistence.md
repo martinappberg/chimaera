@@ -100,6 +100,8 @@ PTY snapshot-on-attach ([terminals.md](terminals.md)) and the chat seq-journal g
   confirmed bound, or its workspace removed — is dropped (`forget_unbound_dormant`, also on every
   ledger write); while a `PUT` is still spawning its successor (it may roll back) the entry is kept.
   So it never respawns as an ordinary chat. See [dashboard.md](dashboard.md#the-mastermind-panel).
+  Restore also parks a bound Claude or Codex Mastermind whose launch settings exclude
+  Chimaera’s MCP tools. See [the MCP server](linked-terminals.md#the-mcp-server).
 - **A stop during restore loses nothing.** Restore is sequential, and the boot entries it has not
   settled (respawned, retired or dropped) stay *pending*. A stop that lands meanwhile ends restore at
   the next entry (`resurrect_chat` and the PTY respawn also check `stopping` before they spawn, and no

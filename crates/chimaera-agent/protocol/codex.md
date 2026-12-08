@@ -339,6 +339,13 @@ These run on a short-lived `codex app-server` the daemon opens (initialize → `
 - `plugin/list`, `plugin/installed`, `plugin/install`, `marketplace/*` exist but are not used; install state comes from `pluginId` on skills and hooks (Pass 35).
 - `app/installed {forceRefresh:true}` → `{apps:[{id, runtimeName, enabled, callable}]}`; `callable` means effective availability to Codex and must not be relabeled as authentication status (Pass 40, codex 0.157.1).
 - `codex mcp list --json` reports configured servers with `name`, `enabled`, `auth_status` and transport details; a configured server with unsupported auth is not proof of a live connection. `codex mcp login --no-browser <name>` accepts the complete browser callback URL on ordinary pipes and LF (Pass 40, codex 0.157.1 and 0.158.0).
+- With an unreachable optional server, `thread/start` succeeds and Codex emits
+  `mcpServer/startupStatus/updated {name, status:"failed", error}`. Marking the
+  server `required` instead made the thread-open RPC fail with
+  `required MCP servers failed to initialize: chimaera: …` (Pass 72, 0.164.0
+  and 0.172.0). If Chimaera supplies its server, the adapter reports its optional
+  connection failure or `config/read` marking it disabled. The chat’s startup
+  card offers to omit Chimaera’s injection on retry after the required failure.
 - The Codex TUI takes the chimaera MCP server by `-c` too: `-c mcp_servers.chimaera.url="…"`, `-c mcp_servers.chimaera.bearer_token_env_var="CHIMAERA_MCP_KEY"` (key in the PTY env) and per-tool `-c mcp_servers.chimaera.tools.<t>.approval_mode="approve"`; `/mcp` lists `chimaera: connected (5 tools)`; a pre-approved tool runs with no prompt, and another raises the TUI's `Allow the chimaera MCP server to run tool "<tool>"?` prompt (Allow / Allow for this session / Always allow / Cancel). A codex chat worker's `post_note` call surfaced no elicitation, because `mcp_auto_approve` answered it. Chimaera adds these args only while a plugin with tools is active in the workspace (`launcher::codex_tui_mcp_args`) (Pass 35, codex 0.153.0).
 
 ## Tolerated notifications
@@ -346,7 +353,7 @@ These run on a short-lived `codex app-server` the daemon opens (initialize → `
 These fall through the silent arm unless noted.
 
 - `planImplementation` items (Pass 6).
-- `model/verification`, `turn/moderationMetadata`, `item/mcpToolCall/progress` (also ignored by the official client), `mcpServer/startupStatus/updated`, `thread/started` (Pass 6; Pass 7; Pass 10).
+- `model/verification`, `turn/moderationMetadata`, `item/mcpToolCall/progress` (also ignored by the official client), `thread/started` (Pass 6; Pass 7; Pass 10). `mcpServer/startupStatus/updated` is mapped for Chimaera’s server since Pass 72.
 - `turn/diff/updated`, `item/commandExecution/terminalInteraction`, `thread/compacted` (deduped fallback), plus the webview's method allowlist (`fuzzyFileSearch`, `gitDiffToRemote`, …) (Pass 2, vsix).
 - `account/rateLimits/updated` is mapped (Pass 46); its 0.142.5 shape was `{rateLimits:{limitId, primary:{usedPercent, windowDurationMins, resetsAt}, secondary:…}}` (Pass 10).
 - 0.153.0: `warning {threadId?, message}`, `configWarning {summary, details?, path?, range?}` and `deprecationNotice {summary, details?}` become bounded Notices (a deprecation is said once per summary; dedupe keys are truncated and capped at 32). Tolerated silently: `thread/queue/changed`, `thread/reverted`, `thread/environment/*`, `thread/realtime/*` (voice), `process/*`, `command/exec/*`, `fs/changed`, `skills/changed`, `app/list/updated`, `autoApprovalReview/strictReviewRequired`, `windows*` (Pass 30).

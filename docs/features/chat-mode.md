@@ -1296,6 +1296,16 @@ unused week reads 0%); an
   agent that waited on it (`chat::relaunch_after_sign_in` → `{ui:"chat", relaunch:true}`, resuming
   the native conversation once it had a prompt) — [agents.md › Sign in](agents.md#sign-in). A fatal startup error renders once: the banner, no
   twin transcript line and no trailing "agent exited".
+- **Chimaera MCP recovery.** Claude Code’s exclusive enterprise MCP policy is detected on
+  the host before launch. If Claude still reports the policy conflict, or Codex reports
+  that the required Chimaera MCP server failed, an ordinary chat offers **Turn off and retry**.
+  It saves that provider’s preference on the host and restarts the same chat. **Open MCP settings**
+  goes to its setting. A bound Mastermind requires Chimaera’s tools, so its card points to
+  restoring MCP access or resetting the Mastermind to choose another provider.
+  A chat that opens with an optional server failure in Codex or
+  Grok shows a notice. If an ACP runtime reports it cannot accept the MCP registration,
+  Chimaera can retry the session request once with its own server omitted. See
+  [the MCP server](linked-terminals.md#the-mcp-server).
 - **Startup watchdog** (`driver.rs`, `chat.rs`): all providers have 60 seconds for login-shell
   setup, workspace startup hooks, MCP discovery and protocol initialization. Once initialized,
   leaving a chat idle does not expire it. Failed launches stay visible with their diagnostic and
