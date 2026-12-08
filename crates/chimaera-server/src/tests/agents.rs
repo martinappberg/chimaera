@@ -45,6 +45,7 @@ async fn handshake_failure_for_every_provider(submit: bool) {
                 portable_context: None,
                 created_at_ms: None,
                 auto_compact: None,
+                mode_override: None,
             },
         );
         let mut spec = chimaera_agent::driver::SpawnSpec::new(
@@ -172,6 +173,7 @@ async fn only_cursor_chat_spawns_disable_the_browser_login() {
             portable_context: None,
             created_at_ms: None,
             auto_compact: None,
+            mode_override: None,
         };
         chat::spawn_chat_session(&state, id.clone(), recipe, None)
             .await
@@ -263,6 +265,7 @@ async fn agy_cli_chat_switches_off_the_updater_only_for_a_managed_agy() {
             portable_context: None,
             created_at_ms: None,
             auto_compact: None,
+            mode_override: None,
         };
         chat::spawn_chat_session(&state, id.clone(), recipe, None)
             .await
@@ -367,6 +370,7 @@ async fn resumed_handshake_failure_keeps_chat_for_every_provider() {
                 portable_context: None,
                 created_at_ms: None,
                 auto_compact: None,
+                mode_override: None,
             },
         );
         let mut spec =

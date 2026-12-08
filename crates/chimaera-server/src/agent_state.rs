@@ -387,6 +387,10 @@ pub(crate) struct AgentRecord {
     /// One-shot: the relaunch under way is for a new sign-in, so its journal
     /// marker says so (`ModeSwitch.sign_in`). Taken by that relaunch.
     pub(crate) relaunch_for_sign_in: bool,
+    /// One-shot: target permission mode for an in-place ACP mode relaunch
+    /// (`agy acp --dangerously-skip-permissions`, `cursor-agent --force acp`,
+    /// #527), whether immediate or deferred until the running turn ends.
+    pub(crate) relaunch_mode: Option<String>,
     /// Live subagents (SubagentStart/Stop hooks), capped at
     /// [`SUBAGENTS_CAP`]; cleared when the turn ends (Stop) or the session
     /// exits (the record dies with it).
@@ -514,6 +518,7 @@ impl AgentRecord {
             limit_reached: false,
             limit_resets_at: None,
             relaunch_for_sign_in: false,
+            relaunch_mode: None,
             subagents: Vec::new(),
             now_line: None,
             usage: None,

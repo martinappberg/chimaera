@@ -2092,19 +2092,35 @@ pub(crate) async fn chat_shares_conversations(
     )
 }
 
-pub(crate) fn build_acp_chat_command(kind: AgentKind, bin: &Path) -> Vec<String> {
+pub(crate) fn build_acp_chat_command(
+    kind: AgentKind,
+    bin: &Path,
+    skip_permissions: bool,
+) -> Vec<String> {
     let mut argv = vec![bin.to_string_lossy().into_owned()];
     match kind {
         AgentKind::Grok => argv.extend(["agent", "--no-leader", "stdio"].map(str::to_owned)),
         // `cursor-agent acp` (hidden from the top-level --help, listed by
-        // `cursor-agent acp --help`): ACP v1 over stdio.
-        AgentKind::Cursor => argv.push("acp".into()),
+        // `cursor-agent acp --help`): ACP v1 over stdio. `--force` before
+        // `acp` runs without asking for tool permissions (live-probed on
+        // 2026.10.14-941492e, #527).
+        AgentKind::Cursor => {
+            if skip_permissions {
+                argv.push("--force".into());
+            }
+            argv.push("acp".into());
+        }
         // The standalone server takes no subcommand (`--uid=` keeps it off
         // a Linux uid check); the agy CLI serves ACP as `agy acp`. MCP from
         // the stdin `mcpServers` entry reaches both without
-        // `--process-per-session` (Pass 62).
+        // `--process-per-session` (Pass 62). `--dangerously-skip-permissions`
+        // auto-approves tool and MCP permission requests (live-probed on
+        // 1.5.26, #527).
         AgentKind::Antigravity if !chimaera_agent::acp::is_agy_standalone_server(bin) => {
             argv.push("acp".into());
+            if skip_permissions {
+                argv.push("--dangerously-skip-permissions".into());
+            }
         }
         AgentKind::Antigravity => {
             if cfg!(target_os = "linux") {
