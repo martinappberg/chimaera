@@ -42,6 +42,7 @@ import { BASE_FONT_SIZE, baseFontSize, fontFamily } from "./terminalMetrics";
 import { activeTheme, getSetting, onSettingsChange } from "../settings/store.svelte";
 import { isMac } from "../shared/keys";
 import { copyText } from "../shared/clipboard";
+import { ownInputAgoMs } from "../shared/ownInput";
 import { wordNavigationInput } from "./terminalKeys";
 
 const POOL_CAP = 12;
@@ -65,6 +66,16 @@ const PARKED_BUFFER_MAX_BYTES = 512 * 1024;
  * eviction, each loss costing a full glyph-atlas rebuild.
  */
 const WEBGL_MAX_LOSSES = 2;
+/** Most recently parked terminals that keep a live WebGL context for instant
+ *  flip-back; older parked entries shed GPU backing stores once input settles,
+ *  and every parked entry sheds after PARK_WEBGL_IDLE_MS while keeping its
+ *  xterm buffer and parked socket warm (zero SSH/daemon round-trip on return). */
+const MAX_PARKED_WEBGL = 2;
+const PARK_WEBGL_IDLE_MS = 5_000;
+const PARK_WEBGL_OVER_CAP_MS = 1_500;
+const PARK_WEBGL_INPUT_QUIET_MS = 2_000;
+const PARK_WEBGL_STAGGER_MS = 500;
+let nextWebglShedAt = 0;
 
 /** Fold several dispose callbacks into one (the path- and URL-link providers
  *  a pooled terminal registers share a single `disposeLinks`). */
@@ -137,6 +148,8 @@ interface PoolEntry {
   webglFailed: boolean;
   /** Context losses so far; at WEBGL_MAX_LOSSES the DOM renderer is final. */
   webglLosses: number;
+  /** Idle timer that releases a parked terminal's WebGL context/atlases. */
+  webglShedTimer: ReturnType<typeof setTimeout> | null;
   /**
    * Set at the top of disposeEntry: socket close and term.dispose cannot
    * stop already-queued events (a late onmessage, a WebGL context-loss
@@ -248,20 +261,116 @@ function adoptParked(entry: PoolEntry): void {
  * backgrounded tab) — until WEBGL_MAX_LOSSES latches the DOM renderer for
  * good. A constructor throw marks WebGL unavailable immediately.
  */
+function cancelWebglShed(entry: PoolEntry): void {
+  if (entry.webglShedTimer !== null) {
+    clearTimeout(entry.webglShedTimer);
+    entry.webglShedTimer = null;
+  }
+}
+
+function collectWebglContexts(el: HTMLElement): {
+  canvases: HTMLCanvasElement[];
+  gls: Array<WebGLRenderingContext | WebGL2RenderingContext>;
+} {
+  const canvases = Array.from(el.querySelectorAll("canvas"));
+  const gls: Array<WebGLRenderingContext | WebGL2RenderingContext> = [];
+  for (const c of canvases) {
+    const gl =
+      (c.getContext("webgl2") as WebGL2RenderingContext | null) ??
+      (c.getContext("webgl") as WebGLRenderingContext | null);
+    if (gl !== null && !gl.isContextLost()) gls.push(gl);
+  }
+  return { canvases, gls };
+}
+
+function dropWebglBacking(
+  canvases: HTMLCanvasElement[],
+  gls: Array<WebGLRenderingContext | WebGL2RenderingContext>,
+): void {
+  for (const gl of gls) {
+    try {
+      gl.getExtension("WEBGL_lose_context")?.loseContext();
+    } catch {
+      // ignore if already lost
+    }
+  }
+  for (const c of canvases) {
+    c.width = 0;
+    c.height = 0;
+  }
+}
+
+/** Explicitly dispose WebGL addon, lose its GL context, and zero canvases so
+ *  WebKit releases IOSurface/GPU backing stores immediately rather than
+ *  holding ~75-100 MB per parked/closed terminal until lazy GC. */
+function releaseWebgl(entry: PoolEntry): void {
+  cancelWebglShed(entry);
+  const webgl = entry.webgl;
+  if (webgl === null) return;
+  entry.webgl = null;
+  const { canvases, gls } = collectWebglContexts(entry.el);
+  try {
+    webgl.dispose();
+  } catch {
+    // xterm may already be tearing down
+  }
+  dropWebglBacking(canvases, gls);
+}
+
+/** Arm an idle-gated, staggered WebGL shed for one parked terminal. Never
+ *  tears down WebGL mid-typing or synchronously on tab switch: falling back
+ *  to xterm's DOM renderer inserts <style> elements into <head>, which
+ *  triggers a document-wide WebKit style-resolver rebuild. */
+function armWebglShed(entry: PoolEntry, delayMs: number): void {
+  cancelWebglShed(entry);
+  if (entry.disposed || isVisible(entry) || entry.webgl === null) return;
+  const wait = Math.max(delayMs, Math.max(0, nextWebglShedAt - performance.now()));
+  entry.webglShedTimer = setTimeout(() => {
+    entry.webglShedTimer = null;
+    if (entry.disposed || isVisible(entry) || entry.webgl === null) return;
+    const ago = ownInputAgoMs();
+    if (ago < PARK_WEBGL_INPUT_QUIET_MS) {
+      armWebglShed(entry, PARK_WEBGL_INPUT_QUIET_MS - ago + 200);
+      return;
+    }
+    const now = performance.now();
+    if (now < nextWebglShedAt) {
+      armWebglShed(entry, nextWebglShedAt - now + 50);
+      return;
+    }
+    nextWebglShedAt = now + PARK_WEBGL_STAGGER_MS;
+    releaseWebgl(entry);
+  }, wait);
+}
+
+/** Shed WebGL from older parked terminals past MAX_PARKED_WEBGL once idle and
+ *  arm an idle shed for the newly parked one. */
+function scheduleParkedWebglShed(entry: PoolEntry): void {
+  const parkedWithGl = [...pool.values()]
+    .filter((e) => !e.disposed && !isVisible(e) && e.webgl !== null)
+    .sort((a, b) => a.lastUsed - b.lastUsed);
+  const excess = Math.max(0, parkedWithGl.length - MAX_PARKED_WEBGL);
+  for (let i = 0; i < excess; i++) {
+    armWebglShed(parkedWithGl[i], PARK_WEBGL_OVER_CAP_MS);
+  }
+  if (entry.webgl !== null && parkedWithGl.indexOf(entry) >= excess) {
+    armWebglShed(entry, PARK_WEBGL_IDLE_MS);
+  }
+}
+
 function loadWebgl(entry: PoolEntry): void {
+  cancelWebglShed(entry);
   if (entry.webgl !== null || entry.webglFailed || entry.webglLosses >= WEBGL_MAX_LOSSES) {
     return;
   }
   try {
     const webgl = new WebglAddon();
     webgl.onContextLoss(() => {
-      // A loss event queued behind disposeEntry must not double-dispose.
-      if (entry.disposed) return;
+      // Ignore losses queued behind disposeEntry or an intentional park shed.
+      if (entry.disposed || entry.webgl !== webgl) return;
+      entry.webgl = null;
+      entry.webglLosses += 1;
       webgl.dispose();
-      if (entry.webgl === webgl) {
-        entry.webgl = null;
-        entry.webglLosses += 1;
-      }
     });
     entry.term.loadAddon(webgl);
     entry.webgl = webgl;
@@ -428,6 +537,7 @@ function createEntry(id: string, parent: HTMLElement, fontOverride: number | und
     webgl: null,
     webglFailed: false,
     webglLosses: 0,
+    webglShedTimer: null,
     disposed: false,
   };
   // WebGL renderer with DOM fallback (and an adopt-time retry after loss).
@@ -544,12 +654,25 @@ function disposeEntry(entry: PoolEntry): void {
   entry.disposed = true;
   pool.delete(entry.id);
   if (entry.fitTimer !== null) clearTimeout(entry.fitTimer);
+  cancelWebglShed(entry);
+  const webgl = entry.webgl;
+  entry.webgl = null;
+  const { canvases, gls } = webgl !== null ? collectWebglContexts(entry.el) : { canvases: [], gls: [] };
   entry.echo.dispose();
   entry.disposeLinks();
   entry.socket.close();
   entry.ro.disconnect();
   entry.styleObserver.disconnect();
+  // Dispose the terminal BEFORE forcing WebGL context loss: once `_isDisposed`
+  // is set, WebglAddon's teardown skips constructing a throwaway DomRenderer
+  // (which would otherwise hoist + remove <style> tags in <head>).
   entry.term.dispose();
+  try {
+    webgl?.dispose();
+  } catch {
+    // already disposed by term.dispose()
+  }
+  dropWebglBacking(canvases, gls);
   entry.el.remove();
 }
 
@@ -702,6 +825,7 @@ export function release(id: string, host: HTMLElement): void {
     // ignores the frame; the ParkedBuffer above still absorbs its stream.
     entry.socket.sendPark();
     ensureStash().appendChild(entry.el);
+    scheduleParkedWebglShed(entry);
   }
 }
 

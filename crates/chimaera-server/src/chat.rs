@@ -356,7 +356,23 @@ pub(crate) fn spawn_signal_task(state: Arc<AppState>) {
                     if matches!(entry.ev, AgentEvent::TurnStarted { .. }) {
                         crate::episodes::turn_started(&state, &id);
                     }
-                    state.changes.notify_waiters();
+                    // Pure streaming-content/telemetry deltas never alter any
+                    // `/ws/events` session-roster field; waking `state.changes`
+                    // on them triggers 4 Hz full-roster rebuilds and git
+                    // session-tracker passes for every streaming chat.
+                    let roster_relevant = !matches!(
+                        entry.ev,
+                        AgentEvent::MessageChunk { .. }
+                            | AgentEvent::ThoughtChunk { .. }
+                            | AgentEvent::ToolOutputDelta { .. }
+                            | AgentEvent::ThinkingTokens { .. }
+                            | AgentEvent::TurnTokens { .. }
+                            | AgentEvent::ActivityLine { .. }
+                            | AgentEvent::ContextUsage { .. }
+                    );
+                    if roster_relevant {
+                        state.changes.notify_waiters();
+                    }
                 }
                 ChatSignal::Exit(id, exit) => {
                     crate::history::observe_exit(&state, &id, &exit);

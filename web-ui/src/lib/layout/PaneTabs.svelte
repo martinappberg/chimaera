@@ -534,10 +534,13 @@
 
   // Everything that moves the strip's fold without resizing the strip — the
   // tab set, their labels, an inline rename (a 12ch input replaces the name)
-  // — is read here so the effect re-measures after the DOM settles.
+  // — condensed into one primitive key so unrelated /ws/events session-map
+  // replacements whose labels didn't change never force a strip layout read.
+  const measureSig = $derived(
+    `${renamingTab ?? ""}\n${node.tabs.map((t) => `${tabKey(t)}\0${label(t)}`).join("\n")}`,
+  );
   $effect(() => {
-    for (const t of node.tabs) void label(t);
-    void renamingTab;
+    void measureSig;
     if (tabsEl === null) return;
     measure();
   });

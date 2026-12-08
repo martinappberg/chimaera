@@ -8,6 +8,7 @@
     ty: number;
   }
   const memory = new Map<string, ViewMem>();
+  const MEMORY_CAP = 100;
 </script>
 
 <script lang="ts">
@@ -317,6 +318,9 @@
     } catch {
       // An undecodable image: the locator alone still goes.
       return null;
+    } finally {
+      canvas.width = 0;
+      canvas.height = 0;
     }
   }
 
@@ -393,7 +397,13 @@
   // Persist view state per tab as it changes (cheap; no network).
   $effect(() => {
     if (natural === null) return;
+    memory.delete(path);
     memory.set(path, { mode, scale, tx, ty });
+    while (memory.size > MEMORY_CAP) {
+      const oldest = memory.keys().next().value;
+      if (oldest === undefined) break;
+      memory.delete(oldest);
+    }
   });
 
   const gridStep = $derived(showGrid ? scale : 0);

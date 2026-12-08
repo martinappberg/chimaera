@@ -393,6 +393,7 @@
       pageSpans.clear();
       linkedPages.clear();
       findText.clear();
+      for (const c of rendered.values()) c.width = c.height = 0;
       rendered.clear();
       renderingPages.clear();
       renderedScale.clear();

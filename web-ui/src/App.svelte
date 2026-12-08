@@ -3016,7 +3016,12 @@
       if (!e.isComposing && findInFocusedPane("open")) intercept();
       return;
     }
-    if (hit === null) {
+    if (
+      hit === null &&
+      (e.key === "F3" ||
+        ((e.metaKey || e.ctrlKey) &&
+          (e.key === "g" || e.key === "G" || e.key === "f" || e.key === "F")))
+    ) {
       const terminal = findLayer()?.querySelector(":scope > .term-view") != null;
       const command = findNavigation(e, terminal);
       if (command !== null && findInFocusedPane(command)) {

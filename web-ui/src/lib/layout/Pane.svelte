@@ -36,6 +36,7 @@
   import LinkChips from "../workspace/LinkChips.svelte";
   import ChangesChip from "../workspace/ChangesChip.svelte";
   import { findTargetsChanged, targetIn } from "../shared/find";
+  import { ownInputAgoMs } from "../shared/ownInput";
   import type { DashCtx } from "../dashboard/dash";
 
   interface Props {
@@ -237,20 +238,34 @@
   // Parked long enough, a layer goes dormant: visibility:hidden, which drops
   // the backing stores WebKit keeps for a merely transparent scroller. It is
   // an inherited toggle (a restyle + relayout of that whole subtree), so it
-  // runs off the switch path, from idle time, and only after a pause — a
-  // quick switch-back stays a two-element restyle.
+  // runs off the switch path, from genuine idle time (never mid-typing), and
+  // staggered across parked layers so multiple tabs never stall one frame.
   const DORMANT_AFTER_MS = 30_000;
+  const DORMANT_INPUT_IDLE_MS = 2_000;
+  const DORMANT_STAGGER_MS = 400;
   let dormant = $state<Set<string>>(new Set());
+  let lastDormantFlipAt = 0;
   const dormantTimers = new Map<string, number>();
-  function scheduleDormant(key: string): void {
+  function scheduleDormant(key: string, delay = DORMANT_AFTER_MS): void {
     if (dormantTimers.has(key)) return;
     dormantTimers.set(
       key,
       window.setTimeout(() => {
         dormantTimers.delete(key);
         if (parkedKey === key || !node.tabs.some((t) => tabKey(t) === key)) return;
+        const ago = ownInputAgoMs();
+        if (ago < DORMANT_INPUT_IDLE_MS) {
+          scheduleDormant(key, Math.max(250, Math.ceil(DORMANT_INPUT_IDLE_MS - ago) + 100));
+          return;
+        }
+        const sinceFlip = performance.now() - lastDormantFlipAt;
+        if (sinceFlip < DORMANT_STAGGER_MS) {
+          scheduleDormant(key, Math.ceil(DORMANT_STAGGER_MS - sinceFlip) + 50);
+          return;
+        }
+        lastDormantFlipAt = performance.now();
         dormant = new Set(dormant).add(key);
-      }, DORMANT_AFTER_MS),
+      }, delay),
     );
   }
   function wake(key: string): void {
@@ -294,13 +309,25 @@
     });
   });
 
-  // Drop live keys whose tab has closed (or moved to another pane), so the cap
-  // counts only retained views this pane still holds.
+  // Drop live keys (and dormant entries) whose tab has closed (or moved to another pane),
+  // so the cap counts only retained views this pane still holds.
   $effect(() => {
     const present = new Set(node.tabs.filter(retainView).map(tabKey));
+    const allPresent = new Set(node.tabs.map(tabKey));
     untrack(() => {
       if (liveKeys.some((k) => !present.has(k))) {
         liveKeys = liveKeys.filter((k) => present.has(k));
+      }
+      if (dormant.size > 0) {
+        let stale = false;
+        for (const k of dormant) {
+          if (!allPresent.has(k)) { stale = true; break; }
+        }
+        if (stale) {
+          const next = new Set<string>();
+          for (const k of dormant) if (allPresent.has(k)) next.add(k);
+          dormant = next;
+        }
       }
     });
   });
