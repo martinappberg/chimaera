@@ -2,7 +2,8 @@
 
 > **Proposal, nothing built.** Written 2026-12-08 from a design conversation
 > with the maintainer; revision 2 the same day, after he described the shape
-> he had in mind (§2), revisions 3 and 4 after his limits on it (§6, §7). Section 10 lists the decisions, section 11 what has
+> he had in mind (§2), revisions 3 and 4 after his limits on it (§6, §7), revision 5 on 2026-12-09
+> (connections are masters, §6). Section 10 lists the decisions, section 11 what has
 > not been checked. For what ships today see
 > [compute](../features/compute.md) and
 > [remote connections](../features/remote-connect.md); for the cluster model
@@ -97,8 +98,8 @@ Adding an HPC to a project means two things, said once in the picker
 it is open.`):
 
 - agents in this project are told it exists and get its notes (§5);
-- while it is connected, an agent's own `ssh` to it uses that signed-in
-  connection, so nobody is asked to sign in again (§6).
+- while it is connected, agents get the `ssh` command that uses that
+  signed-in connection, so nobody is asked to sign in again (§6).
 
 HPCs that are not in the list are never mentioned to the project's
 agents.
@@ -170,29 +171,38 @@ it finds with `hpc_note`. Nothing fills in by itself.
 ## 6. Connections
 
 The maintainer's rule, 2026-12-08: using a connection "should never be
-automatic from chimaera".
+automatic from chimaera". And, 2026-12-09: sharing one is just "setting up
+masters", through the UI so signing in is easy.
 
-- **The plugin itself contacts nothing.** It shows whether the app is
-  connected; it runs no command on another host and opens no connection.
-- **Connecting is the user's act.** **Connect** (or an agent's
-  `hpc_connect`, which only asks) has the app open its usual signed-in
-  connection to that host, with the user signing in. It is the same kind of
-  connection the app keeps for its own hosts, with nothing of Chimaera's
-  installed or run on the other end.
-- **Adding is the permission.** With an HPC in the project's list and
-  connected, an agent's `ssh <HPC>` from this project rides the
-  user's signed-in connection. Not in the list, or not connected, it is an
-  ordinary sign-in like any terminal's. The user opened the connection and
-  the user added the HPC to the project; nothing else grants it.
-- **Only from the user's own machine.** The app's connections live there. In
-  a workspace inside a cluster job, a listed HPC gives agents its
-  notes and nothing more: no connection is held from one cluster to another.
+- **The plugin itself contacts nothing.** It shows what is connected; it
+  opens no connection.
+- **A connection is an ordinary ssh master, one per HPC.** Nothing of
+  Chimaera's is installed or run on the other end, and the user's ssh
+  configuration is not touched.
+- **Connecting is the user's act.** **Connect** in the view, or an agent's
+  `hpc_connect`, which only asks. Any password or second-factor prompt shows
+  in the UI and is answered by the user; the agent never sees it.
+- **The master is opened where the project runs,** because that is where its
+  agents are.
+  - A project on the user's machine: the app opens it there, like the
+    connections it keeps for its own hosts.
+  - A project running on an HPC: the workspace opens it from that cluster to
+    the other one. Cluster to cluster is allowed (the maintainer,
+    2026-12-09). It is opened only by the user's Connect, belongs to the
+    workspace's job and ends with it.
+- **Adding is the permission.** `hpc_list` gives agents the exact `ssh`
+  command for each connected HPC in the project's list, pointing at its
+  master. For an HPC that is not in the list or not connected there is no
+  command, and `ssh` is an ordinary sign-in like any terminal's. This is a
+  convention agents follow, not a lock.
+- **When a master is gone** (sleep, a dropped network, the job ending), the
+  row says not connected and the agent's `ssh` fails plainly. It asks again
+  with `hpc_connect`; nothing reconnects by itself.
 - **Reading the queue.** Two sources, one rule.
   - The HPC the project runs on: short local commands on its own compute
     node, as today's daemon does for the rail chip.
-  - Any other HPC in the list, while connected: the app asks over the
-    connection the user opened, the way it already reads a cluster's queue
-    for the cluster page, and shares that answer and its 60 s floor.
+  - Any other HPC in the list, while connected: one read over its master,
+    sharing the 60 s floor.
   - The rule for both: only while the HPC view is showing or an agent calls
     `slurm_jobs`, never in the background, and never by opening a
     connection. Not connected means the last answer and its age.
@@ -240,12 +250,13 @@ without.
 
 Host additions:
 
-1. **The app's hosts and their connected state**, readable by the plugin,
-   and for stage 3 the app's queue answer for a connected Slurm HPC.
+1. **The known hosts and each HPC's connected state**, readable by the
+   plugin, and for stage 3 a queue read over a connected HPC's master.
 2. **"About this HPC" kept by the app** and passed to and from a
    workspace's plugin (§7).
-3. **Agents' `ssh` riding the app's connection** for an HPC in the project's list,
-   in a workspace on the user's machine (§6).
+3. **Masters for a project's HPCs** (§6): opened on the user's Connect,
+   with sign-in prompts shown in the UI, by the app for a project on the
+   user's machine and by the workspace for a project running on an HPC.
 
 The jobs part makes the plugin privileged (it runs programs). A plugin's
 file reads stop at the workspace folder, so **Log** opens a file inside the
@@ -255,8 +266,9 @@ workspace and shows a path otherwise.
 
 1. **The project's HPCs and both notes.** The list, the chat paragraph,
    `hpc_list` and `hpc_note`. Host additions 1 and 2.
-2. **Sharing the connection.** Host addition 3. Separate because it is the
-   one step that grants access, and deserves its own review.
+2. **Connections.** Host addition 3: first for projects on the user's
+   machine, then cluster to cluster. Separate because it is the one step
+   that grants access, and deserves its own review.
 3. **Slurm jobs.** The jobs part of the view and `slurm_jobs`: first for
    the HPC the project runs on (no host change), then for other connected
    HPCs (the app's queue answer). Verified live on a real cluster.
@@ -292,6 +304,12 @@ The maintainer's, 2026-12-08:
   ones follow.
 - **Agents talking across workspaces comes later**, separately.
 
+The maintainer's, 2026-12-09:
+
+- **Sharing a connection is setting up a master,** through the UI so that
+  passwords and second factors are easy to answer.
+- **Cluster to cluster is allowed** when the user wants it.
+
 Proposed, not yet confirmed by him:
 
 - Adding an HPC to a project covers both "agents know about it" and
@@ -300,10 +318,10 @@ Proposed, not yet confirmed by him:
 
 ## 11. To check
 
-- How an agent's `ssh` in a session can be made to ride the app's connection
-  for one host and not others, without touching the user's own ssh
-  configuration, and what happens after sleep or when the connection drops
-  mid-command.
+- That the app's connect flow, and its way of showing ssh prompts in the
+  UI, work for a host Chimaera does not run on.
+- How a workspace inside a job opens a master to another cluster and gets
+  its sign-in prompts to the UI, and that the master ends with the job.
 - How the app passes shared notes to a workspace opened without the app (the
   CLI, a browser).
 - Which field gives a job's output file, for running and finished jobs,
@@ -315,8 +333,8 @@ Proposed, not yet confirmed by him:
 
 ## 12. What this is not
 
-- **Not a remote controller.** It steers nothing and holds nothing open on
-  anyone's behalf beyond the connections the app already keeps.
+- **Not a remote controller.** It steers nothing, and the only connections
+  held open are the masters the user asked for.
 - **Not a second way to start Chimaera jobs.** Those stay on the cluster
   page.
 - **Not a window onto other hosts' files.** Nothing here browses, previews
