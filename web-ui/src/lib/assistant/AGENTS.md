@@ -18,10 +18,10 @@ Orientation for coding agents. This area owns chi (χ), the workspace assistant:
 - **The context block is the daemon's contract too.** `launcher::MASTERMIND_SYSTEM_PROMPT` names the block's opening words; change `context.ts`'s head and the prompt together.
 - **No client-side queue beyond the first send.** One set of blocks waits for the session to exist and connect; after that `socket.send` returning `false` is shown as an error, never retried silently.
 - **Agent output is untrusted**: the answer renders through `chat/Markdown.svelte` only. The spoken reply strips markup and is capped.
-- **Three sizes, one width.** `size` is `s` (one row), `m` (latest exchange) or `l` (the whole conversation in a `ChatView`); never give a placement its own width, or dragging resizes the card. `keepIn` translates it back inside the window at any size.
-- **`SpinOff.svelte`** is the session card a "Continue in a new session" ends in; the card and the pane both show it while the latest exchange answers `SPIN_OFF_ASK`.
+- **One card, one width.** The latest exchange and the field; `full` (the whole conversation in a `ChatView`) and every other option live in the "…" menu. Do not add header buttons or sizes. Never give a placement its own width, or dragging resizes the card. `keepIn` translates it back inside the window.
+- **Continue in a new session** sends `SPIN_OFF_ASK` and, when the answer is in, calls `onSpinOff(brief)`; the pending flag is in memory only, so a reload never starts a session from an old brief. The brief is not shown in chi.
 - **Never switch the card's animation off and on** (a drag class with `animation: none` replays the opening at every drop).
-- **What chi holds is tinted in place.** `hold()` clones the page's selection range into the `chi-held` highlight; the card follows `activeSelection` while open. It shows in the field as a removable tag, never as a quote line or a placeholder.
+- **What chi holds shows as a tag in its field**, never as a quote line, a placeholder or a tint elsewhere. The card follows `activeSelection` while open.
 - **The χ beside a reference affordance** goes through `shared/reference.ts` (`chiAvailable`, `requestChi`), so `shared/`, `layout/` and `chat/` never import this area.
 - **One home, never a tab.** The χ is one per window, in the rail footer; do not add a second way in to pane chrome. chi is never placed in the layout tree: `linkCtrl.reveal` opens it where it lives.
 - **The session is the Mastermind's.** Names in code stay `mastermind` (`keys.mastermind`, `mastermind.enabled`, `putMastermind`, `isMastermind`); do not fork a second binding. The old `dashboard/MastermindPanel.svelte` and `MastermindDock.svelte` are kept unmounted.

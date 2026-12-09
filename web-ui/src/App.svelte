@@ -6652,7 +6652,6 @@
       refresh={refreshWorkspaces}
       onOpenPath={(path, kind, opts) => void openPath(path, kind, opts)}
       onOpenFile={(path) => openFileFromPane(layout.focusedPaneId, path, false)}
-      attention={chiAttention}
       onSpinOff={(brief) => void spinOffChi(brief)}
     />
   {/key}

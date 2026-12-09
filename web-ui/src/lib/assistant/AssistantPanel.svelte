@@ -26,7 +26,6 @@
   import { composeAssistantMessage, latestExchange, SPIN_OFF_ASK } from "./context";
   import { insertIntoComposer } from "../chat/composerBus";
   import { contextMenu } from "../shared/contextMenu.svelte";
-  import SpinOff from "./SpinOff.svelte";
 
   interface Props {
     session: Session;
@@ -84,12 +83,22 @@
   const exchange = $derived(latestExchange(held?.store.blocks ?? []));
   const running = $derived(held?.store.running ?? false);
   const briefing = $derived(exchange?.question === SPIN_OFF_ASK);
-  let briefGone = $state<string | null>(null);
+  /** This pane asked for the brief and has not started its session yet. */
+  let spinning = $state(false);
+  $effect(() => {
+    if (!spinning || !briefing || running || exchange === null || exchange.answer === "") return;
+    const brief = exchange.answer;
+    untrack(() => {
+      spinning = false;
+      onSpinOff(brief);
+    });
+  });
   function spinOff(): void {
-    briefGone = null;
+    spinning = true;
     sendError = held !== null && held.socket.send({ type: "send", blocks: [{ type: "text", text: SPIN_OFF_ASK }] })
       ? null
       : "Not connected, so it was not sent. Try again.";
+    if (sendError !== null) spinning = false;
   }
   function openMenu(e: MouseEvent): void {
     const box = (e.currentTarget as HTMLElement).getBoundingClientRect();
@@ -177,29 +186,10 @@
         <ChatView {session} {focused} bare={!assistantControls.shown} visible {onOpenFile} {onOpenPath} />
       {/key}
     </div>
-    {#if briefing && exchange !== null && briefGone !== exchange.answer}
-      {@const brief = exchange.answer}
-      <div class="spinoff">
-        <SpinOff
-          {brief}
-          writing={running || brief === ""}
-          {onOpenPath}
-          onStart={() => {
-            briefGone = brief;
-            onSpinOff(brief);
-          }}
-          onDismiss={() => (briefGone = brief)}
-        />
-      </div>
-    {/if}
   </div>
 </aside>
 
 <style>
-  .spinoff {
-    flex: none;
-    padding: 0 10px 10px;
-  }
   .chipanel {
     position: relative;
     flex: none;
