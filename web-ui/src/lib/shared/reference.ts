@@ -128,6 +128,19 @@ export function setReferenceHandler(fn: ReferenceHandler | null): void {
   handler = fn;
 }
 
+/** Whether this window has the workspace assistant (chi) to take a
+ *  selection: every reference affordance draws a χ beside itself while it
+ *  does. The app keeps it and registers what the χ does. */
+export const chiAvailable = writable(false);
+let chiHandler: (() => void) | null = null;
+export function setChiHandler(fn: (() => void) | null): void {
+  chiHandler = fn;
+}
+/** The χ beside a reference affordance: take the active selection to chi. */
+export function requestChi(): void {
+  chiHandler?.();
+}
+
 /** Invoked by every affordance (buttons and the chord alike). */
 export function requestReference(): void {
   handler?.();

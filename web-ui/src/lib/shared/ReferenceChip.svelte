@@ -7,7 +7,7 @@
    * eaten) and funnels through the same handler as the chord (parity
    * principle).
    */
-  import { referenceTarget, requestReference } from "./reference";
+  import { chiAvailable, referenceTarget, requestChi, requestReference } from "./reference";
   import { PINNED } from "./keys";
 
   interface Props {
@@ -36,36 +36,65 @@
   });
 </script>
 
-<button
-  class="ref-chip"
-  style:left="{x}px"
-  style:top="{y}px"
-  disabled={target === null}
-  {title}
-  onpointerdown={(e) => {
-    // Keep the selection alive: the press must never collapse it or start
-    // a drag; the click alone acts.
-    e.preventDefault();
-    e.stopPropagation();
-  }}
-  onclick={(e) => {
-    e.stopPropagation();
-    requestReference();
-  }}
->
-  {#if quote}
-    <span class="at" aria-hidden="true">&gt;</span>
-    quote in reply
-  {:else}
-    <span class="at" aria-hidden="true">@</span>
-    reference in agent
+<div class="ref-group" style:left="{x}px" style:top="{y}px">
+  <button
+    class="ref-chip"
+    disabled={target === null}
+    {title}
+    onpointerdown={(e) => {
+      // Keep the selection alive: the press must never collapse it or start
+      // a drag; the click alone acts.
+      e.preventDefault();
+      e.stopPropagation();
+    }}
+    onclick={(e) => {
+      e.stopPropagation();
+      requestReference();
+    }}
+  >
+    {#if quote}
+      <span class="at" aria-hidden="true">&gt;</span>
+      quote in reply
+    {:else}
+      <span class="at" aria-hidden="true">@</span>
+      reference in agent
+    {/if}
+  </button>
+  {#if $chiAvailable && !quote}
+    <!-- The same selection, taken to chi (the workspace assistant) instead. -->
+    <button
+      class="ref-chip chi"
+      title="ask chi about this"
+      aria-label="ask chi about this"
+      onpointerdown={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      }}
+      onclick={(e) => {
+        e.stopPropagation();
+        requestChi();
+      }}><span aria-hidden="true">χ</span></button
+    >
   {/if}
-</button>
+</div>
 
 <style>
-  .ref-chip {
+  .ref-group {
     position: absolute;
     z-index: 12;
+    display: flex;
+    align-items: stretch;
+    gap: 4px;
+    animation: ref-chip-in 0.1s ease-out;
+  }
+  .ref-chip.chi {
+    padding: 0 7px 2px;
+    font-family: "STIX Two Math", "Cambria Math", "Times New Roman", Georgia, serif;
+    font-style: italic;
+    font-size: 14px;
+    color: var(--accent-text);
+  }
+  .ref-chip {
     display: flex;
     align-items: center;
     gap: 5px;
@@ -83,7 +112,6 @@
     cursor: pointer;
     white-space: nowrap;
     user-select: none;
-    animation: ref-chip-in 0.1s ease-out;
     transition:
       background-color 0.1s ease,
       color 0.1s ease,
@@ -98,7 +126,7 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .ref-chip {
+    .ref-group {
       animation: none;
     }
   }

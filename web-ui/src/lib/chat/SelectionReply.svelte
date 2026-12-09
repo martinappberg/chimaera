@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { requestChi } from "../shared/reference";
   import { tick } from "svelte";
   import { quotableRange } from "./quoteSelection";
 
@@ -305,6 +306,21 @@
       /></svg
     >
   </button>
+  {#if onSide !== undefined}
+    <!-- The same passage, taken to chi (the workspace assistant) instead:
+         a second small button under the first, never in its way. -->
+    <button
+      type="button"
+      class="reply-icon chi"
+      class:hidden={pos === null}
+      aria-label="Ask chi about this"
+      title="Ask chi about this"
+      style:left={pos !== null ? `${pos.x}px` : undefined}
+      style:top={pos !== null ? `${pos.y + ICON + 4}px` : undefined}
+      onpointerdown={(e) => e.preventDefault()}
+      onclick={() => requestChi()}><span aria-hidden="true">χ</span></button
+    >
+  {/if}
 {:else if open !== null}
   <div
     class="reply-pop"
@@ -343,6 +359,25 @@
       >
         <svg viewBox="0 0 16 16" width="13" height="13"><path d="M12.5 4v4.5h-8M7 6L4.5 8.5 7 11" /></svg>
       </span>
+      {#if onSide !== undefined}
+        <!-- Reply is the default (Enter); chi is the other way out. -->
+        <button
+          type="button"
+          class="to-chi"
+          title={`Ask chi instead (${sideChord})`}
+          aria-label="Ask chi instead"
+          onpointerdown={(e) => e.preventDefault()}
+          onclick={() => {
+            if (typed.trim() !== "") side();
+            else {
+              // No words yet: chi opens on the passage, ready for them.
+              if (open !== null) settled = open.text;
+              close();
+              requestChi();
+            }
+          }}><span aria-hidden="true">χ</span></button
+        >
+      {/if}
     </label>
   </div>
 {/if}
@@ -355,6 +390,13 @@
     visibility: hidden;
   }
   /* The quiet first step: a small round button with a comment glyph. */
+  .reply-icon.chi {
+    padding-bottom: 2px;
+    font-family: "STIX Two Math", "Cambria Math", "Times New Roman", Georgia, serif;
+    font-style: italic;
+    font-size: 15px;
+    line-height: 1;
+  }
   .reply-icon {
     position: absolute;
     z-index: 6;
@@ -442,6 +484,30 @@
   }
   .reply-pop:focus-within {
     border-color: var(--focus-edge, var(--edge));
+  }
+  .to-chi {
+    appearance: none;
+    flex: none;
+    width: 20px;
+    height: 20px;
+    margin: 0 -3px 1px -2px;
+    padding: 0 0 2px;
+    border: 0;
+    border-radius: 5px;
+    background: none;
+    color: var(--muted);
+    font-family: "STIX Two Math", "Cambria Math", "Times New Roman", Georgia, serif;
+    font-style: italic;
+    font-size: 15px;
+    line-height: 1;
+    cursor: pointer;
+  }
+  .to-chi:hover {
+    color: var(--accent-text);
+    background: var(--row-hover);
+  }
+  .to-chi:focus-visible {
+    outline: var(--focus-ring);
   }
   .enter {
     display: inline-flex;

@@ -160,6 +160,13 @@ export function summonAssistant(): void {
   assistantUi.focus += 1;
 }
 
+/** Open it with the keyboard in it (already open: take the keyboard and
+ *  what the window shows now). */
+export function openAssistant(): void {
+  setAssistantOpen(true);
+  assistantUi.focus += 1;
+}
+
 /** Ask from elsewhere (the reply box): the card opens and sends `words`
  *  with what the window shows now. */
 export function askAssistant(words: string, about?: { where: string; text: string; label: string }): void {

@@ -78,6 +78,7 @@
     assistantUi,
     setAssistantAvailable,
     setAssistantContextProvider,
+    openAssistant,
     setAssistantOpen,
     summonAssistant,
     type AssistantSnapshot,
@@ -132,6 +133,8 @@
     referenceTarget,
     composeProvenanceSuffix,
     setCommitReferenceHandler,
+    chiAvailable,
+    setChiHandler,
     setReferenceHandler,
     type CommitSelection,
     setSelection,
@@ -1400,7 +1403,9 @@
     return () => setAssistantContextProvider(null);
   });
   $effect(() => {
-    setAssistantAvailable(mastermindOn && activeWsId !== null && layoutReady && !detachedWindow);
+    const on = mastermindOn && activeWsId !== null && layoutReady && !detachedWindow;
+    setAssistantAvailable(on);
+    chiAvailable.set(on);
   });
 
   /** The assistant's `show` tool: open a file (at a line) or bring a session
@@ -1837,7 +1842,8 @@
       if (sessionPaneId(layout, id) === null) layout = focusBeside(layout, from);
       openSess(id);
     });
-    setReferenceHandler(referenceSelection);
+    setReferenceHandler(() => referenceSelection());
+    setChiHandler(referenceInChi);
     setCommitReferenceHandler(referenceCommitNow);
     setGitOpener((tab) => openGitFromPane(layout.focusedPaneId, tab, false));
     setUploadPathInserter(insertUploadedPath);
@@ -1994,6 +2000,7 @@
       osDrag.end();
       stopChordHints();
       setReferenceHandler(null);
+      setChiHandler(null);
       setCommitReferenceHandler(null);
       setGitOpener(null);
       setUploadPathInserter(null);
@@ -2078,9 +2085,22 @@
    * parity principle): compose the active selection and type it into the
    * target agent's input, never submitting.
    */
-  function referenceSelection(): void {
+  /** The χ beside a reference affordance: the selection goes to chi. A
+   *  floating chi opens with it quoted above its field; an attached one
+   *  gets it in its composer, as any agent would. */
+  function referenceInChi(): void {
+    if (!assistantUi.available) return;
+    if (assistantUi.attached && mmSession !== null && mmSession.alive && mmSession.ui === "chat") {
+      referenceSelection(mmSession);
+      setAssistantOpen(true);
+      return;
+    }
+    openAssistant();
+  }
+
+  function referenceSelection(to?: Session): void {
     const sel = get(activeSelection);
-    const target = refTargetSession;
+    const target = to ?? refTargetSession;
     if (sel === null || target === null) return;
     const targetId = target.id;
     if (sel.kind === "chat") {
@@ -2089,13 +2109,15 @@
       // own path): that chat is on screen (the selection is in it, maybe in
       // the Mastermind panel rather than a pane), so nothing is split open.
       const tag = quoteTag(sel.text);
-      if (targetId === sel.sessionId && tag !== null) insertReplyTags(targetId, [tag], { view: sel.view });
+      if (to !== undefined && tag !== null) insertReplyTags(targetId, [tag]);
+      else if (targetId === sel.sessionId && tag !== null) insertReplyTags(targetId, [tag], { view: sel.view });
       return;
     }
     const kind = target.ui === "chat" ? "chat" : "terminal";
     // A reference never lands out of sight: surface the target agent first,
     // splitting beside the selection's own pane when it is not open anywhere.
-    if (sessionPaneId(layout, targetId) === null) {
+    // (chi is never a pane tab: it is shown where it lives.)
+    if (to === undefined && sessionPaneId(layout, targetId) === null) {
       const beside =
         (sel.kind === "terminal" ? sessionPaneId(layout, sel.sessionId) : null) ??
         layout.focusedPaneId;
@@ -6620,6 +6642,8 @@
       session={mmSession}
       refresh={refreshWorkspaces}
       onOpenPath={(path, kind, opts) => void openPath(path, kind, opts)}
+      onOpenFile={(path) => openFileFromPane(layout.focusedPaneId, path, false)}
+      attention={chiAttention}
     />
   {/key}
 {/if}

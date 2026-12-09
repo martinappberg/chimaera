@@ -18,6 +18,7 @@
    */
   import { tick, untrack } from "svelte";
   import { contextMenu, type ContextMenuEntry } from "../shared/contextMenu.svelte";
+  import ChatView from "../chat/ChatView.svelte";
   import Markdown from "../chat/Markdown.svelte";
   import { acquireChat, releaseChat, type ChatTransport } from "../chat/chatPool";
   import type { OpenPathFn } from "../chat/paths";
@@ -26,6 +27,7 @@
   import { ApiError } from "../net/api";
   import { resolvedTheme } from "../settings/store.svelte";
   import { keyHintSuffix } from "../shared/keybindings";
+  import { activeSelection } from "../shared/reference";
   import { getAgentDefault } from "../workspace/launcher";
   import { putMastermind, type Session } from "../workspace/sessions";
   import {
@@ -48,8 +50,11 @@
     /** Re-read the workspaces (the binding) after a create. */
     refresh: () => Promise<void>;
     onOpenPath?: OpenPathFn;
+    onOpenFile: (path: string) => void;
+    /** It replied unseen, or waits on the user: open on that, not minimal. */
+    attention: boolean;
   }
-  let { wsId, cfg, session, refresh, onOpenPath }: Props = $props();
+  let { wsId, cfg, session, refresh, onOpenPath, onOpenFile, attention }: Props = $props();
 
   type Agent = "claude" | "codex";
   const AGENT_KEY = "chimaera.assistant.agent";
@@ -109,6 +114,45 @@
   /** What the window showed when the card last took the keyboard: the
    *  selection is gone once the field has it, so it is held from then. */
   let snap = $state<AssistantSnapshot>(assistantSnapshot());
+  // What chi holds is shown where it is: the selected text keeps a tint in
+  // its own view for as long as the next question is about it (the CSS
+  // Custom Highlight API, as the reply box does), not as a copy in the card.
+  const HELD = "chi-held";
+  let heldRange = $state<Range | null>(null);
+  /** With a fresh snapshot: keep the document's selection range, if the
+   *  snapshot's selection is text that is selected in the page right now. */
+  function hold(): void {
+    const sel = document.getSelection();
+    const live = sel !== null && !sel.isCollapsed && sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
+    heldRange = snap.ctx.selection !== null && live !== null && !(root?.contains(live.commonAncestorContainer) ?? false)
+      ? live.cloneRange()
+      : null;
+  }
+  $effect(() => {
+    const range = snap.ctx.selection !== null ? heldRange : null;
+    const registry = typeof CSS !== "undefined" ? (CSS as { highlights?: Map<string, unknown> }).highlights : undefined;
+    const Highlight = (globalThis as { Highlight?: new (...ranges: Range[]) => unknown }).Highlight;
+    if (range === null || registry === undefined || Highlight === undefined) return;
+    registry.set(HELD, new Highlight(range));
+    return () => void registry.delete(HELD);
+  });
+  // It follows what is marked while it is open: a new selection made
+  // elsewhere replaces the held one at once, and a selection dropped
+  // elsewhere drops it. Only the field taking the keyboard keeps it (that
+  // is what ends the page's selection, not the user).
+  $effect(() => {
+    const sel = $activeSelection;
+    untrack(() => {
+      const inCard = root !== null && root.contains(document.activeElement);
+      if (sel !== null) {
+        snap = assistantSnapshot();
+        hold();
+      } else if (!inCard && snap.ctx.selection !== null) {
+        snap = { ...snap, ctx: { ...snap.ctx, selection: null }, image: null };
+        heldRange = null;
+      }
+    });
+  });
   /** What the window shows now (the app's layout is reactive state). */
   const now = $derived(assistantSnapshot());
   /** A question's context: the window as it is, with the held selection. */
@@ -117,14 +161,8 @@
     if (fresh.ctx.selection !== null || snap.ctx.selection === null) return fresh;
     return { ctx: { ...fresh.ctx, selection: snap.ctx.selection }, image: snap.image, label: snap.label };
   }
-  /** The selection the next question is about, shown as a quiet quote: its
-   *  text, or where it is for a region with no text. Nothing otherwise. */
-  const quoted = $derived.by(() => {
-    const sel = snap.ctx.selection ?? now.ctx.selection;
-    if (sel === null) return "";
-    const text = sel.text.trim();
-    return text !== "" ? text : sel.where;
-  });
+  /** The next question is about a selection (tinted in its own view). */
+  const about = $derived((snap.ctx.selection ?? now.ctx.selection) !== null);
   /** The next finished reply is read aloud (it answers a spoken question). */
   let speakNext = false;
   let speaking = $state(false);
@@ -264,6 +302,7 @@
       const active = document.activeElement;
       if (active instanceof HTMLElement && root !== null && !root.contains(active)) opener = active;
       snap = assistantSnapshot();
+      hold();
       void tick().then(() => field?.focus());
     });
   });
@@ -350,6 +389,28 @@
     el.style.overflowY = el.scrollHeight > 168 ? "auto" : "hidden";
   });
 
+  /** Three sizes, always the same three: one row to ask in (where it starts),
+   *  the latest exchange (where asking takes it, or a reply that waits
+   *  unseen), and the whole conversation. The header steps between them. */
+  let size = $state<"s" | "m" | "l">(untrack(() => (attention ? "m" : "s")));
+  $effect(() => {
+    if (asked !== null || running || waiting || needsYou || failed || error !== null) {
+      untrack(() => {
+        if (size === "s") size = "m";
+      });
+    }
+  });
+  /** One step smaller: the conversation, the latest exchange, one row. */
+  function shrink(): void {
+    size = size === "l" ? "m" : "s";
+  }
+  // The whole conversation needs its chat: without one it is the exchange.
+  $effect(() => {
+    if (size === "l" && live === null) size = "m";
+  });
+  const expanded = $derived(size !== "s");
+  const hasMore = $derived(question !== null || error !== null || failed || needsYou);
+
   function close(): void {
     if (dictation.active) dictation.cancel();
     hush();
@@ -382,6 +443,7 @@
       const active = document.activeElement;
       if (active instanceof HTMLElement) opener = active;
       snap = assistantSnapshot();
+      hold();
     }
   }
 
@@ -411,19 +473,16 @@
   // --- where it sits ----------------------------------------------------------
 
   /** Home: hanging off the χ in the rail's footer, growing up from it. */
-  let home = $state<{ left: number; bottom: number; width: number }>({ left: 8, bottom: 36, width: 340 });
+  let home = $state<{ left: number; bottom: number }>({ left: 8, bottom: 36 });
   function findHome(): void {
     const glyph = document.querySelector<HTMLElement>("[data-chi-home]");
     const box = glyph?.getBoundingClientRect();
     if (box === undefined || box.width === 0) {
-      home = { left: 8, bottom: 36, width: 340 };
+      home = { left: 8, bottom: 36 };
       return;
     }
     const rail = glyph?.closest<HTMLElement>("[data-chi-rail]")?.getBoundingClientRect();
-    // As wide as the rail it rises over, so it stays off the panes where
-    // the rail allows; never too narrow to read an answer in.
-    const width = Math.min(340, Math.max(300, (rail?.width ?? 0) - 16));
-    home = { left: (rail?.left ?? 0) + 8, bottom: Math.max(8, window.innerHeight - box.top + 6), width };
+    home = { left: (rail?.left ?? 0) + 8, bottom: Math.max(8, window.innerHeight - box.top + 6) };
   }
   $effect(() => {
     void assistantUi.focus;
@@ -432,13 +491,14 @@
     return () => window.removeEventListener("resize", findHome);
   });
 
-  let drag: { dx: number; dy: number; x0: number; y0: number; moved: boolean } | null = null;
+  let within = $state(false);
+  let drag: { dx: number; dy: number; x0: number; y0: number; moved: boolean; toggles: boolean } | null = null;
   let dragAt = $state<{ left: number; top: number } | null>(null);
 
-  function onDragDown(e: PointerEvent): void {
+  function onDragDown(e: PointerEvent, toggles = false): void {
     if (e.button !== 0 || root === null) return;
     const box = root.getBoundingClientRect();
-    drag = { dx: e.clientX - box.left, dy: e.clientY - box.top, x0: e.clientX, y0: e.clientY, moved: false };
+    drag = { dx: e.clientX - box.left, dy: e.clientY - box.top, x0: e.clientX, y0: e.clientY, moved: false, toggles };
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
   }
   function onDragMove(e: PointerEvent): void {
@@ -454,7 +514,11 @@
   function onDragUp(): void {
     const d = drag;
     drag = null;
-    if (d === null || !d.moved) return;
+    if (d === null) return;
+    if (!d.moved) {
+      if (d.toggles && hasMore) size = "m";
+      return;
+    }
     if (root !== null && dragAt !== null) {
       const box = root.getBoundingClientRect();
       const right = window.innerWidth - dragAt.left - box.width;
@@ -483,8 +547,30 @@
       ? `left:${dragAt.left}px;top:${dragAt.top}px`
       : place !== null
         ? `${place.h}:min(${place.x}px, calc(100vw - 120px));${place.v}:min(${place.y}px, calc(100vh - 80px))`
-        : `left:${home.left}px;bottom:${home.bottom}px;width:${home.width}px`,
+        : `left:${home.left}px;bottom:${home.bottom}px`,
   );
+  // Whatever size it takes where it sits, all of it stays on screen: it is
+  // pushed back in by as much as it would overhang (it grows away from its
+  // anchor, and a tall one near an edge would lose its header).
+  let shift = $state({ x: 0, y: 0 });
+  function keepIn(): void {
+    if (root === null || dragAt !== null) return;
+    const box = root.getBoundingClientRect();
+    const left = box.left - shift.x;
+    const top = box.top - shift.y;
+    const x = Math.max(8 - left, Math.min(0, window.innerWidth - 8 - (left + box.width)));
+    const y = Math.max(8 - top, Math.min(0, window.innerHeight - 8 - (top + box.height)));
+    if (x !== shift.x || y !== shift.y) shift = { x, y };
+  }
+  $effect(() => {
+    void size;
+    void where;
+    void answer;
+    void question;
+    void tick().then(keepIn);
+    window.addEventListener("resize", keepIn);
+    return () => window.removeEventListener("resize", keepIn);
+  });
   /** Grows away from where it is anchored. */
   const origin = $derived(
     place === null ? "bottom left" : `${place.v} ${place.h}`,
@@ -495,13 +581,17 @@
 <div
   class="chi"
   class:dragging={dragAt !== null}
+  class:large={size === "l"}
+  onfocusin={() => (within = true)}
+  onfocusout={() => queueMicrotask(() => (within = root !== null && root.contains(document.activeElement)))}
   bind:this={root}
-  style="{where};transform-origin:{origin}"
+  style="{where};transform-origin:{origin};translate:{dragAt !== null ? '0 0' : `${shift.x}px ${shift.y}px`}"
   role="dialog"
   aria-label="chi, the workspace assistant"
   tabindex="-1"
   onpointerdowncapture={onCardPress}
 >
+  {#if expanded}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
     class="head"
@@ -521,6 +611,11 @@
     <button type="button" class="act" title="More" aria-label="More" aria-haspopup="menu" onclick={openMenu}>
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 12h.01M12 12h.01M18 12h.01" /></svg>
     </button>
+    {#if live !== null && size === "m"}
+      <button type="button" class="act" title="Show the whole conversation" aria-label="Show the whole conversation" onclick={() => (size = "l")}>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6M10 20H4v-6M20 4l-7 7M4 20l7-7" /></svg>
+      </button>
+    {/if}
     {#if chatId !== null}
       <button
         type="button"
@@ -532,12 +627,21 @@
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2zM14 4v16" /></svg>
       </button>
     {/if}
+    <button type="button" class="act" title="Minimize" aria-label="Minimize chi" onclick={shrink}>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 12h12" /></svg>
+    </button>
     <button type="button" class="act" title={`Close${keyHintSuffix("mastermind")}`} aria-label="Close chi" onclick={close}>
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" /></svg>
     </button>
   </div>
 
-  {#if question !== null || error !== null || failed || needsYou}
+  {#if size === "l" && live !== null}
+    <div class="full">
+      {#key live.id}
+        <ChatView session={live} focused={within} visible {onOpenFile} onOpenPath={onOpenPath ?? (() => {})} />
+      {/key}
+    </div>
+  {:else if question !== null || error !== null || failed || needsYou}
     <div class="body" aria-live="polite">
       {#if question !== null}<div class="q">{question}</div>{/if}
       {#if answer !== ""}
@@ -554,10 +658,30 @@
     </div>
   {/if}
 
-  {#if quoted !== ""}
-    <div class="passage" title="Your selection goes with the question">{quoted}</div>
   {/if}
-  <div class="ask">
+  {#if size !== "l"}
+  <div class="ask" class:min={!expanded}>
+    {#if !expanded}
+      <!-- Minimal: the χ is the handle (drag it) and, where there is an
+           exchange to show, the way to open it out. -->
+      <button
+        type="button"
+        class="glyph handle"
+        class:busy={running || waiting}
+        title={hasMore ? "Show the last answer · drag to move" : "Drag to move"}
+        aria-label={hasMore ? "Show the last answer" : "chi"}
+        onpointerdown={(e) => onDragDown(e, true)}
+        onpointermove={onDragMove}
+        onpointerup={onDragUp}
+        onpointercancel={onDragUp}
+        onkeydown={(e) => {
+          if ((e.key === "Enter" || e.key === " ") && hasMore) {
+            e.preventDefault();
+            size = "m";
+          }
+        }}>χ</button
+      >
+    {/if}
     {#if dictation.active}
       <div class="heard" aria-live="polite">{heard === "" ? "Listening…" : heard}</div>
     {:else}
@@ -565,7 +689,7 @@
         bind:this={field}
         bind:value={draft}
         rows="1"
-        placeholder="Ask chi"
+        placeholder={about ? "Ask chi about the selection" : "Ask chi"}
         aria-label="Ask chi"
         spellcheck="true"
         onkeydown={onFieldKey}
@@ -586,9 +710,15 @@
         >
       </button>
     {/if}
+    {#if !expanded}
+      <button type="button" class="act" title={`Close${keyHintSuffix("mastermind")}`} aria-label="Close chi" onclick={close}>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" /></svg>
+      </button>
+    {/if}
   </div>
   {#if dictation.error !== null}
     <div class="err foot">{dictation.error}</div>
+  {/if}
   {/if}
 </div>
 
@@ -596,7 +726,8 @@
   .chi {
     position: fixed;
     z-index: 60;
-    width: min(360px, calc(100vw - 16px));
+    /* One width wherever it is: moving it never resizes it. */
+    width: min(340px, calc(100vw - 16px));
     max-height: min(70vh, 560px);
     display: flex;
     flex-direction: column;
@@ -610,6 +741,19 @@
     overflow: hidden;
     outline: none;
     animation: chi-open 0.14s ease-out;
+  }
+  /* The whole conversation: a steady window, not one that follows its text. */
+  .chi.large {
+    width: min(460px, calc(100vw - 16px));
+    height: min(640px, calc(100vh - 56px));
+    max-height: none;
+  }
+  .full {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    border-top: 1px solid var(--edge);
   }
   .chi.dragging {
     animation: none;
@@ -635,6 +779,25 @@
     line-height: 1;
     color: var(--accent-text);
     margin-right: 5px;
+  }
+  .glyph.handle {
+    appearance: none;
+    flex: none;
+    align-self: center;
+    border: 0;
+    background: none;
+    padding: 2px 4px 4px 0;
+    margin-right: 4px;
+    cursor: grab;
+    touch-action: none;
+  }
+  .glyph.handle:focus-visible {
+    outline: var(--focus-ring);
+    outline-offset: 1px;
+    border-radius: 4px;
+  }
+  .ask.min {
+    padding-left: 11px;
   }
   .glyph.busy {
     animation: chi-think 1.3s ease-in-out infinite;
@@ -761,18 +924,8 @@
     max-height: 168px;
     overflow-y: auto;
   }
-  /* The reply box's quote: a margin rule, no fill. */
-  .passage {
-    flex: none;
-    margin: 6px 12px 0;
-    padding-left: 9px;
-    border-left: 2px solid var(--edge);
-    color: var(--muted);
-    font-size: var(--text-sm);
-    line-height: 1.45;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+  :global(::highlight(chi-held)) {
+    background-color: color-mix(in srgb, var(--accent) 22%, transparent);
   }
   @keyframes chi-open {
     from {

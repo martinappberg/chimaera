@@ -37,7 +37,7 @@
   import { keyHint, keyHintSuffix, paneMoveHint } from "../shared/keybindings";
   import BrandMark from "../shared/BrandMark.svelte";
   import { mastermindPanel, setMastermindPanelOpen } from "../dashboard/mastermindPanelState.svelte";
-  import { activeSelection, referenceTarget, requestReference } from "../shared/reference";
+  import { activeSelection, chiAvailable, referenceTarget, requestChi, requestReference } from "../shared/reference";
   import { dismiss } from "../shared/dismiss";
   import FileIcon from "../shared/FileIcon.svelte";
   import FolderIcon from "../shared/FolderIcon.svelte";
@@ -1004,6 +1004,18 @@
           <span class="ref-target">→ {midTruncate($referenceTarget.name, 16)}</span>
         {/if}
       </button>
+      {#if $chiAvailable}
+        <!-- The same selection, taken to chi (the workspace assistant). -->
+        <button
+          class="ref-btn chi"
+          title="ask chi about the selection"
+          aria-label="ask chi about the selection"
+          onclick={(e) => {
+            e.stopPropagation();
+            requestChi();
+          }}><span aria-hidden="true">χ</span></button
+        >
+      {/if}
     {/if}
     {#if touched !== null && !chatBar}
       <!-- Hook-derived "files changed": opens the session's git-diff review
@@ -1724,6 +1736,14 @@
 
   /* Context bridge: quiet selection-driven action in the bar (no hover
      gating — it appears exactly while the terminal holds a selection). */
+  .ref-btn.chi {
+    margin-left: -2px;
+    padding: 0 7px 2px;
+    font-family: "STIX Two Math", "Cambria Math", "Times New Roman", Georgia, serif;
+    font-style: italic;
+    font-size: 14px;
+    color: var(--accent-text);
+  }
   .ref-btn {
     appearance: none;
     border: none;
