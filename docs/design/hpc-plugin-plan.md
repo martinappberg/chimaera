@@ -59,7 +59,7 @@ scheduler checks, plain words. Added:
    agent. The plugin tells agents what is true; they act with the remote's
    own commands.
 2. **Never automatic.** Chimaera reaches no other host on its own (§6).
-3. **The user decides what a project may use,** one switch per remote.
+3. **The user decides what a project may use,** by adding a remote to it.
 4. **Loose, not a form.** Notes are free text the user and agents write.
 5. **Invisible unless installed.** Nothing in the core product changes for
    people without the plugin.
@@ -67,22 +67,27 @@ scheduler checks, plain words. Added:
 ## 4. What the user sees
 
 The model is two sentences: **your remotes are yours, with one page of notes
-each; a project switches on the ones it may use.**
+each; a project lists the ones it uses.**
 
-One view in the workspace, **HPC**, listing the hosts the app already knows
-(the same ones as on Home; nothing is added or typed here). One row each:
+One view in the workspace, **HPC**. It lists only the remotes added to this
+project, so hosts the user works on for other things never appear here. It
+starts empty, with one line and **Add a remote…**, which picks from the
+hosts the app already knows (nothing is typed). One row each:
 
 - its name and what it is (`Slurm cluster`, `server`);
 - `connected` while the app holds a signed-in connection to it;
-- a switch, **Use in this project**.
+- **Remove from this project** in its menu.
 
-Off, the project's agents are told nothing about that remote. On:
+Adding a remote to a project means two things, said once in the picker
+(`Agents in this project may use this remote, through your connection when
+it is open.`):
 
 - agents in this project are told it exists and get its notes (§5);
 - while it is connected, an agent's own `ssh` to it uses that signed-in
-  connection, so nobody is asked to sign in again (§6). The switch says so
-  in its one line of help: `Agents here may use this remote, through your
-  connection when it is open.`
+  connection, so nobody is asked to sign in again (§6).
+
+Remotes that are not in the list are never mentioned to the project's
+agents.
 
 A row opens to two text boxes, both free text:
 
@@ -112,8 +117,8 @@ No notifications (§10). **Cancel** is the user's button; agents use
 
 **A short paragraph at the start of each chat**, so a newly started agent
 knows at once: the remotes this project may use, one line on each, whether
-each is connected, and that the notes are one tool call away. Remotes that
-are switched off are not mentioned.
+each is connected, and that the notes are one tool call away. Remotes not in the
+project's list are not mentioned.
 
 **Three tools**, all reading or note-taking:
 
@@ -140,13 +145,13 @@ automatic from chimaera".
 
 - **The plugin itself contacts nothing.** It shows whether the app is
   connected; it runs no command on another host and opens no connection.
-- **The switch is the permission.** With **Use in this project** on and the
-  remote connected, an agent's `ssh <remote>` from this project rides the
-  user's signed-in connection. Off, or not connected, it is an ordinary
-  sign-in like any terminal's. The user opened the connection and the user
-  switched the project on; nothing else grants it.
+- **Adding is the permission.** With a remote in the project's list and
+  connected, an agent's `ssh <remote>` from this project rides the
+  user's signed-in connection. Not in the list, or not connected, it is an
+  ordinary sign-in like any terminal's. The user opened the connection and
+  the user added the remote to the project; nothing else grants it.
 - **Only from the user's own machine.** The app's connections live there. In
-  a workspace inside a cluster job, a switched-on remote gives agents its
+  a workspace inside a cluster job, a listed remote gives agents its
   notes and nothing more: no connection is held from one cluster to another.
 - **The one thing the plugin reads** is the scheduler of the cluster the
   workspace itself runs on, with short local commands at the 60 s floor,
@@ -158,9 +163,9 @@ automatic from chimaera".
 
 - **Remotes and "About this remote"** belong to the user, kept by the app
   beside its list of hosts. One copy, whichever project edits it.
-- **The switch and "In this project"** belong to the workspace.
+- **The project's list and "In this project"** belong to the workspace.
 - A workspace can live on another host than the app (inside a cluster job),
-  so the app hands that workspace the notes of its switched-on remotes while
+  so the app hands that workspace the notes of its listed remotes while
   a window is open on it, and collects the lines agents added there. Lines
   are dated and only ever appended by agents, so two projects adding to the
   same remote never conflict.
@@ -177,7 +182,7 @@ without.
 | Piece | Where |
 |---|---|
 | The HPC view, the three tools, the chat paragraph | the plugin |
-| The switch and "In this project" | the plugin's output folder for the workspace |
+| The project's list and "In this project" | the plugin's output folder for the workspace |
 | The queue answer, kept 60 s; finished jobs' final records | the plugin's state |
 | Scheduler reads | plugin programs `squeue`, `sacct`, `scancel`, on the workspace's own compute node |
 
@@ -186,7 +191,7 @@ Host additions:
 1. **The app's hosts and their connected state**, readable by the plugin.
 2. **"About this remote" kept by the app** and passed to and from a
    workspace's plugin (§7).
-3. **Agents' `ssh` riding the app's connection** for a switched-on remote,
+3. **Agents' `ssh` riding the app's connection** for a remote in the project's list,
    in a workspace on the user's machine (§6).
 
 The jobs part makes the plugin privileged (it runs programs). A plugin's
@@ -195,7 +200,7 @@ workspace and shows a path otherwise.
 
 ## 9. Stages
 
-1. **Remotes, the switch and both notes.** The list, the chat paragraph,
+1. **The project's remotes and both notes.** The list, the chat paragraph,
    `remotes` and `remote_note`. Host additions 1 and 2.
 2. **Sharing the connection.** Host addition 3. Separate because it is the
    one step that grants access, and deserves its own review.
@@ -217,6 +222,8 @@ The maintainer's, 2026-12-08:
 - **Never automatic.** Chimaera does not use a connection on its own.
 - **A connection can be allowed for a specific project,** and one remote can
   be used by several projects.
+- **A project shows only its own remotes.** No list of every host with
+  switches: remotes used for other work would clutter it.
 - **Notes are loose.** No strict form; this varies widely between users.
 - **Not too much abstraction.**
 - **No notifications** for these jobs.
@@ -226,8 +233,8 @@ The maintainer's, 2026-12-08:
 
 Proposed, not yet confirmed by him:
 
-- One switch per remote per project that covers both "agents know about it"
-  and "agents may use the connection" (§4, §6).
+- Adding a remote to a project covers both "agents know about it" and
+  "agents may use the connection" (§4, §6).
 - Two notes: one shared per remote, one per project (§4, §7).
 - The view is called **HPC**; its jobs part **Slurm jobs**.
 
