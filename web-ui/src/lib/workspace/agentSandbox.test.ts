@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { codexChatNotice, modeSandboxNote, parseSandboxReport, sandboxFor, setupRunning, type AgentSandbox } from "./agentSandbox";
 
-// What a Windows daemon answered on Windows Server 2025 (PROTOCOL.md Pass 79).
+// What a Windows daemon answered on Windows Server 2025 (PROTOCOL.md Pass 82).
 const WINDOWS = {
   os: "windows",
   os_name: "Windows Server 2025 Datacenter",

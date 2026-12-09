@@ -322,7 +322,7 @@ providers' native boundaries are verified. See [integration design](../agent-gui
   Antigravity's modes are the ones agy lists. On `agy acp` that includes Auto only where agy's
   terminal sandbox runs (Linux, macOS, Windows 11 24H2 and later). On Windows Server or an older
   Windows, agy offers Default, Accept edits and Plan; both Default and Accept edits ask before each
-  shell command (PROTOCOL.md Pass 75). Its launch-only `--dangerously-skip-permissions` is not
+  shell command (PROTOCOL.md Pass 78). Its launch-only `--dangerously-skip-permissions` is not
   offered, for the same reason Claude's Bypass permissions is not (martinappberg/chimaera#527).
   Grok Build advertises no modes over ACP; Chimaera offers Normal and Always-approve, switched
   with Grok's own `/always-approve on|off` (between turns: a pick made mid-turn applies when the
@@ -1317,7 +1317,7 @@ unused week reads 0%); an
   the native conversation once it had a prompt) — [agents.md › Sign in](agents.md#sign-in). A fatal startup error renders once: the banner, no
   twin transcript line and no trailing "agent exited".
 - **Startup watchdog** (`driver.rs`, `chat.rs`): providers have 60 seconds (Antigravity 180:
-  agy 1.5.25 stalls for minutes when the host's CPUs are saturated, PROTOCOL Pass 73) for login-shell
+  agy 1.5.25 stalls for minutes when the host's CPUs are saturated, PROTOCOL Pass 76) for login-shell
   setup, workspace startup hooks, MCP discovery and protocol initialization; a timeout says whether
   the agent had answered at all or was still opening the conversation. Once initialized,
   leaving a chat idle does not expire it. Failed launches stay visible with their diagnostic and
@@ -1460,7 +1460,7 @@ Stopping an agent (closing a chat, a view switch, a rewind, the daemon's exit)
 asks it to stop first. On Unix that is SIGTERM. On Windows, Claude gets
 Ctrl+Break in its own hidden console (`Driver::stops_on_ctrl_break`), which it
 handles the same way: it ends its background shells and exits 0, in 0.4–0.7 s
-live (Pass 77). Before, it sat out the 3 s grace and was ended by its Job Object.
+live (Pass 80). Before, it sat out the 3 s grace and was ended by its Job Object.
 Codex and the ACP agents get no break, since a break kills Codex outright; they
 exit on the stdin close within tens of milliseconds.
 

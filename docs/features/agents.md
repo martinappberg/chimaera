@@ -305,7 +305,7 @@ which the free plans still have. Once available, the host's account-specific cat
   server. Windows has no standalone server (Google publishes it for macOS and Linux only), so the
   Windows install skips it and a Windows chat runs `agy acp` also when agy's version is unknown.
   A version is read with `--version` (run with `GOMAXPROCS=1`: agy is a Go program whose start
-  took minutes with the default on a busy machine, PROTOCOL.md Pass 73); a managed agent whose
+  took minutes with the default on a busy machine, PROTOCOL.md Pass 76); a managed agent whose
   `--version` gives no answer in time reports the version its package was installed as, and an
   install whose final `--version` check runs out of time still succeeds, since the package is in
   place by then. Grok uses xAI’s standalone release. Cursor CLI installs the package the
@@ -546,7 +546,7 @@ which the free plans still have. Once available, the host's account-specific cat
   notice: its CLI lists no plugins or skills) — [plugins.md](plugins.md#antigravity-grok-build-and-cursor-cli).
 - **Status.** Terminal use, detection, installation, sign-in and chat turns are verified:
   `just chat-smoke-acp` passed on 2026.10.22 (Pass 59) and, on native Windows against the
-  managed `cursor-agent.cmd`, on 2026.12.04 (Pass 74, with a live install, sign-in and chat).
+  managed `cursor-agent.cmd`, on 2026.12.04 (Pass 77, with a live install, sign-in and chat).
 
 ## Agent detection & catalog
 
@@ -634,7 +634,7 @@ which the free plans still have. Once available, the host's account-specific cat
   asking never silently means unsandboxed; a Codex chat also shows a one-line notice above the
   composer while the sandbox isn't set up, with Set up and a dismiss. On macOS and Linux the
   report is empty and nothing is shown: the agents' own sandboxes are built in there.
-- **Per agent** (PROTOCOL.md Pass 79). **Codex**: its elevated sandbox (two local
+- **Per agent** (PROTOCOL.md Pass 82). **Codex**: its elevated sandbox (two local
   accounts, firewall rules, ACLs) is read with `windowsSandbox/readiness` and set up with
   `windowsSandbox/setupStart {mode: "elevated"}` over a short-lived `codex app-server`; the
   setup lives in the user's Codex home, so the TUI and app-server share it. Without it,

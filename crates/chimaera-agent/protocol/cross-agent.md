@@ -27,7 +27,7 @@ No wire carries a version handshake chimaera can depend on.
 
 Recorded 2026-10-01 (claude 2.1.287, codex 0.159.3, grok 1.0.46, agy-acp 1.2.1).
 
-- The shared harness allows 60 s for every provider's startup and races startup against the kill signal. Startup includes login-shell initialization, MCP discovery and the agent's own startup hooks; the old 20 s deadline left little cold-start margin. An idle initialized session has no expiry. The daemon gives an Antigravity chat 180 s (`chat::AGY_HANDSHAKE_TIMEOUT`, Pass 73). A startup that runs out of time says whether the agent had written anything yet ("still starting") or had answered and was still opening the conversation (`driver::handshake_timeout_reason`; Pass 73).
+- The shared harness allows 60 s for every provider's startup and races startup against the kill signal. Startup includes login-shell initialization, MCP discovery and the agent's own startup hooks; the old 20 s deadline left little cold-start margin. An idle initialized session has no expiry. The daemon gives an Antigravity chat 180 s (`chat::AGY_HANDSHAKE_TIMEOUT`, Pass 76). A startup that runs out of time says whether the agent had written anything yet ("still starting") or had answered and was still opening the conversation (`driver::handshake_timeout_reason`; Pass 76).
 - The server closes unused failed launches and preserves existing work. It never switches a failure to a PTY automatically. A stalled Codex launch closed at 60.6 s with no terminal or Recent row and kept its diagnostic journal.
 - Drivers journal additive `startup_progress {detail}` phase updates before `Init`: Claude tracks bounded pending hook ids (never hook stdout or context), Codex reports config and thread opening, ACP reports authentication and session opening. They are status telemetry, not transcript messages or proof of readiness. `Init`, a fatal Error and `Exited` clear them in the client. Progress never makes an unused failed launch non-disposable; cancellation still interrupts the handshake.
 - Chimaera must not silently disable user hooks to shorten startup.
@@ -84,7 +84,7 @@ Recorded 2026-07-11 (Pass 11, claude 2.1.206 / codex 0.142.5; the `was_active` g
 ## Stop and teardown
 
 - The harness SIGTERMs the child before closing stdin on every stop chimaera initiates (`ChildGuard::terminate`: kill, dead receiver, protocol error), waits `KILL_GRACE` (3 s), then SIGKILLs. A child that closed its own output is left to exit with its own status. This covers closing a chat, view switches, rewinds and daemon exit (Pass 32).
-- Windows has no SIGTERM. Its stand-in is Ctrl+Break, sent into the agent's own hidden console, and only to an agent whose driver says it stops cleanly on one (`Driver::stops_on_ctrl_break`: Claude). Codex and the ACP agents exit on the stdin close in tens of milliseconds. After the grace, the Job Object ends whatever is left (Pass 77).
+- Windows has no SIGTERM. Its stand-in is Ctrl+Break, sent into the agent's own hidden console, and only to an agent whose driver says it stops cleanly on one (`Driver::stops_on_ctrl_break`: Claude). Codex and the ACP agents exit on the stdin close in tens of milliseconds. After the grace, the Job Object ends whatever is left (Pass 80).
 - A graceful daemon stop runs that stop for every live chat driver (`chat::stop_all_for_exit`, after the ledger's final flush) instead of the runtime's drop-time SIGKILL (Pass 32).
 - Neither agent restarts its own background work on resume (Pass 32). See [Restart carryover](#restart-carryover).
 
@@ -169,7 +169,7 @@ The latest full results, per gate. Earlier results are in [passes.md](passes.md)
 | `just chat-smoke` | 44/44 | claude 2.1.332, codex 0.172.0 | 2026-11-26 (Pass 63) |
 | `just chat-mods-smoke` | 1/1 | claude 2.1.332 | 2026-11-26 (Pass 63) |
 | `just chat-smoke-acp` | 3/3 | grok 1.0.70, agy-acp 1.4.5, cursor-agent 2026.10.22-27dcf5f | 2026-11-04 (Pass 59) |
-| `just chat-smoke-acp` (Cursor case, Windows) | 1/1 | cursor-agent 2026.12.04-3564be9 | 2026-12-06 (Pass 74) |
+| `just chat-smoke-acp` (Cursor case, Windows) | 1/1 | cursor-agent 2026.12.04-3564be9 | 2026-12-06 (Pass 77) |
 
 - Pass 63 ran `just chat-smoke` on claude 2.1.332 and codex 0.172.0 (both from throwaway npm prefixes) and moved those two pins; no case needed a rerun.
 - Pass 59 ran every gate on the newest release of all five agents and moved every pin. Live handshakes there took 10–20 s against the suite's 20 s `HANDSHAKE` budget, because the suite loads the user's own MCP servers and SessionStart hooks (no `--strict-mcp-config`); an `initialize` or `thread/start` timeout passed on its own rerun each time. Rerun a handshake timeout alone, with no other probe on the same account, before calling it drift.

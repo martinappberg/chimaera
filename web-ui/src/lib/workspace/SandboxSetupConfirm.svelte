@@ -23,7 +23,7 @@
   let starting = $state(false);
 
   // Codex's administrator setup, as Codex's own log records it (PROTOCOL.md
-  // Pass 79). Only Codex has a setup the app runs.
+  // Pass 82). Only Codex has a setup the app runs.
   const detail = $derived(
     row.id === "codex"
       ? [

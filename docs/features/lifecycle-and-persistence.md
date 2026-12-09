@@ -164,7 +164,7 @@ conversation. All five chat providers retain their native resume handle through 
   stop now applies to every chat stop chimaera makes — closing a chat, a view switch, a rewind —
   where a bare stdin close used to leave the shell running and wake a turn. On Windows, Claude's
   SIGTERM is a Ctrl+Break into its own hidden console; it exits 0 in 0.4–0.7 s with its background
-  shell gone (Pass 77). This runs after the
+  shell gone (Pass 80). This runs after the
   ledger's final flush, and with
   `stopping` set: the ledger reconciler stops writing, and the chat exit path and the agent watcher
   retire nothing, so the deliberately ended chats stay in the ledger and never land in Recents.

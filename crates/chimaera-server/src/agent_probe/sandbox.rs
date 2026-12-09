@@ -1,6 +1,6 @@
 //! Each agent's command sandbox on this host, for Settings → Agents and the
 //! chat's mode picker, and Codex's own sandbox setup started from the app
-//! (PROTOCOL.md Pass 79).
+//! (PROTOCOL.md Pass 82).
 //!
 //! Only Windows has anything to report. macOS and Linux sandboxes are built
 //! into the agents and need no step, so off Windows the answer lists no

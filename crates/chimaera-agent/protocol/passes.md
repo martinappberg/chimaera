@@ -2291,7 +2291,7 @@ The trigger: a Claude chat ran a `run_in_background` command, the daemon restart
 - Hermetic: `claude::tests::a_result_before_the_sent_message_is_read_does_not_end_its_turn` (the result before and after the `queued` frame), `a_result_ends_the_turn_unless_it_is_known_to_be_the_clis_own`, `a_waiting_opener_the_cli_drops_ends_its_turn`; `tests/manager.rs` `a_result_before_the_first_message_is_read_leaves_its_turn_open` against fake-claude's `resume-notice` mode, which replays the captured startup frames (it failed before the change with `start t1, done t1, start t2, done t2`).
 - Live: the probes above, against claude 2.1.337 (the pin is 2.1.332). `just chat-smoke` was not run, and no case in it resumes a conversation with a background shell left unfinished.
 
-## Pass 72 — 2026-12-05: the Claude half of `just chat-smoke` on native Windows (claude 2.1.337)
+## Pass 75 — 2026-12-05: the Claude half of `just chat-smoke` on native Windows (claude 2.1.337)
 
 The Claude tests of `tests/live.rs` against the real, signed-in Claude Code 2.1.337 on Windows Server 2025 (Git for Windows, Node 26, no Python), haiku. A first full Claude run passed 22 and failed 5; this pass made the failing tests portable and ran each of them again alone, plus the one that had passed on a failed `python3`.
 
@@ -2315,12 +2315,12 @@ The Claude tests of `tests/live.rs` against the real, signed-in Claude Code 2.1.
 - The Codex test `driver_codex_send_now_answers_every_waiting_message` still asks for `python3`; Codex was not run on Windows.
 - Whether claude ever exits on its own after stdin closes on Windows (it outlived the 3 s grace twice) was not measured past the grace.
 
-### Gate (Pass 72)
+### Gate (Pass 75)
 
 - Live, claude 2.1.337, each test alone: `driver_stop_ends_claudes_detached_background_work` twice ("LIVE background stop: ran as [bash.exe(15348) under claude.exe, bash.exe(15172) under bash.exe, conhost.exe(688) under bash.exe, sleep.exe(16192) under bash.exe (msys)]; survived []"; the first run's walk had not yet followed the MSYS parent and missed `sleep.exe`), `claude_background_tasks_frees_a_parent_waiting_on_a_subagent` ("backgrounded=true async=true read_first=true agent=completed parent_hook=true"), `claude_send_now_spares_background_agents` (`send_now: "stopped"`, agent_ended=false, read=true), and the three handshake tests: all passed. Eight billed runs.
 - Hermetic: `cargo test -p chimaera-agent`, fmt and clippy clean.
 
-## Pass 73 — 2026-12-06: agy's start on a busy Windows machine (agy 1.5.25)
+## Pass 76 — 2026-12-06: agy's start on a busy Windows machine (agy 1.5.25)
 
 A managed Antigravity install on Windows ended "Installed · Chat companion missing", "Version unknown", and its "Set up chat" reinstalled agy and failed again: the install's `agy --version` check did not finish within 60 s, the catalog's 2 s version probe timed out too, and with no version chat fell back to the standalone server, which Windows never has. Measured on Windows Server 2025, 8 CPUs, against the installed agy 1.5.25 (281 MB, Go, signed by Google), with Node `child_process` harnesses, PowerShell `Process` counters and agy's own `~/.gemini/antigravity-cli/log`.
 
@@ -2351,7 +2351,7 @@ A managed Antigravity install on Windows ended "Installed · Chat companion miss
 - Live, an isolated debug daemon with 16 busy loops on the 8 CPUs: Settings → Agents → Antigravity → Install succeeded; the install's `--version` (with `GOMAXPROCS=1`) printed `1.5.25`. The catalog's 2 s probe still gave no answer under that load, and the daemon logged the package-version fallback. The row read "Antigravity 1.5.25 · Installed · Supports chat and terminal · Managed by Chimaera · Up to date"; the catalog had `version: "1.5.25"`, `chat_capable: true`, `chat_setup_required: false`. "Open chat" spawned `agy.exe acp`, which answered `initialize` 25 s after the spawn, still under the load, and the chat reached "Antigravity is ready". Over 7 minutes of catalog refreshes the daemon logged each agent's resolution once.
 - `acp_live` `antigravity_stream_replay_and_resume` against agy 1.5.25: streaming, replay, same-id resume and model readback passed. Then the turn asked to write `allow.txt` completed without a `session/request_permission`, and the test failed at its approval step. That is the pinned 1.5.18 path drifting or this host's agy settings; it is not startup, which this pass does not touch. Left for the next agy pin bump.
 
-## Pass 74 — 2026-12-06: Cursor CLI on native Windows (cursor 2026.12.04-3564be9)
+## Pass 77 — 2026-12-06: Cursor CLI on native Windows (cursor 2026.12.04-3564be9)
 
 The managed install on Windows had been written from the vendor's `install.ps1` alone (issue #477): whether the package ships `cursor-agent.exe` or only a `.cmd` was open, and that decides how every Cursor process starts.
 
@@ -2373,9 +2373,9 @@ The managed install on Windows had been written from the vendor's `install.ps1` 
 - A chat read `notes.txt`, ran `node --version` after an Allow once, and edited `greet.py` to `"! 100% & done"`, byte-exact on disk. Extensions → Connections listed a workspace `.cursor/mcp.json` server as `needs_approval`. The terminal view showed Cursor's trust prompt and TUI and took typed input.
 - `acp_live` `cursor_stream_replay_and_resume` with `CHIMAERA_TEST_CURSOR` naming the managed `cursor-agent.cmd`: passed (31 s).
 
-## Pass 75 — 2026-12-06: `agy acp` 1.5.25 on native Windows, and why it has no Auto mode there (agy 1.5.25)
+## Pass 78 — 2026-12-06: `agy acp` 1.5.25 on native Windows, and why it has no Auto mode there (agy 1.5.25)
 
-A user's Antigravity chat on this Windows box raised 15 permission requests, one per shell command and file write, each offering only `allow` / `deny`. The mode picker showed Default, Accept edits and Plan, while on their Mac agy opens in Auto. Pass 73's `acp_live` run on 1.5.25 had also failed at its approval step. Probed on Windows Server 2025 Datacenter (build 26100.7462) against the managed agy 1.5.25. The probes were Node harnesses over `agy acp` stdio, plus `agy --help`, `agy acp --help`, `agy changelog`, agy's log under `~/.gemini/antigravity-cli/log` and the binary's strings.
+A user's Antigravity chat on this Windows box raised 15 permission requests, one per shell command and file write, each offering only `allow` / `deny`. The mode picker showed Default, Accept edits and Plan, while on their Mac agy opens in Auto. Pass 76's `acp_live` run on 1.5.25 had also failed at its approval step. Probed on Windows Server 2025 Datacenter (build 26100.7462) against the managed agy 1.5.25. The probes were Node harnesses over `agy acp` stdio, plus `agy --help`, `agy acp --help`, `agy changelog`, agy's log under `~/.gemini/antigravity-cli/log` and the binary's strings.
 
 ### Observed
 
@@ -2390,7 +2390,7 @@ A user's Antigravity chat on this Windows box raised 15 permission requests, one
 - No Windows build difference and no Chimaera filter: the adapter takes agy's list as sent.
 
 **What asks** (fresh temporary workspaces, tiny billed turns)
-- `default`: 1 `session/request_permission`, for `echo probe-shell`. Writing a new `probe.txt` did not ask; that is why Pass 73's `allow.txt` step found no request.
+- `default`: 1 `session/request_permission`, for `echo probe-shell`. Writing a new `probe.txt` did not ask; that is why Pass 76's `allow.txt` step found no request.
 - `accept-edits`: the shell command asked; a new file and an edit of an existing `notes.txt` did not.
 - The ask in `accept-edits` carries `_meta.antigravity.autoReview {decision: "escalated", mode: "accept-edits", trigger: {type: "default_fallback"}}`, on the request params and on the row's `pending` `tool_call_update`. The unasked calls carried none.
 - `initialize` advertises `agentCapabilities._meta.antigravity.autoReview: true`. It also advertises `sessionCapabilities.fork` (new; ACP `session/fork`, not adopted).
@@ -2414,11 +2414,11 @@ A user's Antigravity chat on this Windows box raised 15 permission requests, one
 
 ### Gate
 
-- `CHIMAERA_TEST_AGY_ACP=<managed agy.exe 1.5.25> cargo test -p chimaera-agent --test acp_live antigravity -- --ignored --test-threads=1 --nocapture`, the Antigravity case of `just chat-smoke-acp`, passed in 124 s. It covers streaming, replay, same-id resume, model readback, the combined model id, the shell-output preamble, the question form, the steered turn and allow / deny / stop with queue cancellation. The Grok and Cursor cases were not run here; Cursor's ran in Pass 74.
+- `CHIMAERA_TEST_AGY_ACP=<managed agy.exe 1.5.25> cargo test -p chimaera-agent --test acp_live antigravity -- --ignored --test-threads=1 --nocapture`, the Antigravity case of `just chat-smoke-acp`, passed in 124 s. It covers streaming, replay, same-id resume, model readback, the combined model id, the shell-output preamble, the question form, the steered turn and allow / deny / stop with queue cancellation. The Grok and Cursor cases were not run here; Cursor's ran in Pass 77.
 
-## Pass 76 — 2026-12-06: Cursor's own updater against a managed copy (cursor 2026.12.04-3564be9)
+## Pass 79 — 2026-12-06: Cursor's own updater against a managed copy (cursor 2026.12.04-3564be9)
 
-Cursor's TUI advertises "Run `cursor-agent update`", and the managed install had never been checked against it (left open by Pass 74).
+Cursor's TUI advertises "Run `cursor-agent update`", and the managed install had never been checked against it (left open by Pass 77).
 
 ### Observed
 
@@ -2431,7 +2431,7 @@ Cursor's TUI advertises "Run `cursor-agent update`", and the managed install had
 
   The running copy is never the target, a managed one included. On both platforms the TUI's background run tries the Grok Build switch before the update (`unsupported_platform` only on Windows). Both are inside the same `!disableAutoUpdate` guard. `AGENT_CLI_UPDATE_CHECK_URL` and its host check are the same code as on Windows.
 - Run against the managed copy (its `node.exe index.js update`, `LOCALAPPDATA` pointed at a scratch folder): "Already up to date", exit 0. The user `Path` gained `<scratch>\cursor-agent`, a folder that does not exist (restored by hand). In the package, only stale `versions\<release>\.running\<pid>` in-use markers were removed; no code file changed.
-- An interactive or print run starts that same update in the background 2 s in, unless the hidden root option `--disable-auto-update` is given. `acp` loads none of it. The box's user `Path` already ended in `%LOCALAPPDATA%\cursor-agent` with no such folder, consistent with Pass 74's terminal-view runs.
+- An interactive or print run starts that same update in the background 2 s in, unless the hidden root option `--disable-auto-update` is given. `acp` loads none of it. The box's user `Path` already ended in `%LOCALAPPDATA%\cursor-agent` with no such folder, consistent with Pass 77's terminal-view runs.
 - `AGENT_CLI_UPDATE_CHECK_URL` replaces the update-check URL and is refused, before any request, unless its host is `cursor.com` or `downloads.cursor.com`. With `https://chimaera-updates-this-cursor/`, `update` printed "Error: Update failed: Refusing the update check URL: its host has to be cursor.com or downloads.cursor.com, not chimaera-updates-this-cursor." and exited 1, and the user `Path` and the scratch root were unchanged.
 - An interactive `update` or `/update` first tries the Grok Build host switch when the account's gate is open (`updateMaySwitchToGrok`); the variable does not reach that step. Not exercised.
 
@@ -2449,9 +2449,9 @@ Cursor's TUI advertises "Run `cursor-agent update`", and the managed install had
 - The Unix shim's Cursor script, generated by `shim_script` and run under `sh` with a fake managed binary: a typed `cursor-agent -p hi` and `cursor-agent status` reached the managed copy with the variable set and `--disable-auto-update` first; `cursor-agent update` printed the shim's "managed by chimaera" refusal and exited 1; a user's own `cursor-agent` on the PATH got neither. macOS and Linux were not run live (no such host here).
 - Not run: `/update` inside the TUI, since this account's TUI shows the Grok Build tip and the switch it may start is not Chimaera's to try. The same refusal was shown by `update` on the CLI directly (Observed).
 
-## Pass 77 — 2026-12-06: a polite stop on Windows (claude 2.1.337, codex 0.174.0, agy 1.5.25)
+## Pass 80 — 2026-12-06: a polite stop on Windows (claude 2.1.337, codex 0.174.0, agy 1.5.25)
 
-On Windows, `proc::terminate_pid` was a no-op, so every stop chimaera started (closing a chat, a view switch, a rewind, the daemon's exit) closed the agent's stdin and waited out `KILL_GRACE` before the Job Object ended the tree. With a background Bash running, Claude sat out the full 3 s and then died with status 1 (Pass 72). The open question: whether some console event stops each agent the way SIGTERM does on Unix.
+On Windows, `proc::terminate_pid` was a no-op, so every stop chimaera started (closing a chat, a view switch, a rewind, the daemon's exit) closed the agent's stdin and waited out `KILL_GRACE` before the Job Object ended the tree. With a background Bash running, Claude sat out the full 3 s and then died with status 1 (Pass 75). The open question: whether some console event stops each agent the way SIGTERM does on Unix.
 
 ### Observed
 
@@ -2493,7 +2493,7 @@ On Windows, `proc::terminate_pid` was a no-op, so every stop chimaera started (c
   Codex and agy never get the break, so their two columns differ only by run.
 - A view switch from chat to terminal with Claude's background `sleep` running answered in 725 ms. Claude was reaped in 379 ms with status 0.
 
-## Pass 78 — 2026-12-06: why `codex_collab_subagent_can_outlive_parent_turn` timed out on native Windows (codex 0.174.0)
+## Pass 81 — 2026-12-06: why `codex_collab_subagent_can_outlive_parent_turn` timed out on native Windows (codex 0.174.0)
 
 On Windows Server 2025 with the managed codex-cli 0.174.0, `codex_collab_subagent_can_outlive_parent_turn` failed with "recv: timed out waiting for agent output", in the full `just chat-smoke` run and alone. Every other Codex case passed. It passed on macOS and Linux through codex 0.172.0 (Pass 63's 44/44).
 
@@ -2511,7 +2511,7 @@ On Windows Server 2025 with the managed codex-cli 0.174.0, `codex_collab_subagen
 
 - `codex_collab_subagent_can_outlive_parent_turn` alone on Windows Server 2025, codex-cli 0.174.0: failed before the change (the frames above), passed after it in 20.6 s. Not re-run on macOS or Linux; the steer test passes there with the same thread params (Pass 63).
 
-## Pass 79 — 2026-12-07: each agent's command sandbox on native Windows (codex 0.174.0, agy 1.5.25, claude 2.1.337, cursor 2026.12.04-3564be9)
+## Pass 82 — 2026-12-07: each agent's command sandbox on native Windows (codex 0.174.0, agy 1.5.25, claude 2.1.337, cursor 2026.12.04-3564be9)
 
 Windows Server 2025 Datacenter, build 26100.7462, logged in as the built-in Administrator (UAC on, `ConsentPromptBehaviorAdmin` 0: elevation happens without a prompt here, unlike a normal Windows 11 account). The question: whether each agent has a sandbox on Windows, how it is switched on and read from outside, what the agent does without it, and for Codex what its TUI's first-run setup does and whether `codex app-server` shares it.
 
@@ -2527,8 +2527,8 @@ Windows Server 2025 Datacenter, build 26100.7462, logged in as the built-in Admi
   - `unelevated`, `:workspace` or `sandbox: "workspace-write"`: Codex refused to run the command: `UnsupportedOperation("windows unelevated restricted-token sandbox cannot enforce split writable root sets directly; refusing to run unsandboxed")`, the same with the workspace outside `%TEMP%`. The tool output says so to the model; no approval is asked. So Codex's non-admin sandbox does not serve Chimaera's Auto modes on 0.174.0.
   - `elevated`, from a scratch home holding copies of the existing setup's marker and secrets: `ready`, but the command failed with `CreateProcessWithLogonW failed: 267` (the sandbox user had no access to that workspace folder, which the copied setup never granted). Not a real-setup result; the real home was not used for a turn.
 - **Claude Code** (docs, code.claude.com/docs/en/sandboxing): its sandbox needs macOS, Linux or WSL2; on native Windows it runs commands unsandboxed, and `sandbox.failIfUnavailable: true` makes it exit at startup instead.
-- **Antigravity** (docs, antigravity.google/docs/sandbox; Pass 75's log line): commands run in an AppContainer inside a process security environment, which needs Windows 11 24H2 or later with the August 2026 update (KB5120998: builds 26100.9278 and 26200.9278). Switched on by `enableTerminalSandbox` / `toolPermission: "proceed-in-sandbox"` in agy's settings, `--sandbox`, or auto mode. Where it is missing, agy hides `auto` and asks before each command (Pass 75). No readiness read exists; Microsoft lists the feature for Windows 11 only, so a Server edition is taken as without it (inferred).
-- **Cursor** (docs.grok.com run-modes and sandbox pages; cursor.com/blog/agent-sandboxing): Seatbelt on macOS, Landlock + seccomp on Linux, and the Linux sandbox inside WSL2 for Windows users; the native-Windows docs name none. The Windows package ships `cursorsandbox.exe` (Pass 74); what it confines was not probed.
+- **Antigravity** (docs, antigravity.google/docs/sandbox; Pass 78's log line): commands run in an AppContainer inside a process security environment, which needs Windows 11 24H2 or later with the August 2026 update (KB5120998: builds 26100.9278 and 26200.9278). Switched on by `enableTerminalSandbox` / `toolPermission: "proceed-in-sandbox"` in agy's settings, `--sandbox`, or auto mode. Where it is missing, agy hides `auto` and asks before each command (Pass 78). No readiness read exists; Microsoft lists the feature for Windows 11 only, so a Server edition is taken as without it (inferred).
+- **Cursor** (docs.grok.com run-modes and sandbox pages; cursor.com/blog/agent-sandboxing): Seatbelt on macOS, Landlock + seccomp on Linux, and the Linux sandbox inside WSL2 for Windows users; the native-Windows docs name none. The Windows package ships `cursorsandbox.exe` (Pass 77); what it confines was not probed.
 - **Codex MXC** (docs, learn.chatgpt.com/docs/windows/windows-sandbox.md): the `mxc` backend uses the same Windows process isolation, needs no administrator setup, and fails strictly when unavailable; `[features] prefer_mxc` uses it when available. Not observable on this Server box.
 
 ### Adopted
@@ -2543,7 +2543,7 @@ Windows Server 2025 Datacenter, build 26100.7462, logged in as the built-in Admi
 - Hermetic: `agent_probe::sandbox::tests` (the states, the Windows-version rule, the registry read), `tests::agents::agent_sandbox_report_is_windows_only_and_authed`, and `workspace/agentSandbox.test.ts`.
 - Live, isolated debug daemon with `CODEX_HOME` on scratch homes: Settings showed Claude "Not offered", Codex "Not set up" with Set up and "Needs administrator", Antigravity "Not available on this Windows version"; the scratch homes for `elevated` and `unelevated` gave "On" and the non-admin warning. A Codex chat showed the notice and the mode marks; Set up opened the confirm dialog from Settings and from the mode menu. The elevated setup itself was not started from the app: on this machine it would re-run Codex's machine-wide setup for the accounts the user's own `~/.codex` already uses.
 
-## Pass 80 — 2026-12-07: asking a Cursor package whether it takes `--disable-auto-update` (cursor 2026.12.04-3564be9)
+## Pass 83 — 2026-12-07: asking a Cursor package whether it takes `--disable-auto-update` (cursor 2026.12.04-3564be9)
 
 Windows Server 2025, an isolated debug daemon, a managed Cursor installed through `POST /agents/cursor/setup`.
 
