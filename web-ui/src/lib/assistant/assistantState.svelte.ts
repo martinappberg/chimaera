@@ -169,6 +169,12 @@ export function holdAssistantMark(): void {
   m.registry.set("chi-reference", m.set);
 }
 
+/** The mounted card's way of closing (animated, the keyboard handed back). */
+let leaver: (() => void) | null = null;
+export function setAssistantLeaver(fn: (() => void) | null): void {
+  leaver = fn;
+}
+
 export function assistantSnapshot(): AssistantSnapshot {
   return provider?.() ?? EMPTY;
 }
@@ -207,7 +213,9 @@ export function setAssistantPlace(place: AssistantPlace | null): void {
  *  close it. */
 export function summonAssistant(): void {
   if (assistantUi.open) {
-    setAssistantOpen(false);
+    // The card closes itself (its own way out); the pane just goes.
+    if (leaver !== null && !assistantUi.attached) leaver();
+    else setAssistantOpen(false);
     return;
   }
   setAssistantOpen(true);

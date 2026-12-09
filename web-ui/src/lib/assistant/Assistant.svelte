@@ -31,7 +31,7 @@
   import { Dictation, hostCanDictate } from "../chat/voice.svelte";
   import { ApiError } from "../net/api";
   import { resolvedTheme } from "../settings/store.svelte";
-  import { keyHintSuffix } from "../shared/keybindings";
+  import { keyHint, keyHintSuffix } from "../shared/keybindings";
   import { activeSelection } from "../shared/reference";
   import { getAgentDefault } from "../workspace/launcher";
   import { putMastermind, type Session } from "../workspace/sessions";
@@ -41,6 +41,7 @@
     assistantSnapshot,
     assistantUi,
     setAssistantAttached,
+    setAssistantLeaver,
     setAssistantOpen,
     setAssistantPlace,
     takeAssistantAsk,
@@ -534,6 +535,11 @@
   $effect(() => () => {
     if (leaveTimer !== null) clearTimeout(leaveTimer);
   });
+  // The shortcut and the rail's χ close it the same way.
+  $effect(() => {
+    setAssistantLeaver(() => leave(true));
+    return () => setAssistantLeaver(null);
+  });
   $effect(() => {
     if (pinned) return;
     const onPress = (e: PointerEvent) => {
@@ -861,6 +867,7 @@
   >
     <span class="glyph" class:busy={running || waiting} aria-hidden="true">χ</span>
     <span class="name">kai</span>
+    {#if keyHint("mastermind") !== ""}<span class="chord" aria-hidden="true">{keyHint("mastermind")}</span>{/if}
     <span class="grow"></span>
     <button
       type="button"
@@ -1151,6 +1158,12 @@
     font-family: var(--name-font);
     font-size: var(--text-sm);
     color: var(--muted);
+  }
+  .chord {
+    margin-left: 6px;
+    font-size: var(--text-xs, 11px);
+    color: var(--muted);
+    opacity: 0.6;
   }
   .grow {
     flex: 1;
