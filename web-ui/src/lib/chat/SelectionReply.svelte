@@ -88,10 +88,9 @@
     typed = "";
   }
 
-  /** The button: off the text where the pane has room for it — in the
-   *  gutter right of the transcript's rows, level with the selection's last
-   *  line — else just past the selection's end, below-right of its last
-   *  line. The box: under the last line, as wide as fits, from where the
+  /** The button: just past the selection's end, below-right of its last
+   *  line (never out in the rows' gutter: that is far from where the user
+   *  is looking). The box: under the last line, as wide as fits, from where the
    *  selection ends unless that would run past the rows' right edge. Null
    *  while the selection is scrolled out of view. */
   function place(): void {
@@ -117,13 +116,10 @@
     const right = Math.min(rows.right, view.right - GAP);
     // The χ (when chi takes side questions) sits beside the icon: one row.
     const pair = onSide !== undefined ? ICON * 2 + 4 : ICON;
-    const gutter = rows.right + 8 + pair <= view.right - 4;
-    const x = expanded
-      ? clamp(last.right - ICON, rows.left, right - width)
-      : gutter
-        ? rows.right + 8
-        : clamp(last.right + 2, rows.left, right - pair);
-    const top = !expanded && gutter ? last.top + (last.height - ICON) / 2 : last.bottom + 4;
+    // Where the selection ends, as the file views' chip does: the eye is
+    // there, not at the far edge of the rows.
+    const x = expanded ? clamp(last.right - ICON, rows.left, right - width) : clamp(last.right + 2, rows.left, right - pair);
+    const top = last.bottom + 4;
     const y = clamp(top, view.top + GAP, view.bottom - GAP - height);
     const next = { x: x - frame.left, y: y - frame.top };
     if (pos === null || pos.x !== next.x || pos.y !== next.y) pos = next;

@@ -616,7 +616,7 @@ unused week reads 0%); an
   click, and a block still streaming has no button (`chat/runCommand.ts`; App's `runOnce`).
 - **Quote part of a reply back to the agent.** Select any text in the transcript — a sentence of a
   reply, a few table rows, a line of tool output — and only a small round comment icon ("Reply to
-  this") appears at the selection's end, in the gutter when there is room
+  this") appears just under the selection's end, where the eye is
   (`SelectionReply.svelte`; it replaced the earlier "`>` quote in reply" chip). It covers nothing
   and changes nothing about the selection, so copying and Shift+arrows work as before. A click (or
   Enter / Space on it) opens a small reply box there: the passage, "Reply here" and the return
