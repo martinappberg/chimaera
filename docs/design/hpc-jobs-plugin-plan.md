@@ -1,8 +1,8 @@
 # Slurm Jobs plugin — the jobs your agents submit, where you can see them
 
 > **Proposal, nothing built.** Written 2026-12-08 from a design conversation
-> with the maintainer. Sections 11 and 12 list what he has not decided and
-> what has not been checked on a real cluster. For what ships today see
+> with the maintainer. Section 11 lists the decisions, section 12 what has
+> not been checked on a real cluster. For what ships today see
 > [compute](../features/compute.md); for the cluster model this builds on see
 > [cluster workspaces](hpc-portal-plan.md).
 
@@ -57,7 +57,7 @@ One view in the workspace, **Jobs**, with three short lists.
 - one status line in the cluster page's words: `Running on node-12 · 2 h 10
   min left`, `Waiting for a node · Slurm estimates 2:20 pm`, with Slurm's
   reason when it isn't ordinary priority;
-- who submitted it, when known: the chat's name, or `from a terminal`;
+- the chat that submitted it, when known; nothing otherwise;
 - **Log** (opens the job's output file in the workbench when it is inside
   the workspace; otherwise shows its path) and **Cancel**.
 
@@ -111,24 +111,11 @@ jobs. No tag, no setup, and it holds for jobs submitted from a terminal.
 **Chat: by the tool.** A job submitted with `submit_job` is recorded against
 the calling chat. That is exact and needs nothing from Slurm.
 
-**The gap: plain `sbatch` from a chat.** Such a job is known to belong to the
-workspace but not to a chat, and the pane says `from a terminal or a chat`.
-Closing this gap needs a host change, and each candidate has a cost:
-
-- *A tag in the job's comment.* Every session already carries
-  `CHIMAERA_SESSION`, but Slurm has no input environment variable for
-  `--comment` that I know of, so the environment cannot set it. To verify
-  (§11); I said earlier in conversation that one exists and I no longer
-  think so.
-- *The hook tells the plugin what ran.* A plugin's hook event today carries
-  the session and the hook's name only. Passing the command and its output
-  through would let the plugin read `Submitted batch job N`, at the price of
-  plugins seeing agents' commands.
-- *A shim around `sbatch`.* Rejected: it breaks principle 4, and clusters
-  already wrap these commands in their own shell functions.
-
-Recommendation: ship with the gap, and decide after use whether it matters
-(§10).
+**Plain `sbatch` from a chat** is known to belong to the workspace but not
+to a chat, and its row names no one. The maintainer decided on 2026-12-08
+that this is fine: not knowing exactly who started a job is acceptable, and
+nothing is built to find out. (A shim around `sbatch` or a hook that hands
+plugins the agents' commands would close it; neither is wanted.)
 
 ## 6. Moving data
 
@@ -242,7 +229,7 @@ A first-party, privileged workbench plugin in its own repository, curated in
 
 ## 10. Stages
 
-1. **Jobs view and tools.** §3, §4, §5 without the gap closed. No host
+1. **Jobs view and tools.** §3, §4, §5. No host
    change. Verified live on a real cluster, per the project's rule.
 2. **Cluster notes.** §7, with the host work in §8.
 3. **Moving data.** §6, once notes can name a route.
@@ -251,23 +238,25 @@ A first-party, privileged workbench plugin in its own repository, curated in
    ride the app's existing connection and a 60 s floor shared per cluster,
    and must never open a fresh login.
 
-## 11. Open decisions
+## 11. Decisions
 
-For the maintainer:
+The maintainer's, 2026-12-08:
 
-1. **Chat attribution for plain `sbatch`** (§5). Ship with the gap, or pick
-   one of the host changes?
-2. **Who may cancel.** Agents can cancel jobs of their own workspace through
-   `cancel_job`. Should cancelling a job another chat submitted ask the user
-   first?
-3. **Where notes are edited.** Only the cluster page, or also inside a
-   workspace window?
-4. **Its name on screen.** `Jobs` reads naturally in a workspace but the
-   cluster page also says "job" for a Chimaera job. `Slurm jobs`?
+- **No notifications** for these jobs (§9).
+- **Chat attribution stays best-effort** (§5).
+
+Proposed defaults, not yet confirmed by him:
+
+- **Cancel:** an agent may cancel any job of its own workspace. A rule that
+  depends on who submitted a job would need the attribution §5 leaves out,
+  and agents can run `scancel` themselves anyway.
+- **Notes are edited in both places:** the cluster page and, from this view,
+  a workspace window. One file, as with startup commands.
+- **The view is called `Slurm jobs`,** so it is never confused with the
+  Chimaera job the workspace is open in.
 
 ## 12. To check on a real cluster
 
-- That no environment variable sets `--comment` for `sbatch` (§5).
 - Which field gives a job's output file, for running jobs and for finished
   ones, across the Slurm versions in use; and the fallback when none does.
 - That `sacct` keeps the working directory for finished jobs where
