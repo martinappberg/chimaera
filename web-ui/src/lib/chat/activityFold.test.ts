@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { FINISHED_FOLD_MIN, finishedTitle, foldSpans, foldTitle } from "./activityFold";
+import {
+  compactActivitySpans,
+  compactActivityTitle,
+  FINISHED_FOLD_MIN,
+  finishedTitle,
+  foldSpans,
+  foldTitle,
+  type CompactStep,
+} from "./activityFold";
 import type { LabelledTool } from "./toolLabels";
 
 // a = activity; m / u / n = any other row (a reply, a user message, a notice).
@@ -77,5 +85,53 @@ describe("finished-work folds", () => {
     expect(finishedTitle([row("task", "killed"), row("task", "completed"), row("task", "killed")])).toBe(
       "1 background task finished, 2 killed",
     );
+  });
+});
+
+describe("compact activity mode", () => {
+  const cSpans = (row: string) => compactActivitySpans(row.split(""), (c) => c === "a");
+
+  it("folds every contiguous activity run including single rows and the live trailing run", () => {
+    expect(cSpans("uam")).toEqual([{ start: 1, end: 2, trailing: false }]);
+    expect(cSpans("uamtaa")).toEqual([
+      { start: 1, end: 2, trailing: false },
+      { start: 4, end: 6, trailing: true },
+    ]);
+  });
+
+  it("builds live and settled compact titles across providers without leaking raw thoughts", () => {
+    const thoughtStep: CompactStep = {
+      kind: "thought",
+      uid: 1,
+      text: "Let me inspect the parser carefully before editing anything.",
+    };
+    const headedThought: CompactStep = {
+      kind: "thought",
+      uid: 2,
+      text: "**Checking the parser**\n\nLooks clean.",
+    };
+    const liveRead: CompactStep = {
+      kind: "tool",
+      uid: 3,
+      tool: { id: "t1", ...tool("read", { status: "in_progress", locations: ["/ws/parser.ts"] }) },
+    };
+    const doneRead: CompactStep = {
+      kind: "tool",
+      uid: 3,
+      tool: { id: "t1", ...tool("read", { status: "completed", locations: ["/ws/parser.ts"] }) },
+    };
+
+    expect(compactActivityTitle([thoughtStep], { live: true })).toBe("Thinking");
+    expect(compactActivityTitle([thoughtStep], { live: false })).toBe("Thought");
+    expect(compactActivityTitle([headedThought], { live: true })).toBe("Thinking · Checking the parser");
+    expect(compactActivityTitle([headedThought], { live: false })).toBe("Thought · Checking the parser");
+    expect(compactActivityTitle([thoughtStep, liveRead], { live: true })).toBe("Reading parser.ts");
+    expect(
+      compactActivityTitle([thoughtStep, liveRead], { live: true, activityLine: "Auditing parser edge cases" }),
+    ).toBe("Auditing parser edge cases");
+    expect(compactActivityTitle([thoughtStep, doneRead], { live: false })).toBe("Thought, read a file");
+    expect(compactActivityTitle([doneRead], { live: true, activityKind: "thinking" })).toBe("Thinking");
+    expect(compactActivityTitle([doneRead], { live: true, activityKind: "waiting" })).toBe("Read parser.ts");
+    expect(compactActivityTitle([doneRead], { live: false })).toBe("Read parser.ts");
   });
 });

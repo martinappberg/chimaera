@@ -18,10 +18,22 @@ export interface StatusWordInput {
   tailInView: boolean;
   /** A running call's line is mounted in the open trailing run, in view. */
   liveToolLineInView: boolean;
+  /** A live compact activity block is mounted at the tail, in view (already
+   *  shows the live phase / activityLine / running step). */
+  liveCompactInView?: boolean;
 }
 
 export function statusWordShown(i: StatusWordInput): boolean {
-  if (i.compacting || i.activityLine !== null) return true;
+  if (i.compacting) return true;
+  if (i.liveCompactInView && i.running && i.tailInView) {
+    // Waiting stays visible on the status row; active thinking (including
+    // token progress), tool steps, and activityLine are drawn on CompactActivity.
+    const a = i.activity;
+    if (a === null || a.kind === "waiting") return true;
+    if (a.kind === "writing") return !(i.newest?.kind === "message");
+    return false;
+  }
+  if (i.activityLine !== null) return true;
   const a = i.activity;
   // Waiting — on a permission, a question, the next step — has no row
   // saying it.

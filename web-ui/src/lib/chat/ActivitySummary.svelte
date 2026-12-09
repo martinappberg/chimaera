@@ -18,6 +18,13 @@
     tooltip: string;
     running?: boolean;
     health?: "failed" | "recovered" | null;
+    /** Optional quiet secondary count ("4 steps") beside the label. */
+    meta?: string | null;
+    /** Optional faint live whisper (e.g. current thinking clause) clipped on
+     *  the same line — never wraps, vanishes once settled. */
+    whisper?: string | null;
+    /** Gentle breathing shimmer on the label while actively thinking. */
+    pulse?: boolean;
     /** "1m 22s": how long the work under the line has run (live) or took
      *  (settled); null hides it (old journals, sub-second work). */
     elapsed?: string | null;
@@ -34,6 +41,9 @@
     tooltip,
     running = false,
     health = null,
+    meta = null,
+    whisper = null,
+    pulse = false,
     elapsed = null,
     change = null,
     visible = true,
@@ -57,7 +67,13 @@
       <circle cx="1.6" cy="5" r="1.25" />
     </svg>
   {/if}
-  <span class="label">{label}</span>
+  <span class="label" class:live-label={running} class:pulse={running && pulse} class:has-whisper={whisper !== null}>{label}</span>
+  {#if whisper !== null}
+    <span class="whisper">· {whisper}</span>
+  {/if}
+  {#if meta !== null}
+    <span class="meta">{meta}</span>
+  {/if}
   {#if change !== null}
     <ChangeSize added={change.added} removed={change.removed} />
   {/if}
@@ -113,6 +129,30 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  .label.live-label {
+    color: color-mix(in srgb, var(--fg) 84%, var(--muted));
+  }
+  .label.has-whisper {
+    flex-shrink: 0;
+    max-width: 55%;
+  }
+  .label.pulse {
+    animation: label-pulse 2.2s ease-in-out infinite;
+  }
+  .whisper {
+    min-width: 0;
+    flex: 0 1 auto;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: color-mix(in srgb, var(--muted) 72%, transparent);
+  }
+  .meta {
+    flex: none;
+    white-space: nowrap;
+    color: color-mix(in srgb, var(--muted) 78%, transparent);
+    font-variant-numeric: tabular-nums;
+  }
   /* Running: the four-dot glyph, each dot brightening in turn (the label
      already says what is running). */
   .working {
@@ -143,13 +183,18 @@
     }
   }
   :global(html.app-hidden) .working circle,
-  .summary.paused .working circle {
+  .summary.paused .working circle,
+  :global(html.app-hidden) .label.pulse,
+  .summary.paused .label.pulse {
     animation-play-state: paused;
   }
   @media (prefers-reduced-motion: reduce) {
     .working circle {
       animation: none;
       opacity: 0.8;
+    }
+    .label.pulse {
+      animation: none;
     }
   }
   .elapsed {

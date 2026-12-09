@@ -72,4 +72,20 @@ describe("the status row's phase word", () => {
     expect(statusWordShown(inputFrom(store))).toBe(false);
     expect(statusWordShown(inputFrom(store, { tailInView: false }))).toBe(true);
   });
+
+  it("drops duplicate phase words when a live compact activity block is in view", () => {
+    const store = fold([
+      { type: "turn_started", turn_id: "t" },
+      { type: "tool_call", id: "x", kind: "read", title: "Read: a", status: "in_progress" },
+    ]);
+    expect(statusWordShown(inputFrom(store, { liveCompactInView: true }))).toBe(false);
+    expect(statusWordShown(inputFrom(store, { liveCompactInView: true, activityLine: "Reading files" }))).toBe(false);
+    expect(statusWordShown(inputFrom(store, { liveCompactInView: true, tailInView: false }))).toBe(true);
+    expect(
+      statusWordShown(inputFrom(store, { liveCompactInView: true, activity: { kind: "thinking", detail: "~1.2k tokens" } })),
+    ).toBe(false);
+    expect(
+      statusWordShown(inputFrom(store, { liveCompactInView: true, activity: { kind: "waiting", detail: "starting" } })),
+    ).toBe(true);
+  });
 });

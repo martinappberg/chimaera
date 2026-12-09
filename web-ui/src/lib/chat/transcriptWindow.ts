@@ -298,7 +298,9 @@ export function followAfterScroll(s: ScrollFollowState): { atBottom: boolean; he
   const nearEnd = s.distanceFromEnd < 40;
   const leaving = s.up && s.byReader && (s.distanceFromEnd > 2 || (s.top <= 0 && s.hasEarlier));
   if (leaving) return { atBottom: false, held: false };
-  const held =
-    s.atBottom && !nearEnd && (!s.moved || (s.up && !s.byReader && s.running));
+  // A pinned follower holds during active streaming (and ChatView's brief
+  // post-turn settle window) against non-reader layout shrinks and WebKit
+  // echoes, without trapping idle scrollbar drags or Shift+Tab focus scrolls.
+  const held = s.atBottom && !nearEnd && (!s.moved || (s.up && !s.byReader && s.running));
   return { atBottom: s.atLiveEdge && (nearEnd || held), held };
 }

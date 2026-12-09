@@ -15,6 +15,10 @@ enum value a settings file may still hold is an entry in that setting's
 `aliases` (`sanitize` reads it as the option it became; the daemon must read it
 the same way): `agents.communication.wakes` keeps `auto` → `always`.
 
+`chat.activityView` is client-scoped (default `compact`, also `summary` and
+`detailed`) and switches `ChatView`'s live/settled activity display immediately
+without restarting sessions.
+
 `chat.codexSteering` is launch-scoped: its Agent default preserves the native
 Codex configuration; the Next step / Immediate choices override only newly
 started or resumed structured chat processes. It does not change queued sends.
