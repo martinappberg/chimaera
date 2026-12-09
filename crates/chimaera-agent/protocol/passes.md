@@ -2355,4 +2355,4 @@ The trigger: a Claude chat ran a `run_in_background` command, the daemon restart
 
 ### Gate (Pass 74)
 
-- `CHIMAERA_TEST_AGY_ACP=~/.chimaera/agents/agy/1.5.26/bin/agy cargo test -p chimaera-agent --test acp_live antigravity_session_allow_covers_later_mcp_calls -- --ignored --test-threads=1 --nocapture` — passed (`agy 1.5.26`, 11 s): a stand-in `probe` MCP server, two `ping` calls in one turn, one card answered with Allow for this session, the second call ran with no card.
+- `CHIMAERA_TEST_AGY_ACP=~/.chimaera/agents/agy/1.5.26/bin/agy cargo test -p chimaera-agent --test acp_live antigravity_session_allow_covers_later_mcp_calls -- --ignored --test-threads=1 --nocapture` — passed (`agy 1.5.26`, 11 s): a stand-in `probe` MCP server, two `ping` calls in one turn, one card answered with Allow for this session, the second call ran with no card. `antigravity_stream_replay_and_resume` (stream, replay, resume, approvals, controls) — passed on the same build (58 s).
