@@ -103,7 +103,7 @@
   import { reconnectingSockets } from "./lib/net/reconnect";
   import { followToBottom, insertIntoComposer } from "./lib/chat/composerBus";
   import { insertReplyTags, quoteTag } from "./lib/chat/replyTags";
-  import { volatileChatDrafts } from "./lib/chat/drafts";
+  import { flushAllDrafts, volatileChatDrafts } from "./lib/chat/drafts";
   import { imageToAttachment, type ImageAttachment } from "./lib/chat/images";
   import {
     loadUploadTransport,
@@ -658,7 +658,10 @@
     getDropSpot: () => dropSpot,
     setDropSpot: (spot) => (dropSpot = spot),
     dirtyFiles: () => get(dirtyFiles),
-    volatileDrafts: () => get(volatileChatDrafts),
+    volatileDrafts: () => {
+      flushAllDrafts();
+      return get(volatileChatDrafts);
+    },
     flash: showFlash,
     onAdopted: () => {
       const sid = focusedSessionOf(layout);

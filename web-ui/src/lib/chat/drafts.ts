@@ -177,9 +177,12 @@ function flushOne(sessionId: string): void {
   setVolatile(sessionId, entry.images.length > 0 || !textStored);
 }
 
-/** Flush any debounced draft storage writes immediately (before reload/unmount). */
-export function flushAllDrafts(): void {
+/** Flush any debounced draft storage writes immediately (before reload/unmount).
+ *  Returns true when at least one pending write was flushed. */
+export function flushAllDrafts(): boolean {
+  if (pendingWrites.size === 0) return false;
   for (const id of [...pendingWrites.keys()]) flushOne(id);
+  return true;
 }
 
 /** Flush a single session's debounced storage write, if one is queued. */
@@ -204,6 +207,7 @@ function updateMemoryDraft(
     if (drafts.size > MAX_MEMORY_DRAFTS) {
       for (const k of drafts.keys()) {
         if (k !== sessionId) {
+          flushOne(k);
           drafts.delete(k);
           setVolatile(k, false);
           break;
@@ -235,9 +239,10 @@ export function saveDraft(
   setVolatile(sessionId, images.length > 0 || !textStored);
 }
 
-/** Live-typing draft persistence: updates the in-memory map synchronously and
- *  debounces sessionStorage I/O off the keystroke hot path (flushing at once
- *  on clear, unmount, pagehide, or tab hide). */
+/** Live-typing draft persistence: updates the in-memory map and known
+ *  reload-safety state synchronously, and debounces sessionStorage I/O off
+ *  the keystroke hot path (flushing at once on clear, unmount, pagehide,
+ *  tab hide, or before an asset-transition navigation). */
 export function saveDraftLive(
   sessionId: string,
   text: string,
@@ -249,6 +254,13 @@ export function saveDraftLive(
     return;
   }
   updateMemoryDraft(sessionId, text, images, tags);
+  // Mark known memory-only state synchronously so reload/move guards never
+  // see a stale safe state during the debounce window (or while continuous
+  // typing resets the timer). Clearing volatile still waits for flushOne()
+  // to confirm sessionStorage accepted the text.
+  if (images.length > 0 || text.length > MAX_STORED_TEXT) {
+    setVolatile(sessionId, true);
+  }
   ensureFlushListeners();
   pendingWrites.set(sessionId, { text, images, tags });
   const prev = pendingTimers.get(sessionId);
