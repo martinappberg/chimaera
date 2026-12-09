@@ -160,6 +160,8 @@
     if (text === "") return referenced.image ? "a region" : referenced.where;
     return text.length > 44 ? `${text.slice(0, 43)}…` : text;
   });
+  /** With no selection, the view the question will be read against. */
+  const seeing = $derived(now.label.replace(/ · selection$/, ""));
   function unreference(): void {
     unreferenced = true;
     handed = false;
@@ -185,15 +187,20 @@
   $effect(() => {
     if (asked !== null && exchange !== null && exchange.question === asked) asked = null;
   });
-  const question = $derived(asked ?? exchange?.question ?? null);
-  const answer = $derived(asked !== null ? "" : (exchange?.answer ?? ""));
+  /** This card asked for the brief and has not started its session yet
+   *  (in memory: a reload never starts one from an old brief). */
+  let spinning = $state(false);
+  /** A hand-off that is over leaves nothing behind in the card: it shows
+   *  the exchange before it again. */
+  const earlier = $derived(latestExchange(chat?.store.blocks ?? [], SPIN_OFF_ASK));
+  const done = $derived(exchange?.question === SPIN_OFF_ASK && asked === null && !spinning && !(chat?.store.running ?? false));
+  const shown = $derived(done ? earlier : exchange);
+  const question = $derived(asked ?? shown?.question ?? null);
+  const answer = $derived(asked !== null ? "" : (shown?.answer ?? ""));
 
   // Continued in a new session: chi writes a brief, and the session starts
   // from it. Nothing of the brief is shown here; it is in the new session.
   const briefing = $derived(question === SPIN_OFF_ASK);
-  /** This card asked for the brief and has not started its session yet
-   *  (in memory: a reload never starts one from an old brief). */
-  let spinning = $state(false);
   function spinOff(): void {
     full = false;
     spinning = true;
@@ -479,7 +486,6 @@
     const box = (e.currentTarget as HTMLElement).getBoundingClientRect();
     const busy = waiting || running;
     const items: ContextMenuEntry[] = [
-      { label: "Whole conversation", checked: full, disabled: live === null, onSelect: () => (full = !full) },
       { label: "Attach as a side pane", disabled: chatId === null, onSelect: () => setAssistantAttached(true) },
       { label: "Continue in a new session", disabled: busy || exchange === null, onSelect: spinOff },
       { label: "Answer with Claude", checked: shownAgent === "claude", disabled: busy, onSelect: () => useAgent("claude") },
@@ -648,6 +654,20 @@
     <button type="button" class="act" title="More" aria-label="More" aria-haspopup="menu" onclick={openMenu}>
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 12h.01M12 12h.01M18 12h.01" /></svg>
     </button>
+    {#if live !== null}
+      <button
+        type="button"
+        class="act"
+        title={full ? "Back to the latest answer" : "Show the whole conversation"}
+        aria-label={full ? "Back to the latest answer" : "Show the whole conversation"}
+        aria-pressed={full}
+        onclick={() => (full = !full)}
+      >
+        <svg viewBox="0 0 24 24" aria-hidden="true"
+          >{#if full}<path d="M20 4l-6 6M14 5v5h5M4 20l6-6M10 19v-5H5" />{:else}<path d="M14 4h6v6M10 20H4v-6M20 4l-7 7M4 20l7-7" />{/if}</svg
+        >
+      </button>
+    {/if}
     <button type="button" class="act" title={`Close${keyHintSuffix("mastermind")}`} aria-label="Close chi" onclick={close}>
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" /></svg>
     </button>
@@ -662,9 +682,7 @@
   {:else if question !== null || error !== null || failed || needsYou}
     <div class="body" aria-live="polite">
       {#if briefing}
-        <div class="quiet">
-          {spinning || running || waiting ? "Writing a brief for a new session…" : "Continued in a new session."}
-        </div>
+        <div class="quiet">Writing a brief for a new session…</div>
       {:else}
         {#if question !== null}<div class="q">{question}</div>{/if}
         {#if answer !== ""}
@@ -704,6 +722,11 @@
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" /></svg>
             </button>
           </span>
+        {/if}
+        {#if referenced === null && seeing !== ""}
+          <!-- No selection: what it is looking at with you, said quietly
+               in the same place a reference would be. -->
+          <span class="ref seeing" title="chi sees what you have open and your agents">{seeing}</span>
         {/if}
         <textarea
           bind:this={field}
@@ -928,6 +951,14 @@
     font-size: 12px;
     line-height: 1.5;
     color: var(--fg);
+  }
+  .ref.seeing {
+    padding: 1px 0;
+    background: none;
+    color: var(--muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .ref-text {
     min-width: 0;

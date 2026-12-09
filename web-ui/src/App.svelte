@@ -2084,11 +2084,29 @@
   /** The χ beside a reference affordance: the selection goes to chi. A
    *  floating chi opens with it quoted above its field; an attached one
    *  gets it in its composer, as any agent would. */
-  /** A spin-off's session card was started: a new agent of the user's
-   *  usual kind, with chi's brief in its input to read, edit and send. */
+  /** chi continued in a new session: a new agent of the user's usual kind,
+   *  started on chi's brief at once (as a thread starts on its context).
+   *  Where it cannot be sent (a terminal agent, a chat that never
+   *  connects), the brief waits in the session's input instead. */
   async function spinOffChi(brief: string): Promise<void> {
     const s = await spawnSession("agent", { agent: getAgentDefault().agent });
-    if (s !== null) typeIntoSession(s.id, brief);
+    if (s === null) return;
+    if (s.ui !== "chat") {
+      typeIntoSession(s.id, brief);
+      return;
+    }
+    // (Loaded on demand: the chat stack stays out of the entry bundle.)
+    const { acquireChat, releaseChat } = await import("./lib/chat/chatPool");
+    const chat = acquireChat(s.id);
+    const started = Date.now();
+    const timer = setInterval(() => {
+      const late = Date.now() - started > 20_000;
+      if (!chat.store.connected && !late) return;
+      clearInterval(timer);
+      const sent = chat.store.connected && chat.socket.send({ type: "send", blocks: [{ type: "text", text: brief }] });
+      if (!sent) typeIntoSession(s.id, brief);
+      releaseChat(s.id);
+    }, 150);
   }
 
   function referenceInChi(at?: { x: number; y: number }): void {

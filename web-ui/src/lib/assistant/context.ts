@@ -37,14 +37,22 @@ export const SPIN_OFF_ASK =
  *  (without its context block) and the prose that came after it. */
 export function latestExchange(
   blocks: readonly { kind: string; text?: string }[],
+  /** Leave out exchanges that asked exactly this (a finished hand-off). */
+  skip?: string,
 ): { question: string; answer: string } | null {
-  let i = blocks.length - 1;
-  while (i >= 0 && blocks[i].kind !== "user") i -= 1;
-  if (i < 0) return null;
-  const sent = blocks[i].text ?? "";
-  const question = parseAssistantMessage(sent)?.body ?? sent;
+  const body = (k: number) => parseAssistantMessage(blocks[k].text ?? "")?.body ?? blocks[k].text ?? "";
+  let end = blocks.length;
+  let i = end - 1;
+  for (;;) {
+    while (i >= 0 && blocks[i].kind !== "user") i -= 1;
+    if (i < 0) return null;
+    if (skip === undefined || body(i) !== skip) break;
+    end = i;
+    i -= 1;
+  }
+  const question = body(i);
   const parts: string[] = [];
-  for (let j = i + 1; j < blocks.length; j += 1) {
+  for (let j = i + 1; j < end; j += 1) {
     const b = blocks[j];
     if (b.kind === "message" && (b.text ?? "").trim() !== "") parts.push(b.text ?? "");
   }
