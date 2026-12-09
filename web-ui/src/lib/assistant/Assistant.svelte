@@ -1,7 +1,7 @@
 <script lang="ts">
   /**
    * chi, the workspace assistant, as a floating card: a header, the latest
-   * exchange, one field. Closed, chi is only the χ in the rail's footer
+   * exchange, one field (the whole conversation is the attached pane). Closed, chi is only the χ in the rail's footer
    * (`App.svelte`); the card rises from there, can be dragged anywhere, and
    * can be attached as the window's side pane (`AssistantPanel.svelte`).
    * The conversation is the workspace's bound Mastermind chat (the daemon's
@@ -18,7 +18,7 @@
    */
   import { tick, untrack } from "svelte";
   import { contextMenu, type ContextMenuEntry } from "../shared/contextMenu.svelte";
-  import ChatView from "../chat/ChatView.svelte";
+  import ThreadGlyph from "../chat/ThreadGlyph.svelte";
   import Markdown from "../chat/Markdown.svelte";
   import { acquireChat, releaseChat, type ChatTransport } from "../chat/chatPool";
   import type { OpenPathFn } from "../chat/paths";
@@ -43,7 +43,6 @@
     type AssistantSnapshot,
   } from "./assistantState.svelte";
   import { composeAssistantMessage, latestExchange, SPIN_OFF_ASK } from "./context";
-  import { followToBottom } from "../chat/composerBus";
 
   interface Props {
     wsId: string;
@@ -53,11 +52,10 @@
     /** Re-read the workspaces (the binding) after a create. */
     refresh: () => Promise<void>;
     onOpenPath?: OpenPathFn;
-    onOpenFile: (path: string) => void;
     /** Start a new agent session from this brief. */
     onSpinOff: (brief: string) => void;
   }
-  let { wsId, cfg, session, refresh, onOpenPath, onOpenFile, onSpinOff }: Props = $props();
+  let { wsId, cfg, session, refresh, onOpenPath, onSpinOff }: Props = $props();
 
   type Agent = "claude" | "codex";
   const AGENT_KEY = "chimaera.assistant.agent";
@@ -125,7 +123,7 @@
     const sel = $activeSelection;
     untrack(() => {
       const inCard = root !== null && root.contains(document.activeElement);
-      // Its own conversation (shown whole) is never its subject.
+      // Its own answer is never its subject.
       const own = root !== null && root.contains(document.getSelection()?.anchorNode ?? null);
       if (own) return;
       if (sel !== null) {
@@ -201,10 +199,25 @@
   // Continued in a new session: chi writes a brief, and the session starts
   // from it. Nothing of the brief is shown here; it is in the new session.
   const briefing = $derived(question === SPIN_OFF_ASK);
-  function spinOff(): void {
-    full = false;
+  /** What the user typed to open the new session with, after the brief. */
+  let spinWith = "";
+  function spinOff(words = ""): void {
+    const opening = words.trim();
+    // Nothing said here yet: the words alone start the session.
+    if (exchange === null) {
+      if (opening !== "") onSpinOff(opening);
+      return;
+    }
+    spinWith = opening;
     spinning = true;
     void ask(SPIN_OFF_ASK, assistantSnapshot(), false);
+  }
+  /** The field's words go to a new session instead of to chi. */
+  function sendAsSession(): void {
+    if (waiting || running || (exchange === null && draft.trim() === "")) return;
+    const words = draft;
+    draft = "";
+    spinOff(words);
   }
   $effect(() => {
     if (!spinning) return;
@@ -213,9 +226,10 @@
       return;
     }
     if (!briefing || asked !== null || running || waiting || answer === "") return;
-    const brief = answer;
+    const brief = spinWith === "" ? answer : `${answer}\n\n${spinWith}`;
     untrack(() => {
       spinning = false;
+      spinWith = "";
       onSpinOff(brief);
     });
   });
@@ -266,7 +280,9 @@
     if (text === "" || waiting) return false;
     hush();
     error = null;
-    const blocks: Block[] = [{ type: "text", text: composeAssistantMessage(from.ctx, text) }];
+    // The answer is asked to fit the card as it is sized (a brief is not).
+    const room = text === SPIN_OFF_ASK || dims.h >= 560 ? undefined : dims.h <= 240 ? "small" : dims.w <= 340 ? "small" : "medium";
+    const blocks: Block[] = [{ type: "text", text: composeAssistantMessage({ ...from.ctx, room }, text) }];
     if (from.image !== null) {
       try {
         blocks.push({ type: "image", media_type: "image/png", data: await toBase64(from.image) });
@@ -317,7 +333,6 @@
         if (a.words === "") {
           // A passage with no words yet: hold it and wait for them.
           handed = true;
-          full = false;
           void tick().then(() => field?.focus());
         } else void ask(a.words, a.snapshot, false);
       }
@@ -331,9 +346,6 @@
       const active = document.activeElement;
       if (active instanceof HTMLElement && root !== null && !root.contains(active)) opener = active;
       snap = assistantSnapshot();
-      // Shown whole it has no field of its own: a selection brought to chi
-      // is asked about from the card's field, where it travels along.
-      if (full && snap.ctx.selection !== null) full = false;
       void tick().then(() => field?.focus());
     });
   });
@@ -420,19 +432,6 @@
     el.style.overflowY = el.scrollHeight > 168 ? "auto" : "hidden";
   });
 
-  /** One card: the latest exchange and the field. The whole conversation
-   *  is an option under "…", not a size to step through. */
-  let full = $state(false);
-  $effect(() => {
-    if (full && live === null) full = false;
-  });
-  // The whole conversation opens where it is now: at its latest words.
-  $effect(() => {
-    if (!full || live === null) return;
-    const id = live.id;
-    const timers = [0, 120, 400].map((ms) => setTimeout(() => followToBottom(id), ms));
-    return () => timers.forEach(clearTimeout);
-  });
 
   function close(): void {
     if (dictation.active) dictation.cancel();
@@ -445,7 +444,10 @@
 
   function onFieldKey(e: KeyboardEvent): void {
     if (e.isComposing) return;
-    if (e.key === "Enter" && !e.shiftKey && !e.altKey) {
+    if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+      e.preventDefault();
+      sendAsSession();
+    } else if (e.key === "Enter" && !e.shiftKey && !e.altKey) {
       e.preventDefault();
       const words = draft;
       // Kept while an earlier question is still on its way.
@@ -487,16 +489,15 @@
     const busy = waiting || running;
     const items: ContextMenuEntry[] = [
       { label: "Attach as a side pane", disabled: chatId === null, onSelect: () => setAssistantAttached(true) },
-      { label: "Continue in a new session", disabled: busy || exchange === null, onSelect: spinOff },
+      { label: "Continue in a new session", disabled: busy || exchange === null, onSelect: () => spinOff() },
       { label: "Answer with Claude", checked: shownAgent === "claude", disabled: busy, onSelect: () => useAgent("claude") },
       { label: "Answer with Codex", checked: shownAgent === "codex", disabled: busy, onSelect: () => useAgent("codex") },
       {
         label: "Model and settings",
-        checked: assistantControls.shown,
-        disabled: live === null,
+        disabled: chatId === null,
         onSelect: () => {
-          assistantControls.shown = !assistantControls.shown;
-          if (assistantControls.shown) full = true;
+          assistantControls.shown = true;
+          setAssistantAttached(true);
         },
       },
     ];
@@ -524,9 +525,11 @@
     return () => window.removeEventListener("resize", findHome);
   });
 
-  let within = $state(false);
   let drag: { dx: number; dy: number; x0: number; y0: number; moved: boolean } | null = null;
   let dragAt = $state<{ left: number; top: number } | null>(null);
+  /** Held against the window's right edge: letting go attaches it there. */
+  const DOCK_EDGE = 28;
+  let docking = $state(false);
 
   function onDragDown(e: PointerEvent): void {
     if (e.button !== 0 || root === null) return;
@@ -543,12 +546,19 @@
       left: Math.min(Math.max(4, e.clientX - drag.dx), window.innerWidth - box.width - 4),
       top: Math.min(Math.max(4, e.clientY - drag.dy), window.innerHeight - box.height - 4),
     };
+    docking = chatId !== null && e.clientX >= window.innerWidth - DOCK_EDGE;
   }
   function onDragUp(): void {
     const d = drag;
     drag = null;
     if (d === null) return;
     if (!d.moved) return;
+    if (docking) {
+      docking = false;
+      dragAt = null;
+      setAssistantAttached(true);
+      return;
+    }
     if (root !== null && dragAt !== null) {
       const box = root.getBoundingClientRect();
       const right = window.innerWidth - dragAt.left - box.width;
@@ -595,7 +605,6 @@
     if (x !== shift.x || y !== shift.y) shift = { x, y };
   }
   $effect(() => {
-    void full;
     void where;
     void answer;
     void question;
@@ -679,40 +688,38 @@
   let engaged = $state(true);
   $effect(() => {
     const onPress = (e: PointerEvent) => {
-      engaged = root !== null && e.target instanceof Node && root.contains(e.target);
+      const t = e.target;
+      if (root === null || !(t instanceof Element) || !root.contains(t)) {
+        engaged = false;
+        return;
+      }
+      // Picking it up by its header moves it; it is not coming back to it.
+      if (t.closest(".head") !== null && t.closest("button") === null) return;
+      engaged = true;
     };
     document.addEventListener("pointerdown", onPress, true);
     return () => document.removeEventListener("pointerdown", onPress, true);
   });
-  const settled = $derived(!engaged && !full && !running && !waiting && !resizing && dragAt === null);
-  /** Between the exchange and the whole conversation the card swaps in one
-   *  step: two layouts easing into each other never line up. */
-  let swapping = $state(false);
-  function toggleFull(): void {
-    swapping = true;
-    full = !full;
-    requestAnimationFrame(() => requestAnimationFrame(() => (swapping = false)));
-  }
+  const settled = $derived(!engaged && !running && !waiting && !resizing);
   const hasBody = $derived(question !== null || error !== null || failed || needsYou);
 </script>
 
+{#if docking}<div class="dock" aria-hidden="true"></div>{/if}
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
   class="chi"
+  class:docking
   class:dragging={dragAt !== null}
-  class:large={full}
   class:settled
   class:resizing
-  class:swapping
-  onfocusin={() => {
-    within = true;
-    engaged = true;
+  onfocusin={(e) => {
+    // The card itself takes focus when its header is pressed (to move it).
+    if (e.target !== root) engaged = true;
   }}
   onfocusout={(e) => {
     const to = e.relatedTarget;
     // The keyboard went to something else on the page (not just away).
     if (to instanceof Node && root !== null && !root.contains(to)) engaged = false;
-    queueMicrotask(() => (within = root !== null && root.contains(document.activeElement)));
   }}
   bind:this={root}
   style="{where};transform-origin:{origin};--chi-w:{dims.w}px;--chi-h:{dims.h}px;translate:{dragAt !== null ? '0 0' : `${shift.x}px ${shift.y}px`}"
@@ -740,32 +747,11 @@
     <button type="button" class="act" title="More" aria-label="More" aria-haspopup="menu" onclick={openMenu}>
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 12h.01M12 12h.01M18 12h.01" /></svg>
     </button>
-    {#if live !== null}
-      <button
-        type="button"
-        class="act"
-        title={full ? "Back to the latest answer" : "Show the whole conversation"}
-        aria-label={full ? "Back to the latest answer" : "Show the whole conversation"}
-        aria-pressed={full}
-        onclick={toggleFull}
-      >
-        <svg viewBox="0 0 24 24" aria-hidden="true"
-          >{#if full}<path d="M20 4l-6 6M14 5v5h5M4 20l6-6M10 19v-5H5" />{:else}<path d="M14 4h6v6M10 20H4v-6M20 4l-7 7M4 20l7-7" />{/if}</svg
-        >
-      </button>
-    {/if}
     <button type="button" class="act" title={`Close${keyHintSuffix("mastermind")}`} aria-label="Close chi" onclick={close}>
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" /></svg>
     </button>
   </div>
 
-  {#if full && live !== null}
-    <div class="full">
-      {#key live.id}
-        <ChatView session={live} focused={within} bare={!assistantControls.shown} visible {onOpenFile} onOpenPath={onOpenPath ?? (() => {})} />
-      {/key}
-    </div>
-  {:else}
     <!-- Always there, opened by what it holds: one eased height, the same
          timing as every other change of the card's size. -->
     <div class="reveal" class:open={hasBody}><div class="clip">
@@ -788,9 +774,7 @@
       {#if error !== null}<div class="err">{error}</div>{/if}
     </div>
     </div></div>
-  {/if}
 
-  {#if !full}
   <div class="ask">
     {#if dictation.active}
       <div class="heard" aria-live="polite">{heard === "" ? "Listening…" : heard}</div>
@@ -836,6 +820,19 @@
         ></textarea>
       </div>
     {/if}
+    {#if !dictation.active}
+      <button
+        type="button"
+        class="act"
+        title="Continue in a new session"
+        aria-label="Continue in a new session"
+        disabled={waiting || running || (exchange === null && draft.trim() === "")}
+        onpointerdown={(e) => e.preventDefault()}
+        onclick={sendAsSession}
+      >
+        <ThreadGlyph size={14} />
+      </button>
+    {/if}
     {#if hostCanDictate()}
       <button
         type="button"
@@ -855,7 +852,6 @@
   {#if dictation.error !== null}
     <div class="err foot">{dictation.error}</div>
   {/if}
-  {/if}
   <!-- The corner away from where it is pinned: drag it to the next size. -->
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
@@ -865,7 +861,9 @@
     onpointermove={onSizeMove}
     onpointerup={onSizeUp}
     onpointercancel={onSizeUp}
-  ></div>
+  >
+    <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M9 3 3 9M9 6.5 6.5 9" /></svg>
+  </div>
 </div>
 
 <style>
@@ -890,16 +888,54 @@
     outline: none;
     animation: chi-open 0.14s ease-out;
   }
-  /* The whole conversation: a steady window, not one that follows its text. */
-  .chi.large {
-    width: min(max(var(--chi-w, 340px), 460px), calc(100vw - 16px));
-    height: min(calc(var(--chi-h, 400px) + 160px), calc(100vh - 56px));
+  /* Where it will attach when let go at the window's right edge. */
+  .dock {
+    position: fixed;
+    z-index: 59;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: min(360px, 40vw);
+    border-left: 2px solid var(--accent);
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+    pointer-events: none;
+  }
+  .chi.docking {
+    opacity: 0.7;
   }
   .size {
     position: absolute;
     width: 14px;
     height: 14px;
     touch-action: none;
+    color: var(--muted);
+    opacity: 0;
+    transition: opacity 0.12s;
+  }
+  .chi:hover .size,
+  .chi.resizing .size {
+    opacity: 0.7;
+  }
+  .size svg {
+    position: absolute;
+    right: 3px;
+    bottom: 3px;
+    width: 8px;
+    height: 8px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.2;
+    stroke-linecap: round;
+  }
+  /* The grip is drawn for the bottom-right corner and turned for the others. */
+  .size.b.l {
+    transform: scaleX(-1);
+  }
+  .size.t.r {
+    transform: scaleY(-1);
+  }
+  .size.t.l {
+    transform: scale(-1);
   }
   .size.t {
     top: 0;
@@ -927,13 +963,6 @@
     .body {
       transition: none;
     }
-  }
-  .full {
-    flex: 1;
-    min-height: 0;
-    display: flex;
-    flex-direction: column;
-    border-top: 1px solid var(--edge);
   }
   /* (No animation switch while dragging: turning it back on at the drop
      would replay the opening and make the card bounce.) */
@@ -984,9 +1013,13 @@
     color: var(--muted);
     cursor: pointer;
   }
-  .act:hover {
+  .act:hover:not(:disabled) {
     color: var(--fg);
     background: var(--row-hover);
+  }
+  .act:disabled {
+    opacity: 0.4;
+    cursor: default;
   }
   .act:focus-visible,
   .line:focus-visible {
@@ -1027,11 +1060,6 @@
     overflow: hidden;
     display: flex;
     flex-direction: column;
-  }
-  .chi.swapping,
-  .chi.swapping .reveal,
-  .chi.swapping .body {
-    transition: none;
   }
   /* Left alone it draws in: narrower, and a few lines of the exchange. */
   .chi.settled {

@@ -76,6 +76,9 @@ export interface AssistantContext {
   /** Where the selection is ("paper.pdf, p. 3 region"), and its text ("" for a region). */
   selection: { where: string; text: string; image: boolean } | null;
   agents: AssistantAgent[];
+  /** How much the card can show: the answer is asked to fit it. Absent
+   *  where there is room for any answer. */
+  room?: "small" | "medium";
 }
 
 function listed(items: string[]): string {
@@ -103,6 +106,8 @@ export function composeContext(ctx: AssistantContext): string {
       for (const l of cut.split("\n")) out.push(`> ${l}`);
     }
   }
+  if (ctx.room === "small") out.push("answer space: a small card, so answer in two or three plain sentences");
+  else if (ctx.room === "medium") out.push("answer space: a medium card, so answer in a short paragraph or a few bullets");
   if (out.length === 0) return "";
   return `${HEAD}: what the user's window shows right now]\n${out.join("\n")}\n${END}`;
 }

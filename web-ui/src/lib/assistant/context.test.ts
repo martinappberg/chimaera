@@ -25,6 +25,11 @@ describe("composeAssistantMessage", () => {
     expect(back?.lines[0]).toBe("focused: file paper.pdf");
   });
 
+  it("asks for an answer that fits a small card, and says nothing of a roomy one", () => {
+    expect(composeAssistantMessage({ ...empty, room: "small" }, "why?")).toContain("answer space: a small card");
+    expect(composeAssistantMessage(empty, "why?")).toBe("why?");
+  });
+
   it("quotes a selection line by line and cuts a long one", () => {
     const ctx: AssistantContext = { ...empty, selection: { where: "notes.md", text: "one\ntwo", image: false } };
     expect(composeContext(ctx)).toContain("selected in notes.md:\n> one\n> two\n[end of context]");
