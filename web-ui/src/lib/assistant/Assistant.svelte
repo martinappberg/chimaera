@@ -56,6 +56,8 @@
   /** Speech stops here: an answer is short, and a long one is read, not heard. */
   const SPEAK_MAX = 700;
   const DRAG_SLOP = 4;
+  /** A card dropped this close to its home goes home. */
+  const SNAP_HOME = 56;
 
   function readAgent(): Agent {
     try {
@@ -115,7 +117,14 @@
     if (fresh.ctx.selection !== null || snap.ctx.selection === null) return fresh;
     return { ctx: { ...fresh.ctx, selection: snap.ctx.selection }, image: snap.image, label: snap.label };
   }
-  const seen = $derived(snap.ctx.selection !== null ? snap.label : now.label);
+  /** The selection the next question is about, shown as a quiet quote: its
+   *  text, or where it is for a region with no text. Nothing otherwise. */
+  const quoted = $derived.by(() => {
+    const sel = snap.ctx.selection ?? now.ctx.selection;
+    if (sel === null) return "";
+    const text = sel.text.trim();
+    return text !== "" ? text : sel.where;
+  });
   /** The next finished reply is read aloud (it answers a spoken question). */
   let speakNext = false;
   let speaking = $state(false);
@@ -396,9 +405,6 @@
       { label: "Answer with Claude", checked: shownAgent === "claude", disabled: busy, onSelect: () => useAgent("claude") },
       { label: "Answer with Codex", checked: shownAgent === "codex", disabled: busy, onSelect: () => useAgent("codex") },
     ];
-    if (assistantUi.place !== null) {
-      items.push("separator", { label: "Back to its corner", onSelect: () => setAssistantPlace(null) });
-    }
     contextMenu.openAtPoint(box.right, box.bottom + 4, items, { alignRight: true });
   }
 
@@ -453,6 +459,13 @@
       const box = root.getBoundingClientRect();
       const right = window.innerWidth - dragAt.left - box.width;
       const bottom = window.innerHeight - dragAt.top - box.height;
+      // Let go near where it came from: it is home again.
+      const homeTop = window.innerHeight - home.bottom - box.height;
+      if (Math.hypot(dragAt.left - home.left, dragAt.top - homeTop) < SNAP_HOME) {
+        setAssistantPlace(null);
+        dragAt = null;
+        return;
+      }
       const place: AssistantPlace = {
         h: dragAt.left <= right ? "left" : "right",
         x: Math.round(Math.min(dragAt.left, right)),
@@ -541,6 +554,9 @@
     </div>
   {/if}
 
+  {#if quoted !== ""}
+    <div class="passage" title="Your selection goes with the question">{quoted}</div>
+  {/if}
   <div class="ask">
     {#if dictation.active}
       <div class="heard" aria-live="polite">{heard === "" ? "Listening…" : heard}</div>
@@ -573,8 +589,6 @@
   </div>
   {#if dictation.error !== null}
     <div class="err foot">{dictation.error}</div>
-  {:else if seen !== ""}
-    <div class="seen" title="What chi is told you are looking at">{seen}</div>
   {/if}
 </div>
 
@@ -673,6 +687,7 @@
     min-height: 0;
     overflow-y: auto;
     padding: 2px 12px 8px;
+    border-bottom: 1px solid var(--edge);
   }
   .q {
     color: var(--muted);
@@ -724,9 +739,6 @@
     gap: 4px;
     padding: 6px 6px 6px 12px;
   }
-  .body + .ask {
-    border-top: 1px solid var(--edge);
-  }
   textarea,
   .heard {
     flex: 1;
@@ -749,11 +761,15 @@
     max-height: 168px;
     overflow-y: auto;
   }
-  .seen {
+  /* The reply box's quote: a margin rule, no fill. */
+  .passage {
     flex: none;
-    padding: 0 12px 6px;
-    font-size: var(--text-xs);
+    margin: 6px 12px 0;
+    padding-left: 9px;
+    border-left: 2px solid var(--edge);
     color: var(--muted);
+    font-size: var(--text-sm);
+    line-height: 1.45;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
