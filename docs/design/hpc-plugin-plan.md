@@ -179,6 +179,10 @@ masters", through the UI so signing in is easy.
 - **A connection is an ordinary ssh master, one per HPC.** Nothing of
   Chimaera's is installed or run on the other end, and the user's ssh
   configuration is not touched.
+- **Projects share it.** Two projects on the same machine that both list
+  an HPC use the same master: connect once and both show it connected.
+  Removing the HPC from one project leaves the master and the other project
+  alone; disconnecting ends it for both.
 - **Connecting is the user's act.** **Connect** in the view, or an agent's
   `hpc_connect`, which only asks. Any password or second-factor prompt shows
   in the UI and is answered by the user; the agent never sees it.
