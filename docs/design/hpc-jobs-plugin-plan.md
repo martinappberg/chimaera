@@ -157,6 +157,12 @@ on it, in three parts:
 | How I like it | default partition and account, usual sizes, where results go, conda or modules | the user, or an agent that was told |
 | Learned | `--mem` under 8 GB fails this pipeline; partition X refuses jobs over 2 days | agents, when a job fails for a cluster reason |
 
+- **They start filled, never as an empty form.** The first two parts are
+  seeded from what the app already learned for the start sheet (partitions,
+  limits, accounts, the refusals it remembers) and from one read of the
+  user's own job history in accounting: the partitions they use, the time
+  and memory they usually ask for, and what those jobs actually used. How
+  far back accounting reaches differs by cluster (§12).
 - Agents read the notes with the rest of the cluster text and add to
   **Learned** through a tool, one line per lesson, dated, capped (oldest
   lines go). The user sees and edits the file from the cluster page, beside
@@ -199,13 +205,14 @@ A first-party, privileged workbench plugin in its own repository, curated in
   (§6). Its file reads stop at the workspace folder, which is why a log
   outside the workspace is shown as a path and not opened.
 
-### What the host would add, by stage
+### What the host would add
 
-- Stage 1: nothing. The plugin interface at 0.6 is enough.
-- Stage 2: cluster notes in the cluster folder, their place in the agent
-  text, the editor on the cluster page, and a way for the plugin's tools to
-  read the notes and append a learned line (one small import, so a new
-  interface version).
+- For cluster notes: the file in the cluster folder, its seeding, its place
+  in the agent text, the editor on the cluster page, and a tool for agents
+  to append a learned line. All host work; no plugin needed.
+- For the jobs view: nothing. The plugin interface at 0.6 is enough. Once
+  both exist, one small import lets the plugin's tools read the notes and
+  point at them (a new interface version).
 - Later, if wanted: the daemon's own queue answer handed to the plugin, so
   the rail chip and the plugin share one `squeue` instead of each running
   its own.
@@ -229,14 +236,18 @@ A first-party, privileged workbench plugin in its own repository, curated in
 
 ## 10. Stages
 
-1. **Jobs view and tools.** §3, §4, §5. No host
-   change. Verified live on a real cluster, per the project's rule.
-2. **Cluster notes.** §7, with the host work in §8.
+Notes first: they save time in every chat on a cluster, where the view is a
+convenience. The maintainer wants both.
+
+1. **Cluster notes.** §7. Host work only.
+2. **Slurm jobs view and tools.** §3, §4, §5. The plugin, no host change.
+   Verified live on a real cluster, per the project's rule.
 3. **Moving data.** §6, once notes can name a route.
-4. **Local workspaces.** The same view in a workspace on the user's own
-   machine whose agent works on clusters over ssh. Not designed: it has to
-   ride the app's existing connection and a 60 s floor shared per cluster,
-   and must never open a fresh login.
+
+Not planned: the same view in a workspace on the user's own machine whose
+agent reaches clusters over ssh. It would have to ride the app's existing
+connection and a 60 s floor shared per cluster, and never open a fresh
+login. Worth designing only if people work that way.
 
 ## 11. Decisions
 
@@ -259,6 +270,7 @@ Proposed defaults, not yet confirmed by him:
 
 - Which field gives a job's output file, for running jobs and for finished
   ones, across the Slurm versions in use; and the fallback when none does.
+- How far back `sacct` reaches for seeding the notes (§7).
 - That `sacct` keeps the working directory for finished jobs where
   accounting is on, and what the view says where accounting is off.
 - That compute nodes can run `squeue`, `sacct`, `scancel` and `sbatch` (the
