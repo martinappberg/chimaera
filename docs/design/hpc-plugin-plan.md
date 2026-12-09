@@ -1,4 +1,4 @@
-# HPC plugin — the remotes a workspace works with, and what agents know about them
+# HPC plugin — the compute a workspace can use, and what agents know about it
 
 > **Proposal, nothing built.** Written 2026-12-08 from a design conversation
 > with the maintainer; revision 2 the same day, after he described the shape
@@ -10,9 +10,9 @@
 
 ## 1. Why
 
-A project rarely lives on one machine. The code and the notes are in one
-workspace; the data is on one cluster, the GPUs on another, the archive on a
-third. Agents work across them from their own terminals, and each new chat
+The work stays in one workspace, but the compute it can use is in several
+places: a cluster with the big CPU partitions, another with free GPUs, a lab
+server. Agents can use them from their own terminals, and each new chat
 starts knowing nothing about any of it: which hosts this project uses, which
 account to charge, what the rules are there, where the data lives, how to
 copy it across. The user explains it again, or the agent finds out by
@@ -39,6 +39,10 @@ So the plugin is three things, all per workspace:
    project use it. Agents read it and add to it.
 3. **Slurm jobs** on each remote that has Slurm: what is running, what
    finished, what it used.
+
+He was explicit about the point: it is so agents know what **compute** they
+can use elsewhere, "NOT that you could inspect data from other hosts". The
+project and its files stay where they are.
 
 It gives agents knowledge and gives the user a view. It does not act for
 them: agents submit, copy and cancel with their own commands in their own
@@ -74,14 +78,13 @@ app already knows; nothing is typed.
 
 A row opens to two parts.
 
-**Profile** — a short page in four headings, each a few lines:
+**Profile** — a short page in three headings, each a few lines:
 
 | Heading | Examples |
 |---|---|
 | Compute | partitions and their limits, GPUs, the accounts you can charge, what you usually ask for |
 | Rules | the cluster's own rules for agents, and yours |
-| Data | where this project's data lives there, scratch and when it is purged, what is read-only |
-| Moving data | how to copy to and from the other remotes in the list |
+| Getting work there | where to put inputs and results on that remote (scratch, and when it is purged), and how to copy to and from it |
 
 Each line shows where it came from (`from the cluster`, `from your job
 history`, `you`, `learned 3 Dec`) and can be edited or removed.
@@ -148,15 +151,15 @@ plugin shows that state; it does not open connections of its own.
   one read of the user's job history in accounting: the partitions they use,
   the time and memory they usually ask for, what those jobs actually used.
   Rules fills from the cluster's published rules for agents where the user
-  has pointed at one. Data and Moving data start empty and fill from what
+  has pointed at one. Getting work there starts empty and fills from what
   the user says in chat and what agents find.
 - **Agents keep it.** One dated line per lesson, capped per heading; the
   oldest learned lines drop first, the user's own lines never drop. The user
   can switch agent writing off.
 - **Rules outrank notes.** The agent text says so.
 - **Two layers.** What is true of the remote (Compute, Rules) is the same in
-  every workspace that uses it; what is true of this project there (Data,
-  Moving data) is the workspace's own. Stage 1 keeps both per workspace;
+  every workspace that uses it; what is true of this project there
+  (Getting work there) is the workspace's own. Stage 1 keeps both per workspace;
   sharing the first layer across workspaces is stage 3.
 
 ## 8. How it is built
@@ -211,6 +214,8 @@ The maintainer's, 2026-12-08:
 - **Not knowing which chat started a job is fine.** Nothing is built to find
   out; jobs are matched to the project by working folder only.
 - **Both the notes and the jobs view are wanted.**
+- **It is about compute, not data.** No inspecting files on other hosts.
+- **Agents talking across workspaces comes later**, separately.
 
 Proposed, not yet confirmed by him:
 
@@ -243,6 +248,8 @@ Open:
   anyone's behalf beyond the connections the app already keeps.
 - **Not a second way to start Chimaera jobs.** Those stay on the cluster
   page.
+- **Not a window onto other hosts' files.** Nothing here browses, previews
+  or reads data on another remote.
 - **Not sync.** Nothing copies or watches files.
 - **Not a scheduler abstraction.** Slurm only, with its calls in one module
   so another scheduler could follow.
