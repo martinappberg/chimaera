@@ -2,7 +2,7 @@
 
 > **Proposal, nothing built.** Written 2026-12-08 from a design conversation
 > with the maintainer; revision 2 the same day, after he described the shape
-> he had in mind (§2), revision 3 after his limits on it (§6, §7). Section 10 lists the decisions, section 11 what has
+> he had in mind (§2), revisions 3 and 4 after his limits on it (§6, §7). Section 10 lists the decisions, section 11 what has
 > not been checked. For what ships today see
 > [compute](../features/compute.md) and
 > [remote connections](../features/remote-connect.md); for the cluster model
@@ -33,16 +33,12 @@ extension, "not in the product that everyone uses".
 
 So the plugin is three things, all per workspace:
 
-1. **A list of remotes** this project works with.
-2. **Notes for each remote**: what it is, and how this user and this project
-   use it. Agents read them and add to them.
+1. **Which of the user's remotes this project may use,** and whether each
+   is connected right now.
+2. **Notes for each remote**: one page shared by every project that uses it,
+   one for this project. Agents read them and add to them.
 3. **Slurm jobs** on the cluster the workspace is on: what is running, what
    finished, what it used.
-
-Not in this revision: showing which remotes the app is connected to right
-now. The plugin cannot see the app's connections today, and reading that
-state would be the one host addition. It can follow if the list alone is not
-enough.
 
 He was explicit about the point: it is so agents know what **compute** they
 can use elsewhere, "NOT that you could inspect data from other hosts". The
@@ -63,30 +59,40 @@ scheduler checks, plain words. Added:
    agent. The plugin tells agents what is true; they act with the remote's
    own commands.
 2. **Never automatic.** Chimaera reaches no other host on its own (§6).
-3. **The user decides what a project knows about.** A remote is in the list
-   because the user put it there.
+3. **The user decides what a project may use,** one switch per remote.
 4. **Loose, not a form.** Notes are free text the user and agents write.
 5. **Invisible unless installed.** Nothing in the core product changes for
    people without the plugin.
 
 ## 4. What the user sees
 
-One view in the workspace, **HPC**.
+The model is two sentences: **your remotes are yours, with one page of notes
+each; a project switches on the ones it may use.**
 
-**Remotes** — one row per remote the user added to this project: a name and
-one line they or an agent wrote (`GPU cluster · use for training`). **Add a
-remote…** takes a name; that is all it needs.
+One view in the workspace, **HPC**, listing the hosts the app already knows
+(the same ones as on Home; nothing is added or typed here). One row each:
 
-A row opens to its **notes**: one free page of text per remote. No fixed
-form, because what matters differs between users and sites. Typical
-content, none of it required:
+- its name and what it is (`Slurm cluster`, `server`);
+- `connected` while the app holds a signed-in connection to it;
+- a switch, **Use in this project**.
 
-- what compute is there and which account to charge;
-- the rules there, for people and for agents;
-- how this project gets work there and back: where inputs and results go,
-  how to copy.
+Off, the project's agents are told nothing about that remote. On:
 
-The user edits it like any text. Agents add dated lines at the end.
+- agents in this project are told it exists and get its notes (§5);
+- while it is connected, an agent's own `ssh` to it uses that signed-in
+  connection, so nobody is asked to sign in again (§6). The switch says so
+  in its one line of help: `Agents here may use this remote, through your
+  connection when it is open.`
+
+A row opens to two text boxes, both free text:
+
+| Box | Is | Seen by |
+|---|---|---|
+| **About this remote** | what compute is there, accounts, the rules, how to copy to and from it | every project that uses the remote |
+| **In this project** | which account this work charges, where its inputs and results go | this project only |
+
+No fixed form in either. The user edits them like any text; agents add
+dated lines at the end.
 
 **Slurm jobs** — for the cluster this workspace is on (§6):
 
@@ -104,108 +110,135 @@ No notifications (§10). **Cancel** is the user's button; agents use
 
 ## 5. What agents get
 
-**A short paragraph at the start of each chat**: the remotes this project
-uses, one line on each, and that the notes are one tool call away.
+**A short paragraph at the start of each chat**, so a newly started agent
+knows at once: the remotes this project may use, one line on each, whether
+each is connected, and that the notes are one tool call away. Remotes that
+are switched off are not mentioned.
 
 **Three tools**, all reading or note-taking:
 
 | Tool | What it does |
 |---|---|
-| `remotes` | the list and each remote's notes |
-| `remote_note` | adds one dated line to a remote's notes |
+| `remotes` | the project's remotes, with both notes for each |
+| `remote_note` | adds one dated line: about the remote in general, or about this project's use of it |
 | `slurm_jobs` | this cluster's jobs from the shared 60 s answer, saying how old it is; one job in full, with what it used |
 
 The paragraph tells agents: use your own terminal for everything you do on a
 remote; follow the rules in its notes; and when you learn something the next
-chat would need (a refused partition, a job that ran out of memory, the
-account that works), write it down with `remote_note`.
+chat would need, write it down — a refused partition or a memory limit under
+the remote, an account or a results folder under the project.
 
 **Filling the notes is an agent's job, when asked.** The user says "look at
-what this cluster offers and write it down", in any chat. The agent logs in
-from its own terminal, where the user sees every command, reads what the
-cluster reports and the user's job history, and records it with
-`remote_note`. Nothing fills in by itself.
+what this cluster offers and write it down", in any chat. The agent works
+from its own terminal, where the user sees every command, and records what
+it finds with `remote_note`. Nothing fills in by itself.
 
-## 6. Chimaera reaches nowhere on its own
+## 6. Connections
 
 The maintainer's rule, 2026-12-08: using a connection "should never be
 automatic from chimaera".
 
-- The plugin opens no connection and uses none of the app's. A remote in the
-  list is a name and a page of notes. Adding one contacts nothing.
-- Everything that touches another host is an agent's command in its own
-  terminal, or the user's. Signing in works as it does for any terminal.
-- The one thing the plugin reads is the scheduler of the cluster the
+- **The plugin itself contacts nothing.** It shows whether the app is
+  connected; it runs no command on another host and opens no connection.
+- **The switch is the permission.** With **Use in this project** on and the
+  remote connected, an agent's `ssh <remote>` from this project rides the
+  user's signed-in connection. Off, or not connected, it is an ordinary
+  sign-in like any terminal's. The user opened the connection and the user
+  switched the project on; nothing else grants it.
+- **Only from the user's own machine.** The app's connections live there. In
+  a workspace inside a cluster job, a switched-on remote gives agents its
+  notes and nothing more: no connection is held from one cluster to another.
+- **The one thing the plugin reads** is the scheduler of the cluster the
   workspace itself runs on, with short local commands at the 60 s floor,
-  only while the view shows or an agent asks. That is what today's daemon
-  already does for the rail chip. A workspace on the user's own machine has
-  no local scheduler, so it has the list and the notes and no jobs part.
+  only while the view shows or an agent asks, as today's daemon does for the
+  rail chip. A workspace on the user's own machine has no local scheduler,
+  so it has no jobs part.
 
-## 7. One list per project
+## 7. Where things are kept
 
-Remotes and their notes belong to the workspace. Nothing is shared between
-workspaces.
+- **Remotes and "About this remote"** belong to the user, kept by the app
+  beside its list of hosts. One copy, whichever project edits it.
+- **The switch and "In this project"** belong to the workspace.
+- A workspace can live on another host than the app (inside a cluster job),
+  so the app hands that workspace the notes of its switched-on remotes while
+  a window is open on it, and collects the lines agents added there. Lines
+  are dated and only ever appended by agents, so two projects adding to the
+  same remote never conflict.
 
-- A note is true for a project: which account this work is charged to, where
-  this project's results go. Shared per host, one project's habits would
-  leak into another's agents, and every workspace would learn about every
-  remote the user has, whether or not it should use it.
-- It is one concept to explain: this project uses these remotes. No layers,
-  no inheritance.
-- The cost is repeating a cluster's notes in a second project. An agent can
-  be asked to fill them again (§5), or the user pastes them.
+This is the only layering: one shared page, one project page. There is no
+inheritance and nothing to configure.
 
 ## 8. How it is built
 
 A first-party workbench plugin in its own repository, curated in
-`plugins/plugins.lock`. No host change.
+`plugins/plugins.lock`, plus three small host additions it cannot do
+without.
 
 | Piece | Where |
 |---|---|
-| The HPC view, the three tools, the chat paragraph | the plugin: a `ui/1` view, instructions, a session-start line |
-| The list and the notes | the plugin's output folder for the workspace, one text file per remote; outside the repository, so nothing lands in the project's git |
+| The HPC view, the three tools, the chat paragraph | the plugin |
+| The switch and "In this project" | the plugin's output folder for the workspace |
 | The queue answer, kept 60 s; finished jobs' final records | the plugin's state |
-| Scheduler reads | plugin programs `squeue`, `sacct`, `scancel`: short commands on the workspace's own compute node |
+| Scheduler reads | plugin programs `squeue`, `sacct`, `scancel`, on the workspace's own compute node |
 
-Stage 1 runs no programs, so it can ship sandboxed; the jobs part makes the
-plugin privileged. A plugin's file reads stop at the workspace folder, so
-**Log** opens a file inside the workspace and shows a path otherwise.
+Host additions:
+
+1. **The app's hosts and their connected state**, readable by the plugin.
+2. **"About this remote" kept by the app** and passed to and from a
+   workspace's plugin (§7).
+3. **Agents' `ssh` riding the app's connection** for a switched-on remote,
+   in a workspace on the user's machine (§6).
+
+The jobs part makes the plugin privileged (it runs programs). A plugin's
+file reads stop at the workspace folder, so **Log** opens a file inside the
+workspace and shows a path otherwise.
 
 ## 9. Stages
 
-1. **Remotes and notes.** The list, the notes pages, the chat paragraph,
-   `remotes` and `remote_note`. Works in any workspace, local or on a
-   cluster.
-2. **Slurm jobs.** The jobs part of the view and `slurm_jobs`, in a
-   workspace on a cluster. Verified live on a real cluster.
+1. **Remotes, the switch and both notes.** The list, the chat paragraph,
+   `remotes` and `remote_note`. Host additions 1 and 2.
+2. **Sharing the connection.** Host addition 3. Separate because it is the
+   one step that grants access, and deserves its own review.
+3. **Slurm jobs.** The jobs part of the view and `slurm_jobs`, in a
+   workspace on a cluster. No host change. Verified live on a real cluster.
+
+Stages 1 and 3 do not depend on each other and can ship in either order.
 
 ## 10. Decisions
 
 The maintainer's, 2026-12-08:
 
 - **It is an extension**, not part of the core product.
-- **Context only.** Agents use their own terminals; the plugin gives them
-  knowledge, not actions.
+- **Context first.** What matters most is that agents started in a project
+  know which remotes they may use.
+- **Agents use their own terminals;** the plugin gives them knowledge, not
+  actions.
 - **It is about compute, not data.** No inspecting files on other hosts.
-- **Never automatic.** Chimaera does not use a connection on its own (§6).
+- **Never automatic.** Chimaera does not use a connection on its own.
+- **A connection can be allowed for a specific project,** and one remote can
+  be used by several projects.
 - **Notes are loose.** No strict form; this varies widely between users.
 - **Not too much abstraction.**
-- **No notifications** for these jobs: agents submit many, and a notice for
-  each would be noise.
-- **Not knowing which chat started a job is fine.** Jobs are matched to the
-  project by working folder only.
+- **No notifications** for these jobs.
+- **Not knowing which chat started a job is fine.**
 - **Both the notes and the jobs view are wanted.**
 - **Agents talking across workspaces comes later**, separately.
 
 Proposed, not yet confirmed by him:
 
-- One list per project, nothing shared between workspaces (§7).
+- One switch per remote per project that covers both "agents know about it"
+  and "agents may use the connection" (§4, §6).
+- Two notes: one shared per remote, one per project (§4, §7).
 - The view is called **HPC**; its jobs part **Slurm jobs**.
-- Agents' own `ssh` stays an ordinary sign-in; it does not borrow the app's
-  connection.
 
 ## 11. To check
 
+- How an agent's `ssh` in a session can be made to ride the app's connection
+  for one host and not others, without touching the user's own ssh
+  configuration, and what happens after sleep or when the connection drops
+  mid-command.
+- How the app passes shared notes to a workspace opened without the app (the
+  CLI, a browser).
 - Which field gives a job's output file, for running and finished jobs,
   across the Slurm versions in use.
 - Array jobs and job steps in the queue format: one row per array without
