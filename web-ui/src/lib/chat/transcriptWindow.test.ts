@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   advanceTailWindow,
   autoPageEarlier,
+  followAfterScroll,
   keepInReach,
   pageEarlier,
   pageAround,
@@ -11,6 +12,7 @@ import {
   restoreWindow,
   spacerNeedsRebalance,
   spacerTarget,
+  spacerZeroForTailFill,
   tailWindow,
   toArrayCoords,
   TRANSCRIPT_PAGE,
@@ -228,5 +230,67 @@ describe("history spacer", () => {
     expect(spacerNeedsRebalance(100, 40)).toBe(false);
     // …but an empty spacer under a real target is always sized.
     expect(spacerNeedsRebalance(0, 150)).toBe(true);
+  });
+
+  it("never zeros the spacer once a short folded tail reaches the window cap", () => {
+    // Still room to auto-fill backward while following the tail.
+    expect(spacerZeroForTailFill(tailWindow(500), 500, true)).toBe(true);
+    // At the 192-block cap with earlier history above: sentinel stops filling,
+    // so the spacer must remain sized or the reader cannot scroll up.
+    expect(spacerZeroForTailFill({ start: 308, end: 500 }, 500, true)).toBe(false);
+    // Not following the tail: never zero.
+    expect(spacerZeroForTailFill(tailWindow(500), 500, false)).toBe(false);
+  });
+});
+
+describe("followAfterScroll", () => {
+  const base = {
+    atBottom: true,
+    atLiveEdge: true,
+    distanceFromEnd: 0,
+    top: 400,
+    moved: true,
+    up: false,
+    byReader: true,
+    running: true,
+    hasEarlier: true,
+  };
+
+  it("breaks bottom-follow immediately on a gentle upward reader scroll while streaming", () => {
+    expect(followAfterScroll({ ...base, up: true, distanceFromEnd: 12 })).toEqual({
+      atBottom: false,
+      held: false,
+    });
+  });
+
+  it("breaks bottom-follow at top=0 when overflow is under 40px and earlier history exists", () => {
+    expect(followAfterScroll({ ...base, up: true, top: 0, distanceFromEnd: 18 })).toEqual({
+      atBottom: false,
+      held: false,
+    });
+  });
+
+  it("re-attaches when scrolling back down into the 40px tail band", () => {
+    expect(
+      followAfterScroll({ ...base, atBottom: false, up: false, distanceFromEnd: 24 }),
+    ).toEqual({
+      atBottom: true,
+      held: false,
+    });
+  });
+
+  it("still holds follow on non-reader streaming shrinks and late WebKit echoes", () => {
+    expect(
+      followAfterScroll({ ...base, up: true, byReader: false, distanceFromEnd: 80 }),
+    ).toEqual({
+      atBottom: true,
+      held: true,
+    });
+    expect(
+      followAfterScroll({ ...base, moved: false, up: false, byReader: false, distanceFromEnd: 80 }),
+    ).toEqual({
+      atBottom: true,
+      held: true,
+    });
   });
 });

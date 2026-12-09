@@ -865,6 +865,7 @@ async fn spawn_chat_ui(
         // A fresh session id resuming an old conversation — "now" is correct.
         created_at_ms: None,
         auto_compact: None,
+        mode_override: None,
     };
 
     // A resumed recent replays no history over the wire — seed the new journal

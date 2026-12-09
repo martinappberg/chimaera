@@ -45,6 +45,7 @@ async fn handshake_failure_for_every_provider(submit: bool) {
                 portable_context: None,
                 created_at_ms: None,
                 auto_compact: None,
+                mode_override: None,
             },
         );
         let mut spec = chimaera_agent::driver::SpawnSpec::new(
@@ -172,6 +173,7 @@ async fn only_cursor_chat_spawns_disable_the_browser_login() {
             portable_context: None,
             created_at_ms: None,
             auto_compact: None,
+            mode_override: None,
         };
         chat::spawn_chat_session(&state, id.clone(), recipe, None)
             .await
@@ -263,6 +265,7 @@ async fn agy_cli_chat_switches_off_the_updater_only_for_a_managed_agy() {
             portable_context: None,
             created_at_ms: None,
             auto_compact: None,
+            mode_override: None,
         };
         chat::spawn_chat_session(&state, id.clone(), recipe, None)
             .await
@@ -367,6 +370,7 @@ async fn resumed_handshake_failure_keeps_chat_for_every_provider() {
                 portable_context: None,
                 created_at_ms: None,
                 auto_compact: None,
+                mode_override: None,
             },
         );
         let mut spec =
@@ -3218,4 +3222,133 @@ async fn a_test_state_has_a_runtime_dir_of_its_own() {
     let mode = std::fs::metadata(&runtime).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o700, "private, like the real one");
     assert!(agents::settings_path(&runtime, "s-own").starts_with(&data));
+}
+
+/// Selecting a normal mode while a mid-turn launch-gated Full access relaunch
+/// is queued cancels the pending bypass relaunch and forwards the normal mode
+/// to the driver (without disturbing a separate deferred sign-in relaunch).
+/// Symmetrically, re-selecting Full access while an exit relaunch is queued
+/// cancels the exit without forwarding the synthetic mode id to the wire.
+#[tokio::test]
+async fn pending_bypass_relaunch_cancels_or_replaces_before_turn_end() {
+    use chimaera_agent::model::{AgentEvent, ACP_BYPASS_MODE};
+
+    let state = test_state();
+    preset_agent(
+        &state,
+        agents::AgentKind::Claude,
+        Ok(write_fake_claude("mode-relaunch-cancel")),
+        Some("9.9.9-fake"),
+    );
+    let workspace_id = make_workspace(&state, "mode-relaunch-cancel-ws").await;
+    let (status, created) = request(
+        &state,
+        Method::POST,
+        "/api/v1/sessions",
+        Some(serde_json::json!({
+            "kind": "agent",
+            "agent": "claude",
+            "ui": "chat",
+            "workspace_id": workspace_id,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let id = created["id"].as_str().unwrap().to_string();
+
+    // Mark the session as an `agy acp` chat mid-turn, with a separate deferred
+    // sign-in relaunch already pending.
+    {
+        let mut agents = lock(&state.agents);
+        let rec = agents.get_mut(&id).unwrap();
+        rec.kind = agents::AgentKind::Antigravity;
+        rec.shares_conversations = true;
+        rec.state = agent_state::AgentState::Running;
+        rec.relaunch_after_turn = true;
+    }
+    let set_live_mode = |state: Arc<AppState>, id: String, mode: &'static str| async move {
+        state
+            .chat
+            .annotate(
+                &id,
+                AgentEvent::ModeChanged {
+                    mode_id: mode.into(),
+                    chosen: false,
+                },
+            )
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while state.chat.get(&id).and_then(|c| c.current_mode).as_deref() != Some(mode) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("mode_changed absorbed");
+    };
+    set_live_mode(state.clone(), id.clone(), "default").await;
+
+    // Queue Full access mid-turn, then pick a safer normal mode before turn end.
+    assert_eq!(
+        chat::handle_mode_command(&state, &id, ACP_BYPASS_MODE).await,
+        Some(Ok(()))
+    );
+    assert_eq!(
+        lock(&state.agents)
+            .get(&id)
+            .unwrap()
+            .relaunch_mode
+            .as_deref(),
+        Some(ACP_BYPASS_MODE)
+    );
+    assert!(
+        chat::handle_mode_command(&state, &id, "plan")
+            .await
+            .is_none(),
+        "normal mode still forwards to the live driver"
+    );
+    {
+        let agents = lock(&state.agents);
+        let rec = agents.get(&id).unwrap();
+        assert_eq!(rec.relaunch_mode, None, "pending bypass relaunch cancelled");
+        assert!(
+            rec.relaunch_after_turn,
+            "separate deferred sign-in relaunch must remain intact"
+        );
+    }
+
+    // Symmetrically, while active in Full access mid-turn: queue exit to
+    // `default`, replace with `plan`, then cancel back to Full access.
+    set_live_mode(state.clone(), id.clone(), ACP_BYPASS_MODE).await;
+    assert_eq!(
+        chat::handle_mode_command(&state, &id, "default").await,
+        Some(Ok(()))
+    );
+    assert_eq!(
+        lock(&state.agents)
+            .get(&id)
+            .unwrap()
+            .relaunch_mode
+            .as_deref(),
+        Some("default")
+    );
+    assert_eq!(
+        chat::handle_mode_command(&state, &id, "plan").await,
+        Some(Ok(()))
+    );
+    assert_eq!(
+        lock(&state.agents)
+            .get(&id)
+            .unwrap()
+            .relaunch_mode
+            .as_deref(),
+        Some("plan")
+    );
+    assert_eq!(
+        chat::handle_mode_command(&state, &id, ACP_BYPASS_MODE).await,
+        Some(Ok(())),
+        "synthetic bypass id is absorbed rather than forwarded to the ACP wire"
+    );
+    assert_eq!(lock(&state.agents).get(&id).unwrap().relaunch_mode, None);
+
+    state.chat.kill(&id);
 }

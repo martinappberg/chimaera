@@ -52,6 +52,14 @@
   import { formatElapsedSeconds, messageTimestampRefreshIn } from "../shared/time";
   import { formatTokenCount } from "../shared/format";
   import ChatHeader from "./ChatHeader.svelte";
+  import ConfirmDialog from "../shared/ConfirmDialog.svelte";
+  import {
+    hasConfirmedNoPrompt,
+    isNoPromptMode,
+    markConfirmedNoPrompt,
+    nextCycledMode,
+    noPromptWarning,
+  } from "./modeGuard";
   import ChatFind from "./ChatFind.svelte";
   import { legacyCapabilities } from "./capabilities";
   import Markdown from "./Markdown.svelte";
@@ -153,6 +161,7 @@
   import {
     advanceTailWindow,
     autoPageEarlier,
+    followAfterScroll,
     keepInReach,
     pageAround,
     pageEarlier,
@@ -163,6 +172,7 @@
     restoreWindow,
     spacerNeedsRebalance,
     spacerTarget,
+    spacerZeroForTailFill,
     tailWindow,
     trimShift,
     type PagePlan,
@@ -744,10 +754,12 @@
       if (spacerNeedsRebalance(laterPx, later)) setLater(later);
     }
     // A followed tail shorter than the viewport is still filling from the
-    // sentinel; blank space above it would only push the rows down. A short
-    // history page keeps its room, or the next page could not be absorbed.
+    // sentinel only while `autoPageEarlier` can grow it; once a folded
+    // tool-heavy tail reaches `TRANSCRIPT_WINDOW` with earlier history above,
+    // zeroing the spacer would leave zero scrollable room to scroll up.
     const target =
-      atBottom && column.offsetHeight < el.clientHeight
+      spacerZeroForTailFill({ start: renderStart, end: renderEnd }, store.blocks.length, atBottom) &&
+      column.offsetHeight < el.clientHeight
         ? 0
         : spacerTarget(
             historyWeights.upTo(store.blocks, renderStart, charsPerLine(), historyGeneration()),
@@ -1142,9 +1154,34 @@
    *  scrolling thread still owns the position — an idle rebalance's scroll
    *  write then was snapped back, landing the reader thousands of px away in
    *  a spacer. Wheel input keeps a pending idle waiting until it stops. */
-  function onWheel(): void {
+  function cancelFollow(): void {
+    forceFollow = false;
+    if (followFrame !== null) {
+      cancelAnimationFrame(followFrame);
+      followFrame = null;
+    }
+  }
+
+  function onWheel(e: WheelEvent): void {
     noteScrollIntent();
     if (idleTimer !== null || idleFrame !== null) scheduleScrollIdle();
+    const el = transcriptEl;
+    if (
+      e.deltaY < 0 &&
+      el !== null &&
+      renderStart > 0 &&
+      !pagingTranscript &&
+      !store.hydrating &&
+      (el.scrollTop <= 0 || el.scrollHeight - el.clientHeight < 48)
+    ) {
+      // Pushing upward when no scrollable room exists above the mounted window
+      // (e.g. a folded tool-heavy tail before spacer rebalance) still pages
+      // into earlier history instead of dead-ending at the bottom.
+      atBottom = false;
+      cancelFollow();
+      revealEarlier();
+      return;
+    }
     // Pushing against the top produces wheel input but no scroll event.
     if (!atBottom) holdTopEdge();
   }
@@ -1178,16 +1215,24 @@
     // Only a real move carries the reader's gesture on: the follow writer's
     // own (non-moving) echoes must not keep a stale intent alive all stream.
     if (byReader && moved) scrollIntentAt = now;
-    const nearEnd = el.scrollHeight - top - el.clientHeight < 40;
-    // A pinned follower leaves the live edge only by its own hand. WebKit
-    // dispatches the follow writer's scroll event a frame late, after rows
-    // that landed in between already grew the transcript (a follower who
-    // never moved), and it clamps scrollTop wherever a streamed re-render
-    // momentarily shrinks the content under the reader (an up-move nobody
-    // made). Idle, geometry alone decides, so a find or focus scroll holds.
-    const held =
-      atBottom && !nearEnd && (!moved || (up && !byReader && store.running));
-    atBottom = renderEnd >= store.blocks.length && (nearEnd || held);
+    const distanceFromEnd = el.scrollHeight - top - el.clientHeight;
+    // A pinned follower leaves the live edge on any deliberate upward scroll
+    // by the reader, but holds against late WebKit follow echoes and streaming
+    // layout shrinks the reader did not cause.
+    const verdict = followAfterScroll({
+      atBottom,
+      atLiveEdge: renderEnd >= store.blocks.length,
+      distanceFromEnd,
+      top,
+      moved,
+      up,
+      byReader,
+      running: store.running,
+      hasEarlier: renderStart > 0,
+    });
+    const held = verdict.held;
+    atBottom = verdict.atBottom;
+    if (!atBottom && up && byReader) cancelFollow();
     if (held && atBottom) queueBottomScroll();
     if (atBottom) {
       // Reaching the actual live edge is an explicit resume signal even after
@@ -2498,21 +2543,40 @@
     );
   }
 
-  function pickMode(id: string): boolean {
+  let pendingBypassMode = $state<string | null>(null);
+
+  function applyMode(id: string): boolean {
     if (store.pendingModel !== null) return false;
     if (!sendCommand({ type: "set_mode", mode_id: id }, "mode change not sent")) return false;
     menu = null;
     return true;
   }
 
+  function pickMode(id: string): boolean {
+    if (store.pendingModel !== null) return false;
+    if (mastermindNeedsMcp && isNoPromptMode(id)) return false;
+    if (isNoPromptMode(id) && store.currentMode !== id && !hasConfirmedNoPrompt(agentKind)) {
+      menu = null;
+      pendingBypassMode = id;
+      return true;
+    }
+    return applyMode(id);
+  }
+
+  function confirmBypassMode() {
+    const id = pendingBypassMode;
+    pendingBypassMode = null;
+    if (!id) return;
+    markConfirmedNoPrompt(agentKind);
+    applyMode(id);
+  }
+
   /** Shift+Tab from the composer advances to the next permission mode, wrapping
-   *  round — the same cycle the agent TUIs offer. No-op when the agent exposes
-   *  no modes; an unknown current mode starts the cycle at the first entry. */
+   *  round — skipping no-prompt modes so cycling never drops permission checks
+   *  by accident. When already in Full access, Shift+Tab steps back out. */
   function cycleMode() {
-    if (store.modes.length === 0) return;
-    const cur = store.modes.findIndex((m) => m.id === store.currentMode);
-    const next = store.modes[(cur + 1) % store.modes.length];
-    if (next.id !== store.currentMode) pickMode(next.id);
+    const next = nextCycledMode(store.modes, store.currentMode);
+    if (next !== null) applyMode(next);
   }
 
   function pickEffort(id: string): boolean {
@@ -3326,6 +3390,7 @@
     {allowCustomModel}
     canPickModel={supports("set_model") && (modelChoices.length > 0 || allowCustomModel) && store.connected && store.exited === null && store.fatalError === null && store.pendingModel === null}
     canPickMode={supports("set_mode")}
+    hideNoPromptMode={mastermindNeedsMcp}
     {modelChoices}
     {modelLabel}
     {modeLabel}
@@ -4274,6 +4339,18 @@
        announced politely in the same words as its note. Mounted
        throughout, so it is read when it appears. -->
   <span class="sr-only" role="status" aria-live="polite">{armedConfirm?.spoken ?? ""}</span>
+
+  {#if pendingBypassMode !== null}
+    {@const warning = noPromptWarning(agentName, pendingBypassMode, agentBusy)}
+    <ConfirmDialog
+      title={warning.title}
+      body={warning.body}
+      confirmLabel={warning.confirmLabel}
+      danger={true}
+      onConfirm={confirmBypassMode}
+      onCancel={() => (pendingBypassMode = null)}
+    />
+  {/if}
 
   {#if !readOnly}
   {#snippet branchContext()}

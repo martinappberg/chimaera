@@ -1402,7 +1402,7 @@ impl ChatManager {
                             ..Default::default()
                         });
                     }
-                    if *chosen {
+                    if *chosen && !model::is_no_prompt_mode(mode_id) {
                         prefs_to_record = Some(PrefsUpdate {
                             agent: info.agent.clone(),
                             mode: Some(mode_id.clone()),

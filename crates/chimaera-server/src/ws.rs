@@ -971,6 +971,14 @@ async fn handle_chat(mut socket: WebSocket, id: String, state: Arc<AppState>) {
                         Some("term") => frames::chat_degraded(),
                         Some("closed") => frames::exited(None),
                         Some(_) => frames::error_coded("unknown_session", "session switching"),
+                        // A relaunch (sign-in or launch-gated mode switch) can
+                        // finish before this loop sees the old driver's closed
+                        // broadcast channel: if a fresh live driver already
+                        // owns `id`, tell the client to reconnect instead of
+                        // freezing the pane as exited.
+                        None if state.chat.get(&id).is_some_and(|c| c.alive) => {
+                            frames::error_coded("unknown_session", "session switching")
+                        }
                         None if state.sessions.get(&id).is_some() => frames::chat_degraded(),
                         None => frames::exited(state.chat.get(&id).and_then(|c| c.exit_status)),
                     };
@@ -1028,6 +1036,27 @@ async fn handle_chat(mut socket: WebSocket, id: String, state: Arc<AppState>) {
                                     | chimaera_agent::model::AgentCommand::SendAfterTurn { .. }
                                     | chimaera_agent::model::AgentCommand::SendNow { .. }
                             );
+                            // Launch-gated ACP no-prompt modes (`agy acp`,
+                            // `cursor-agent acp`) switch by relaunching the
+                            // session in place rather than sending a wire RPC.
+                            if let chimaera_agent::model::AgentCommand::SetMode { mode_id } = &cmd {
+                                if let Some(result) =
+                                    crate::chat::handle_mode_command(&state, &id, mode_id).await
+                                {
+                                    if let Err(err) = result {
+                                        tracing::debug!(%id, %err, "mode relaunch failed");
+                                        let _ = send_json(
+                                            &mut socket,
+                                            &frames::error_coded(
+                                                "command_failed",
+                                                "could not switch permission mode",
+                                            ),
+                                        )
+                                        .await;
+                                    }
+                                    continue;
+                                }
+                            }
                             let sent = state.chat.command_as(&id, cmd, origin).await;
                             if sent.is_ok() && prompt {
                                 crate::comms::user_stepped_in(&state, &id);

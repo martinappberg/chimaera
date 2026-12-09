@@ -263,3 +263,42 @@ export function spacerNeedsRebalance(current: number, target: number): boolean {
   if (current > 0 && Math.abs(current - target) < 200) return false;
   return current < target * 0.75 || current > target * 1.5;
 }
+
+/** Whether a short followed tail may zero its history spacer. Only true while
+ *  the top sentinel can still grow backward without dropping the live tail:
+ *  once a folded tool-heavy tail reaches `TRANSCRIPT_WINDOW` with earlier
+ *  history above it (`autoPageEarlier === null`), zeroing the spacer removes
+ *  all scroll room above the window and locks the reader out of scrolling up. */
+export function spacerZeroForTailFill(
+  current: TranscriptWindow,
+  total: number,
+  atBottom: boolean,
+): boolean {
+  return atBottom && autoPageEarlier(current, total, true) !== null;
+}
+
+export interface ScrollFollowState {
+  atBottom: boolean;
+  atLiveEdge: boolean;
+  /** `el.scrollHeight - el.scrollTop - el.clientHeight` */
+  distanceFromEnd: number;
+  top: number;
+  moved: boolean;
+  up: boolean;
+  byReader: boolean;
+  running: boolean;
+  hasEarlier: boolean;
+}
+
+/** Bottom-following verdict for a scroll event. A reader scrolling upward
+ *  deliberately breaks follow immediately rather than fighting the 40px
+ *  `nearEnd` re-attach band (which otherwise snaps gentle upward trackpad
+ *  scrolls back down during streaming and deadlocks short-overflow windows). */
+export function followAfterScroll(s: ScrollFollowState): { atBottom: boolean; held: boolean } {
+  const nearEnd = s.distanceFromEnd < 40;
+  const leaving = s.up && s.byReader && (s.distanceFromEnd > 2 || (s.top <= 0 && s.hasEarlier));
+  if (leaving) return { atBottom: false, held: false };
+  const held =
+    s.atBottom && !nearEnd && (!s.moved || (s.up && !s.byReader && s.running));
+  return { atBottom: s.atLiveEdge && (nearEnd || held), held };
+}
