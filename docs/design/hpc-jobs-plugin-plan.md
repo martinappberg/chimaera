@@ -1,7 +1,7 @@
 # Slurm Jobs plugin — the jobs your agents submit, where you can see them
 
 > **Proposal, nothing built.** Written 2026-12-08 from a design conversation
-> with the maintainer. Sections 10 and 11 list what he has not decided and
+> with the maintainer. Sections 11 and 12 list what he has not decided and
 > what has not been checked on a real cluster. For what ships today see
 > [compute](../features/compute.md); for the cluster model this builds on see
 > [cluster workspaces](hpc-portal-plan.md).
@@ -221,8 +221,7 @@ A first-party, privileged workbench plugin in its own repository, curated in
   interface version).
 - Later, if wanted: the daemon's own queue answer handed to the plugin, so
   the rail chip and the plugin share one `squeue` instead of each running
-  its own; and a check while one of the workspace's jobs is alive, so a
-  finished job can raise a notification (§10).
+  its own.
 
 ## 9. What this is not
 
@@ -236,6 +235,10 @@ A first-party, privileged workbench plugin in its own repository, curated in
   probe already detects PBS and LSF, and nothing else in Chimaera drives
   them yet.
 - **Not monitoring.** No charts, no node views, no fair-share explorer.
+- **No notifications.** Decided by the maintainer on 2026-12-08: agents
+  submit many jobs, and a notice for each would be noise. A finished job
+  shows in the view and in `jobs`; nothing checks the queue while nobody is
+  looking. Chimaera's own jobs keep their notifications.
 
 ## 10. Stages
 
@@ -252,18 +255,14 @@ A first-party, privileged workbench plugin in its own repository, curated in
 
 For the maintainer:
 
-1. **A notification when a job ends.** It needs a check while one of the
-   workspace's jobs is alive even when nobody is looking (every five minutes,
-   as the app does for its own jobs), and a timer the plugin interface does
-   not have. Wanted in stage 1, later, or not at all?
-2. **Chat attribution for plain `sbatch`** (§5). Ship with the gap, or pick
+1. **Chat attribution for plain `sbatch`** (§5). Ship with the gap, or pick
    one of the host changes?
-3. **Who may cancel.** Agents can cancel jobs of their own workspace through
+2. **Who may cancel.** Agents can cancel jobs of their own workspace through
    `cancel_job`. Should cancelling a job another chat submitted ask the user
    first?
-4. **Where notes are edited.** Only the cluster page, or also inside a
+3. **Where notes are edited.** Only the cluster page, or also inside a
    workspace window?
-5. **Its name on screen.** `Jobs` reads naturally in a workspace but the
+4. **Its name on screen.** `Jobs` reads naturally in a workspace but the
    cluster page also says "job" for a Chimaera job. `Slurm jobs`?
 
 ## 12. To check on a real cluster
