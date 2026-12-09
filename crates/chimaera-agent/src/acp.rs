@@ -31,6 +31,13 @@ pub const AGY_CLI_CHAT_MIN: (u64, u64, u64) = (1, 5, 15);
 /// (PROTOCOL.md, ACP › Cursor; Pass 59).
 pub const TESTED_CURSOR_VERSION: &str = "2026.10.22-27dcf5f";
 const MAX_PENDING: usize = 64;
+/// The option Chimaera adds to an MCP tool ask that offers no lasting
+/// allow of its own (`agy acp` 1.5.26 sends only Allow and Deny): the
+/// driver remembers the server and tool and answers their later asks with
+/// the offered `allow_once` until this process ends.
+pub const SESSION_ALLOW_OPTION: &str = "chimaera-session-allow";
+/// Distinct (server, tool) pairs a session may allow this way.
+const MAX_SESSION_ALLOWED: usize = 64;
 const MAX_CHOICES: usize = 64;
 
 /// A distribution supplies identity/auth policy; the protocol engine is shared.
@@ -395,6 +402,9 @@ impl Driver for AcpAdapter {
 struct Ask {
     wire_id: Value,
     options: Vec<PermissionOption>,
+    /// The MCP (server, tool) and the agent's `allow_once` id when the ask
+    /// carries `SESSION_ALLOW_OPTION`.
+    session_allow: Option<(String, String, String)>,
 }
 enum Pending {
     Prompt(String),
@@ -535,6 +545,10 @@ pub struct AcpMapper {
     /// `rawInput`): `toolCallId` → (provider, tool), dropped when the call
     /// ends or the turn does.
     mcp_calls: HashMap<String, (String, String)>,
+    /// MCP (server, tool) pairs the user allowed for this session
+    /// (`SESSION_ALLOW_OPTION`); held by this process only, so a relaunch
+    /// asks again.
+    session_allowed: HashSet<(String, String)>,
     /// Calls of the agent's own plan tool: the plan card is their whole
     /// surface, so they draw no row (as claude's TodoWrite).
     hidden_calls: HashSet<String>,
@@ -879,6 +893,7 @@ impl AcpMapper {
             mcp_auto_approve: None,
             mcp_unavailable: false,
             mcp_calls: HashMap::new(),
+            session_allowed: HashSet::new(),
             hidden_calls: HashSet::new(),
             open_rows: HashMap::new(),
             todos: Vec::new(),
@@ -1946,6 +1961,43 @@ impl AcpMapper {
             .find(|o| o.kind == PermissionOptionKind::AllowOnce)
             .map(|o| o.id.clone())
     }
+    /// An MCP tool ask the agent offers no lasting allow for: the (server,
+    /// tool, `allow_once` id) the user can allow for the rest of this
+    /// session, with `SESSION_ALLOW_OPTION` added to `options` while room
+    /// is left. Only a call in the agent's exact pinned shape (`mcp_call`
+    /// names the tool) qualifies, so a reworded title never inherits a
+    /// consent. An agent that offers `allow_always` keeps its own.
+    fn session_allow(
+        &self,
+        call: &Value,
+        options: &mut Vec<PermissionOption>,
+    ) -> Option<(String, String, String)> {
+        if options
+            .iter()
+            .any(|o| o.kind == PermissionOptionKind::AllowAlways)
+        {
+            return None;
+        }
+        let allow_once = options
+            .iter()
+            .find(|o| o.kind == PermissionOptionKind::AllowOnce)?
+            .id
+            .clone();
+        let (server, tool) = self.mcp_call(call)?;
+        let key = (server, tool?);
+        if self.session_allowed.contains(&key) {
+            return Some((key.0, key.1, allow_once));
+        }
+        if self.session_allowed.len() >= MAX_SESSION_ALLOWED {
+            return None;
+        }
+        options.push(PermissionOption {
+            id: SESSION_ALLOW_OPTION.into(),
+            label: "Allow for this session".into(),
+            kind: PermissionOptionKind::AllowAlways,
+        });
+        Some((key.0, key.1, allow_once))
+    }
     /// Fold a `cursor/update_todos` into the session's list (`merge: false`
     /// replaces it, `true` upserts by id, order of first sight) and return
     /// the plan card's entries. The card has no "cancelled" state, so a
@@ -2220,13 +2272,44 @@ impl Mapper for AcpMapper {
                 option_id,
                 ..
             } => {
-                if self
-                    .asks
-                    .get(&request_id)
-                    .is_some_and(|a| a.options.iter().any(|o| o.id == option_id))
-                {
+                // The session option is answerable only on an ask that
+                // carries it (the agent's own options never use its id).
+                if self.asks.get(&request_id).is_some_and(|a| {
+                    a.options.iter().any(|o| o.id == option_id)
+                        && (option_id != SESSION_ALLOW_OPTION || a.session_allow.is_some())
+                }) {
                     let ask = self.asks.remove(&request_id).unwrap();
-                    step.outbound.push(json!({"jsonrpc":"2.0","id":ask.wire_id,"result":{"outcome":{"outcome":"selected","optionId":option_id}}}));
+                    let mut wire_option = option_id.as_str();
+                    if option_id == SESSION_ALLOW_OPTION {
+                        let (server, tool, allow_once) =
+                            ask.session_allow.as_ref().expect("checked above");
+                        if self.session_allowed.len() < MAX_SESSION_ALLOWED {
+                            self.session_allowed.insert((server.clone(), tool.clone()));
+                        }
+                        wire_option = allow_once;
+                        // Cards already open for the same tool are covered
+                        // by the same consent.
+                        let covered: Vec<String> = self
+                            .asks
+                            .iter()
+                            .filter(|(_, a)| {
+                                a.session_allow
+                                    .as_ref()
+                                    .is_some_and(|(s, t, _)| s == server && t == tool)
+                            })
+                            .map(|(id, _)| id.clone())
+                            .collect();
+                        for id in covered {
+                            let other = self.asks.remove(&id).unwrap();
+                            let (_, _, once) = other.session_allow.unwrap();
+                            step.outbound.push(json!({"jsonrpc":"2.0","id":other.wire_id,"result":{"outcome":{"outcome":"selected","optionId":once}}}));
+                            step.events.push(AgentEvent::PermissionResolved {
+                                request_id: id,
+                                option_id: once,
+                            });
+                        }
+                    }
+                    step.outbound.push(json!({"jsonrpc":"2.0","id":ask.wire_id,"result":{"outcome":{"outcome":"selected","optionId":wire_option}}}));
                     step.events.push(AgentEvent::PermissionResolved {
                         request_id,
                         option_id,
@@ -2433,9 +2516,13 @@ impl Mapper for AcpMapper {
                 self.ask(request_id, frame["id"].clone(), question, &mut step);
                 return step;
             }
-            let options: Vec<_> = unique_rows(&params["options"], "optionId")
+            let mut options: Vec<_> = unique_rows(&params["options"], "optionId")
                 .take(8)
                 .filter_map(|o| {
+                    // Chimaera's own option id is reserved.
+                    if o["optionId"] == SESSION_ALLOW_OPTION {
+                        return None;
+                    }
                     let kind = match o["kind"].as_str()? {
                         "allow_once" => PermissionOptionKind::AllowOnce,
                         "allow_always" => PermissionOptionKind::AllowAlways,
@@ -2457,10 +2544,21 @@ impl Mapper for AcpMapper {
                 })
                 .collect();
             let call = &params["toolCall"];
+            let mut session_allow = None;
             if params["sessionId"] == self.native {
                 if let Some(option) = self.pre_approved(call, &options) {
                     step.outbound.push(json!({"jsonrpc":"2.0","id":frame["id"],"result":{"outcome":{"outcome":"selected","optionId":option}}}));
                     return step;
+                }
+                session_allow = self.session_allow(call, &mut options);
+                if let Some((server, tool, allow_once)) = &session_allow {
+                    if self
+                        .session_allowed
+                        .contains(&(server.clone(), tool.clone()))
+                    {
+                        step.outbound.push(json!({"jsonrpc":"2.0","id":frame["id"],"result":{"outcome":{"outcome":"selected","optionId":allow_once}}}));
+                        return step;
+                    }
                 }
             }
             if params["sessionId"] != self.native
@@ -2474,6 +2572,7 @@ impl Mapper for AcpMapper {
                     Ask {
                         wire_id: frame["id"].clone(),
                         options: options.clone(),
+                        session_allow,
                     },
                 );
                 let tool_call_id = identifier(&call["toolCallId"]);
@@ -3565,6 +3664,13 @@ mod tests {
     fn selected(step: &DriverStep, id: u64, option: &str) -> bool {
         step.events.is_empty()
             && step.outbound.len() == 1
+            && step.outbound[0]["id"] == id
+            && step.outbound[0]["result"]["outcome"]
+                == json!({"outcome":"selected","optionId":option})
+    }
+    /// One reply selecting `option` for ask `id`, whatever events ride it.
+    fn selected_with(step: &DriverStep, id: u64, option: &str) -> bool {
+        step.outbound.len() == 1
             && step.outbound[0]["id"] == id
             && step.outbound[0]["result"]["outcome"]
                 == json!({"outcome":"selected","optionId":option})
@@ -5170,6 +5276,152 @@ mod tests {
         ] {
             assert!(!rejects_mcp_registration(&unrelated));
         }
+    }
+
+    /// `agy acp` 1.5.26 offers only Allow and Deny for an MCP tool, so the
+    /// card adds "Allow for this session": choosing it answers the agent's
+    /// `allow_once`, and every later ask for that server and tool is
+    /// answered the same way without a card. Allow once remembers nothing;
+    /// a reworded title, a shell command and an agent's own `allow_always`
+    /// get no added option.
+    #[test]
+    fn mcp_ask_without_lasting_allow_offers_allow_for_this_session() {
+        let mut m = agy_cli();
+        let perm = |id: u64, server: &str, tool: &str, title: &str| {
+            json!({"jsonrpc":"2.0","id":id,"method":"session/request_permission","params":{
+                "sessionId":"session",
+                "toolCall":{"toolCallId":format!("call_{id}"),"name":"call_mcp_tool","kind":"execute","status":"pending","title":title,
+                    "rawInput":{"ServerName":server,"ToolName":tool,"Arguments":{}}},
+                "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]}})
+        };
+        let options_of = |step: &DriverStep| match step.events.as_slice() {
+            [AgentEvent::PermissionRequest { options, .. }] => options.clone(),
+            other => panic!("expected one permission request, got {other:?}"),
+        };
+        let decide = |m: &mut AcpMapper, id: u64, option: &str| {
+            m.on_command(AgentCommand::Permission {
+                request_id: id.to_string(),
+                option_id: option.into(),
+                destination: None,
+                feedback: None,
+            })
+        };
+
+        let first = m.on_frame(&perm(
+            1,
+            "chimaera",
+            "browser_click",
+            "MCP Tool browser_click",
+        ));
+        assert!(options_of(&first)
+            .iter()
+            .any(|o| o.id == SESSION_ALLOW_OPTION
+                && o.kind == PermissionOptionKind::AllowAlways
+                && o.label == "Allow for this session"));
+        let chosen = decide(&mut m, 1, SESSION_ALLOW_OPTION);
+        assert!(selected_with(&chosen, 1, "allow"));
+        assert!(
+            chosen.events.iter().any(|e| matches!(e,
+            AgentEvent::PermissionResolved { option_id, .. } if option_id == SESSION_ALLOW_OPTION))
+        );
+
+        // The same tool again: answered with no card.
+        let again = m.on_frame(&perm(
+            2,
+            "chimaera",
+            "browser_click",
+            "MCP Tool browser_click",
+        ));
+        assert!(again.events.is_empty());
+        assert!(selected_with(&again, 2, "allow"));
+
+        // Another tool, or the same name on another server, still asks.
+        for (id, server, tool) in [
+            (3, "chimaera", "browser_navigate"),
+            (4, "other", "browser_click"),
+        ] {
+            let ask = m.on_frame(&perm(id, server, tool, &format!("MCP Tool {tool}")));
+            assert!(ask.outbound.is_empty());
+            assert!(options_of(&ask)
+                .iter()
+                .any(|o| o.id == SESSION_ALLOW_OPTION));
+        }
+        // Allow once remembers nothing.
+        assert!(selected_with(&decide(&mut m, 3, "allow"), 3, "allow"));
+        let ask = m.on_frame(&perm(
+            5,
+            "chimaera",
+            "browser_navigate",
+            "MCP Tool browser_navigate",
+        ));
+        assert!(ask.outbound.is_empty());
+
+        // A reworded title is not the pinned shape: no added option, and
+        // the allowed tool's consent does not reach it.
+        let spoof = m.on_frame(&perm(
+            6,
+            "chimaera",
+            "browser_click",
+            "MCP Tool something_else",
+        ));
+        assert!(spoof.outbound.is_empty());
+        assert!(options_of(&spoof)
+            .iter()
+            .all(|o| o.id != SESSION_ALLOW_OPTION));
+        // A shell command gets no added option.
+        let shell = m.on_frame(&json!({"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{
+            "sessionId":"session","toolCall":{"toolCallId":"call_7","name":"run_command","kind":"execute","title":"ls"},
+            "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]}}));
+        assert!(options_of(&shell)
+            .iter()
+            .all(|o| o.id != SESSION_ALLOW_OPTION));
+        // The session option is not answerable on an ask that lacks it.
+        let refused = decide(&mut m, 7, SESSION_ALLOW_OPTION);
+        assert!(refused.outbound.is_empty() && refused.events.is_empty());
+
+        // Cards already open for the same tool are answered by the same
+        // consent; another tool's card stays open.
+        let mut m = agy_cli();
+        for (id, tool) in [
+            (10, "browser_type"),
+            (11, "browser_type"),
+            (12, "browser_press"),
+        ] {
+            m.on_frame(&perm(id, "chimaera", tool, &format!("MCP Tool {tool}")));
+        }
+        let both = decide(&mut m, 10, SESSION_ALLOW_OPTION);
+        assert_eq!(both.outbound.len(), 2);
+        assert!(both
+            .outbound
+            .iter()
+            .all(|f| f["result"]["outcome"]["optionId"] == "allow"));
+        assert!(both.outbound.iter().any(|f| f["id"] == 11));
+        assert!(both.events.iter().any(|e| matches!(e,
+            AgentEvent::PermissionResolved { request_id, option_id } if request_id == "11" && option_id == "allow")));
+        assert!(m.asks.contains_key("12") && !m.asks.contains_key("11"));
+
+        // An agent option carrying the reserved id is dropped, so it can
+        // never be chosen as Chimaera's own.
+        let mut m = agy_cli();
+        let squat = m.on_frame(&json!({"jsonrpc":"2.0","id":20,"method":"session/request_permission","params":{
+            "sessionId":"session","toolCall":{"toolCallId":"call_20","name":"run_command","kind":"execute","title":"ls"},
+            "options":[{"optionId":SESSION_ALLOW_OPTION,"name":"Sure","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]}}));
+        assert!(options_of(&squat)
+            .iter()
+            .all(|o| o.id != SESSION_ALLOW_OPTION));
+        let refused = decide(&mut m, 20, SESSION_ALLOW_OPTION);
+        assert!(refused.outbound.is_empty() && m.asks.contains_key("20"));
+
+        // An agent that offers its own lasting allow keeps it (agy-acp 1.2.1).
+        let mut legacy = mapper();
+        legacy.kind = ANTIGRAVITY.kind;
+        let own = legacy.on_frame(&json!({"jsonrpc":"2.0","id":8,"method":"session/request_permission","params":{
+            "sessionId":"session","toolCall":{"toolCallId":"c8","kind":"other","status":"pending","title":"chimaera_browser_click",
+                "_meta":{"mcp":{"tool":"browser_click","server":"chimaera"},"is_mcp_tool_call":true}},
+            "options":[{"optionId":"allow_always","name":"Allow Always","kind":"allow_always"},{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]}}));
+        assert!(options_of(&own)
+            .iter()
+            .all(|o| o.id != SESSION_ALLOW_OPTION));
     }
 
     /// `agy acp` 1.5.26 wraps client MCP calls in `call_mcp_tool` with

@@ -2342,3 +2342,17 @@ The trigger: a Claude chat ran a `run_in_background` command, the daemon restart
 - Isolated live daemon + Chromium UI verification (`serve-isolated.sh` + headless WS driver + `browser_navigate {engine: "chromium"}`): verified `agy acp 1.5.26` `update_steps` → `AgentEvent::Plan` with 0 tool rows, `call_mcp_tool` for `notify` with 0 permission prompts and `"chimaera: notify"` row, Full access first-pick `ConfirmDialog`, in-place relaunch resuming the same `native_session_id` with 0 shell prompts, seamless reconnect across relaunch (caught and fixed a `ws.rs` race where a completed relaunch sent `exited` instead of triggering reconnect), Full access survival across daemon restart, switching back to Default and back to Full access without re-prompting, Claude mid-session `bypassPermissions` switch + bash with 0 asks, and `AgentPrefsStore` never persisting no-prompt modes.
 
 
+
+## Pass 74 — 2026-12-08 — `agy acp` 1.5.26: Allow for this session on MCP asks
+
+### Findings
+
+- `agy acp` 1.5.26 still offers only `allow` (`allow_once`) and `deny` (`reject_once`) on a `call_mcp_tool` permission request, and `auto` mode escalates every MCP call (Pass 73). A tool outside `mcp::ALWAYS_ALLOWED_TOOLS` (`browser_click`, `browser_navigate`, `browser_type`, …) therefore asked on every call, with no way to stop it short of Full access.
+
+### Adopted
+
+- `acp.rs`: an MCP ask in the pinned shape with `allow_once` and no `allow_always` gets `SESSION_ALLOW_OPTION` ("Allow for this session", kind `allow_always`). Choosing it replies with the agent's `allow_once` and remembers the (server, tool) pair for the process (≤ 64); later asks for it are answered with no card. Agents that offer `allow_always` keep their own option ([acp.md](acp.md#mcp-tool-calls-and-pre-approval)).
+
+### Gate (Pass 74)
+
+- `CHIMAERA_TEST_AGY_ACP=~/.chimaera/agents/agy/1.5.26/bin/agy cargo test -p chimaera-agent --test acp_live antigravity_session_allow_covers_later_mcp_calls -- --ignored --test-threads=1 --nocapture` — passed (`agy 1.5.26`, 11 s): a stand-in `probe` MCP server, two `ping` calls in one turn, one card answered with Allow for this session, the second call ran with no card. `antigravity_stream_replay_and_resume` (stream, replay, resume, approvals, controls) — passed on the same build (58 s). `grok_stream_replay_and_resume` (grok 1.0.70) and `cursor_stream_replay_and_resume` (cursor-agent 2026.10.14-941492e) — passed, unchanged by this path (their asks offer `allow_always`).

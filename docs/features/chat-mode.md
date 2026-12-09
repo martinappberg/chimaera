@@ -863,7 +863,10 @@ unused week reads 0%); an
   `details` shows the raw arguments for every request. Options come in one order on every card —
   allow once, allow and remember, deny (`orderedOptions`; labels stay the agent's own) — with a
   destination cycler for Claude's "always" rules (this project just-you / all projects / this
-  project shared / this session, persisted in localStorage). The card captures focus on arrival —
+  project shared / this session, persisted in localStorage). An ACP agent's MCP tool ask that
+  offers no "always" option of its own (`agy acp` sends only Allow and Deny) gets "Allow for this
+  session": that tool's open cards are answered, and it then runs without a card until the chat's
+  agent process ends (`SESSION_ALLOW_OPTION` in `acp.rs`). The card captures focus on arrival —
   unless you are typing (a draft in the composer, a terminal or editor in another pane), so a
   keystroke meant for those never answers a prompt (`promptFocus.ts`; question cards too);
   Enter = allow once, Esc = deny (or closes the feedback row first when it's open), and the two
