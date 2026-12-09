@@ -18,6 +18,7 @@ Orientation for coding agents. This area owns chi (χ), the workspace assistant:
 - **The context block is the daemon's contract too.** `launcher::MASTERMIND_SYSTEM_PROMPT` names the block's opening words; change `context.ts`'s head and the prompt together.
 - **No client-side queue beyond the first send.** One set of blocks waits for the session to exist and connect; after that `socket.send` returning `false` is shown as an error, never retried silently.
 - **Agent output is untrusted**: the answer renders through `chat/Markdown.svelte` only. The spoken reply strips markup and is capped.
+- **Sizes are steps.** `dims` snaps to `WIDTHS` × `HEIGHTS` and feeds `--chi-w` / `--chi-h`; the resize corner is the one opposite `pin`. `settled` (keyboard elsewhere, nothing arriving) only clamps the exchange; it never unmounts anything.
 - **One card, one width.** The latest exchange and the field; `full` (the whole conversation in a `ChatView`) and every other option live in the "…" menu. Do not add header buttons or sizes. Never give a placement its own width, or dragging resizes the card. `keepIn` translates it back inside the window.
 - **Continue in a new session** sends `SPIN_OFF_ASK` and, when the answer is in, calls `onSpinOff(brief)`; the pending flag is in memory only, so a reload never starts a session from an old brief. The brief is not shown in chi.
 - **Never switch the card's animation off and on** (a drag class with `animation: none` replays the opening at every drop).

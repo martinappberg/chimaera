@@ -17,6 +17,7 @@
    * and any key or press stops it.
    */
   import { tick, untrack } from "svelte";
+  import { slide } from "svelte/transition";
   import { contextMenu, type ContextMenuEntry } from "../shared/contextMenu.svelte";
   import ChatView from "../chat/ChatView.svelte";
   import Markdown from "../chat/Markdown.svelte";
@@ -615,10 +616,66 @@
       el?.removeEventListener("animationend", keepIn);
     };
   });
-  /** Grows away from where it is anchored. */
-  const origin = $derived(
-    place === null ? "bottom left" : `${place.v} ${place.h}`,
+  /** The corner it is pinned by: it grows away from there. */
+  const pin = $derived<{ v: "top" | "bottom"; h: "left" | "right" }>(
+    dragAt !== null || assistantNear.at !== null
+      ? { v: "top", h: "left" }
+      : place !== null
+        ? { v: place.v, h: place.h }
+        : { v: "bottom", h: "left" },
   );
+  const origin = $derived(`${pin.v} ${pin.h}`);
+
+  // --- its size: a few fixed steps, so it lands where you expect --------------
+
+  const WIDTHS = [340, 460, 600];
+  const HEIGHTS = [240, 400, 560, 720];
+  const DIMS_KEY = "chimaera.assistant.size";
+  const nearest = (steps: number[], n: number) => steps.reduce((a, b) => (Math.abs(b - n) < Math.abs(a - n) ? b : a));
+  function readDims(): { w: number; h: number } {
+    try {
+      const v = JSON.parse(localStorage.getItem(DIMS_KEY) ?? "null") as { w?: unknown; h?: unknown } | null;
+      if (v !== null && typeof v.w === "number" && typeof v.h === "number") {
+        return { w: nearest(WIDTHS, v.w), h: nearest(HEIGHTS, v.h) };
+      }
+    } catch {
+      // the default
+    }
+    return { w: WIDTHS[0], h: HEIGHTS[1] };
+  }
+  let dims = $state(readDims());
+  let sizing: { x: number; y: number; w: number; h: number } | null = null;
+  let resizing = $state(false);
+  /** The corner opposite the pin is the one that moves. */
+  function onSizeDown(e: PointerEvent): void {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    sizing = { x: e.clientX, y: e.clientY, w: dims.w, h: dims.h };
+    resizing = true;
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+  }
+  function onSizeMove(e: PointerEvent): void {
+    if (sizing === null) return;
+    const dx = (e.clientX - sizing.x) * (pin.h === "left" ? 1 : -1);
+    const dy = (e.clientY - sizing.y) * (pin.v === "top" ? 1 : -1);
+    const next = { w: nearest(WIDTHS, sizing.w + dx), h: nearest(HEIGHTS, sizing.h + dy) };
+    if (next.w !== dims.w || next.h !== dims.h) dims = next;
+  }
+  function onSizeUp(): void {
+    if (sizing === null) return;
+    sizing = null;
+    resizing = false;
+    try {
+      localStorage.setItem(DIMS_KEY, JSON.stringify(dims));
+    } catch {
+      // unpersisted
+    }
+  }
+
+  /** Left alone (the keyboard is elsewhere and nothing is arriving), the
+   *  exchange settles back to a few lines; coming back opens it again. */
+  const settled = $derived(!within && !full && !running && !waiting && !resizing && dragAt === null);
+  const calm = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -626,10 +683,12 @@
   class="chi"
   class:dragging={dragAt !== null}
   class:large={full}
+  class:settled
+  class:resizing
   onfocusin={() => (within = true)}
   onfocusout={() => queueMicrotask(() => (within = root !== null && root.contains(document.activeElement)))}
   bind:this={root}
-  style="{where};transform-origin:{origin};translate:{dragAt !== null ? '0 0' : `${shift.x}px ${shift.y}px`}"
+  style="{where};transform-origin:{origin};--chi-w:{dims.w}px;--chi-h:{dims.h}px;translate:{dragAt !== null ? '0 0' : `${shift.x}px ${shift.y}px`}"
   role="dialog"
   aria-label="chi, the workspace assistant"
   tabindex="-1"
@@ -680,7 +739,7 @@
       {/key}
     </div>
   {:else if question !== null || error !== null || failed || needsYou}
-    <div class="body" aria-live="polite">
+    <div class="body" aria-live="polite" transition:slide={{ duration: calm ? 0 : 160 }}>
       {#if briefing}
         <div class="quiet">Writing a brief for a new session…</div>
       {:else}
@@ -766,15 +825,28 @@
     <div class="err foot">{dictation.error}</div>
   {/if}
   {/if}
+  <!-- The corner away from where it is pinned: drag it to the next size. -->
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div
+    class="size {pin.v === 'top' ? 'b' : 't'} {pin.h === 'left' ? 'r' : 'l'}"
+    title="Drag to resize"
+    onpointerdown={onSizeDown}
+    onpointermove={onSizeMove}
+    onpointerup={onSizeUp}
+    onpointercancel={onSizeUp}
+  ></div>
 </div>
 
 <style>
   .chi {
     position: fixed;
     z-index: 60;
-    /* One width wherever it is: moving it never resizes it. */
-    width: min(340px, calc(100vw - 16px));
-    max-height: min(70vh, 560px);
+    /* Its width is its own (one of a few steps), never its place's: moving
+       it never resizes it. Size changes ease; moves do not. */
+    width: min(var(--chi-w, 340px), calc(100vw - 16px));
+    transition:
+      width 0.18s ease,
+      height 0.18s ease;
     display: flex;
     flex-direction: column;
     font-family: var(--ui-font);
@@ -790,9 +862,40 @@
   }
   /* The whole conversation: a steady window, not one that follows its text. */
   .chi.large {
-    width: min(460px, calc(100vw - 16px));
-    height: min(640px, calc(100vh - 56px));
-    max-height: none;
+    width: min(max(var(--chi-w, 340px), 460px), calc(100vw - 16px));
+    height: min(calc(var(--chi-h, 400px) + 160px), calc(100vh - 56px));
+  }
+  .size {
+    position: absolute;
+    width: 14px;
+    height: 14px;
+    touch-action: none;
+  }
+  .size.t {
+    top: 0;
+  }
+  .size.b {
+    bottom: 0;
+  }
+  .size.l {
+    left: 0;
+  }
+  .size.r {
+    right: 0;
+  }
+  .size.t.r,
+  .size.b.l {
+    cursor: nesw-resize;
+  }
+  .size.t.l,
+  .size.b.r {
+    cursor: nwse-resize;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .chi,
+    .body {
+      transition: none;
+    }
   }
   .full {
     flex: 1;
@@ -874,9 +977,18 @@
   .body {
     flex: 1 1 auto;
     min-height: 0;
+    max-height: min(var(--chi-h, 400px), calc(100vh - 170px));
+    transition: max-height 0.2s ease;
     overflow-y: auto;
     padding: 2px 12px 8px;
     border-bottom: 1px solid var(--edge);
+  }
+  /* Left alone: a few lines of it, fading out, until you come back. */
+  .chi.settled .body {
+    max-height: 84px;
+    overflow: hidden;
+    -webkit-mask-image: linear-gradient(#000 50%, transparent);
+    mask-image: linear-gradient(#000 50%, transparent);
   }
   .q {
     color: var(--muted);
