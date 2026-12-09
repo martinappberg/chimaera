@@ -215,7 +215,7 @@
     },
     {
       "id": "assistant",
-      "name": "The workspace assistant (side chat)",
+      "name": "chi, the workspace assistant (side chat)",
       "page": "docs/features/assistant.md",
       "paths": [
         "web-ui/src/lib/assistant/**",

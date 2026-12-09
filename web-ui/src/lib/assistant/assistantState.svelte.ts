@@ -1,20 +1,24 @@
 /**
- * The floating assistant's window state: how it shows (hidden, a puck, the
- * open card), where the user put it, and the one way in for a question asked
- * from elsewhere (the reply box's side question, the shortcut).
+ * chi's window state: whether it is open, whether it is attached as the
+ * window's side pane or floats as a card, where a dragged-out card sits, and
+ * the one way in for a question asked from elsewhere (the reply box's side
+ * question, the shortcut).
  *
- * Per window, like the rail's state: the form lives for the tab's life
- * (`sessionStorage`), the place across restarts (`localStorage`). A question
- * snapshots what the window shows at the moment it is asked — the selection
- * is gone a tick later — through the provider the app registers.
+ * Closed, chi is one glyph in the tab bar's corner (`layout/PaneTabs.svelte`)
+ * and nothing else. Per window, like the rail's state: open lives for the
+ * tab's life (`sessionStorage`); attached and the dragged place across
+ * restarts (`localStorage`). A question snapshots what the window shows at
+ * the moment it is asked — the selection is gone a tick later — through the
+ * provider the app registers.
  */
 
 import type { AssistantContext } from "./context";
 
-export type AssistantForm = "hidden" | "puck" | "card";
+/** Closed (the corner glyph only), the floating card, or the side pane. */
+export type AssistantForm = "closed" | "card" | "pane";
 
-/** Where it sits: a distance from the nearer edge on each axis, so it keeps
- *  its corner when the window resizes. */
+/** Where a dragged-out card sits: a distance from the nearer edge on each
+ *  axis, so it keeps its corner when the window resizes. */
 export interface AssistantPlace {
   h: "left" | "right";
   x: number;
@@ -38,28 +42,32 @@ export interface AssistantAsk {
   snapshot: AssistantSnapshot;
 }
 
-const FORM_KEY = "chimaera.assistant.form";
+const OPEN_KEY = "chimaera.assistant.open";
+const ATTACHED_KEY = "chimaera.assistant.attached";
 const PLACE_KEY = "chimaera.assistant.place";
-// Clear of a chat pane's send button, which owns the very corner.
-const DEFAULT_PLACE: AssistantPlace = { h: "right", x: 16, v: "bottom", y: 96 };
 const EMPTY: AssistantSnapshot = {
   ctx: { focused: null, open: [], selection: null, agents: [] },
   image: null,
   label: "",
 };
 
-function readForm(): AssistantForm {
+function readFlag(store: () => Storage, key: string): boolean {
   try {
-    const v = sessionStorage.getItem(FORM_KEY);
-    // A card never reopens by itself on reload: it comes back as the puck.
-    if (v === "hidden") return "hidden";
+    return store().getItem(key) === "1";
   } catch {
-    // storage blocked: the default below
+    return false;
   }
-  return "puck";
+}
+function writeFlag(store: () => Storage, key: string, on: boolean): void {
+  try {
+    if (on) store().setItem(key, "1");
+    else store().removeItem(key);
+  } catch {
+    // unpersisted: this window still honours it
+  }
 }
 
-function readPlace(): AssistantPlace {
+function readPlace(): AssistantPlace | null {
   try {
     const v = JSON.parse(localStorage.getItem(PLACE_KEY) ?? "null") as Partial<AssistantPlace> | null;
     if (
@@ -76,12 +84,16 @@ function readPlace(): AssistantPlace {
   } catch {
     // unreadable: the default below
   }
-  return DEFAULT_PLACE;
+  return null;
 }
 
 class AssistantUi {
-  form = $state<AssistantForm>(readForm());
-  place = $state<AssistantPlace>(readPlace());
+  /** A floating card never reopens by itself on reload; an attached pane is
+   *  part of the window's layout and does. */
+  open = $state(readFlag(() => localStorage, ATTACHED_KEY) && readFlag(() => sessionStorage, OPEN_KEY));
+  attached = $state(readFlag(() => localStorage, ATTACHED_KEY));
+  /** Null: the card hangs under its corner glyph. */
+  place = $state<AssistantPlace | null>(readPlace());
   /** A question waiting for the mounted surface to send it. */
   ask = $state<AssistantAsk | null>(null);
   /** Bumps when the card should take the keyboard (a summon). */
@@ -109,33 +121,42 @@ export function assistantSnapshot(): AssistantSnapshot {
   return provider?.() ?? EMPTY;
 }
 
-export function setAssistantForm(form: AssistantForm): void {
-  if (assistantUi.form === form) return;
-  assistantUi.form = form;
-  try {
-    sessionStorage.setItem(FORM_KEY, form);
-  } catch {
-    // unpersisted: this window still honours it
-  }
+export function assistantForm(): AssistantForm {
+  return !assistantUi.open ? "closed" : assistantUi.attached ? "pane" : "card";
 }
 
-export function setAssistantPlace(place: AssistantPlace): void {
+export function setAssistantOpen(open: boolean): void {
+  if (assistantUi.open === open) return;
+  assistantUi.open = open;
+  writeFlag(() => sessionStorage, OPEN_KEY, open);
+}
+
+/** Attach it as the window's side pane, or let it float again. */
+export function setAssistantAttached(attached: boolean): void {
+  if (assistantUi.attached === attached) return;
+  assistantUi.attached = attached;
+  writeFlag(() => localStorage, ATTACHED_KEY, attached);
+}
+
+/** A dragged-out card's place; null sends it back under its glyph. */
+export function setAssistantPlace(place: AssistantPlace | null): void {
   assistantUi.place = place;
   try {
-    localStorage.setItem(PLACE_KEY, JSON.stringify(place));
+    if (place === null) localStorage.removeItem(PLACE_KEY);
+    else localStorage.setItem(PLACE_KEY, JSON.stringify(place));
   } catch {
     // unpersisted
   }
 }
 
-/** The shortcut: bring the card up with the keyboard in it, or put an open
- *  card away to the puck. */
+/** The shortcut and the corner glyph: open it with the keyboard in it, or
+ *  close it. */
 export function summonAssistant(): void {
-  if (assistantUi.form === "card") {
-    setAssistantForm("puck");
+  if (assistantUi.open) {
+    setAssistantOpen(false);
     return;
   }
-  setAssistantForm("card");
+  setAssistantOpen(true);
   assistantUi.focus += 1;
 }
 
@@ -154,7 +175,7 @@ export function askAssistant(words: string, about?: { where: string; text: strin
       label: `${about.label} · selection`,
     };
   }
-  setAssistantForm("card");
+  setAssistantOpen(true);
   assistantUi.ask = { n: ++asks, words: text, snapshot };
 }
 

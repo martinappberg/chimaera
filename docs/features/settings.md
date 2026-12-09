@@ -83,7 +83,7 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
   on: conversations started under an agent and shown under it in the rail, the `suggest_thread`
   card, the composer's thread button and send to parent; off, the rail is flat and nothing new
   nests, while what is already nested keeps its record
-  ([agents.md](agents.md#threads--conversations-under-an-agent)), and `mastermind.enabled` (titled **Assistant**, default on) is the one switch of the
+  ([agents.md](agents.md#threads--conversations-under-an-agent)), and `mastermind.enabled` (titled **chi, the workspace assistant**, default on) is the one switch of the
   workspace assistant ([assistant.md](assistant.md)); all three are daemon-read, and
   `keys.mastermind` is not shown in Settings while the assistant is
   off (`settings/gates.ts`; the switch itself always shows). Mastermind's

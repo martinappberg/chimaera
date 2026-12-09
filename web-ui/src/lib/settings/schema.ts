@@ -361,7 +361,7 @@ const DEFS = {
   // The workspace assistant (the Mastermind's binding and tools under the
   // floating surface): one switch for the whole feature; the daemon reads it too.
   "mastermind.enabled": {
-    title: "Assistant",
+    title: "chi, the workspace assistant",
     category: "Agents",
     description:
       "A side chat for the workspace: it sees what you and your agents are doing, answers briefly, opens things, and can message or steer any agent.",

@@ -73,11 +73,12 @@
   // Type-only: the panel (and the ChatView it embeds) loads on first open,
   // never in the always-loaded entry bundle.
   import type AssistantSurface from "./lib/assistant/Assistant.svelte";
+  import type AssistantSidePanel from "./lib/assistant/AssistantPanel.svelte";
   import {
     assistantUi,
     setAssistantAvailable,
     setAssistantContextProvider,
-    setAssistantForm,
+    setAssistantOpen,
     summonAssistant,
     type AssistantSnapshot,
   } from "./lib/assistant/assistantState.svelte";
@@ -1267,19 +1268,33 @@
     return () => clearTimeout(idle);
   });
   // The assistant floats over the window (`lib/assistant/`): the same bound
-  // chat the Mastermind panel showed, as a puck and a card. Loaded once the
+  // chat the Mastermind panel showed, as a card and a side pane. Loaded once the
   // window has a workspace and the setting is on; hidden costs nothing.
   let AssistantView = $state<typeof AssistantSurface | null>(null);
+  let AssistantPanelView = $state<typeof AssistantSidePanel | null>(null);
+  let bodyWidth = $state(0);
   $effect(() => {
-    if (!mastermindOn || assistantUi.form === "hidden" || AssistantView !== null) return;
+    if (!mastermindOn || !assistantUi.open || AssistantView !== null) return;
     if (activeWsId === null || !layoutReady) return;
-    import("./lib/assistant/Assistant.svelte").then(
-      (m) => {
-        AssistantView = m.default;
+    Promise.all([import("./lib/assistant/Assistant.svelte"), import("./lib/assistant/AssistantPanel.svelte")]).then(
+      ([card, panel]) => {
+        AssistantView = card.default;
+        AssistantPanelView = panel.default;
       },
-      (err: unknown) => console.error("Assistant failed to load", err),
+      (err: unknown) => {
+        // A chunk that can't load must not leave it "open" and unseen.
+        console.error("chi failed to load", err);
+        setAssistantOpen(false);
+      },
     );
   });
+  /** Attached, and its chat is there to show: the side pane; else the card. */
+  const chiPane = $derived(
+    assistantUi.attached && mmSession !== null && mmSession.ui === "chat" ? mmSession : null,
+  );
+  const chiAttention = $derived(
+    mmSession !== null && mmSession.alive && (needsAttention(mmSession) || isUnread(mmSession.id)),
+  );
   // The old corner icon and side panel stay unmounted (their code is kept).
   $effect(() => {
     setMastermindChrome({ available: false, cornerPaneId: null, attention: false });
@@ -1287,7 +1302,7 @@
   // A reply read in the open card was seen.
   $effect(() => {
     const id = mmSession?.id;
-    if (id !== undefined && mastermindOn && assistantUi.form === "card" && $pageVisible && isUnread(id)) markSeen(id);
+    if (id !== undefined && mastermindOn && assistantUi.open && $pageVisible && isUnread(id)) markSeen(id);
   });
 
   /** One open view, in the words the assistant reads. */
@@ -1567,9 +1582,9 @@
       counts.set(base, n);
       names.set(s.id, n === 1 ? base : `${base} · ${n}`);
     }
-    // The assistant is out of the roster above; opened as a pane, its tab
-    // says what it is, not which agent runs it.
-    if (mmSession !== null) names.set(mmSession.id, "Assistant");
+    // chi is out of the roster above; where it is named (a browser pane it
+    // opened), it is named as itself, not as the agent that runs it.
+    if (mmSession !== null) names.set(mmSession.id, "chi");
     return names;
   });
 
@@ -3997,7 +4012,7 @@
       ? [
           {
             id: "mastermind",
-            label: "Assistant",
+            label: "chi",
             hint: "ask about this workspace",
             run: summonAssistant,
           },
@@ -5020,11 +5035,11 @@
   /** Link mutations + reveal for the pane top bars (chips and the menu). */
   const linkCtrl: LinkCtrl = {
     reveal(sessionId, besidePaneId) {
-      // The assistant floats unless the user opened it as a pane: revealing
-      // it (a browser pane it opened names it as the opener) summons the card.
+      // chi is never a pane tab: revealing it (a browser pane it opened
+      // names it as the opener) opens it where it lives.
       const s = sessionsById.get(sessionId);
-      if (s !== undefined && isMastermind(s) && paneForTab(layout.root, { surface: "terminal", sessionId }) === null) {
-        if (mastermindOn) setAssistantForm("card");
+      if (s !== undefined && isMastermind(s)) {
+        if (mastermindOn) setAssistantOpen(true);
         return;
       }
       revealSession(sessionId, besidePaneId);
@@ -5215,7 +5230,7 @@
       </div>
     {/if}
   {:else}
-  <div class="body">
+  <div class="body" bind:clientWidth={bodyWidth}>
     <!-- In focus mode the rail is collapsed and inert until the strip peeks
          it: then it is drawn over the stage, out of flow, so showing it moves
          nothing. `data-overlay` + the `inert` flip tell a native pane view
@@ -6030,7 +6045,7 @@
              ABOVE the daemon bar so neither crowds the other. -->
         <ComputeStrip self={$computeStatus.self} receivedAt={$computeStatus.received_at_ms} />
       {/if}
-      <div class="daemon" bind:this={daemonEl}>
+      <div class="daemon" data-chi-rail bind:this={daemonEl}>
         <!-- Two groups so the bar can WRAP: identity (dot, host, link RTT)
              and tools (git, slurm, settings). When both don't
              fit one row the tools drop to a second, instead of the host name
@@ -6219,9 +6234,28 @@
             {#if queued > 0}<span class="dc-count">{queued}</span>{/if}
           </span>
         {/if}
+        {#if assistantUi.available}
+          <!-- chi's one home: a glyph in the workspace's own strip, beside
+               settings. Its card rises from here; the dot is the only signal
+               it ever gives (a reply unseen, or it waits on you). -->
+          <button
+            class="daemon-chi"
+            class:on={assistantUi.open}
+            data-chi-home
+            title="chi, the workspace assistant ({keyHint("mastermind")})"
+            aria-label="chi, the workspace assistant"
+            aria-pressed={assistantUi.open}
+            onpointerdown={(e) => e.preventDefault()}
+            onclick={summonAssistant}
+          >
+            <span aria-hidden="true">χ</span>
+            {#if chiAttention && !assistantUi.open}<span class="chi-dot" aria-hidden="true"></span>{/if}
+          </button>
+        {/if}
         {#if activeWsId !== null}
           <button
             class="daemon-settings"
+            class:after-chi={assistantUi.available}
             title="settings ({keyHint("settings")})"
             aria-label="settings"
             onclick={openSettingsSurface}
@@ -6312,6 +6346,14 @@
         {/if}
       {/if}
     </main>
+    {#if mastermindOn && assistantUi.open && chiPane !== null && AssistantPanelView !== null && layoutReady && activeWsId !== null && !detachedWindow}
+      <AssistantPanelView
+        session={chiPane}
+        hostWidth={bodyWidth}
+        onOpenFile={(path) => openFileFromPane(layout.focusedPaneId, path, false)}
+        onOpenPath={(path, kind, opts) => void openPath(path, kind, opts)}
+      />
+    {/if}
   </div>
 
   {#if layout.focusMode}
@@ -6567,23 +6609,18 @@
 <!-- SSH auth prompt (password / 2FA), app-wide so a mid-session reconnect on
      the workbench can prompt just like the home screen. Self-gating. -->
 <AskpassModal hostAlias={isRemoteWindow ? hostAlias : null} />
-<!-- The workspace assistant: a puck and a card floating over the workbench
+<!-- chi, the workspace assistant: the card floating over the workbench
      (`lib/assistant/`). Off, hidden or outside a workspace it is not there. -->
-{#if mastermindOn && AssistantView !== null && layoutReady && activeWsId !== null && !detachedWindow}
+{#if mastermindOn && assistantUi.open && chiPane === null && AssistantView !== null && layoutReady && activeWsId !== null && !detachedWindow}
   <!-- Keyed: a question on its way must never reach another workspace's assistant. -->
   {#key activeWsId}
-  <AssistantView
-    wsId={activeWsId}
-    cfg={mmCfg}
-    session={mmSession}
-    refresh={refreshWorkspaces}
-    onExpand={(id) => {
-      openSess(id);
-      setAssistantForm("puck");
-    }}
-    onOpenPath={(path, kind, opts) => void openPath(path, kind, opts)}
-    attention={mmSession !== null && mmSession.alive && (needsAttention(mmSession) || isUnread(mmSession.id))}
-  />
+    <AssistantView
+      wsId={activeWsId}
+      cfg={mmCfg}
+      session={mmSession}
+      refresh={refreshWorkspaces}
+      onOpenPath={(path, kind, opts) => void openPath(path, kind, opts)}
+    />
   {/key}
 {/if}
 <!-- The right-click context-menu singleton (rail rows, file tree, Finder,
@@ -8372,6 +8409,53 @@
   /* Settings gear: the always-there mouse path to ⌘, — quiet until hover.
      flex: none so a crowded tools row shrinks the branch label, never the
      buttons' hit targets. */
+  .daemon-chi {
+    position: relative;
+    flex: none;
+    appearance: none;
+    border: none;
+    background: none;
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 20px;
+    padding: 0 0 2px;
+    border-radius: 5px;
+    color: var(--muted);
+    font-family: "STIX Two Math", "Cambria Math", "Times New Roman", Georgia, serif;
+    font-style: italic;
+    font-size: 16px;
+    line-height: 1;
+    cursor: pointer;
+    transition:
+      background-color 0.12s ease,
+      color 0.12s ease;
+  }
+  .daemon-chi:hover {
+    background: var(--row-hover);
+    color: var(--fg);
+  }
+  .daemon-chi.on {
+    color: var(--accent-text);
+  }
+  .daemon-chi:focus-visible {
+    outline: var(--focus-ring);
+  }
+  .chi-dot {
+    position: absolute;
+    top: 1px;
+    right: 1px;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+    box-shadow: 0 0 0 1.5px var(--rail-bg, var(--bg));
+  }
+  .daemon-settings.after-chi {
+    margin-left: 2px;
+  }
   .daemon-settings {
     flex: none;
     appearance: none;

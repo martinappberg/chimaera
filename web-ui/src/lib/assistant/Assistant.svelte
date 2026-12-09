@@ -1,22 +1,23 @@
 <script lang="ts">
   /**
-   * The workspace assistant's floating surface: a puck the user places, and
-   * the card it opens into — one field, the latest exchange, nothing else.
+   * chi, the workspace assistant, as a floating card: a header, the latest
+   * exchange, one field. Closed, chi is only the χ in the rail's footer
+   * (`App.svelte`); the card rises from there, can be dragged anywhere, and
+   * can be attached as the window's side pane (`AssistantPanel.svelte`).
    * The conversation is the workspace's bound Mastermind chat (the daemon's
-   * privileged session), created on the first question; "open as a pane"
-   * hands the same chat to the layout, where it is an ordinary chat tab.
+   * privileged session), created on the first question.
    *
-   * It never speaks first and never takes the keyboard unasked: the shortcut
-   * or a click opens it, Escape puts it away and gives the keyboard back. A
-   * reply that lands while it is put away lights the puck's dot, no more.
-   * Every question carries what the window showed when it was asked
-   * (`assistantState.svelte.ts`, `context.ts`); the user manages none of it.
+   * It never opens or takes the keyboard unasked: the shortcut or the χ opens
+   * it, Escape closes it and gives the keyboard back. Every question carries
+   * what the window showed when it was asked (`assistantState.svelte.ts`,
+   * `context.ts`); the user manages none of it. The few choices there are
+   * (which agent, back to its corner) sit behind the header's menu.
    *
-   * A spoken question (the mic, the composer's dictation relay) is answered
-   * aloud with the device's voice, and any key or press stops it.
+   * A spoken question (the mic) is answered aloud with the device's voice,
+   * and any key or press stops it.
    */
   import { tick, untrack } from "svelte";
-  import BrandMark from "../shared/BrandMark.svelte";
+  import { contextMenu, type ContextMenuEntry } from "../shared/contextMenu.svelte";
   import Markdown from "../chat/Markdown.svelte";
   import { acquireChat, releaseChat, type ChatTransport } from "../chat/chatPool";
   import type { OpenPathFn } from "../chat/paths";
@@ -30,7 +31,8 @@
   import {
     assistantSnapshot,
     assistantUi,
-    setAssistantForm,
+    setAssistantAttached,
+    setAssistantOpen,
     setAssistantPlace,
     takeAssistantAsk,
     type AssistantPlace,
@@ -45,20 +47,15 @@
     session: Session | null;
     /** Re-read the workspaces (the binding) after a create. */
     refresh: () => Promise<void>;
-    /** Hand the chat to the layout as a pane. */
-    onExpand: (sessionId: string) => void;
     onOpenPath?: OpenPathFn;
-    /** It replied unseen, or waits on the user: the puck's dot. */
-    attention: boolean;
   }
-  let { wsId, cfg, session, refresh, onExpand, onOpenPath, attention }: Props = $props();
+  let { wsId, cfg, session, refresh, onOpenPath }: Props = $props();
 
   type Agent = "claude" | "codex";
   const AGENT_KEY = "chimaera.assistant.agent";
   /** Speech stops here: an answer is short, and a long one is read, not heard. */
   const SPEAK_MAX = 700;
   const DRAG_SLOP = 4;
-  const PUCK = 36;
 
   function readAgent(): Agent {
     try {
@@ -344,9 +341,10 @@
     el.style.overflowY = el.scrollHeight > 168 ? "auto" : "hidden";
   });
 
-  function putAway(): void {
+  function close(): void {
     if (dictation.active) dictation.cancel();
-    setAssistantForm("puck");
+    hush();
+    setAssistantOpen(false);
     const back = opener;
     opener = null;
     if (back !== null && back.isConnected) back.focus();
@@ -364,7 +362,7 @@
     } else if (e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();
-      putAway();
+      close();
     }
   }
 
@@ -378,16 +376,8 @@
     }
   }
 
-  function open(): void {
-    snap = assistantSnapshot();
-    const active = document.activeElement;
-    if (active instanceof HTMLElement) opener = active;
-    setAssistantForm("card");
-    void tick().then(() => field?.focus());
-  }
-
-  function switchAgent(): void {
-    const next: Agent = shownAgent === "codex" ? "claude" : "codex";
+  function useAgent(next: Agent): void {
+    if (next === shownAgent) return;
     agent = next;
     try {
       localStorage.setItem(AGENT_KEY, next);
@@ -398,17 +388,51 @@
     if (cfg !== null) void create();
   }
 
-  // --- dragging ---------------------------------------------------------------
+  /** The few choices, out of sight until asked for. */
+  function openMenu(e: MouseEvent): void {
+    const box = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    const busy = waiting || running;
+    const items: ContextMenuEntry[] = [
+      { label: "Answer with Claude", checked: shownAgent === "claude", disabled: busy, onSelect: () => useAgent("claude") },
+      { label: "Answer with Codex", checked: shownAgent === "codex", disabled: busy, onSelect: () => useAgent("codex") },
+    ];
+    if (assistantUi.place !== null) {
+      items.push("separator", { label: "Back to its corner", onSelect: () => setAssistantPlace(null) });
+    }
+    contextMenu.openAtPoint(box.right, box.bottom + 4, items, { alignRight: true });
+  }
 
-  let drag: { dx: number; dy: number; x0: number; y0: number; moved: boolean; puck: boolean } | null = null;
+  // --- where it sits ----------------------------------------------------------
+
+  /** Home: hanging off the χ in the rail's footer, growing up from it. */
+  let home = $state<{ left: number; bottom: number; width: number }>({ left: 8, bottom: 36, width: 340 });
+  function findHome(): void {
+    const glyph = document.querySelector<HTMLElement>("[data-chi-home]");
+    const box = glyph?.getBoundingClientRect();
+    if (box === undefined || box.width === 0) {
+      home = { left: 8, bottom: 36, width: 340 };
+      return;
+    }
+    const rail = glyph?.closest<HTMLElement>("[data-chi-rail]")?.getBoundingClientRect();
+    // As wide as the rail it rises over, so it stays off the panes where
+    // the rail allows; never too narrow to read an answer in.
+    const width = Math.min(340, Math.max(300, (rail?.width ?? 0) - 16));
+    home = { left: (rail?.left ?? 0) + 8, bottom: Math.max(8, window.innerHeight - box.top + 6), width };
+  }
+  $effect(() => {
+    void assistantUi.focus;
+    findHome();
+    window.addEventListener("resize", findHome);
+    return () => window.removeEventListener("resize", findHome);
+  });
+
+  let drag: { dx: number; dy: number; x0: number; y0: number; moved: boolean } | null = null;
   let dragAt = $state<{ left: number; top: number } | null>(null);
 
-  function onDragDown(e: PointerEvent, puck: boolean): void {
+  function onDragDown(e: PointerEvent): void {
     if (e.button !== 0 || root === null) return;
-    // A press on the puck must not take the selection the question is about.
-    if (puck) e.preventDefault();
     const box = root.getBoundingClientRect();
-    drag = { dx: e.clientX - box.left, dy: e.clientY - box.top, x0: e.clientX, y0: e.clientY, moved: false, puck };
+    drag = { dx: e.clientX - box.left, dy: e.clientY - box.top, x0: e.clientX, y0: e.clientY, moved: false };
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
   }
   function onDragMove(e: PointerEvent): void {
@@ -424,11 +448,7 @@
   function onDragUp(): void {
     const d = drag;
     drag = null;
-    if (d === null) return;
-    if (!d.moved) {
-      if (d.puck) open();
-      return;
-    }
+    if (d === null || !d.moved) return;
     if (root !== null && dragAt !== null) {
       const box = root.getBoundingClientRect();
       const right = window.innerWidth - dragAt.left - box.width;
@@ -448,224 +468,170 @@
   const where = $derived(
     dragAt !== null
       ? `left:${dragAt.left}px;top:${dragAt.top}px`
-      : `${place.h}:min(${place.x}px, calc(100vw - ${PUCK + 8}px));${place.v}:min(${place.y}px, calc(100vh - ${PUCK + 8}px))`,
+      : place !== null
+        ? `${place.h}:min(${place.x}px, calc(100vw - 120px));${place.v}:min(${place.y}px, calc(100vh - 80px))`
+        : `left:${home.left}px;bottom:${home.bottom}px;width:${home.width}px`,
+  );
+  /** Grows away from where it is anchored. */
+  const origin = $derived(
+    place === null ? "bottom left" : `${place.v} ${place.h}`,
   );
 </script>
 
-{#if assistantUi.form === "puck"}
-  <div class="assistant" bind:this={root} style={where}>
-    <button
-      type="button"
-      class="puck"
-      class:busy={running || waiting}
-      aria-label={`Assistant${keyHintSuffix("mastermind")}`}
-      title={`Assistant${keyHintSuffix("mastermind")}`}
-      onpointerdown={(e) => onDragDown(e, true)}
-      onpointermove={onDragMove}
-      onpointerup={onDragUp}
-      onpointercancel={onDragUp}
-      onkeydown={(e) => {
-        if (e.key === "Enter" || e.key === " ") {
-          e.preventDefault();
-          open();
-        }
-      }}
-    >
-      <BrandMark size={18} busy={running || waiting} />
-      {#if attention}<span class="dot" aria-label="The assistant replied"></span>{/if}
-    </button>
-  </div>
-{:else if assistantUi.form === "card"}
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<div
+  class="chi"
+  class:dragging={dragAt !== null}
+  bind:this={root}
+  style="{where};transform-origin:{origin}"
+  role="dialog"
+  aria-label="chi, the workspace assistant"
+  tabindex="-1"
+  onpointerdowncapture={onCardPress}
+>
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
-    class="assistant card"
-    bind:this={root}
-    style={where}
-    role="dialog"
-    aria-label="Assistant"
-    tabindex="-1"
-    onpointerdowncapture={onCardPress}
+    class="head"
+    onpointerdown={(e) => {
+      if (!(e.target as HTMLElement).closest("button")) onDragDown(e);
+    }}
+    onpointermove={onDragMove}
+    onpointerup={onDragUp}
+    onpointercancel={onDragUp}
+    ondblclick={(e) => {
+      if (!(e.target as HTMLElement).closest("button")) setAssistantPlace(null);
+    }}
   >
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div
-      class="head"
-      onpointerdown={(e) => {
-        if (!(e.target as HTMLElement).closest("button")) onDragDown(e, false);
-      }}
-      onpointermove={onDragMove}
-      onpointerup={onDragUp}
-      onpointercancel={onDragUp}
-    >
-      <BrandMark size={15} busy={running || waiting} />
-      <button
-        type="button"
-        class="agent"
-        title={`Switch to ${shownAgent === "codex" ? "claude" : "codex"}${cfg !== null ? " (starts a new conversation)" : ""}`}
-        disabled={waiting || running}
-        onclick={switchAgent}>{shownAgent}</button
-      >
-      <span class="grow"></span>
-      {#if chatId !== null}
-        <button type="button" class="act" title="Open as a pane" aria-label="Open as a pane" onclick={() => onExpand(chatId)}>
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2zM14 4v16" /></svg>
-        </button>
-      {/if}
-      <button type="button" class="act" title="Put away (Esc)" aria-label="Put away" onclick={putAway}>
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14" /></svg>
-      </button>
+    <span class="glyph" class:busy={running || waiting} aria-hidden="true">χ</span>
+    <span class="name">chi</span>
+    <span class="grow"></span>
+    <button type="button" class="act" title="More" aria-label="More" aria-haspopup="menu" onclick={openMenu}>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 12h.01M12 12h.01M18 12h.01" /></svg>
+    </button>
+    {#if chatId !== null}
       <button
         type="button"
         class="act"
-        title={`Hide${keyHintSuffix("mastermind")}`}
-        aria-label="Hide the assistant"
-        onclick={() => setAssistantForm("hidden")}
+        title="Attach as a side pane"
+        aria-label="Attach as a side pane"
+        onclick={() => setAssistantAttached(true)}
       >
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" /></svg>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2zM14 4v16" /></svg>
       </button>
-    </div>
-
-    {#if question !== null || error !== null || failed || needsYou}
-      <div class="body" aria-live="polite">
-        {#if question !== null}<div class="q">{question}</div>{/if}
-        {#if answer !== ""}
-          <div class="a"><Markdown text={answer} streaming={running} visible {onOpenPath} /></div>
-        {:else if question !== null && (running || waiting) && error === null}
-          <div class="quiet">{creating ? "Starting…" : "Thinking…"}</div>
-        {/if}
-        {#if needsYou && chatId !== null}
-          <button type="button" class="line" onclick={() => onExpand(chatId)}>It needs your OK to go on. Open it</button>
-        {:else if failed && cfg !== null}
-          <button type="button" class="line" onclick={() => onExpand(cfg.session_id)}>It couldn’t start. See why</button>
-        {/if}
-        {#if error !== null}<div class="err">{error}</div>{/if}
-      </div>
     {/if}
+    <button type="button" class="act" title={`Close${keyHintSuffix("mastermind")}`} aria-label="Close chi" onclick={close}>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" /></svg>
+    </button>
+  </div>
 
-    <div class="ask">
-      {#if dictation.active}
-        <div class="heard" aria-live="polite">{heard === "" ? "Listening…" : heard}</div>
-      {:else}
-        <textarea
-          bind:this={field}
-          bind:value={draft}
-          rows="1"
-          placeholder="Ask"
-          aria-label="Ask the assistant"
-          spellcheck="true"
-          onkeydown={onFieldKey}
-        ></textarea>
+  {#if question !== null || error !== null || failed || needsYou}
+    <div class="body" aria-live="polite">
+      {#if question !== null}<div class="q">{question}</div>{/if}
+      {#if answer !== ""}
+        <div class="a"><Markdown text={answer} streaming={running} visible {onOpenPath} /></div>
+      {:else if question !== null && (running || waiting) && error === null}
+        <div class="quiet">{creating ? "Starting…" : "Thinking…"}</div>
       {/if}
-      {#if hostCanDictate()}
-        <button
-          type="button"
-          class="act mic"
-          class:on={dictation.active}
-          title={dictation.active ? "Stop and ask" : "Speak"}
-          aria-label={dictation.active ? "Stop and ask" : "Speak"}
-          aria-pressed={dictation.active}
-          onclick={() => void toggleMic()}
-        >
-          <svg viewBox="0 0 24 24" aria-hidden="true"
-            ><path d="M9 5a3 3 0 0 1 6 0v6a3 3 0 0 1-6 0zM5 11a7 7 0 0 0 14 0M12 18v3" /></svg
-          >
-        </button>
+      {#if needsYou && chatId !== null}
+        <button type="button" class="line" onclick={() => setAssistantAttached(true)}>It needs your OK to go on. Open it</button>
+      {:else if failed && cfg !== null}
+        <button type="button" class="line" onclick={() => setAssistantAttached(true)}>It couldn’t start. See why</button>
       {/if}
+      {#if error !== null}<div class="err">{error}</div>{/if}
     </div>
-    {#if dictation.error !== null}
-      <div class="err foot">{dictation.error}</div>
-    {:else if seen !== ""}
-      <div class="seen" title="What the assistant is told you are looking at">{seen}</div>
+  {/if}
+
+  <div class="ask">
+    {#if dictation.active}
+      <div class="heard" aria-live="polite">{heard === "" ? "Listening…" : heard}</div>
+    {:else}
+      <textarea
+        bind:this={field}
+        bind:value={draft}
+        rows="1"
+        placeholder="Ask chi"
+        aria-label="Ask chi"
+        spellcheck="true"
+        onkeydown={onFieldKey}
+      ></textarea>
+    {/if}
+    {#if hostCanDictate()}
+      <button
+        type="button"
+        class="act mic"
+        class:on={dictation.active}
+        title={dictation.active ? "Stop and ask" : "Speak"}
+        aria-label={dictation.active ? "Stop and ask" : "Speak"}
+        aria-pressed={dictation.active}
+        onclick={() => void toggleMic()}
+      >
+        <svg viewBox="0 0 24 24" aria-hidden="true"
+          ><path d="M9 5a3 3 0 0 1 6 0v6a3 3 0 0 1-6 0zM5 11a7 7 0 0 0 14 0M12 18v3" /></svg
+        >
+      </button>
     {/if}
   </div>
-{/if}
+  {#if dictation.error !== null}
+    <div class="err foot">{dictation.error}</div>
+  {:else if seen !== ""}
+    <div class="seen" title="What chi is told you are looking at">{seen}</div>
+  {/if}
+</div>
 
 <style>
-  .assistant {
+  .chi {
     position: fixed;
     z-index: 60;
-    font-family: var(--ui-font);
-    font-size: var(--text-md);
-    color: var(--fg);
-  }
-  .puck {
-    position: relative;
-    width: 36px;
-    height: 36px;
-    display: grid;
-    place-items: center;
-    padding: 0;
-    border-radius: 50%;
-    border: 1px solid var(--edge);
-    background: var(--bg);
-    color: var(--muted);
-    box-shadow: var(--overlay-shadow);
-    cursor: pointer;
-    touch-action: none;
-    opacity: 0.72;
-    transition: opacity 0.12s ease;
-  }
-  .puck:hover,
-  .puck:focus-visible,
-  .puck.busy {
-    opacity: 1;
-  }
-  .puck:focus-visible {
-    outline: var(--focus-ring);
-    outline-offset: 2px;
-  }
-  .dot {
-    position: absolute;
-    top: 1px;
-    right: 1px;
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: var(--accent);
-    border: 1.5px solid var(--bg);
-  }
-  .card {
-    width: min(380px, calc(100vw - 16px));
+    width: min(360px, calc(100vw - 16px));
     max-height: min(70vh, 560px);
     display: flex;
     flex-direction: column;
+    font-family: var(--ui-font);
+    font-size: var(--text-md);
+    color: var(--fg);
     border: 1px solid var(--edge);
     border-radius: var(--overlay-radius);
-    background: var(--bg);
+    background: var(--overlay-bg, var(--bg));
     box-shadow: var(--overlay-shadow);
     overflow: hidden;
     outline: none;
+    animation: chi-open 0.14s ease-out;
   }
-  .card:focus-within {
+  .chi.dragging {
+    animation: none;
+  }
+  .chi:focus-within {
     border-color: var(--focus-edge);
   }
   .head {
     flex: none;
     display: flex;
     align-items: center;
-    gap: 6px;
-    padding: 6px 6px 4px 10px;
+    gap: 2px;
+    padding: 5px 5px 3px 11px;
     cursor: grab;
     touch-action: none;
     user-select: none;
     -webkit-user-select: none;
   }
+  .glyph {
+    font-family: "STIX Two Math", "Cambria Math", "Times New Roman", Georgia, serif;
+    font-style: italic;
+    font-size: 17px;
+    line-height: 1;
+    color: var(--accent-text);
+    margin-right: 5px;
+  }
+  .glyph.busy {
+    animation: chi-think 1.3s ease-in-out infinite;
+  }
+  .name {
+    font-family: var(--name-font);
+    font-size: var(--text-sm);
+    color: var(--muted);
+  }
   .grow {
     flex: 1;
-  }
-  .agent {
-    appearance: none;
-    border: 0;
-    background: none;
-    padding: 1px 4px;
-    border-radius: 4px;
-    font-family: var(--mono);
-    font-size: var(--text-xs);
-    color: var(--muted);
-    cursor: pointer;
-  }
-  .agent:hover:not(:disabled) {
-    color: var(--fg);
-    background: var(--row-hover);
   }
   .act {
     appearance: none;
@@ -686,7 +652,6 @@
     background: var(--row-hover);
   }
   .act:focus-visible,
-  .agent:focus-visible,
   .line:focus-visible {
     outline: var(--focus-ring);
     outline-offset: 1px;
@@ -758,6 +723,8 @@
     align-items: flex-end;
     gap: 4px;
     padding: 6px 6px 6px 12px;
+  }
+  .body + .ask {
     border-top: 1px solid var(--edge);
   }
   textarea,
@@ -790,5 +757,25 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+  @keyframes chi-open {
+    from {
+      opacity: 0;
+      transform: scale(0.96);
+    }
+  }
+  @keyframes chi-think {
+    50% {
+      opacity: 0.35;
+    }
+  }
+  :global(html.app-hidden) .glyph.busy {
+    animation-play-state: paused;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .chi,
+    .glyph.busy {
+      animation: none;
+    }
   }
 </style>

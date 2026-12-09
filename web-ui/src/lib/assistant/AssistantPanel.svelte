@@ -1,0 +1,294 @@
+<script lang="ts">
+  /**
+   * chi attached: the window's one right-hand side pane, holding the same
+   * conversation the card asks, in full. A sibling of the pane cards (same
+   * radius and edge), never a tab: it cannot be mixed into a pane's tabs,
+   * split or dragged between panes. On a window too narrow to keep the panes
+   * usable it lies over the stage's right edge instead of crushing them.
+   * The shell (width, resize edge, overlay rule) is the old Mastermind
+   * panel's, with its state (`dashboard/mastermindPanelState.svelte.ts`).
+   */
+  import ChatView from "../chat/ChatView.svelte";
+  import type { OpenPathFn } from "../chat/paths";
+  import { keyHintSuffix } from "../shared/keybindings";
+  import { startResizeDrag } from "../shared/resizeDrag";
+  import type { Session } from "../workspace/sessions";
+  import {
+    mastermindPanel,
+    setMastermindPanelWidth,
+    PANEL_DEFAULT,
+    PANEL_MAX,
+    PANEL_MIN,
+  } from "../dashboard/mastermindPanelState.svelte";
+  import { untrack } from "svelte";
+  import { acquireChat, releaseChat } from "../chat/chatPool";
+  import { assistantUi, setAssistantAttached, setAssistantOpen, takeAssistantAsk } from "./assistantState.svelte";
+  import { composeAssistantMessage } from "./context";
+
+  interface Props {
+    session: Session;
+    /** The window body's width (rail + stage + this): docked or overlaid. */
+    hostWidth: number;
+    onOpenFile: (path: string) => void;
+    onOpenPath: OpenPathFn;
+  }
+  let { session, hostWidth, onOpenFile, onOpenPath }: Props = $props();
+
+  /** What the panes keep beside a docked pane before it overlays instead. */
+  const STAGE_MIN = 560;
+
+  let dragWidth = $state<number | null>(null);
+  const preferred = $derived(dragWidth ?? mastermindPanel.width);
+  const overlay = $derived(hostWidth > 0 && hostWidth - preferred < STAGE_MIN);
+  const maxWidth = $derived(
+    hostWidth > 0 ? Math.max(PANEL_MIN, Math.min(PANEL_MAX, hostWidth - (overlay ? 48 : STAGE_MIN))) : PANEL_MAX,
+  );
+  const width = $derived(Math.min(preferred, maxWidth));
+
+  function onResizeDown(e: PointerEvent): void {
+    if (e.button !== 0) return;
+    const startW = width;
+    dragWidth = startW;
+    startResizeDrag(e, {
+      axis: "x",
+      initial: startW,
+      frame: false,
+      escape: false,
+      cancelRestores: false,
+      compute: (x, startX) => Math.min(Math.max(startW + (startX - x), PANEL_MIN), maxWidth),
+      apply: (w) => {
+        dragWidth = w;
+      },
+      onEnd: () => {
+        if (dragWidth !== null) setMastermindPanelWidth(dragWidth);
+        dragWidth = null;
+      },
+    });
+  }
+
+  let focused = $state(false);
+  let cardEl = $state<HTMLElement | null>(null);
+  function syncFocus(): void {
+    focused = cardEl !== null && cardEl.contains(document.activeElement);
+  }
+  // A question asked from elsewhere (the reply box's side question) goes
+  // into this conversation with its context, as the card would send it.
+  // Held until the chat is connected; a refused send says so in the pane.
+  let sendError = $state<string | null>(null);
+  $effect(() => {
+    const id = session.id;
+    const chat = acquireChat(id);
+    $effect(() => {
+      if (assistantUi.ask === null || !chat.store.connected) return;
+      untrack(() => {
+        const a = takeAssistantAsk();
+        if (a === null) return;
+        const text = composeAssistantMessage(a.snapshot.ctx, a.words);
+        sendError = chat.socket.send({ type: "send", blocks: [{ type: "text", text }] })
+          ? null
+          : "Not connected, so the side question was not sent. Ask it again.";
+      });
+    });
+    return () => releaseChat(id);
+  });
+  // A summon (the shortcut, the χ) puts the keyboard in the composer.
+  $effect(() => {
+    if (assistantUi.focus === 0) return;
+    queueMicrotask(() => cardEl?.querySelector<HTMLElement>("textarea, [contenteditable='true']")?.focus());
+  });
+</script>
+
+<aside
+  class="chipanel"
+  class:overlay
+  class:resizing={dragWidth !== null}
+  style:width="{width + (overlay ? 16 : 8)}px"
+  aria-label="chi, the workspace assistant"
+>
+  <div
+    class="resize"
+    role="separator"
+    aria-orientation="vertical"
+    aria-label="Resize chi"
+    title="drag to resize · double-click to reset"
+    onpointerdown={onResizeDown}
+    ondblclick={() => setMastermindPanelWidth(PANEL_DEFAULT)}
+  ></div>
+  <div class="card" class:focused bind:this={cardEl} onfocusin={syncFocus} onfocusout={() => queueMicrotask(syncFocus)}>
+    <div class="head">
+      <span class="glyph" aria-hidden="true">χ</span>
+      <span class="name">chi</span>
+      <span class="grow"></span>
+      <button type="button" class="act" title="Float as a card" aria-label="Float as a card" onclick={() => setAssistantAttached(false)}>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4h9a2 2 0 0 1 2 2v9M4 10a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z" /></svg>
+      </button>
+      <button type="button" class="act" title={`Close${keyHintSuffix("mastermind")}`} aria-label="Close chi" onclick={() => setAssistantOpen(false)}>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" /></svg>
+      </button>
+    </div>
+    {#if sendError !== null}<div class="err" role="alert">{sendError}</div>{/if}
+    <div class="chat">
+      {#key session.id}
+        <ChatView {session} {focused} visible {onOpenFile} {onOpenPath} />
+      {/key}
+    </div>
+  </div>
+</aside>
+
+<style>
+  .chipanel {
+    position: relative;
+    flex: none;
+    display: flex;
+    min-width: 0;
+    min-height: 0;
+    /* The stage's own 8px padding is the gap on the left; match it on the
+       other three sides so the card lines up with the pane cards. */
+    padding: 8px 8px 8px 0;
+    background: var(--bg);
+    animation: chi-in 0.16s ease-out;
+  }
+  .chipanel.overlay {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 25;
+    padding: 8px;
+    background: transparent;
+  }
+
+  .card {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg);
+    border: 1px solid var(--edge);
+    border-radius: 10px;
+    overflow: hidden;
+    transition: border-color 0.12s ease;
+  }
+  .card.focused {
+    border-color: var(--focus-edge);
+  }
+  .overlay .card {
+    box-shadow: -14px 0 36px rgba(0, 0, 0, 0.22);
+  }
+
+  /* The resize edge: the rail-resize idiom — invisible until hovered or
+     dragged, then an accent hairline in the gap beside the card. */
+  .resize {
+    position: absolute;
+    top: 8px;
+    bottom: 8px;
+    left: -6px;
+    width: 10px;
+    cursor: col-resize;
+    z-index: 2;
+  }
+  .overlay .resize {
+    left: 2px;
+  }
+  .resize::after {
+    content: "";
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 4px;
+    width: 2px;
+    border-radius: 1px;
+    background: transparent;
+    transition: background-color 0.12s ease;
+  }
+  .resize:hover::after,
+  .resizing .resize::after {
+    background: color-mix(in srgb, var(--accent) 60%, transparent);
+  }
+  .resizing {
+    user-select: none;
+  }
+
+  @keyframes chi-in {
+    from {
+      opacity: 0;
+      transform: translateX(10px);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .chipanel {
+      animation: none;
+    }
+  }
+
+  .head {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    height: var(--pane-tab-height, 30px);
+    padding: 0 5px 0 11px;
+    border-bottom: 1px solid var(--edge);
+  }
+  .glyph {
+    font-family: "STIX Two Math", "Cambria Math", "Times New Roman", Georgia, serif;
+    font-style: italic;
+    font-size: 17px;
+    line-height: 1;
+    color: var(--accent-text);
+    margin-right: 5px;
+  }
+  .name {
+    font-family: var(--name-font);
+    font-size: var(--text-sm);
+    color: var(--muted);
+  }
+  .grow {
+    flex: 1;
+  }
+  .act {
+    appearance: none;
+    flex: none;
+    width: 24px;
+    height: 24px;
+    display: grid;
+    place-items: center;
+    padding: 0;
+    border: 0;
+    border-radius: 5px;
+    background: none;
+    color: var(--muted);
+    cursor: pointer;
+  }
+  .act:hover {
+    color: var(--fg);
+    background: var(--row-hover);
+  }
+  .act:focus-visible {
+    outline: var(--focus-ring);
+    outline-offset: 1px;
+  }
+  .act svg {
+    width: 15px;
+    height: 15px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.7;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  .err {
+    flex: none;
+    padding: 6px 12px;
+    color: var(--err);
+    font-size: var(--text-sm);
+    border-bottom: 1px solid var(--edge);
+  }
+  .chat {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+</style>

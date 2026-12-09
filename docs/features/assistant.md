@@ -1,18 +1,19 @@
-# The workspace assistant (side chat)
+# chi, the workspace assistant (side chat)
 
-A small chat that floats over the workbench and knows the workspace: which agents are running and what they are doing, what is open, what the user is looking at and has selected. It answers in a sentence or two, opens the file or session an answer is about, and hands real work to an agent (it can message any agent, start one, or stop a turn). It is the workspace's Mastermind session given a new surface and a new role: an assistant, not a manager. One switch turns the whole feature off.
+**chi** (χ) is a small chat that knows the workspace: which agents are running and what they are doing, what is open, what the user is looking at and has selected. It answers in a sentence or two, opens the file or session an answer is about, and hands real work to an agent (it can message any agent, start one, or stop a turn). It is the workspace's Mastermind session given a new surface and a new role: an assistant, not a manager. One switch turns the whole feature off.
 
-**Where it lives (shared):** UI `web-ui/src/lib/assistant/` ([map](../../web-ui/src/lib/assistant/AGENTS.md)): `Assistant.svelte` (the puck and the card), `assistantState.svelte.ts` (form, place, the ask bus), `context.ts` (the context block); mounted in `web-ui/src/App.svelte` (`AssistantView`, `assistantSnapshot`, `onAssistantShow`); the reply box `web-ui/src/lib/chat/SelectionReply.svelte` (`onSide`) and the transcript fold in `web-ui/src/lib/chat/ChatView.svelte`. Daemon `crates/chimaera-server/src/launcher.rs` (`MASTERMIND_SYSTEM_PROMPT`, the role), `mcp.rs` (the Mastermind tier, the `show` tool), `ws/frames.rs` (`assistant_show`), `workspaces.rs` (`mastermind_enabled`, default on). Wire: `PUT /api/v1/workspaces/{id}/mastermind` (unchanged), the `/ws/events` frame `{"type":"assistant_show","session_id","workspace_id","path","line","target"}`. The binding, routes, tier and roster filters are the Mastermind's: [dashboard.md](dashboard.md#the-mastermind-panel), [agent-communication.md](agent-communication.md#the-mastermind-inside-it).
+**Where it lives (shared):** UI `web-ui/src/lib/assistant/` ([map](../../web-ui/src/lib/assistant/AGENTS.md)): `Assistant.svelte` (the floating card), `AssistantPanel.svelte` (the attached side pane), `assistantState.svelte.ts` (open, attached, place, the ask bus), `context.ts` (the context block); mounted in `web-ui/src/App.svelte` (the χ in the rail footer, `AssistantView`, `AssistantPanelView`, `assistantSnapshot`, `onAssistantShow`); the reply box `web-ui/src/lib/chat/SelectionReply.svelte` (`onSide`) and the transcript fold in `web-ui/src/lib/chat/ChatView.svelte`. Daemon `crates/chimaera-server/src/launcher.rs` (`MASTERMIND_SYSTEM_PROMPT`, the role), `mcp.rs` (the Mastermind tier, the `show` tool), `ws/frames.rs` (`assistant_show`), `workspaces.rs` (`mastermind_enabled`, default on). Wire: `PUT /api/v1/workspaces/{id}/mastermind` (unchanged), the `/ws/events` frame `{"type":"assistant_show","session_id","workspace_id","path","line","target"}`. The binding, routes, tier and roster filters are the Mastermind's: [dashboard.md](dashboard.md#the-mastermind-panel), [agent-communication.md](agent-communication.md#the-mastermind-inside-it).
 
-## The puck and the card
+## Where it lives in the window
 
-- **What & when.** In a workspace window, a 36 px round button (the brand mark) floats over the workbench, by default near the bottom-right corner, clear of a chat's send button. A click, or **⌘J** (`keys.mastermind`, labelled "Assistant", rebindable), opens it into a card at the same place: a header, the latest exchange, one field. Quick Open has "Assistant".
-- **Three forms** (`assistantState.svelte.ts`, `AssistantForm`): `puck`, `card`, `hidden`. The header's minus or **Escape** puts the card away to the puck and gives the keyboard back to whatever had it; the header's × hides it entirely until ⌘J. ⌘J on an open card puts it away. The form lasts for the tab's life (`sessionStorage`; a card comes back as the puck after a reload), the place across restarts (`localStorage`).
-- **Dragging.** The puck and the card's header drag it anywhere in the window. The place is stored as a distance from the nearer edge on each axis, so it keeps its corner when the window resizes. A press that does not move 4 px is a click.
-- **Never invasive.** It never opens by itself and never takes the keyboard unasked. A reply that lands while it is put away, or a permission it waits on, lights a dot on the puck (the per-window unread mark) and nothing else. A detached single-pane window has no assistant.
-- **The card shows the latest exchange only**: the question (three lines at most) and the answer, rendered by `chat/Markdown.svelte`. The whole conversation is in the pane (below).
-- **The field** grows with what is typed up to about seven lines, then scrolls. Enter sends, Shift+Enter is a new line. A faint line under it names what the assistant is told the user is looking at ("notes.md", "align.py · selection").
-- **Agent.** The header names the agent (`claude` or `codex`); clicking it switches to the other one, which starts a new conversation. The first question creates the session (`PUT …/mastermind {agent, mode: "auto", theme}`, Claude on the `sonnet` alias) and is sent once the chat connects; nothing runs before that.
+- **One quiet home.** Closed, chi is a single χ in the rail's footer strip, beside the settings gear: the strip that already holds what belongs to the whole workspace (host, branch, settings). It is one per window, it never moves with the panes, and it covers nothing. A click on it, or **⌘J** (`keys.mastermind`, labelled "chi", rebindable), opens chi; the same again closes it. Quick Open has "chi". A dot on the χ is the only signal chi ever gives: a reply not yet seen, or a permission it waits on.
+- **The card rises from the χ.** It hangs just above the footer, as wide as the rail (300 to 340 px), so in an ordinary window it lies over the file tree and leaves the panes alone. It holds a header (χ, "chi"), the latest exchange, and one field.
+- **Drag it out.** Dragging the header puts the card anywhere in the window; the place is kept across restarts as a distance from the nearer edge on each axis. Double-clicking the header, or the menu's "Back to its corner", sends it home.
+- **Never invasive.** It never opens by itself and never takes the keyboard unasked. **Escape** or × closes it and gives the keyboard back to whatever had it. A floating card does not reopen after a reload; an attached pane does. A detached single-pane window has no chi.
+- **Few controls, the rest behind a menu.** The header has three buttons: a "…" menu, attach, close. The menu holds the choices that are rarely made: answer with Claude or with Codex (switching starts a new conversation), and back to its corner. There is no setup step and no mode to pick.
+- **The card shows the latest exchange only**: the question (three lines at most) and the answer, rendered by `chat/Markdown.svelte`. The whole conversation is in the attached pane (below).
+- **The field** grows with what is typed up to about seven lines, then scrolls. Enter sends, Shift+Enter is a new line. A faint line under it names what chi is told the user is looking at ("notes.md", "align.py · selection").
+- **First use.** The first question creates the session (`PUT …/mastermind {agent, mode: "auto", theme}`, Claude on the `sonnet` alias) and is sent once the chat connects; nothing runs before that.
 
 ## What it knows: automatic context
 
@@ -30,11 +31,13 @@ A small chat that floats over the workbench and knows the workspace: which agent
 ## The side question from the reply box
 
 - **The reply box takes longer replies.** Selecting text in a chat transcript shows the reply button; its box is now a field that grows up to about six lines (Shift+Enter for a new line, Enter adds the reply to the composer as before).
-- **⌘Enter (Ctrl+Enter) asks the assistant instead.** The typed words go to the assistant with the passage as the selection and the chat it came from named; nothing lands in that chat's composer, and the card opens with the answer. A bare chord with no words does nothing. The box's enter glyph says so in its tooltip. Not offered in the assistant's own chat or while the feature is off.
+- **⌘Enter (Ctrl+Enter) asks the assistant instead.** The typed words go to the assistant with the passage as the selection and the chat it came from named; nothing lands in that chat's composer, and chi opens with the answer. A bare chord with no words does nothing. The box's enter glyph says so in its tooltip. Not offered in chi's own chat, in a detached window, or while the feature is off.
 
-## As a pane
+## Attached: a side pane, never a tab
 
-- **"Open as a pane"** (the card header) opens the same chat as an ordinary chat tab named "Assistant", which can be split, moved, zoomed or detached like any other, and the card goes back to the puck. The puck still asks the same conversation. Closing the tab changes nothing: the session lives until the workspace unbinds it.
+- **Attach** (the card header) turns chi into the window's one right-hand side pane (`AssistantPanel.svelte`): the same conversation in full, in an ordinary chat view, beside the panes with their radius and edge. It is not a tab: it cannot be mixed into a pane's tabs, split or moved between panes. Its edge resizes it (300 to 640 px); on a window too narrow to keep 560 px of panes it lies over the stage's right edge instead of squeezing them.
+- **Float** (the pane header) turns it back into the card; × or ⌘J closes it, and the χ or ⌘J brings it back attached.
+- **The side question still works** while attached: it is sent into the pane's conversation with its context.
 - **Not in the roster.** The session stays out of the rail's agents, the dashboard and the counts (`isMastermind`), as before.
 
 ## Voice
@@ -44,9 +47,9 @@ A small chat that floats over the workbench and knows the workspace: which agent
 
 ## The switch
 
-- **`mastermind.enabled`** (Settings → Agents → **Assistant**, daemon scope, **default on** since 2026-12-08). Off: no puck, ⌘J passes through, no Quick Open entry, the `keys.mastermind` row is hidden (`settings/gates.ts`), and the daemon retires a bound session exactly as it retired the Mastermind (no tier, never respawned, the binding kept).
-- **Needs agent communication.** The tier is `comms::enabled && mastermind_tier()`: with "Agents can see and message each other" off the assistant is off too: the window shows no puck (`App.svelte` `mastermindOn` reads both settings) and the setting's note says so.
-- **The old surfaces are unmounted, not deleted**: `dashboard/MastermindPanel.svelte`, `MastermindDock.svelte` and the pane bar's corner icon stay on disk; nothing opens them.
+- **`mastermind.enabled`** (Settings → Agents → **chi, the workspace assistant**, daemon scope, **default on** since 2026-12-08). Off: no χ, ⌘J passes through, no Quick Open entry, the `keys.mastermind` row is hidden (`settings/gates.ts`), and the daemon retires a bound session exactly as it retired the Mastermind (no tier, never respawned, the binding kept).
+- **Needs agent communication.** The tier is `comms::enabled && mastermind_tier()`: with "Agents can see and message each other" off the assistant is off too: the window shows no χ (`App.svelte` `mastermindOn` reads both settings) and the setting's note says so.
+- **The old surfaces are unmounted, not deleted**: `dashboard/MastermindPanel.svelte`, `MastermindDock.svelte` and the pane bar's corner icon stay on disk; nothing opens them. The side pane reuses the old panel's width state (`dashboard/mastermindPanelState.svelte.ts`).
 
 ## How to extend it
 
@@ -57,9 +60,9 @@ A small chat that floats over the workbench and knows the workspace: which agent
 ## Acceptance checks
 
 - `npm --prefix web-ui run test` (`assistant/context.test.ts`, `net/wireFixtures.test.ts` for `assistant_show`, `settings/gates.test.ts`); `cargo test -p chimaera-server mastermind` (default on, the switched-off retirement).
-- Live, with **verify-app**: ⌘J opens the card with the keyboard in it and Escape gives it back; a question about the focused file is answered from the context block; "show me where X is defined" opens the file at the line; open as a pane gives a chat tab named "Assistant" with the context block folded; a transcript selection → reply box → ⌘Enter asks the assistant and leaves the composer empty; the puck drags and keeps its place over a reload; light and dark.
+- Live, with **verify-app**: the χ sits in the rail footer; ⌘J opens the card above it with the keyboard in it and Escape gives it back; a question about the focused file is answered from the context block; "show me where X is defined" opens the file at the line; a transcript selection → reply box → ⌘Enter asks chi and leaves the composer empty; the card drags, keeps its place over a reload, and a double-click on its header sends it home; attach gives the right-hand side pane with the context blocks folded, float gives the card back; light and dark.
 
-**Verified live (2026-12-08, isolated daemon, real Claude Code, billed):** all of the above on a two-file workspace: first question answered in about eight seconds including the session's start; `show` opened `src/align.py` at line 6; the pane tab showed two questions with no context block; the side question named the passage's chat and answered across `notes.md` and `src/align.py`. Not exercised live: the mic and the spoken reply (no microphone in the preview), Codex as the assistant, an image region.
+**Verified live (2026-12-08, isolated daemon, real Claude Code, billed):** all of the above on a two-file workspace: first question answered in about eight seconds including the session's start; `show` opened `src/align.py` at line 6; the side question named the passage's chat and answered across `notes.md` and `src/align.py`; the side pane docked beside the panes at 1400 px and lay over them at 800 px. Not exercised live: the mic and the spoken reply (no microphone in the preview), Codex as the assistant, an image region, a side question while attached.
 
 ## Intent
 
@@ -70,6 +73,7 @@ In the maintainer's words (2026-12-08):
 - **Brief, with a way out.** "You dont want it to like say too much and become this long thing, or if it does you should have the option to like turn it into a thread/session that you can place somewhere"; "if you expand out the mastermind … it should become its own pane"; "it should still be able to float or come back and like live where you live."
 - **Context is automatic.** "I dont want the user to have to figure that out, it should be automatic + and you shouldnt have to have it, and it should work together with the 'reference in agent' we already have."
 - **The reply box.** "The reply we have right now is great but also needs to be polished so that you can write longer replies etc (and it expands out) and that you can instead ask side question, such as with cmd + enter or something, without this being invasive."
+- **Its name and its place.** "Its name should be chi and then the symbol chi (math symbol)." "It should have its natural place somewhere where it is not in the way and doesnt look weird … not taking up too much space but that you can drag it out if needed"; "not in every tab bar corner"; "it needs to have a REALLy well thought out none invasive place to live." "If you attach it I am not sure it should become a tab but … rather it can live as a pane only."
 - **One switch.** "This one should be allowed to message or steer any agent (if you dont want the feature opt out, you cannot customize it like that I feel)." "Keep it lean."
 - **Voice.** Voice in and voice out are wanted, with the provider's own voice where it has one; a bundled local voice model was rejected.
-- **Pending:** the product's name for it; whether a spoken back-and-forth session is wanted beyond one spoken question and answer; where it sits against the paid plan.
+- **Pending:** whether a spoken back-and-forth session is wanted beyond one spoken question and answer; where it sits against the paid plan.

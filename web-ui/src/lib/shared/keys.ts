@@ -154,8 +154,8 @@ export const ACTIONS = [
   },
   {
     id: "mastermind",
-    label: "Assistant",
-    description: "Summon or put away the workspace assistant.",
+    label: "chi",
+    description: "Open or close chi, the workspace assistant.",
     def: "Mod+j",
   },
   {
