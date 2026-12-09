@@ -183,13 +183,13 @@
   class:overlay
   class:resizing={dragWidth !== null}
   style:width="{width + (overlay ? 16 : 8)}px"
-  aria-label="chi, the workspace assistant"
+  aria-label="kai, the workspace assistant"
 >
   <div
     class="resize"
     role="separator"
     aria-orientation="vertical"
-    aria-label="Resize chi"
+    aria-label="Resize kai"
     title="drag to resize · double-click to reset"
     onpointerdown={onResizeDown}
     ondblclick={() => setMastermindPanelWidth(PANEL_DEFAULT)}
@@ -197,7 +197,7 @@
   <div class="card" class:focused bind:this={cardEl} onfocusin={syncFocus} onfocusout={() => queueMicrotask(syncFocus)}>
     <div class="head">
       <span class="glyph" aria-hidden="true">χ</span>
-      <span class="name">chi</span>
+      <span class="name">kai</span>
       <span class="grow"></span>
       <button
         type="button"
@@ -220,7 +220,7 @@
       <button type="button" class="act" title="Float as a card" aria-label="Float as a card" onclick={() => setAssistantAttached(false)}>
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4h9a2 2 0 0 1 2 2v9M4 10a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z" /></svg>
       </button>
-      <button type="button" class="act" title={`Close${keyHintSuffix("mastermind")}`} aria-label="Close chi" onclick={() => setAssistantOpen(false)}>
+      <button type="button" class="act" title={`Close${keyHintSuffix("mastermind")}`} aria-label="Close kai" onclick={() => setAssistantOpen(false)}>
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" /></svg>
       </button>
     </div>

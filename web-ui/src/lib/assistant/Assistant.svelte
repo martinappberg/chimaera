@@ -846,7 +846,7 @@
   bind:this={root}
   style="{where};transform-origin:{leaving ? leaveOrigin : origin};--chi-w:{dims.w}px;--chi-h:{dims.h}px;translate:{dragAt !== null ? '0 0' : `${shift.x}px ${shift.y}px`}"
   role="dialog"
-  aria-label="chi, the workspace assistant"
+  aria-label="kai, the workspace assistant"
   tabindex="-1"
   onpointerdowncapture={onCardPress}
 >
@@ -864,14 +864,14 @@
     }}
   >
     <span class="glyph" class:busy={running || waiting} aria-hidden="true">χ</span>
-    <span class="name">chi</span>
+    <span class="name">kai</span>
     <span class="grow"></span>
     <button
       type="button"
       class="act"
       class:on={pinned}
       title={pinned ? "Unpin: it goes back to the χ when you click elsewhere" : "Pin: keep it floating"}
-      aria-label="Keep chi floating"
+      aria-label="Keep kai floating"
       aria-pressed={pinned}
       onclick={togglePin}
     >
@@ -880,7 +880,7 @@
     <button type="button" class="act" title="More" aria-label="More" aria-haspopup="menu" onclick={openMenu}>
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 12h.01M12 12h.01M18 12h.01" /></svg>
     </button>
-    <button type="button" class="act" title={`Close${keyHintSuffix("mastermind")}`} aria-label="Close chi" onclick={close}>
+    <button type="button" class="act" title={`Close${keyHintSuffix("mastermind")}`} aria-label="Close kai" onclick={close}>
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" /></svg>
     </button>
   </div>
@@ -962,8 +962,8 @@
           bind:this={field}
           bind:value={draft}
           rows="1"
-          placeholder="Ask chi"
-          aria-label="Ask chi"
+          placeholder="Ask kai"
+          aria-label="Ask kai"
           spellcheck="true"
           onkeydown={(e) => {
             if (e.key === "Backspace" && draft === "" && referenced !== null) {

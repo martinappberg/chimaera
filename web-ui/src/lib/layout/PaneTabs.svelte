@@ -1008,8 +1008,8 @@
         <!-- The same selection, taken to chi (the workspace assistant). -->
         <button
           class="ref-btn chi"
-          title="ask chi about the selection"
-          aria-label="ask chi about the selection"
+          title="ask kai about the selection"
+          aria-label="ask kai about the selection"
           onclick={(e) => {
             e.stopPropagation();
             requestChi(e.currentTarget);

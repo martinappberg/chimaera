@@ -64,8 +64,8 @@
     <!-- The same selection, taken to chi (the workspace assistant) instead. -->
     <button
       class="ref-chip chi"
-      title="ask chi about this"
-      aria-label="ask chi about this"
+      title="ask kai about this"
+      aria-label="ask kai about this"
       onpointerdown={(e) => {
         e.preventDefault();
         e.stopPropagation();

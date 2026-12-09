@@ -315,8 +315,8 @@
       type="button"
       class="reply-icon chi"
       class:hidden={pos === null}
-      aria-label="Ask chi about this"
-      title="Ask chi about this"
+      aria-label="Ask kai about this"
+      title="Ask kai about this"
       style:left={pos !== null ? `${pos.x + ICON + 4}px` : undefined}
       style:top={pos !== null ? `${pos.y}px` : undefined}
       onpointerdown={(e) => e.preventDefault()}
@@ -366,8 +366,8 @@
         <button
           type="button"
           class="to-chi"
-          title={`Ask chi instead (${sideChord})`}
-          aria-label="Ask chi instead"
+          title={`Ask kai instead (${sideChord})`}
+          aria-label="Ask kai instead"
           onpointerdown={(e) => e.preventDefault()}
           onclick={(e) => {
             const from = e.currentTarget;

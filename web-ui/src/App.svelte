@@ -1288,7 +1288,7 @@
       },
       (err: unknown) => {
         // A chunk that can't load must not leave it "open" and unseen.
-        console.error("chi failed to load", err);
+        console.error("kai failed to load", err);
         setAssistantOpen(false);
       },
     );
@@ -1600,7 +1600,7 @@
     }
     // chi is out of the roster above; where it is named (a browser pane it
     // opened), it is named as itself, not as the agent that runs it.
-    if (mmSession !== null) names.set(mmSession.id, "chi");
+    if (mmSession !== null) names.set(mmSession.id, "kai");
     return names;
   });
 
@@ -4075,7 +4075,7 @@
       ? [
           {
             id: "mastermind",
-            label: "chi",
+            label: "kai",
             hint: "ask about this workspace",
             run: summonAssistant,
           },
@@ -6305,8 +6305,8 @@
             class="daemon-chi"
             class:on={assistantUi.open}
             data-chi-home
-            title="chi, the workspace assistant ({keyHint("mastermind")})"
-            aria-label="chi, the workspace assistant"
+            title="kai, the workspace assistant ({keyHint("mastermind")})"
+            aria-label="kai, the workspace assistant"
             aria-pressed={assistantUi.open}
             onpointerdown={(e) => e.preventDefault()}
             onclick={summonAssistant}

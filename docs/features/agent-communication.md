@@ -320,7 +320,7 @@ is not moved to the background: its result may be what the next step needs.
   terminal the hook carrier. Messages to it (`to: "mastermind"`) wake an auto-mode Mastermind
   and wait in the panel's inbox in ask-first mode.
 - **One switch.** All of the above holds only while `mastermind.enabled` is on (Settings →
-  Agents → **chi, the workspace assistant**, daemon scope, default on since 2026-12-08; [assistant.md](assistant.md)). Every agent-facing use reads the binding
+  Agents → **kai, the workspace assistant**, daemon scope, default on since 2026-12-08; [assistant.md](assistant.md)). Every agent-facing use reads the binding
   through one predicate, `crates/chimaera-server/src/workspaces.rs` `agent_mastermind`, which
   answers "none" while the setting is off. What a worker sees then: the comms paragraph and the
   `workspace_agents` / `message_agent` descriptions do not name a Mastermind; `to: "mastermind"`
