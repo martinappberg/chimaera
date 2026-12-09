@@ -506,7 +506,7 @@
       // unpersisted
     }
   }
-  const LEAVE_MS = 180;
+  const LEAVE_MS = 200;
   /** Going back: it shrinks away where it stands, then closes. */
   let leaving = $state(false);
   let leaveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -515,20 +515,21 @@
     leaveTimer = null;
     leaving = false;
   }
-  function leave(): void {
+  /** `handBack`: the keyboard returns to what had it (× and Escape). A
+   *  press elsewhere has already put it where the user pressed. */
+  function leave(handBack = false): void {
     if (leaving || root === null) return;
-    if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true) {
-      // The keyboard is already where the user pressed: no hand-back.
-      opener = null;
+    const end = () => {
+      leaveTimer = null;
+      if (!handBack) opener = null;
       close();
+    };
+    if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true) {
+      end();
       return;
     }
     leaving = true;
-    leaveTimer = setTimeout(() => {
-      leaveTimer = null;
-      opener = null;
-      close();
-    }, LEAVE_MS);
+    leaveTimer = setTimeout(end, LEAVE_MS);
   }
   $effect(() => () => {
     if (leaveTimer !== null) clearTimeout(leaveTimer);
@@ -558,7 +559,7 @@
     } else if (e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();
-      close();
+      leave(true);
     }
   }
 
@@ -839,7 +840,7 @@
     if (to instanceof Node && root !== null && !root.contains(to)) engaged = false;
   }}
   bind:this={root}
-  style="{where};transform-origin:{leaving ? "center" : origin};--chi-w:{dims.w}px;--chi-h:{dims.h}px;translate:{dragAt !== null ? '0 0' : `${shift.x}px ${shift.y}px`}"
+  style="{where};transform-origin:{origin};--chi-w:{dims.w}px;--chi-h:{dims.h}px;translate:{dragAt !== null ? '0 0' : `${shift.x}px ${shift.y}px`}"
   role="dialog"
   aria-label="kai, the workspace assistant"
   tabindex="-1"
@@ -875,7 +876,7 @@
     <button type="button" class="act" title="More" aria-label="More" aria-haspopup="menu" onclick={openMenu}>
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 12h.01M12 12h.01M18 12h.01" /></svg>
     </button>
-    <button type="button" class="act" title={`Close${keyHintSuffix("mastermind")}`} aria-label="Close kai" onclick={close}>
+    <button type="button" class="act" title={`Close${keyHintSuffix("mastermind")}`} aria-label="Close kai" onclick={() => leave(true)}>
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" /></svg>
     </button>
   </div>
@@ -1409,19 +1410,18 @@
       transform: scale(0.98);
     }
   }
-  /* Dismissed, it shrinks away where it stands (no travel toward the χ:
-     that read as a jump). */
+  /* Dismissed, it goes the way it came: the opening, run backwards. */
   :global(::highlight(chi-reference)) {
     background-color: color-mix(in srgb, var(--accent) 22%, transparent);
   }
   .chi.leaving {
-    animation: chi-leave 0.18s ease-in forwards;
+    animation: chi-leave 0.2s cubic-bezier(0.8, 0, 0.8, 0.2) forwards;
     pointer-events: none;
   }
   @keyframes chi-leave {
     to {
       opacity: 0;
-      transform: scale(0.9);
+      transform: scale(0.98);
     }
   }
   @keyframes chi-think {
