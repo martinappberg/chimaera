@@ -3,6 +3,7 @@ import { failureLines } from "./failureText";
 import { hookNotice } from "./hookNotice";
 import type { ChatBlock } from "./store.svelte";
 import { parseThreadContext } from "./threadContext";
+import { parseAssistantMessage } from "../assistant/context";
 
 /**
  * A content-based height model for transcript blocks that are NOT mounted —
@@ -99,7 +100,8 @@ export function blockWeight(
       const context = block.origin === "thread" ? parseThreadContext(block.text) : null;
       const bubble =
         context === null
-          ? textLines(block.text, charsPerLine * 0.75) + 1.5
+          ? // The assistant's chat shows the words after its context block.
+            textLines(parseAssistantMessage(block.text)?.body ?? block.text, charsPerLine * 0.75) + 1.5
           : 1 + (context.body !== "" ? textLines(context.body, charsPerLine * 0.75) + 1.5 : 0);
       return bubble + (block.attachmentPaths.length > 0 ? 5.5 : 0);
     }

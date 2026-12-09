@@ -358,17 +358,17 @@ const DEFS = {
     default: true,
     scope: "daemon",
   },
-  // Retired from the UI for now, its code kept: off hides every way in (the
-  // panel, the pane-bar icon, the shortcut, Quick Open); the daemon reads it too.
+  // The workspace assistant (the Mastermind's binding and tools under the
+  // floating surface): one switch for the whole feature; the daemon reads it too.
   "mastermind.enabled": {
-    title: "Mastermind",
+    title: "Assistant",
     category: "Agents",
     description:
-      "One agent per workspace that sees every session and can direct the others.",
+      "A side chat for the workspace: it sees what you and your agents are doing, answers briefly, opens things, and can message or steer any agent.",
     type: "boolean",
-    default: false,
+    default: true,
     scope: "daemon",
-    note: "Needs “Agents can see and message each other”.",
+    note: "Needs “Agents can see and message each other”: with that off, the assistant is off too.",
   },
 
   // Claude Code's own switch, set per session through the generated

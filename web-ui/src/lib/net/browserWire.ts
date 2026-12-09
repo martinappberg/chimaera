@@ -181,3 +181,30 @@ function samePages(a: BrowserPage[], b: BrowserPage[]): boolean {
     a.every((p, i) => p.tab === b[i].tab && p.title === b[i].title && p.url === b[i].url)
   );
 }
+
+/** One `{"type":"assistant_show", ...}` frame: the workspace assistant
+ *  opens a file for the user (at `line`), or brings a session's pane into
+ *  view (`mcp::show`). Exactly one of `path` and `target` is set. */
+export interface AssistantShow {
+  sessionId: string;
+  workspaceId: string;
+  /** Absolute, on the daemon's host. */
+  path: string | null;
+  /** 1-based. */
+  line: number | null;
+  /** A session id. */
+  target: string | null;
+}
+
+/** Validate a frame; null for anything malformed (dropped, never thrown). */
+export function parseAssistantShow(raw: unknown): AssistantShow | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const f = raw as Record<string, unknown>;
+  const text = (v: unknown): v is string => typeof v === "string" && v !== "";
+  if (!text(f.session_id) || !text(f.workspace_id)) return null;
+  const path = text(f.path) && /^(\/|[A-Za-z]:[\\/])/.test(f.path) ? f.path : null;
+  const target = text(f.target) ? f.target : null;
+  if ((path === null) === (target === null)) return null;
+  const line = typeof f.line === "number" && Number.isInteger(f.line) && f.line > 0 ? f.line : null;
+  return { sessionId: f.session_id, workspaceId: f.workspace_id, path, line, target };
+}

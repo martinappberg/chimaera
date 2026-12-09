@@ -2419,6 +2419,16 @@ mod tests {
                     "a reveal of a file the plugin claims (workspace-relative), in its view",
                     frames::plugin_reveal("s-chat1", "w1", "genomespy", "data", Some("reads/tp53.bam"), &serde_json::Map::new()),
                 ),
+                case(
+                    "assistant_show_file",
+                    "the workspace assistant opens a file for the user, at a line",
+                    frames::assistant_show("s-chat1", "w1", Some("/work/proj/src/align.py"), Some(42), None),
+                ),
+                case(
+                    "assistant_show_session",
+                    "the workspace assistant brings a session's pane into view",
+                    frames::assistant_show("s-chat1", "w1", None, None, Some("s-chat2")),
+                ),
                 case("plugin_view", "a plugin screen should re-render", frames::plugin_view("latex", "w1", "preview")),
                 case("plugin_surface", "a plugin published a data surface key", frames::plugin_surface(&"latex", &"w1", &"figures", &"fig-1")),
                 case("plugin_emit", "a plugin's own event, host keys last", frames::plugin_emit(emitted, "latex", "w1")),

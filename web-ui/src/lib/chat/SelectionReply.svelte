@@ -29,10 +29,14 @@
     onSelection: (text: string | null) => void;
     /** Reply to the passage with what was typed ("" for the tag alone). */
     onReply: (passage: string, typed: string) => void;
+    /** Ask the workspace assistant about the passage instead (⌘/Ctrl+Enter);
+     *  absent where there is no assistant to ask. */
+    onSide?: (passage: string, typed: string) => void;
   }
-  let { column, scroller, host, onSelection, onReply }: Props = $props();
+  let { column, scroller, host, onSelection, onReply, onSide }: Props = $props();
 
   const WIDTH = 400;
+  const sideChord = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘Enter" : "Ctrl+Enter";
   const GAP = 8;
   const ICON = 26;
 
@@ -43,7 +47,7 @@
   let pos = $state<{ x: number; y: number } | null>(null);
   let typed = $state("");
   let root = $state<HTMLElement | null>(null);
-  let input = $state<HTMLInputElement | null>(null);
+  let input = $state<HTMLTextAreaElement | null>(null);
   /** A press inside is under way: its focus change is no new selection. */
   let pressing = false;
   /** A drag selection is under way: the button waits for its end. */
@@ -178,9 +182,34 @@
     }
   }
 
+  /** The side question: the passage and the words go to the assistant, and
+   *  nothing lands in the composer. Needs words: a bare chord does nothing. */
+  function side(): void {
+    if (open === null || onSide === undefined) return;
+    const words = typed.trim();
+    if (words === "") return;
+    const passage = open.text;
+    settled = passage;
+    close();
+    onSide(passage, words);
+  }
+
+  // The field grows with what is typed, up to a few lines, then scrolls.
+  $effect(() => {
+    void typed;
+    const el = input;
+    if (el === null) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+    el.style.overflowY = el.scrollHeight > 160 ? "auto" : "hidden";
+  });
+
   function onInputKey(e: KeyboardEvent): void {
     if (e.isComposing) return;
-    if (e.key === "Enter" && !e.shiftKey) {
+    if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && onSide !== undefined) {
+      e.preventDefault();
+      side();
+    } else if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       submit();
     } else if (e.key === "Escape") {
@@ -289,10 +318,10 @@
   >
     <div class="passage">{open.text.trim()}</div>
     <label class="line">
-      <input
+      <textarea
         bind:this={input}
         bind:value={typed}
-        type="text"
+        rows="1"
         placeholder="Reply here"
         aria-label="Reply to the selected passage"
         autocomplete="off"
@@ -304,8 +333,14 @@
             if (open !== null && !focused() && !pressing) close();
           });
         }}
-      />
-      <span class="enter" title="Enter adds it to your reply" aria-hidden="true">
+      ></textarea>
+      <span
+        class="enter"
+        title={onSide !== undefined
+          ? `Enter adds it to your reply · ${sideChord} asks the assistant instead`
+          : "Enter adds it to your reply"}
+        aria-hidden="true"
+      >
         <svg viewBox="0 0 16 16" width="13" height="13"><path d="M12.5 4v4.5h-8M7 6L4.5 8.5 7 11" /></svg>
       </span>
     </label>
@@ -385,10 +420,12 @@
   }
   .line {
     display: flex;
-    align-items: center;
+    align-items: flex-end;
     gap: 8px;
   }
-  input {
+  textarea {
+    display: block;
+    resize: none;
     flex: 1;
     min-width: 0;
     padding: 0;
@@ -400,7 +437,7 @@
     font-size: var(--text-md);
     line-height: 1.5;
   }
-  input::placeholder {
+  textarea::placeholder {
     color: var(--muted);
   }
   .reply-pop:focus-within {
@@ -409,6 +446,7 @@
   .enter {
     display: inline-flex;
     flex: none;
+    padding-bottom: 4px;
     color: var(--muted);
   }
   .enter path {

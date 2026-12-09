@@ -102,6 +102,8 @@
   import { EmbedResolver } from "./embeds";
   import { splitPageMessage } from "../shared/pageMessage";
   import { parseThreadContext } from "./threadContext";
+  import { askAssistant, assistantUi } from "../assistant/assistantState.svelte";
+  import { parseAssistantMessage } from "../assistant/context";
   import { HoverTargets } from "./hoverTargets";
   import { isMissing, rawUrl, resolveFile, resolveTargets } from "../shared/embed/embed";
   import { HoverPreviews } from "../previews/doc/hoverController.svelte";
@@ -3306,6 +3308,12 @@
     /required MCP servers failed to initialize:\s*chimaera:/i.test(store.fatalError ?? ""));
   const mcpSetting = chimaeraMcpSettingId(agentKind);
   const mastermindNeedsMcp = $derived(isMastermind(session));
+  /** The reply box's side question: the passage and the words go to the
+   *  workspace assistant, this chat untouched. */
+  function askAside(passage: string, typed: string): void {
+    const name = displayName(session);
+    askAssistant(typed, { where: `agent ${name} (${session.id})`, text: passage, label: name });
+  }
   let mcpRetrying = $state(false);
   let mcpRetryError = $state<string | null>(null);
 
@@ -3592,7 +3600,10 @@
              daemon): the parent's lines behind one closed line, as plain
              text, then the user's own words, if any. -->
         {@const threadContext = block.origin === "thread" ? parseThreadContext(block.text) : null}
-        {@const shownText = pageSent?.body ?? threadContext?.body ?? block.text}
+        <!-- The assistant's own chat: what the window showed rides ahead of
+             every question (`assistant/context.ts`); show the words. -->
+        {@const asideSent = mastermindNeedsMcp ? parseAssistantMessage(block.text) : null}
+        {@const shownText = pageSent?.body ?? threadContext?.body ?? asideSent?.body ?? block.text}
         <div class="msg user" data-block-index={item.index} data-block-uid={block.uid}>
           {#if threadContext !== null}
             <details class="thread-context">
@@ -4153,7 +4164,7 @@
 
   {#if visible && !composerDisabled}
     <!-- Floats on the chat root, never in .column (the reading anchor). -->
-    <SelectionReply column={columnEl} scroller={transcriptEl} host={chatEl} onSelection={publishQuote} onReply={replyToPassage} />
+    <SelectionReply column={columnEl} scroller={transcriptEl} host={chatEl} onSelection={publishQuote} onReply={replyToPassage} onSide={assistantUi.available && !mastermindNeedsMcp ? askAside : undefined} />
   {/if}
 
   {#snippet agentsTray(embedded: boolean, shown = true)}

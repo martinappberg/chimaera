@@ -72,14 +72,17 @@
   } from "./lib/workspace/sessions";
   // Type-only: the panel (and the ChatView it embeds) loads on first open,
   // never in the always-loaded entry bundle.
-  import type MastermindPanel from "./lib/dashboard/MastermindPanel.svelte";
-  import type { MastermindContext } from "./lib/dashboard/mastermindPanelState.svelte";
+  import type AssistantSurface from "./lib/assistant/Assistant.svelte";
   import {
-    mastermindPanel,
-    setMastermindChrome,
-    setMastermindPanelOpen,
-    toggleMastermindPanel,
-  } from "./lib/dashboard/mastermindPanelState.svelte";
+    assistantUi,
+    setAssistantAvailable,
+    setAssistantContextProvider,
+    setAssistantForm,
+    summonAssistant,
+    type AssistantSnapshot,
+  } from "./lib/assistant/assistantState.svelte";
+  import { setMastermindChrome } from "./lib/dashboard/mastermindPanelState.svelte";
+  import type { AssistantShow } from "./lib/net/browserWire";
   import { foldUnread, isUnread, markSeen } from "./lib/workspace/unread.svelte";
   import {
     agentRechecks,
@@ -148,8 +151,8 @@
     defaultLayout,
     detachTab,
     dropTab,
+    allTabs,
     findPane,
-    topRightPane,
     focusPane,
     focusedFile as focusedFileOf,
     focusedSession as focusedSessionOf,
@@ -1149,13 +1152,15 @@
   // `mastermind.enabled` (default off) gates every one of those ways in, and
   // the panel itself; the remembered open state is left alone, so turning the
   // setting back on restores the window as it was.
-  const mastermindOn = $derived(getSetting("mastermind.enabled"));
+  // The assistant's tools are agent communication's coordinator tier, so
+  // with that off there is nothing for it to be: both switches gate it.
+  const mastermindOn = $derived(
+    getSetting("mastermind.enabled") && getSetting("agents.communication.enabled"),
+  );
   const mmCfg = $derived(workspace?.mastermind ?? null);
   const mmSession = $derived(
     mmCfg !== null ? (sessionsById.get(mmCfg.session_id) ?? null) : null,
   );
-  const mmCornerPaneId = $derived(zoomedPane?.id ?? topRightPane(layout.root).id);
-  let bodyWidth = $state(0);
   // The agent setup dialog opens rarely (a missing or signed-out CLI), so it
   // loads with its first request instead of riding the always-loaded entry.
   let AgentSetupDialogView = $state<typeof AgentSetupDialog | null>(null);
@@ -1261,69 +1266,140 @@
     }, 2500);
     return () => clearTimeout(idle);
   });
-  let MastermindPanelView = $state<typeof MastermindPanel | null>(null);
+  // The assistant floats over the window (`lib/assistant/`): the same bound
+  // chat the Mastermind panel showed, as a puck and a card. Loaded once the
+  // window has a workspace and the setting is on; hidden costs nothing.
+  let AssistantView = $state<typeof AssistantSurface | null>(null);
   $effect(() => {
-    if (!mastermindOn || !mastermindPanel.open || MastermindPanelView !== null) return;
-    import("./lib/dashboard/MastermindPanel.svelte").then(
+    if (!mastermindOn || assistantUi.form === "hidden" || AssistantView !== null) return;
+    if (activeWsId === null || !layoutReady) return;
+    import("./lib/assistant/Assistant.svelte").then(
       (m) => {
-        MastermindPanelView = m.default;
+        AssistantView = m.default;
       },
-      (err: unknown) => {
-        // A chunk that can't load (stale assets after an update) must not
-        // leave an "open" panel nobody can see: close it so the corner icon
-        // and ⌘J work again.
-        console.error("Mastermind panel failed to load", err);
-        setMastermindPanelOpen(false);
-      },
+      (err: unknown) => console.error("Assistant failed to load", err),
     );
   });
+  // The old corner icon and side panel stay unmounted (their code is kept).
   $effect(() => {
-    setMastermindChrome({
-      available: mastermindOn && mmCfg !== null,
-      cornerPaneId: mmCornerPaneId,
-      attention:
-        mmSession !== null &&
-        mmSession.alive &&
-        (needsAttention(mmSession) || isUnread(mmSession.id)),
-    });
+    setMastermindChrome({ available: false, cornerPaneId: null, attention: false });
   });
-  // A reply that lands while the panel is open was seen — it must not light
-  // the icon's dot the moment the panel closes.
+  // A reply read in the open card was seen.
   $effect(() => {
     const id = mmSession?.id;
-    if (id !== undefined && mastermindOn && mastermindPanel.open && $pageVisible && isUnread(id)) markSeen(id);
+    if (id !== undefined && mastermindOn && assistantUi.form === "card" && $pageVisible && isUnread(id)) markSeen(id);
   });
-  /** What the focused tab IS, for the panel's one context question ("How's
-   *  <session> doing?", "What changed in <file>?") — null when the focused
-   *  tab isn't something the Mastermind can read about. */
-  const mmContext = $derived.by((): MastermindContext | null => {
-    const pane = findPane(layout.root, layout.focusedPaneId);
-    const tab = pane !== null ? pane.tabs[pane.active] : undefined;
-    if (tab === undefined) return null;
+
+  /** One open view, in the words the assistant reads. */
+  function describeTab(tab: Tab): string | null {
     const root = workspace?.root;
     const rel = (p: string) => (root !== undefined ? workspaceRelative(p, root) : p);
     switch (tab.surface) {
       case "file":
+        return `file ${rel(tab.path)}`;
       case "diff":
-        return { kind: "file", name: rel(tab.path).split("/").pop() ?? tab.path, ref: rel(tab.path) };
-      case "finder": {
-        const r = rel(tab.path);
-        // The root is "." — the chip names the workspace instead.
-        const name = r === "." ? (workspace?.name ?? "this workspace") : r.split("/").slice(-2).join("/");
-        return { kind: "folder", name, ref: r };
-      }
+        return `diff of ${rel(tab.path)}`;
+      case "finder":
+        return `folder ${rel(tab.path)}`;
       case "terminal":
       case "changes": {
         const s = sessionsById.get(tab.sessionId);
-        if (s === undefined) return null;
+        if (s === undefined || isMastermind(s)) return null;
         const name = displayNames.get(s.id) ?? s.name;
-        const kind = tab.surface === "changes" ? "changes" : s.kind === "agent" ? "session" : "terminal";
-        return { kind, name, ref: s.id };
+        if (tab.surface === "changes") return `changes of ${name} (${s.id})`;
+        return `${s.kind === "agent" ? "agent" : "terminal"} ${name} (${s.id})`;
       }
+      case "browser":
+        return "a browser pane";
       default:
-        return null;
+        return tab.surface;
     }
+  }
+  function agentStateWords(s: Session): string {
+    if (!s.alive) return "ended";
+    switch (s.agent_state) {
+      case "running":
+        return "working";
+      case "needs_permission":
+        return "waiting on the user's approval";
+      case "errored":
+        return "errored";
+      default:
+        return "idle";
+    }
+  }
+  /** What this window shows right now, for one question to the assistant. */
+  function assistantSnapshot(): AssistantSnapshot {
+    const pane = findPane(layout.root, layout.focusedPaneId);
+    const focusedTab = pane !== null ? pane.tabs[pane.active] : undefined;
+    const focused = focusedTab !== undefined ? describeTab(focusedTab) : null;
+    const open: string[] = [];
+    for (const tab of allTabs(layout)) {
+      const words = tab === focusedTab ? null : describeTab(tab);
+      if (words !== null && words !== focused && !open.includes(words)) open.push(words);
+    }
+    const root = workspace?.root;
+    const sel = get(activeSelection);
+    let selection: AssistantSnapshot["ctx"]["selection"] = null;
+    let image: Blob | null = null;
+    if (sel !== null) {
+      if (sel.kind === "file") {
+        const path = root !== undefined ? workspaceRelative(sel.path, root) : sel.path;
+        const at =
+          sel.label ??
+          (sel.startLine !== null
+            ? sel.endLine !== null && sel.endLine !== sel.startLine
+              ? `lines ${sel.startLine}-${sel.endLine}`
+              : `line ${sel.startLine}`
+            : null);
+        image = sel.crop ?? null;
+        selection = { where: at !== null ? `${path}, ${at}` : path, text: sel.text, image: image !== null };
+      } else {
+        const s = sessionsById.get(sel.sessionId);
+        // A selection in the assistant's own answer is not news to it.
+        if (s !== undefined && !isMastermind(s)) {
+          const name = displayNames.get(s.id) ?? s.name;
+          selection = { where: `${sel.kind === "chat" ? "agent" : "terminal"} ${name} (${s.id})`, text: sel.text, image: false };
+        }
+      }
+    }
+    const agents = agentSessions.map((s) => ({
+      id: s.id,
+      name: displayNames.get(s.id) ?? s.name,
+      state: agentStateWords(s),
+    }));
+    // The card's faint line: the name alone, no kind word, id or folders.
+    const short = (words: string | null) =>
+      words === null
+        ? ""
+        : (words
+            .replace(/^(file|diff of|folder|agent|terminal|changes of) /, "")
+            .replace(/ \(s-[0-9a-z-]+\)/, "")
+            .split("/")
+            .pop() ?? "");
+    const label = selection !== null ? `${short(selection.where)} · selection` : short(focused);
+    return { ctx: { focused, open, selection, agents }, image, label };
+  }
+  $effect(() => {
+    setAssistantContextProvider(assistantSnapshot);
+    return () => setAssistantContextProvider(null);
   });
+  $effect(() => {
+    setAssistantAvailable(mastermindOn && activeWsId !== null && layoutReady && !detachedWindow);
+  });
+
+  /** The assistant's `show` tool: open a file (at a line) or bring a session
+   *  forward, in the window that is on this workspace and visible. */
+  function onAssistantShow(show: AssistantShow): void {
+    // One window acts: the workspace's main one, never a torn-off pane.
+    if (!layoutReady || activeWsId !== show.workspaceId || !mastermindOn || detachedWindow) return;
+    if (document.visibilityState !== "visible") return;
+    if (show.path !== null) {
+      openPath(show.path, "file", show.line !== null ? { reveal: { line: show.line } } : {});
+    } else if (show.target !== null && sessionsById.has(show.target)) {
+      openSess(show.target);
+    }
+  }
 
   /** Sessions in the active workspace blocked on the user's approval. */
   // A detached solo window badges only ITS OWN sessions: workspace-wide
@@ -1491,6 +1567,9 @@
       counts.set(base, n);
       names.set(s.id, n === 1 ? base : `${base} · ${n}`);
     }
+    // The assistant is out of the roster above; opened as a pane, its tab
+    // says what it is, not which agent runs it.
+    if (mmSession !== null) names.set(mmSession.id, "Assistant");
     return names;
   });
 
@@ -1792,6 +1871,7 @@
       },
       onBrowserOpen: onAgentBrowserOpen,
       onPluginReveal,
+      onAssistantShow,
       onBrowserRequest: (req) => void agentBrowser.handle(req),
       // RTT reset + comms refetch on recovery, then eventsUp, then the
       // dead-link save retry (net/connection.svelte.ts). A drop also ends
@@ -3146,9 +3226,9 @@
         return;
       case "mastermind":
         // Off: the chord isn't ours, so it passes through untouched.
-        if (!mastermindOn) return;
+        if (!mastermindOn || activeWsId === null || !layoutReady || detachedWindow) return;
         intercept();
-        toggleMastermindPanel();
+        summonAssistant();
         return;
       case "cyclePrev":
         intercept();
@@ -3917,9 +3997,9 @@
       ? [
           {
             id: "mastermind",
-            label: "Mastermind",
-            hint: "the workspace's Mastermind panel",
-            run: () => setMastermindPanelOpen(true),
+            label: "Assistant",
+            hint: "ask about this workspace",
+            run: summonAssistant,
           },
         ]
       : []),
@@ -4940,12 +5020,11 @@
   /** Link mutations + reveal for the pane top bars (chips and the menu). */
   const linkCtrl: LinkCtrl = {
     reveal(sessionId, besidePaneId) {
-      // The Mastermind lives in its panel, never in a pane tab (a browser
-      // pane it opened names it as the opener).
+      // The assistant floats unless the user opened it as a pane: revealing
+      // it (a browser pane it opened names it as the opener) summons the card.
       const s = sessionsById.get(sessionId);
-      if (s !== undefined && isMastermind(s)) {
-        // Off: nothing to reveal (it never opens as a pane tab either).
-        if (mastermindOn) setMastermindPanelOpen(true);
+      if (s !== undefined && isMastermind(s) && paneForTab(layout.root, { surface: "terminal", sessionId }) === null) {
+        if (mastermindOn) setAssistantForm("card");
         return;
       }
       revealSession(sessionId, besidePaneId);
@@ -5136,7 +5215,7 @@
       </div>
     {/if}
   {:else}
-  <div class="body" bind:clientWidth={bodyWidth}>
+  <div class="body">
     <!-- In focus mode the rail is collapsed and inert until the strip peeks
          it: then it is drawn over the stage, out of flow, so showing it moves
          nothing. `data-overlay` + the `inert` flip tell a native pane view
@@ -6233,20 +6312,6 @@
         {/if}
       {/if}
     </main>
-    {#if mastermindOn && mastermindPanel.open && MastermindPanelView !== null && layoutReady && activeWsId !== null}
-      <MastermindPanelView
-        cfg={mmCfg}
-        session={mmSession}
-        wsId={activeWsId}
-        paneId={layout.focusedPaneId}
-        {ctrl}
-        refresh={refreshWorkspaces}
-        visible
-        context={mmContext}
-        hostWidth={bodyWidth}
-        onOpenSettings={openSettingsAt}
-      />
-    {/if}
   </div>
 
   {#if layout.focusMode}
@@ -6502,6 +6567,25 @@
 <!-- SSH auth prompt (password / 2FA), app-wide so a mid-session reconnect on
      the workbench can prompt just like the home screen. Self-gating. -->
 <AskpassModal hostAlias={isRemoteWindow ? hostAlias : null} />
+<!-- The workspace assistant: a puck and a card floating over the workbench
+     (`lib/assistant/`). Off, hidden or outside a workspace it is not there. -->
+{#if mastermindOn && AssistantView !== null && layoutReady && activeWsId !== null && !detachedWindow}
+  <!-- Keyed: a question on its way must never reach another workspace's assistant. -->
+  {#key activeWsId}
+  <AssistantView
+    wsId={activeWsId}
+    cfg={mmCfg}
+    session={mmSession}
+    refresh={refreshWorkspaces}
+    onExpand={(id) => {
+      openSess(id);
+      setAssistantForm("puck");
+    }}
+    onOpenPath={(path, kind, opts) => void openPath(path, kind, opts)}
+    attention={mmSession !== null && mmSession.alive && (needsAttention(mmSession) || isUnread(mmSession.id))}
+  />
+  {/key}
+{/if}
 <!-- The right-click context-menu singleton (rail rows, file tree, Finder,
      pane tabs all open it via contextMenu.openAt). Self-gating. -->
 <ContextMenuHost />

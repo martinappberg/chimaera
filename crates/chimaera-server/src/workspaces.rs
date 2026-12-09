@@ -659,8 +659,10 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// The daemon setting that turns the Mastermind on (default OFF, the
-/// maintainer's call 2026-11-29: retired, not deleted).
+/// The daemon setting that turns the Mastermind on. Default ON since the
+/// Mastermind became the workspace assistant (the maintainer's call
+/// 2026-12-08: one switch for the whole feature, an opt-out); it had been
+/// off since 2026-11-29 (retired, not deleted).
 pub(crate) const MASTERMIND_ENABLED_KEY: &str = "mastermind.enabled";
 
 /// Whether the Mastermind is on. Reads the CACHED settings map: it runs on
@@ -674,7 +676,7 @@ pub(crate) fn mastermind_enabled(state: &crate::AppState) -> bool {
 pub(crate) fn mastermind_in(map: &serde_json::Map<String, serde_json::Value>) -> bool {
     map.get(MASTERMIND_ENABLED_KEY)
         .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
+        .unwrap_or(true)
 }
 
 /// The workspace's Mastermind as agents see it: its binding while
