@@ -83,6 +83,9 @@
 
   let mirror = $state<HTMLElement | null>(null);
 
+  let lastClientWidth = -1;
+  let lastOffsetWidth = -1;
+
   /** The textarea's box and type, copied so both lay the text out alike;
    *  its scrollbar (when one takes room) widens the mirror's end padding. */
   function copyLayout(t: HTMLTextAreaElement, m: HTMLElement): void {
@@ -94,7 +97,11 @@
     };
     for (const p of COPIED) set(p, cs[p]);
     const borders = parseFloat(cs.borderLeftWidth) + parseFloat(cs.borderRightWidth);
-    const scrollbar = Math.max(0, t.offsetWidth - t.clientWidth - borders);
+    const cw = t.clientWidth;
+    const ow = t.offsetWidth;
+    lastClientWidth = cw;
+    lastOffsetWidth = ow;
+    const scrollbar = Math.max(0, ow - cw - borders);
     set("paddingRight", `${parseFloat(cs.paddingRight) + scrollbar}px`);
   }
   const COPIED = [
@@ -131,13 +138,15 @@
     };
   });
 
-  // Every re-render re-checks the layout (a font or padding change that
-  // leaves the field's box alone reaches no ResizeObserver) and re-aligns
-  // the scroll (a paste scrolls the field before its scroll event lands);
-  // typing changes neither, so it writes nothing.
+  // Re-align scroll when runs change (e.g. a paste scrolls the field before
+  // its scroll event lands), and only pay getComputedStyle when the field's
+  // inner/outer width actually changed (a scrollbar appeared or disappeared);
+  // ResizeObserver handles box resizes.
   $effect(() => {
     if (runs.length === 0 || field === null || mirror === null) return;
-    copyLayout(field, mirror);
+    if (field.clientWidth !== lastClientWidth || field.offsetWidth !== lastOffsetWidth) {
+      copyLayout(field, mirror);
+    }
     if (mirror.scrollTop !== field.scrollTop) mirror.scrollTop = field.scrollTop;
   });
 

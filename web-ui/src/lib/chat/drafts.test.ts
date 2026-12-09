@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { get } from "svelte/store";
-import { saveDraft, volatileChatDrafts } from "./drafts";
+import { flushAllDrafts, saveDraft, saveDraftLive, volatileChatDrafts } from "./drafts";
 
 class MemoryStorage {
   private values = new Map<string, string>();
@@ -91,5 +91,35 @@ describe("composer reload safety", () => {
     saveDraft("bounded-0", "updated", []);
     expect(sessionStorage.getItem("chimaera.chatDraft.bounded-1")).toBe("draft 1");
     expect(sessionStorage.length).toBe(24);
+  });
+
+  it("marks image attachments and oversized text volatile synchronously before debounce flush", () => {
+    saveDraftLive("image", "caption", [
+      { media_type: "image/png", data: "AA==", label: "image 1×1" },
+    ]);
+    saveDraftLive("large", "x".repeat(64 * 1024 + 1), []);
+    // Must be volatile immediately, even while continuous typing keeps resetting the debounce timer.
+    expect(get(volatileChatDrafts).has("image")).toBe(true);
+    expect(get(volatileChatDrafts).has("large")).toBe(true);
+    saveDraftLive("image", "caption more", [
+      { media_type: "image/png", data: "AA==", label: "image 1×1" },
+    ]);
+    expect(get(volatileChatDrafts).has("image")).toBe(true);
+  });
+
+  it("flushes pending live drafts before reload checks so storage failures block navigation", () => {
+    vi.stubGlobal("sessionStorage", {
+      length: 0,
+      key: () => null,
+      getItem: () => null,
+      removeItem: () => {},
+      setItem: () => {
+        throw new Error("quota");
+      },
+    });
+    saveDraftLive("blocked", "pending write", []);
+    expect(flushAllDrafts()).toBe(true);
+    expect(get(volatileChatDrafts).has("blocked")).toBe(true);
+    expect(flushAllDrafts()).toBe(false);
   });
 });

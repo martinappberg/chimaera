@@ -15,8 +15,9 @@ import {
   type ActionId,
   type ArrowDir,
   type ModifierSetting,
+  type ParsedChord,
 } from "./keys";
-import { getSetting } from "../settings/store.svelte";
+import { getSetting, onSettingsChange } from "../settings/store.svelte";
 
 /** The active base-modifier setting. */
 export function modifierSetting(): ModifierSetting {
@@ -63,21 +64,47 @@ export interface ActionHit {
   dir: ArrowDir | null;
 }
 
-/**
- * Match a keydown against every bound action, registry order (first hit
- * wins on duplicate chords). Parsing per event is a dozen string splits —
- * nothing worth caching against settings churn.
- */
-export function matchAction(e: KeyboardEvent): ActionHit | null {
+interface CompiledAction {
+  id: ActionId;
+  parsed: ParsedChord;
+}
+
+let compiledActions: CompiledAction[] | null = null;
+let hasUnmodifiedBinding = false;
+onSettingsChange(() => {
+  compiledActions = null;
+});
+
+function activeCompiledActions(): CompiledAction[] {
+  if (compiledActions !== null) return compiledActions;
   const setting = modifierSetting();
+  const list: CompiledAction[] = [];
+  let unmodified = false;
   for (const action of ACTIONS) {
     const chord = effectiveChord(action.id as ActionId);
     if (chord === "") continue;
     const parsed = parseChord(chord, setting);
     if (parsed === null) continue;
+    if (!parsed.meta && !parsed.ctrl && !parsed.alt) unmodified = true;
+    list.push({ id: action.id as ActionId, parsed });
+  }
+  compiledActions = list;
+  hasUnmodifiedBinding = unmodified;
+  return list;
+}
+
+/**
+ * Match a keydown against every bound action, registry order (first hit
+ * wins on duplicate chords). Cached across keystrokes and invalidated when
+ * settings change, with a fast exit for plain unmodified typing.
+ */
+export function matchAction(e: KeyboardEvent): ActionHit | null {
+  const list = activeCompiledActions();
+  if (!e.metaKey && !e.ctrlKey && !e.altKey && !hasUnmodifiedBinding) return null;
+  for (const { id, parsed } of list) {
     const hit = matchChord(e, parsed);
     if (hit === null) continue;
-    return { id: action.id as ActionId, dir: hit === "hit" ? null : hit };
+    return { id, dir: hit === "hit" ? null : hit };
   }
   return null;
 }

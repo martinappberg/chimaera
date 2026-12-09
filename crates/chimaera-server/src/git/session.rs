@@ -531,10 +531,7 @@ pub(crate) fn session_turn_end(state: &Arc<AppState>, id: &str) {
 
 /// The managed root, resolved the way git prints worktree paths.
 async fn managed_root(state: &AppState) -> PathBuf {
-    let root = state.worktrees_root.clone();
-    tokio::task::spawn_blocking(move || std::fs::canonicalize(&root).unwrap_or(root))
-        .await
-        .unwrap_or_else(|_| state.worktrees_root.clone())
+    state.worktrees_root_real.clone()
 }
 
 /// A linked worktree's lock reason (`<git_dir>/locked`), if it is locked.
