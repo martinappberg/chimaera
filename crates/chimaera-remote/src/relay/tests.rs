@@ -1431,9 +1431,10 @@ async fn a_terminal_moves_more_than_a_window_each_way() {
         .await
         .unwrap();
     screen.shows("n=40000").await;
-    // Out: more than a window printed at once arrives whole.
+    // Out: more than a window printed at once arrives whole. BSD `wc` pads
+    // its count with spaces.
     child
-        .write(b"stty echo; yes | head -n 150000 | tr -d '\\n' | wc -c | sed 's/^/c=/'; yes y | head -n 120000; echo e$((9))nd\n")
+        .write(b"stty echo; yes | head -n 150000 | tr -d '\\n' | wc -c | tr -d ' ' | sed 's/^/c=/'; yes y | head -n 120000; echo e$((9))nd\n")
         .await
         .unwrap();
     screen.shows("e9nd").await;
