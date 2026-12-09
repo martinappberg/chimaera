@@ -1946,7 +1946,7 @@ fn mid_turn(state: &AppState, id: &str) -> bool {
 /// mid-turn starts again now, in place. Still busy (a queued send started the
 /// next turn) defers it to that turn's end.
 fn relaunch_after_turn(state: &Arc<AppState>, id: &str) {
-    let (due, mode_relaunch) = crate::lock(&state.agents)
+    let (sign_in_due, mode_due) = crate::lock(&state.agents)
         .get_mut(id)
         .map(|r| {
             (
@@ -1955,19 +1955,28 @@ fn relaunch_after_turn(state: &Arc<AppState>, id: &str) {
             )
         })
         .unwrap_or((false, false));
-    if !due {
+    if !sign_in_due && !mode_due {
         return;
     }
     let state = state.clone();
     let id = id.to_string();
     tokio::spawn(async move {
         if mid_turn(&state, &id) {
-            if let Some(record) = crate::lock(&state.agents).get_mut(&id) {
-                record.relaunch_after_turn = true;
+            if sign_in_due {
+                if let Some(record) = crate::lock(&state.agents).get_mut(&id) {
+                    record.relaunch_after_turn = true;
+                }
             }
             return;
         }
-        if !mode_relaunch {
+        // A pending mode relaunch may have been cancelled before this task ran.
+        let mode_still_due = crate::lock(&state.agents)
+            .get(&id)
+            .is_some_and(|r| r.relaunch_mode.is_some());
+        if !sign_in_due && !mode_still_due {
+            return;
+        }
+        if sign_in_due {
             if let Some(record) = crate::lock(&state.agents).get_mut(&id) {
                 record.relaunch_for_sign_in = true;
             }
@@ -1975,11 +1984,12 @@ fn relaunch_after_turn(state: &Arc<AppState>, id: &str) {
         match relaunch_chat(&state, &id).await {
             Ok(()) => tracing::info!(
                 %id,
-                mode_relaunch,
+                sign_in_due,
+                mode_relaunch = mode_still_due,
                 "chat relaunched after its turn"
             ),
             Err(why) => {
-                if mode_relaunch {
+                if mode_still_due {
                     if let Some(record) = crate::lock(&state.agents).get_mut(&id) {
                         record.relaunch_mode = None;
                     }
@@ -1995,8 +2005,9 @@ fn relaunch_after_turn(state: &Arc<AppState>, id: &str) {
 
 /// Intercept an in-session `SetMode` when it crosses the launch-gated bypass
 /// boundary (`agy acp --dangerously-skip-permissions`, `cursor-agent --force
-/// acp`, #527). Returns `None` for every ordinary wire mode switch so the
-/// caller forwards it to the live driver as usual.
+/// acp`, #527) or cancels a deferred mode relaunch queued mid-turn. Returns
+/// `None` for every ordinary wire mode switch so the caller forwards it to the
+/// live driver as usual.
 pub(crate) async fn handle_mode_command(
     state: &Arc<AppState>,
     id: &str,
@@ -2026,15 +2037,36 @@ pub(crate) async fn handle_mode_command(
         return None;
     }
     let current = state.chat.get(id)?.current_mode;
-    let entering = mode_id == ACP_BYPASS_MODE && current.as_deref() != Some(ACP_BYPASS_MODE);
-    let leaving = mode_id != ACP_BYPASS_MODE && current.as_deref() == Some(ACP_BYPASS_MODE);
-    if !entering && !leaving {
-        return None;
+    let currently_bypass = current.as_deref() == Some(ACP_BYPASS_MODE);
+    let wants_bypass = mode_id == ACP_BYPASS_MODE;
+    if wants_bypass == currently_bypass {
+        // Staying on the active side of the launch-gated boundary: cancel any
+        // deferred relaunch queued toward the opposite side before the turn
+        // ends, without disturbing a separate deferred sign-in relaunch.
+        let cancelled = crate::lock(&state.agents)
+            .get_mut(id)
+            .and_then(|r| r.relaunch_mode.take());
+        if let Some(prev) = cancelled {
+            let text = if prev == ACP_BYPASS_MODE {
+                "Cancelled pending Full access relaunch."
+            } else {
+                "Cancelled pending relaunch out of Full access."
+            };
+            let _ = state.chat.annotate(
+                id,
+                AgentEvent::Notice {
+                    text: text.to_string(),
+                },
+            );
+        }
+        // Never forward the synthetic `bypass-permissions` mode id to the live
+        // ACP wire when already in Full access; normal modes still forward.
+        return if wants_bypass { Some(Ok(())) } else { None };
     }
+    let entering = wants_bypass;
     if mid_turn(state, id) {
         if let Some(record) = crate::lock(&state.agents).get_mut(id) {
             record.relaunch_mode = Some(mode_id.to_string());
-            record.relaunch_after_turn = true;
         }
         let text = if entering {
             "Will relaunch in Full access when this turn ends."
