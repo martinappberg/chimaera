@@ -33,7 +33,15 @@ export interface AssistantSnapshot {
   image: Blob | null;
   /** A few words for the card's faint line ("paper.pdf · selection"). */
   label: string;
+  /** The focused view's kind, for the mark beside that line. */
+  focus?: AssistantFocus | null;
 }
+
+export type AssistantFocus =
+  | { kind: "file"; path: string }
+  | { kind: "folder" }
+  | { kind: "session"; session: "shell" | "agent"; agentKind: string | null }
+  | { kind: "other" };
 
 export interface AssistantAsk {
   /** Bumps per ask, so the same words asked twice are two asks. */

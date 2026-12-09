@@ -1397,7 +1397,16 @@
             .split("/")
             .pop() ?? "");
     const label = selection !== null ? `${short(selection.where)} · selection` : short(focused);
-    return { ctx: { focused, open, selection, agents }, image, label };
+    let focus: AssistantSnapshot["focus"] = null;
+    if (focusedTab !== undefined && focused !== null) {
+      if (focusedTab.surface === "file" || focusedTab.surface === "diff") focus = { kind: "file", path: focusedTab.path };
+      else if (focusedTab.surface === "finder") focus = { kind: "folder" };
+      else if (focusedTab.surface === "terminal" || focusedTab.surface === "changes") {
+        const s = sessionsById.get(focusedTab.sessionId);
+        focus = s !== undefined ? { kind: "session", session: s.kind, agentKind: s.agent_kind ?? null } : { kind: "other" };
+      } else focus = { kind: "other" };
+    }
+    return { ctx: { focused, open, selection, agents }, image, label, focus };
   }
   $effect(() => {
     setAssistantContextProvider(assistantSnapshot);
@@ -2088,8 +2097,12 @@
    *  started on chi's brief at once (as a thread starts on its context).
    *  Where it cannot be sent (a terminal agent, a chat that never
    *  connects), the brief waits in the session's input instead. */
-  async function spinOffChi(brief: string): Promise<void> {
-    const s = await spawnSession("agent", { agent: getAgentDefault().agent });
+  async function spinOffChi(brief: string, how: { agent?: string; model?: string; worktree?: boolean } = {}): Promise<void> {
+    const s = await spawnSession("agent", {
+      agent: how.agent ?? getAgentDefault().agent,
+      ...(how.model !== undefined ? { model: how.model } : {}),
+      ...(how.worktree === true ? { worktree: true } : {}),
+    });
     if (s === null) return;
     if (s.ui !== "chat") {
       typeIntoSession(s.id, brief);
@@ -6400,7 +6413,7 @@
         hostWidth={bodyWidth}
         onOpenFile={(path) => openFileFromPane(layout.focusedPaneId, path, false)}
         onOpenPath={(path, kind, opts) => void openPath(path, kind, opts)}
-        onSpinOff={(brief) => void spinOffChi(brief)}
+        onSpinOff={(brief, how) => void spinOffChi(brief, how)}
       />
     {/if}
   </div>
@@ -6669,7 +6682,7 @@
       session={mmSession}
       refresh={refreshWorkspaces}
       onOpenPath={(path, kind, opts) => void openPath(path, kind, opts)}
-      onSpinOff={(brief) => void spinOffChi(brief)}
+      onSpinOff={(brief, how) => void spinOffChi(brief, how)}
     />
   {/key}
 {/if}

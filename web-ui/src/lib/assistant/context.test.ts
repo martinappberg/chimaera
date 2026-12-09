@@ -27,6 +27,8 @@ describe("composeAssistantMessage", () => {
 
   it("asks for an answer that fits a small card, and says nothing of a roomy one", () => {
     expect(composeAssistantMessage({ ...empty, room: "small" }, "why?")).toContain("answer space: a small card");
+    expect(composeAssistantMessage({ ...empty, room: "large" }, "why?")).not.toContain("answer space");
+    expect(composeAssistantMessage({ ...empty, room: "large" }, "why?")).toContain("answer shape: open with one short sentence");
     expect(composeAssistantMessage(empty, "why?")).toBe("why?");
   });
 

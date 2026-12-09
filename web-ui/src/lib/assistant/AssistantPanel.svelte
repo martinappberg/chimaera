@@ -26,6 +26,10 @@
   import { composeAssistantMessage, latestExchange, SPIN_OFF_ASK } from "./context";
   import { insertIntoComposer } from "../chat/composerBus";
   import { contextMenu } from "../shared/contextMenu.svelte";
+  import NewThreadPopover from "../chat/NewThreadPopover.svelte";
+  import ThreadGlyph from "../chat/ThreadGlyph.svelte";
+  import type { ThreadStart } from "../chat/threadOptions";
+  import { getAgentDefault } from "../workspace/launcher";
 
   interface Props {
     session: Session;
@@ -34,7 +38,7 @@
     onOpenFile: (path: string) => void;
     onOpenPath: OpenPathFn;
     /** Start a new agent session from this brief. */
-    onSpinOff: (brief: string) => void;
+    onSpinOff: (brief: string, how?: { agent?: string; model?: string; worktree?: boolean }) => void;
   }
   let { session, hostWidth, onOpenFile, onOpenPath, onSpinOff }: Props = $props();
 
@@ -90,10 +94,29 @@
     const brief = exchange.answer;
     untrack(() => {
       spinning = false;
-      onSpinOff(brief);
+      const how = spinHow;
+      const words = spinWith;
+      spinHow = {};
+      spinWith = "";
+      onSpinOff(words === "" ? brief : `${brief}\n\n${words}`, how);
     });
   });
-  function spinOff(): void {
+  /** The hand-off's options card (the one a thread starts from), open. */
+  let handing = $state(false);
+  let onward = $state<HTMLElement | null>(null);
+  let spinHow: { agent?: string; model?: string; worktree?: boolean } = {};
+  let spinWith = "";
+  function spinOff(first: ThreadStart): void {
+    handing = false;
+    spinHow = { agent: first.agent ?? undefined, model: first.model, worktree: first.worktree };
+    spinWith = first.prompt ?? "";
+    if (first.context !== true) {
+      const how = spinHow;
+      spinHow = {};
+      onSpinOff(spinWith, how);
+      spinWith = "";
+      return;
+    }
     spinning = true;
     sendError = held !== null && held.socket.send({ type: "send", blocks: [{ type: "text", text: SPIN_OFF_ASK }] })
       ? null
@@ -111,7 +134,6 @@
           checked: assistantControls.shown,
           onSelect: () => (assistantControls.shown = !assistantControls.shown),
         },
-        { label: "Continue in a new session", disabled: running || exchange === null, onSelect: spinOff },
       ],
       { alignRight: true },
     );
@@ -170,6 +192,21 @@
       <span class="glyph" aria-hidden="true">χ</span>
       <span class="name">chi</span>
       <span class="grow"></span>
+      <button
+        type="button"
+        class="act"
+        bind:this={onward}
+        data-thread-host="chi-pane"
+        title="Continue in a new session"
+        aria-label="Continue in a new session"
+        aria-haspopup="dialog"
+        aria-expanded={handing}
+        disabled={running || exchange === null}
+        onclick={() => (handing = !handing)}
+      >
+        <ThreadGlyph size={14} />
+      </button>
+
       <button type="button" class="act" title="More" aria-label="More" aria-haspopup="menu" onclick={openMenu}>
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 12h.01M12 12h.01M18 12h.01" /></svg>
       </button>
@@ -188,6 +225,18 @@
     </div>
   </div>
 </aside>
+{#if handing && onward !== null}
+  <NewThreadPopover
+    draft=""
+    chatAgent=""
+    host="chi-pane"
+    anchor={onward}
+    startLabel="Start session"
+    initial={{ agent: getAgentDefault().agent, context: true }}
+    onStart={(first) => spinOff(first)}
+    onClose={() => (handing = false)}
+  />
+{/if}
 
 <style>
   .chipanel {
@@ -314,6 +363,10 @@
     background: none;
     color: var(--muted);
     cursor: pointer;
+  }
+  .act:disabled {
+    opacity: 0.4;
+    cursor: default;
   }
   .act:hover {
     color: var(--fg);

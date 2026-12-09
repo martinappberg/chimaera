@@ -37,12 +37,16 @@
     /** The conversation's current model, as it labels it, when known: what
      *  the folded line shows for a thread that keeps the model. */
     chatModel?: string | null;
+    /** What Start is called where it is not a thread (chi's hand-off). */
+    startLabel?: string;
+    /** What the choice opens on, over the plain defaults. */
+    initial?: Partial<ThreadChoice>;
   }
-  let { draft, chatAgent, onStart, onClose, host, anchor, chatModel = null }: Props = $props();
+  let { draft, chatAgent, onStart, onClose, host, anchor, chatModel = null, startLabel = "Start thread", initial: opening = {} }: Props = $props();
 
   const initial = untrack(() => draft);
   let prompt = $state(initial);
-  let choice = $state<ThreadChoice>(untrack(() => ({ agent: chatAgent, model: null, worktree: false, context: false })));
+  let choice = $state<ThreadChoice>(untrack(() => ({ agent: chatAgent, model: null, worktree: false, context: false, ...opening })));
   let root = $state<HTMLElement | null>(null);
   /** The option rows are folded until asked for. */
   let expanded = $state(false);
@@ -164,8 +168,8 @@
     <ThreadOptions {choice} {chatAgent} onChange={(next) => (choice = next)} />
   {/if}
   <div class="actions">
-    <button type="button" class="opt primary" title="Start thread ({mac ? "⌘" : "Ctrl+"}Enter)" onclick={start}>
-      Start thread<kbd>{mac ? "⌘↩" : "Ctrl+↩"}</kbd>
+    <button type="button" class="opt primary" title="{startLabel} ({mac ? "⌘" : "Ctrl+"}Enter)" onclick={start}>
+      {startLabel}<kbd>{mac ? "⌘↩" : "Ctrl+↩"}</kbd>
     </button>
   </div>
 </div>

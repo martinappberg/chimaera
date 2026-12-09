@@ -18,7 +18,12 @@
    */
   import { tick, untrack } from "svelte";
   import { contextMenu, type ContextMenuEntry } from "../shared/contextMenu.svelte";
+  import NewThreadPopover from "../chat/NewThreadPopover.svelte";
   import ThreadGlyph from "../chat/ThreadGlyph.svelte";
+  import type { ThreadStart } from "../chat/threadOptions";
+  import FileIcon from "../shared/FileIcon.svelte";
+  import FolderIcon from "../shared/FolderIcon.svelte";
+  import SessionGlyph from "../shared/SessionGlyph.svelte";
   import Markdown from "../chat/Markdown.svelte";
   import { acquireChat, releaseChat, type ChatTransport } from "../chat/chatPool";
   import type { OpenPathFn } from "../chat/paths";
@@ -53,7 +58,7 @@
     refresh: () => Promise<void>;
     onOpenPath?: OpenPathFn;
     /** Start a new agent session from this brief. */
-    onSpinOff: (brief: string) => void;
+    onSpinOff: (brief: string, how?: { agent?: string; model?: string; worktree?: boolean }) => void;
   }
   let { wsId, cfg, session, refresh, onOpenPath, onSpinOff }: Props = $props();
 
@@ -199,7 +204,24 @@
   // Continued in a new session: chi writes a brief, and the session starts
   // from it. Nothing of the brief is shown here; it is in the new session.
   const briefing = $derived(question === SPIN_OFF_ASK);
-  function spinOff(): void {
+  /** The hand-off's options card (the one a thread starts from), open. */
+  let handing = $state(false);
+  let onward = $state<HTMLElement | null>(null);
+  /** How the new session starts, and the words it opens with. */
+  let spinHow: { agent?: string; model?: string; worktree?: boolean } = {};
+  let spinWith = "";
+  function spinOff(first: ThreadStart): void {
+    handing = false;
+    spinHow = { agent: first.agent ?? undefined, model: first.model, worktree: first.worktree };
+    spinWith = first.prompt ?? "";
+    // Without context it starts on the words alone: no brief to write.
+    if (first.context !== true) {
+      const how = spinHow;
+      spinHow = {};
+      onSpinOff(spinWith, how);
+      spinWith = "";
+      return;
+    }
     spinning = true;
     void ask(SPIN_OFF_ASK, assistantSnapshot(), false);
   }
@@ -210,10 +232,13 @@
       return;
     }
     if (!briefing || asked !== null || running || waiting || answer === "") return;
-    const brief = answer;
+    const brief = spinWith === "" ? answer : `${answer}\n\n${spinWith}`;
     untrack(() => {
       spinning = false;
-      onSpinOff(brief);
+      const how = spinHow;
+      spinHow = {};
+      spinWith = "";
+      onSpinOff(brief, how);
     });
   });
 
@@ -264,7 +289,7 @@
     hush();
     error = null;
     // The answer is asked to fit the card as it is sized (a brief is not).
-    const room = text === SPIN_OFF_ASK || dims.h >= 560 ? undefined : dims.h <= 240 ? "small" : dims.w <= 340 ? "small" : "medium";
+    const room = text === SPIN_OFF_ASK ? undefined : dims.h >= 560 ? "large" : dims.h <= 240 ? "small" : dims.w <= 340 ? "small" : "medium";
     const blocks: Block[] = [{ type: "text", text: composeAssistantMessage({ ...from.ctx, room }, text) }];
     if (from.image !== null) {
       try {
@@ -631,20 +656,35 @@
     return { w: WIDTHS[0], h: HEIGHTS[1] };
   }
   let dims = $state(readDims());
-  let sizing: { x: number; y: number; w: number; h: number } | null = null;
+  type Corner = { v: "top" | "bottom"; h: "left" | "right" };
+  const CORNERS: Corner[] = [
+    { v: "top", h: "left" },
+    { v: "top", h: "right" },
+    { v: "bottom", h: "left" },
+    { v: "bottom", h: "right" },
+  ];
+  let sizing: { x: number; y: number; w: number; h: number; corner: Corner } | null = null;
   let resizing = $state(false);
-  /** The corner opposite the pin is the one that moves. */
-  function onSizeDown(e: PointerEvent): void {
-    if (e.button !== 0) return;
+  /** Any corner resizes it: the card is first pinned by the opposite
+   *  corner, where it stands, so that one stays put. */
+  function onSizeDown(e: PointerEvent, corner: Corner): void {
+    if (e.button !== 0 || root === null) return;
     e.preventDefault();
-    sizing = { x: e.clientX, y: e.clientY, w: dims.w, h: dims.h };
+    const box = root.getBoundingClientRect();
+    setAssistantPlace({
+      h: corner.h === "left" ? "right" : "left",
+      x: Math.round(corner.h === "left" ? window.innerWidth - box.right : box.left),
+      v: corner.v === "top" ? "bottom" : "top",
+      y: Math.round(corner.v === "top" ? window.innerHeight - box.bottom : box.top),
+    });
+    sizing = { x: e.clientX, y: e.clientY, w: dims.w, h: dims.h, corner };
     resizing = true;
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
   }
   function onSizeMove(e: PointerEvent): void {
     if (sizing === null) return;
-    const dx = (e.clientX - sizing.x) * (pin.h === "left" ? 1 : -1);
-    const dy = (e.clientY - sizing.y) * (pin.v === "top" ? 1 : -1);
+    const dx = (e.clientX - sizing.x) * (sizing.corner.h === "right" ? 1 : -1);
+    const dy = (e.clientY - sizing.y) * (sizing.corner.v === "bottom" ? 1 : -1);
     const next = { w: nearest(WIDTHS, sizing.w + dx), h: nearest(HEIGHTS, sizing.h + dy) };
     if (next.w !== dims.w || next.h !== dims.h) dims = next;
   }
@@ -679,7 +719,7 @@
     document.addEventListener("pointerdown", onPress, true);
     return () => document.removeEventListener("pointerdown", onPress, true);
   });
-  const settled = $derived(!engaged && !running && !waiting && !resizing);
+  const settled = $derived(!engaged && !handing && !running && !waiting && !resizing);
   const hasBody = $derived(question !== null || error !== null || failed || needsYou);
 </script>
 
@@ -741,12 +781,6 @@
         {#if question !== null}<div class="q">{question}</div>{/if}
         {#if answer !== ""}
           <div class="a"><Markdown text={answer} streaming={running} visible {onOpenPath} /></div>
-          {#if !running && !waiting}
-            <!-- The way out sits on the answer it continues from. -->
-            <button type="button" class="onward" title="Continue in a new session" aria-label="Continue in a new session" onclick={spinOff}>
-              <ThreadGlyph size={13} />
-            </button>
-          {/if}
         {:else if question !== null && (running || waiting) && error === null}
           <div class="quiet">{creating ? "Starting…" : "Thinking…"}</div>
         {/if}
@@ -758,6 +792,24 @@
       {/if}
       {#if error !== null}<div class="err">{error}</div>{/if}
     </div>
+    {#if answer !== "" && !briefing && !running && !waiting}
+      <!-- The way out sits on the answer it continues from: over its
+           corner, never a row of its own. -->
+      <button
+        type="button"
+        class="onward"
+        class:open={handing}
+        bind:this={onward}
+        data-thread-host="chi"
+        title="Continue in a new session"
+        aria-label="Continue in a new session"
+        aria-haspopup="dialog"
+        aria-expanded={handing}
+        onclick={() => (handing = !handing)}
+      >
+        <ThreadGlyph size={13} />
+      </button>
+    {/if}
     </div></div>
 
   <div class="ask">
@@ -785,7 +837,12 @@
         {#if referenced === null && seeing !== ""}
           <!-- No selection: what it is looking at with you, said quietly
                in the same place a reference would be. -->
-          <span class="ref seeing" title="chi sees what you have open and your agents">{seeing}</span>
+          <span class="ref seeing" title="chi sees what you have open and your agents">
+            {#if now.focus?.kind === "file"}<FileIcon path={now.focus.path} size={13} />
+            {:else if now.focus?.kind === "folder"}<FolderIcon size={13} />
+            {:else if now.focus?.kind === "session"}<SessionGlyph kind={now.focus.session} agentKind={now.focus.agentKind} size={12} />{/if}
+            <span class="ref-text">{seeing}</span>
+          </span>
         {/if}
         <textarea
           bind:this={field}
@@ -824,19 +881,35 @@
   {#if dictation.error !== null}
     <div class="err foot">{dictation.error}</div>
   {/if}
-  <!-- The corner away from where it is pinned: drag it to the next size. -->
-  <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div
-    class="size {pin.v === 'top' ? 'b' : 't'} {pin.h === 'left' ? 'r' : 'l'}"
-    title="Drag to resize"
-    onpointerdown={onSizeDown}
-    onpointermove={onSizeMove}
-    onpointerup={onSizeUp}
-    onpointercancel={onSizeUp}
-  >
-    <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M9 3 3 9M9 6.5 6.5 9" /></svg>
-  </div>
+  <!-- Every corner drags it to the next size (the bottom ones show a grip). -->
+  {#each CORNERS as corner (`${corner.v}${corner.h}`)}
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div
+      class="size {corner.v === 'top' ? 't' : 'b'} {corner.h === 'left' ? 'l' : 'r'}"
+      title="Drag to resize"
+      onpointerdown={(e) => onSizeDown(e, corner)}
+      onpointermove={onSizeMove}
+      onpointerup={onSizeUp}
+      onpointercancel={onSizeUp}
+    >
+      {#if corner.v === "bottom"}<svg viewBox="0 0 10 10" aria-hidden="true"><path d="M9 3 3 9M9 6.5 6.5 9" /></svg>{/if}
+    </div>
+  {/each}
+
 </div>
+<!-- Outside the card: the card clips, and its translate would re-anchor a fixed child. -->
+{#if handing && onward !== null}
+  <NewThreadPopover
+    draft=""
+    chatAgent=""
+    host="chi"
+    anchor={onward}
+    startLabel="Start session"
+    initial={{ agent: getAgentDefault().agent, context: true }}
+    onStart={(first) => spinOff(first)}
+    onClose={() => (handing = false)}
+  />
+{/if}
 
 <style>
   .chi {
@@ -877,8 +950,9 @@
   }
   .size {
     position: absolute;
-    width: 14px;
-    height: 14px;
+    width: 10px;
+    height: 10px;
+    z-index: 1;
     touch-action: none;
     color: var(--muted);
     opacity: 0;
@@ -890,8 +964,8 @@
   }
   .size svg {
     position: absolute;
-    right: 3px;
-    bottom: 3px;
+    right: 2px;
+    bottom: 2px;
     width: 8px;
     height: 8px;
     fill: none;
@@ -1028,6 +1102,7 @@
     grid-template-rows: 1fr;
   }
   .clip {
+    position: relative;
     min-height: 0;
     overflow: hidden;
     display: flex;
@@ -1036,6 +1111,10 @@
   /* Left alone it draws in: narrower, and a few lines of the exchange. */
   .chi.settled {
     width: min(300px, calc(100vw - 16px));
+  }
+  .chi.settled .q {
+    -webkit-line-clamp: 1;
+    line-clamp: 1;
   }
   .chi.settled .body {
     max-height: 84px;
@@ -1061,21 +1140,33 @@
   }
   .onward {
     appearance: none;
+    position: absolute;
+    right: 8px;
+    bottom: 7px;
     display: grid;
     place-items: center;
     width: 22px;
     height: 22px;
-    margin: 2px 0 0 -4px;
     padding: 0;
-    border: 0;
-    border-radius: 5px;
-    background: none;
+    border: 1px solid var(--edge);
+    border-radius: 6px;
+    background: var(--overlay-bg, var(--bg));
     color: var(--muted);
     cursor: pointer;
+    opacity: 0;
+    transition: opacity 0.12s;
   }
-  .onward:hover {
+  .chi:hover .onward,
+  .onward:focus-visible,
+  .onward.open {
+    opacity: 1;
+  }
+  .chi.settled .onward {
+    display: none;
+  }
+  .onward:hover,
+  .onward.open {
     color: var(--fg);
-    background: var(--row-hover);
   }
   .onward:focus-visible {
     outline: 2px solid var(--focus-ring);
@@ -1140,12 +1231,10 @@
     color: var(--fg);
   }
   .ref.seeing {
+    gap: 5px;
     padding: 1px 0;
     background: none;
     color: var(--muted);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
   }
   .ref-text {
     min-width: 0;
