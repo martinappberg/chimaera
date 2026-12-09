@@ -37,8 +37,8 @@ So the plugin is three things, all per workspace:
    is connected right now.
 2. **Notes for each HPC**: one page shared by every project that uses it,
    one for this project. Agents read them and add to them.
-3. **Slurm jobs** on the cluster the workspace is on: what is running, what
-   finished, what it used.
+3. **Slurm jobs** on each of the project's HPCs that has Slurm and can be
+   read right now: what is running, what finished, what it used.
 
 He was explicit about the point: it is so agents know what **compute** they
 can use elsewhere, "NOT that you could inspect data from other hosts". The
@@ -113,7 +113,9 @@ A row opens to two text boxes, both free text:
 No fixed form in either. The user edits them like any text; agents add
 dated lines at the end.
 
-**Slurm jobs** — for the cluster this workspace is on (§6):
+**Slurm jobs** — under each HPC that has Slurm, when it can be read (§6):
+always for the HPC the project runs on, and for any other while it is
+connected. A not-connected HPC shows what was last read and when.
 
 - *Running and waiting*: name, Slurm id, one status line in the cluster
   page's words (`Running on node-12 · 2 h 10 min left`, `Waiting for a node ·
@@ -140,7 +142,7 @@ project's list are not mentioned.
 |---|---|
 | `hpc_list` | the project's HPCs, with both notes for each |
 | `hpc_note` | adds one dated line: about the HPC in general, or about this project's use of it |
-| `slurm_jobs` | this cluster's jobs from the shared 60 s answer, saying how old it is; one job in full, with what it used |
+| `slurm_jobs` | the jobs on one of the project's HPCs, from the shared 60 s answer, saying how old it is; one job in full, with what it used |
 
 The paragraph tells agents: use your own terminal for everything you do on a
 HPC; follow the rules in its notes; and when you learn something the next
@@ -185,11 +187,15 @@ automatic from chimaera".
 - **Only from the user's own machine.** The app's connections live there. In
   a workspace inside a cluster job, a listed HPC gives agents its
   notes and nothing more: no connection is held from one cluster to another.
-- **The one thing the plugin reads** is the scheduler of the cluster the
-  workspace itself runs on, with short local commands at the 60 s floor,
-  only while the view shows or an agent asks, as today's daemon does for the
-  rail chip. A workspace on the user's own machine has no local scheduler,
-  so it has no jobs part.
+- **Reading the queue.** Two sources, one rule.
+  - The HPC the project runs on: short local commands on its own compute
+    node, as today's daemon does for the rail chip.
+  - Any other HPC in the list, while connected: the app asks over the
+    connection the user opened, the way it already reads a cluster's queue
+    for the cluster page, and shares that answer and its 60 s floor.
+  - The rule for both: only while the HPC view is showing or an agent calls
+    `slurm_jobs`, never in the background, and never by opening a
+    connection. Not connected means the last answer and its age.
 
 ## 7. Where things are kept
 
@@ -207,8 +213,11 @@ sees the same shared page as a project on the user's machine that has that
 HPC added. There is one "About this HPC" per HPC, whichever kind of project
 is looking, because the app is the one place that sees both.
 
-- In a project running on a cluster, that cluster is in the list from the
-  start, marked `this workspace runs here`. It cannot be removed.
+- **Project first, in both cases.** A project running on a cluster has that
+  cluster first in its list from the start, marked `this project runs
+  here`; it cannot be removed, and any others the user adds follow it. A
+  project on the user's own machine has the same list with nothing marked.
+  One view and one set of rules; the only difference is which row is first.
 - A cluster's existing **Rules for agents** is not copied or replaced. It
   stays where it is edited today and shows at the top of that HPC's page, so
   there is still one place for rules and one for notes.
@@ -231,7 +240,8 @@ without.
 
 Host additions:
 
-1. **The app's hosts and their connected state**, readable by the plugin.
+1. **The app's hosts and their connected state**, readable by the plugin,
+   and for stage 3 the app's queue answer for a connected Slurm HPC.
 2. **"About this HPC" kept by the app** and passed to and from a
    workspace's plugin (§7).
 3. **Agents' `ssh` riding the app's connection** for an HPC in the project's list,
@@ -247,8 +257,9 @@ workspace and shows a path otherwise.
    `hpc_list` and `hpc_note`. Host additions 1 and 2.
 2. **Sharing the connection.** Host addition 3. Separate because it is the
    one step that grants access, and deserves its own review.
-3. **Slurm jobs.** The jobs part of the view and `slurm_jobs`, in a
-   workspace on a cluster. No host change. Verified live on a real cluster.
+3. **Slurm jobs.** The jobs part of the view and `slurm_jobs`: first for
+   the HPC the project runs on (no host change), then for other connected
+   HPCs (the app's queue answer). Verified live on a real cluster.
 
 Stages 1 and 3 do not depend on each other and can ship in either order.
 
@@ -275,7 +286,10 @@ The maintainer's, 2026-12-08:
 - **Not too much abstraction.**
 - **No notifications** for these jobs.
 - **Not knowing which chat started a job is fine.**
-- **Both the notes and the jobs view are wanted.**
+- **Both the notes and the jobs view are wanted,** the jobs for connected
+  HPCs too, not only the one the project runs on.
+- **Project first.** The HPC a project runs on is its first entry; extra
+  ones follow.
 - **Agents talking across workspaces comes later**, separately.
 
 Proposed, not yet confirmed by him:
