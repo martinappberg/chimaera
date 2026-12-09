@@ -202,6 +202,17 @@ automatic from chimaera".
   are dated and only ever appended by agents, so two projects adding to the
   same HPC never conflict.
 
+**A project that runs on the HPC itself** (a workspace inside a job there)
+sees the same shared page as a project on the user's machine that has that
+HPC added. There is one "About this HPC" per HPC, whichever kind of project
+is looking, because the app is the one place that sees both.
+
+- In a project running on a cluster, that cluster is in the list from the
+  start, marked `this workspace runs here`. It cannot be removed.
+- A cluster's existing **Rules for agents** is not copied or replaced. It
+  stays where it is edited today and shows at the top of that HPC's page, so
+  there is still one place for rules and one for notes.
+
 This is the only layering: one shared page, one project page. There is no
 inheritance and nothing to configure.
 
