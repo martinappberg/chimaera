@@ -5198,6 +5198,7 @@ mod tests {
         assert_eq!(ANTIGRAVITY_CLI.kind, ANTIGRAVITY.kind);
     }
 
+    #[cfg(unix)] // the fake agent is a /bin/sh script
     #[tokio::test]
     async fn mcp_registration_retry_preserves_resume_and_the_other_server() {
         let refusals = [
