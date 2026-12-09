@@ -54,7 +54,7 @@ in the [reference](REFERENCE.md#file-map-in-full).
 | `autonomy.rs` · `cron.rs` | Claude's loops, wakeups, jobs and goals (pure trackers the driver journals); a DST-safe 5-field local-time cron. |
 | `claude.rs` | The Claude Code driver: `stream-json` + `control_response`. Pinned to `TESTED_CLAUDE_VERSION`. |
 | `codex.rs` | The Codex driver: `codex app-server` JSON-RPC 2.0; reports unavailable Chimaera MCP tools and re-injects the developer note and plan after a compaction. Pinned to `TESTED_CODEX_VERSION`. |
-| `acp.rs` | The shared ACP v1 adapter for Grok Build, Google Antigravity (`agy acp` and standalone) and Cursor CLI, including `call_mcp_tool` / `update_steps` mapping, launch-gated Full access, and recovery when an agent rejects Chimaera’s MCP registration. |
+| `acp.rs` | The shared ACP v1 adapter for Grok Build, Google Antigravity (`agy acp` and standalone) and Cursor CLI, including `call_mcp_tool` / `update_steps` mapping, launch-gated Full access, "Allow for this session" on MCP asks that offer no lasting allow, and recovery when an agent rejects Chimaera’s MCP registration. |
 | `elicitation.rs` | Bounded MCP form schemas and typed reply validation (Claude/Codex); distinct from tool approvals. |
 | `capabilities.rs` | Normalized session controls + compatibility defaults for legacy journals. |
 | `journal.rs` | Append-only JSONL + replay ring + native-id index + `AgentPrefsStore` + `reopened()` + dir pruning. The gap-replay crown jewel. |
