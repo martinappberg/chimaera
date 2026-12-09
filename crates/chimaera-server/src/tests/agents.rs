@@ -612,6 +612,7 @@ async fn create_agent_spawns_command_with_generated_settings() {
     state.sessions.kill(&id).ok();
 }
 
+#[cfg(unix)] // write_fake_claude is a sh script
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_mcp_respects_enterprise_policy_and_opt_out_on_launch() {
     let state = test_state();
@@ -671,6 +672,7 @@ async fn claude_mcp_respects_enterprise_policy_and_opt_out_on_launch() {
     }
 }
 
+#[cfg(unix)] // write_fake_claude is a sh script
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_mcp_retry_preserves_the_failed_chat_and_its_resume_handle() {
     let store = test_dir("claude-mcp-retry-store");
@@ -3320,6 +3322,7 @@ async fn agent_sandbox_report_is_windows_only_and_authed() {
 /// to the driver (without disturbing a separate deferred sign-in relaunch).
 /// Symmetrically, re-selecting Full access while an exit relaunch is queued
 /// cancels the exit without forwarding the synthetic mode id to the wire.
+#[cfg(unix)] // write_fake_claude is a sh script
 #[tokio::test]
 async fn pending_bypass_relaunch_cancels_or_replaces_before_turn_end() {
     use chimaera_agent::model::{AgentEvent, ACP_BYPASS_MODE};

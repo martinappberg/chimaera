@@ -1310,6 +1310,7 @@ fn settled_parked(state: &AppState, sid: &str) -> bool {
         && ledger::dormant_ids(state) == [sid.to_string()]
 }
 
+#[cfg(unix)] // write_fake_claude is a sh script
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_mcp_policy_parks_the_bound_mastermind_on_restore() {
     let id = "s-managed-mastermind";
