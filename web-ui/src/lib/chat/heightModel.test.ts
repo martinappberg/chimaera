@@ -115,6 +115,13 @@ describe("the unfolded trailing run", () => {
   it("is the finished lines that end the stretch, when some do", () => {
     const blocks = [thought(1), tool(2), finished(3), finished(4)];
     expect(unfoldedFrom(blocks, 0, blocks.length)).toBe(2);
+    expect(unfoldedFrom(blocks, 0, blocks.length, true)).toBe(2);
+  });
+
+  it("folds trailing activity in compact mode", () => {
+    const blocks = [message("hi", 1), thought(2), tool(3)];
+    expect(unfoldedFrom(blocks, 0, blocks.length, false)).toBe(1);
+    expect(unfoldedFrom(blocks, 0, blocks.length, true)).toBe(3);
   });
 });
 

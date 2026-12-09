@@ -76,6 +76,11 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
   default, the Claude desktop app's column) sets the transcript column, its composer and trays, and the
   rendered Markdown column (plus its padding) on every chat surface; a narrower pane still fits its
   space. It used to cap a 48em column, so any value above 48em did nothing.
+- **Chat activity & thinking display.** `chat.activityView` (Chat › Activity & Thinking Display,
+  client-scoped, default `compact`) chooses between **Compact** (one steady line with live action
+  labels and headings/token progress while thinking), **Summary** (adds a paced live thinking
+  clause), and **Detailed** (inline live thought previews and unfolded trailing tool groups); also
+  pickable from Chat options (`…`).
 - **Newer surfaces are represented.** `dashboard.landing` controls the workspace landing and
   `dashboard.cardDensity` picks cards or rows for the dashboard's running agents (Auto and Compact:
   one row each that unfolds to its task list; Comfortable: a card each). Under Agents, `agents.openItems.enabled` (default on) offers chats the `open_items` tool
