@@ -336,6 +336,7 @@
     untrack(() => {
       const a = takeAssistantAsk();
       if (a !== null) {
+        stay();
         snap = a.snapshot;
         unreferenced = false;
         if (a.words === "") {
@@ -351,6 +352,7 @@
   $effect(() => {
     if (assistantUi.focus === 0) return;
     untrack(() => {
+      stay();
       const active = document.activeElement;
       if (active instanceof HTMLElement && root !== null && !root.contains(active)) opener = active;
       snap = assistantSnapshot();
@@ -449,6 +451,72 @@
     opener = null;
     if (back !== null && back.isConnected) back.focus();
   }
+
+  // --- it lives in the χ: unpinned, a press elsewhere sends it back -----------
+
+  const PIN_KEY = "chimaera.assistant.pinned";
+  function readPinned(): boolean {
+    try {
+      return localStorage.getItem(PIN_KEY) === "1";
+    } catch {
+      return false;
+    }
+  }
+  /** Pinned, it floats until closed; unpinned (how it starts), it goes back
+   *  into the χ as soon as the user presses anywhere else. */
+  let pinned = $state(readPinned());
+  function togglePin(): void {
+    pinned = !pinned;
+    try {
+      localStorage.setItem(PIN_KEY, pinned ? "1" : "0");
+    } catch {
+      // unpersisted
+    }
+  }
+  const LEAVE_MS = 150;
+  /** Going back: it shrinks toward the χ, then closes. */
+  let leaving = $state(false);
+  let leaveOrigin = $state("bottom left");
+  let leaveTimer: ReturnType<typeof setTimeout> | null = null;
+  function stay(): void {
+    if (leaveTimer !== null) clearTimeout(leaveTimer);
+    leaveTimer = null;
+    leaving = false;
+  }
+  function leave(): void {
+    if (leaving || root === null) return;
+    const glyph = document.querySelector<HTMLElement>("[data-chi-home]")?.getBoundingClientRect();
+    const box = root.getBoundingClientRect();
+    const still = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
+    if (glyph === undefined || glyph.width === 0 || still) {
+      // The keyboard is already where the user pressed: no hand-back.
+      opener = null;
+      close();
+      return;
+    }
+    leaveOrigin = `${glyph.left + glyph.width / 2 - box.left}px ${glyph.top + glyph.height / 2 - box.top}px`;
+    leaving = true;
+    leaveTimer = setTimeout(() => {
+      leaveTimer = null;
+      opener = null;
+      close();
+    }, LEAVE_MS);
+  }
+  $effect(() => () => {
+    if (leaveTimer !== null) clearTimeout(leaveTimer);
+  });
+  $effect(() => {
+    if (pinned) return;
+    const onPress = (e: PointerEvent) => {
+      const t = e.target;
+      if (root === null || !(t instanceof Element) || root.contains(t)) return;
+      // Its own menu and hand-off card are part of it; so is talking to it.
+      if (t.closest(".ctx, [data-thread-host]") !== null || dictation.active) return;
+      leave();
+    };
+    document.addEventListener("pointerdown", onPress, true);
+    return () => document.removeEventListener("pointerdown", onPress, true);
+  });
 
   function onFieldKey(e: KeyboardEvent): void {
     if (e.isComposing) return;
@@ -719,7 +787,7 @@
     document.addEventListener("pointerdown", onPress, true);
     return () => document.removeEventListener("pointerdown", onPress, true);
   });
-  const settled = $derived(!engaged && !handing && !running && !waiting && !resizing);
+  const settled = $derived(pinned && !engaged && !handing && !running && !waiting && !resizing);
   const hasBody = $derived(question !== null || error !== null || failed || needsYou);
 </script>
 
@@ -728,6 +796,7 @@
 <div
   class="chi"
   class:docking
+  class:leaving
   class:dragging={dragAt !== null}
   class:settled
   class:resizing
@@ -741,7 +810,7 @@
     if (to instanceof Node && root !== null && !root.contains(to)) engaged = false;
   }}
   bind:this={root}
-  style="{where};transform-origin:{origin};--chi-w:{dims.w}px;--chi-h:{dims.h}px;translate:{dragAt !== null ? '0 0' : `${shift.x}px ${shift.y}px`}"
+  style="{where};transform-origin:{leaving ? leaveOrigin : origin};--chi-w:{dims.w}px;--chi-h:{dims.h}px;translate:{dragAt !== null ? '0 0' : `${shift.x}px ${shift.y}px`}"
   role="dialog"
   aria-label="chi, the workspace assistant"
   tabindex="-1"
@@ -763,6 +832,17 @@
     <span class="glyph" class:busy={running || waiting} aria-hidden="true">χ</span>
     <span class="name">chi</span>
     <span class="grow"></span>
+    <button
+      type="button"
+      class="act"
+      class:on={pinned}
+      title={pinned ? "Unpin: it goes back to the χ when you click elsewhere" : "Pin: keep it floating"}
+      aria-label="Keep chi floating"
+      aria-pressed={pinned}
+      onclick={togglePin}
+    >
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4h6l-1 6 3 3H7l3-3zM12 13v7" /></svg>
+    </button>
     <button type="button" class="act" title="More" aria-label="More" aria-haspopup="menu" onclick={openMenu}>
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 12h.01M12 12h.01M18 12h.01" /></svg>
     </button>
@@ -1081,7 +1161,8 @@
     stroke-linecap: round;
     stroke-linejoin: round;
   }
-  .mic.on {
+  .mic.on,
+  .act.on {
     color: var(--accent-text);
   }
   .body {
@@ -1297,6 +1378,17 @@
     from {
       opacity: 0;
       transform: scale(0.96);
+    }
+  }
+  /* Back into the χ: it shrinks toward it (the origin is the χ itself). */
+  .chi.leaving {
+    animation: chi-leave 0.15s ease-in forwards;
+    pointer-events: none;
+  }
+  @keyframes chi-leave {
+    to {
+      opacity: 0;
+      transform: scale(0.08);
     }
   }
   @keyframes chi-think {
