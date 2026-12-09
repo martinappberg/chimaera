@@ -507,7 +507,7 @@
       // unpersisted
     }
   }
-  const LEAVE_MS = 200;
+  const LEAVE_MS = 90;
   /** Going back: it shrinks away where it stands, then closes. */
   let leaving = $state(false);
   let leaveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1423,12 +1423,13 @@
       transform: scale(0.98);
     }
   }
-  /* Dismissed, it goes the way it came: the opening, run backwards. */
+  /* Dismissed, it is gone at once: a quick fade from where it opened (an
+     exit as long as the entrance felt slow). */
   :global(::highlight(chi-reference)) {
     background-color: color-mix(in srgb, var(--accent) 22%, transparent);
   }
   .chi.leaving {
-    animation: chi-leave 0.2s cubic-bezier(0.8, 0, 0.8, 0.2) forwards;
+    animation: chi-leave 0.09s ease-out forwards;
     pointer-events: none;
   }
   @keyframes chi-leave {
