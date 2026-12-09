@@ -199,25 +199,9 @@
   // Continued in a new session: chi writes a brief, and the session starts
   // from it. Nothing of the brief is shown here; it is in the new session.
   const briefing = $derived(question === SPIN_OFF_ASK);
-  /** What the user typed to open the new session with, after the brief. */
-  let spinWith = "";
-  function spinOff(words = ""): void {
-    const opening = words.trim();
-    // Nothing said here yet: the words alone start the session.
-    if (exchange === null) {
-      if (opening !== "") onSpinOff(opening);
-      return;
-    }
-    spinWith = opening;
+  function spinOff(): void {
     spinning = true;
     void ask(SPIN_OFF_ASK, assistantSnapshot(), false);
-  }
-  /** The field's words go to a new session instead of to chi. */
-  function sendAsSession(): void {
-    if (waiting || running || (exchange === null && draft.trim() === "")) return;
-    const words = draft;
-    draft = "";
-    spinOff(words);
   }
   $effect(() => {
     if (!spinning) return;
@@ -226,10 +210,9 @@
       return;
     }
     if (!briefing || asked !== null || running || waiting || answer === "") return;
-    const brief = spinWith === "" ? answer : `${answer}\n\n${spinWith}`;
+    const brief = answer;
     untrack(() => {
       spinning = false;
-      spinWith = "";
       onSpinOff(brief);
     });
   });
@@ -444,10 +427,7 @@
 
   function onFieldKey(e: KeyboardEvent): void {
     if (e.isComposing) return;
-    if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-      e.preventDefault();
-      sendAsSession();
-    } else if (e.key === "Enter" && !e.shiftKey && !e.altKey) {
+    if (e.key === "Enter" && !e.shiftKey && !e.altKey) {
       e.preventDefault();
       const words = draft;
       // Kept while an earlier question is still on its way.
@@ -489,7 +469,6 @@
     const busy = waiting || running;
     const items: ContextMenuEntry[] = [
       { label: "Attach as a side pane", disabled: chatId === null, onSelect: () => setAssistantAttached(true) },
-      { label: "Continue in a new session", disabled: busy || exchange === null, onSelect: () => spinOff() },
       { label: "Answer with Claude", checked: shownAgent === "claude", disabled: busy, onSelect: () => useAgent("claude") },
       { label: "Answer with Codex", checked: shownAgent === "codex", disabled: busy, onSelect: () => useAgent("codex") },
       {
@@ -762,6 +741,12 @@
         {#if question !== null}<div class="q">{question}</div>{/if}
         {#if answer !== ""}
           <div class="a"><Markdown text={answer} streaming={running} visible {onOpenPath} /></div>
+          {#if !running && !waiting}
+            <!-- The way out sits on the answer it continues from. -->
+            <button type="button" class="onward" title="Continue in a new session" aria-label="Continue in a new session" onclick={spinOff}>
+              <ThreadGlyph size={13} />
+            </button>
+          {/if}
         {:else if question !== null && (running || waiting) && error === null}
           <div class="quiet">{creating ? "Starting…" : "Thinking…"}</div>
         {/if}
@@ -819,19 +804,6 @@
           }}
         ></textarea>
       </div>
-    {/if}
-    {#if !dictation.active}
-      <button
-        type="button"
-        class="act"
-        title="Continue in a new session"
-        aria-label="Continue in a new session"
-        disabled={waiting || running || (exchange === null && draft.trim() === "")}
-        onpointerdown={(e) => e.preventDefault()}
-        onclick={sendAsSession}
-      >
-        <ThreadGlyph size={14} />
-      </button>
     {/if}
     {#if hostCanDictate()}
       <button
@@ -1086,6 +1058,28 @@
   .a {
     font-size: var(--text-md);
     overflow-wrap: anywhere;
+  }
+  .onward {
+    appearance: none;
+    display: grid;
+    place-items: center;
+    width: 22px;
+    height: 22px;
+    margin: 2px 0 0 -4px;
+    padding: 0;
+    border: 0;
+    border-radius: 5px;
+    background: none;
+    color: var(--muted);
+    cursor: pointer;
+  }
+  .onward:hover {
+    color: var(--fg);
+    background: var(--row-hover);
+  }
+  .onward:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
   }
   .quiet {
     color: var(--muted);
