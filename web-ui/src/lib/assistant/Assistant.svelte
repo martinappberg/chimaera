@@ -507,9 +507,8 @@
     }
   }
   const LEAVE_MS = 180;
-  /** Going back: it shrinks toward the χ, then closes. */
+  /** Going back: it shrinks away where it stands, then closes. */
   let leaving = $state(false);
-  let leaveOrigin = $state("bottom left");
   let leaveTimer: ReturnType<typeof setTimeout> | null = null;
   function stay(): void {
     if (leaveTimer !== null) clearTimeout(leaveTimer);
@@ -518,16 +517,12 @@
   }
   function leave(): void {
     if (leaving || root === null) return;
-    const glyph = document.querySelector<HTMLElement>("[data-chi-home]")?.getBoundingClientRect();
-    const box = root.getBoundingClientRect();
-    const still = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
-    if (glyph === undefined || glyph.width === 0 || still) {
+    if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true) {
       // The keyboard is already where the user pressed: no hand-back.
       opener = null;
       close();
       return;
     }
-    leaveOrigin = `${glyph.left + glyph.width / 2 - box.left}px ${glyph.top + glyph.height / 2 - box.top}px`;
     leaving = true;
     leaveTimer = setTimeout(() => {
       leaveTimer = null;
@@ -844,7 +839,7 @@
     if (to instanceof Node && root !== null && !root.contains(to)) engaged = false;
   }}
   bind:this={root}
-  style="{where};transform-origin:{leaving ? leaveOrigin : origin};--chi-w:{dims.w}px;--chi-h:{dims.h}px;translate:{dragAt !== null ? '0 0' : `${shift.x}px ${shift.y}px`}"
+  style="{where};transform-origin:{leaving ? "center" : origin};--chi-w:{dims.w}px;--chi-h:{dims.h}px;translate:{dragAt !== null ? '0 0' : `${shift.x}px ${shift.y}px`}"
   role="dialog"
   aria-label="kai, the workspace assistant"
   tabindex="-1"
@@ -1414,8 +1409,8 @@
       transform: scale(0.98);
     }
   }
-  /* Back into the χ: it fades while drifting a little toward it (the origin
-     is the χ itself; a full shrink across the window read as a jump). */
+  /* Dismissed, it shrinks away where it stands (no travel toward the χ:
+     that read as a jump). */
   :global(::highlight(chi-reference)) {
     background-color: color-mix(in srgb, var(--accent) 22%, transparent);
   }
@@ -1426,7 +1421,7 @@
   @keyframes chi-leave {
     to {
       opacity: 0;
-      transform: scale(0.94);
+      transform: scale(0.9);
     }
   }
   @keyframes chi-think {
