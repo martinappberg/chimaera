@@ -17,7 +17,6 @@
    * and any key or press stops it.
    */
   import { tick, untrack } from "svelte";
-  import { slide } from "svelte/transition";
   import { contextMenu, type ContextMenuEntry } from "../shared/contextMenu.svelte";
   import ChatView from "../chat/ChatView.svelte";
   import Markdown from "../chat/Markdown.svelte";
@@ -674,8 +673,27 @@
 
   /** Left alone (the keyboard is elsewhere and nothing is arriving), the
    *  exchange settles back to a few lines; coming back opens it again. */
-  const settled = $derived(!within && !full && !running && !waiting && !resizing && dragAt === null);
-  const calm = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+  /** The user is with the card: their last press was on it, or the keyboard
+   *  is in it. (Not focus alone: a press on one of its buttons does not
+   *  take focus in every engine, and must not read as leaving.) */
+  let engaged = $state(true);
+  $effect(() => {
+    const onPress = (e: PointerEvent) => {
+      engaged = root !== null && e.target instanceof Node && root.contains(e.target);
+    };
+    document.addEventListener("pointerdown", onPress, true);
+    return () => document.removeEventListener("pointerdown", onPress, true);
+  });
+  const settled = $derived(!engaged && !full && !running && !waiting && !resizing && dragAt === null);
+  /** Between the exchange and the whole conversation the card swaps in one
+   *  step: two layouts easing into each other never line up. */
+  let swapping = $state(false);
+  function toggleFull(): void {
+    swapping = true;
+    full = !full;
+    requestAnimationFrame(() => requestAnimationFrame(() => (swapping = false)));
+  }
+  const hasBody = $derived(question !== null || error !== null || failed || needsYou);
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -685,8 +703,17 @@
   class:large={full}
   class:settled
   class:resizing
-  onfocusin={() => (within = true)}
-  onfocusout={() => queueMicrotask(() => (within = root !== null && root.contains(document.activeElement)))}
+  class:swapping
+  onfocusin={() => {
+    within = true;
+    engaged = true;
+  }}
+  onfocusout={(e) => {
+    const to = e.relatedTarget;
+    // The keyboard went to something else on the page (not just away).
+    if (to instanceof Node && root !== null && !root.contains(to)) engaged = false;
+    queueMicrotask(() => (within = root !== null && root.contains(document.activeElement)));
+  }}
   bind:this={root}
   style="{where};transform-origin:{origin};--chi-w:{dims.w}px;--chi-h:{dims.h}px;translate:{dragAt !== null ? '0 0' : `${shift.x}px ${shift.y}px`}"
   role="dialog"
@@ -720,7 +747,7 @@
         title={full ? "Back to the latest answer" : "Show the whole conversation"}
         aria-label={full ? "Back to the latest answer" : "Show the whole conversation"}
         aria-pressed={full}
-        onclick={() => (full = !full)}
+        onclick={toggleFull}
       >
         <svg viewBox="0 0 24 24" aria-hidden="true"
           >{#if full}<path d="M20 4l-6 6M14 5v5h5M4 20l6-6M10 19v-5H5" />{:else}<path d="M14 4h6v6M10 20H4v-6M20 4l-7 7M4 20l7-7" />{/if}</svg
@@ -738,8 +765,11 @@
         <ChatView session={live} focused={within} bare={!assistantControls.shown} visible {onOpenFile} onOpenPath={onOpenPath ?? (() => {})} />
       {/key}
     </div>
-  {:else if question !== null || error !== null || failed || needsYou}
-    <div class="body" aria-live="polite" transition:slide={{ duration: calm ? 0 : 160 }}>
+  {:else}
+    <!-- Always there, opened by what it holds: one eased height, the same
+         timing as every other change of the card's size. -->
+    <div class="reveal" class:open={hasBody}><div class="clip">
+    <div class="body" aria-live="polite">
       {#if briefing}
         <div class="quiet">Writing a brief for a new session…</div>
       {:else}
@@ -757,6 +787,7 @@
       {/if}
       {#if error !== null}<div class="err">{error}</div>{/if}
     </div>
+    </div></div>
   {/if}
 
   {#if !full}
@@ -844,9 +875,8 @@
     /* Its width is its own (one of a few steps), never its place's: moving
        it never resizes it. Size changes ease; moves do not. */
     width: min(var(--chi-w, 340px), calc(100vw - 16px));
-    transition:
-      width 0.18s ease,
-      height 0.18s ease;
+    --chi-ease: 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
+    transition: width var(--chi-ease);
     display: flex;
     flex-direction: column;
     font-family: var(--ui-font);
@@ -893,6 +923,7 @@
   }
   @media (prefers-reduced-motion: reduce) {
     .chi,
+    .reveal,
     .body {
       transition: none;
     }
@@ -978,12 +1009,34 @@
     flex: 1 1 auto;
     min-height: 0;
     max-height: min(var(--chi-h, 400px), calc(100vh - 170px));
-    transition: max-height 0.2s ease;
+    transition: max-height var(--chi-ease);
     overflow-y: auto;
     padding: 2px 12px 8px;
     border-bottom: 1px solid var(--edge);
   }
-  /* Left alone: a few lines of it, fading out, until you come back. */
+  .reveal {
+    display: grid;
+    grid-template-rows: 0fr;
+    transition: grid-template-rows var(--chi-ease);
+  }
+  .reveal.open {
+    grid-template-rows: 1fr;
+  }
+  .clip {
+    min-height: 0;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+  .chi.swapping,
+  .chi.swapping .reveal,
+  .chi.swapping .body {
+    transition: none;
+  }
+  /* Left alone it draws in: narrower, and a few lines of the exchange. */
+  .chi.settled {
+    width: min(300px, calc(100vw - 16px));
+  }
   .chi.settled .body {
     max-height: 84px;
     overflow: hidden;
