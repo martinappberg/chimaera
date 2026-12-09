@@ -137,14 +137,26 @@ export interface ChiAt {
   x: number;
   y: number;
 }
-let chiHandler: ((at?: ChiAt) => void) | null = null;
-export function setChiHandler(fn: ((at?: ChiAt) => void) | null): void {
+/** `held`: the selection exists only for this call (a one-click spot), so
+ *  the handler must take it now rather than read it again later. */
+type ChiHandler = (at?: ChiAt, held?: boolean) => void;
+let chiHandler: ChiHandler | null = null;
+export function setChiHandler(fn: ChiHandler | null): void {
   chiHandler = fn;
 }
 /** The χ beside a reference affordance: take the active selection to chi. */
 export function requestChi(from?: Element | null): void {
   const box = from?.getBoundingClientRect();
   chiHandler?.(box !== undefined ? { x: box.left, y: box.bottom + 8 } : undefined);
+}
+
+/** The χ beside a one-click affordance (a notebook cell, a slide): publish
+ *  `sel`, hand it to chi, and drop it again, as `referenceNow` does. */
+export function chiNow(owner: unknown, sel: SelectionSource, from?: Element | null): void {
+  const box = from?.getBoundingClientRect();
+  setSelection(owner, sel);
+  chiHandler?.(box !== undefined ? { x: box.left, y: box.bottom + 8 } : undefined, true);
+  clearSelection(owner);
 }
 
 /** Invoked by every affordance (buttons and the chord alike). */

@@ -78,6 +78,8 @@
     assistantUi,
     setAssistantAvailable,
     setAssistantContextProvider,
+    askAssistant,
+    assistantNear,
     holdAssistantMark,
     openAssistant,
     setAssistantOpen,
@@ -2123,12 +2125,22 @@
     }, 150);
   }
 
-  function referenceInChi(at?: { x: number; y: number }): void {
+  function referenceInChi(at?: { x: number; y: number }, held = false): void {
     if (!assistantUi.available) return;
     if (assistantUi.attached && mmSession !== null && mmSession.alive && mmSession.ui === "chat") {
       holdAssistantMark();
       referenceSelection(mmSession);
       setAssistantOpen(true);
+      return;
+    }
+    if (held) {
+      // A one-click spot is gone when this returns: hand it over as a
+      // passage the card holds (the reply box's χ does the same).
+      const snap = assistantSnapshot();
+      const sel = snap.ctx.selection;
+      if (sel === null) return;
+      if (at !== undefined) assistantNear.at = at;
+      askAssistant("", { where: sel.where, text: sel.text, label: snap.label.replace(/ · selection$/, "") });
       return;
     }
     openAssistant(at);
