@@ -24,6 +24,32 @@ const HEAD = "[workspace context";
 const END = "[end of context]";
 /** Characters of a selection the block quotes. */
 export const SELECTION_MAX = 2000;
+
+/** What chi is asked when the user spins the conversation off: its answer
+ *  is the brief a new session starts from. Sent as written (it reads as a
+ *  request in the transcript), and recognized by these exact words. */
+export const SPIN_OFF_ASK =
+  "Spin this off into its own session. Write a short brief for a fresh agent that has not seen this conversation: " +
+  "what I am trying to do, where things stand, what to do next, and the files that matter. " +
+  "Reply with only the brief, no preamble.";
+
+/** The latest exchange in a chat's blocks: the last thing the user sent
+ *  (without its context block) and the prose that came after it. */
+export function latestExchange(
+  blocks: readonly { kind: string; text?: string }[],
+): { question: string; answer: string } | null {
+  let i = blocks.length - 1;
+  while (i >= 0 && blocks[i].kind !== "user") i -= 1;
+  if (i < 0) return null;
+  const sent = blocks[i].text ?? "";
+  const question = parseAssistantMessage(sent)?.body ?? sent;
+  const parts: string[] = [];
+  for (let j = i + 1; j < blocks.length; j += 1) {
+    const b = blocks[j];
+    if (b.kind === "message" && (b.text ?? "").trim() !== "") parts.push(b.text ?? "");
+  }
+  return { question, answer: parts.join("\n\n") };
+}
 /** Open views and agents the block lists before it says "and N more". */
 const LIST_MAX = 12;
 

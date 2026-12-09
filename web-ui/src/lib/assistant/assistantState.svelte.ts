@@ -105,6 +105,13 @@ class AssistantUi {
 
 export const assistantUi = new AssistantUi();
 
+/** Where a card opened from a selection sits (by the selection), until it
+ *  is moved or closed. Never kept. */
+export const assistantNear = $state<{ at: { x: number; y: number } | null }>({ at: null });
+/** Whether chi's conversation shows the agent's own header row (model,
+ *  mode, effort): off unless asked for from the "…" menu. */
+export const assistantControls = $state({ shown: false });
+
 let provider: (() => AssistantSnapshot) | null = null;
 let asks = 0;
 
@@ -128,6 +135,7 @@ export function assistantForm(): AssistantForm {
 export function setAssistantOpen(open: boolean): void {
   if (assistantUi.open === open) return;
   assistantUi.open = open;
+  if (!open) assistantNear.at = null;
   writeFlag(() => sessionStorage, OPEN_KEY, open);
 }
 
@@ -140,6 +148,7 @@ export function setAssistantAttached(attached: boolean): void {
 
 /** A dragged-out card's place; null sends it back under its glyph. */
 export function setAssistantPlace(place: AssistantPlace | null): void {
+  assistantNear.at = null;
   assistantUi.place = place;
   try {
     if (place === null) localStorage.removeItem(PLACE_KEY);
@@ -162,7 +171,8 @@ export function summonAssistant(): void {
 
 /** Open it with the keyboard in it (already open: take the keyboard and
  *  what the window shows now). */
-export function openAssistant(): void {
+export function openAssistant(near?: { x: number; y: number }): void {
+  if (near !== undefined && !assistantUi.attached) assistantNear.at = near;
   setAssistantOpen(true);
   assistantUi.focus += 1;
 }
@@ -171,7 +181,8 @@ export function openAssistant(): void {
  *  with what the window shows now. */
 export function askAssistant(words: string, about?: { where: string; text: string; label: string }): void {
   const text = words.trim();
-  if (text === "" || !assistantUi.available) return;
+  // No words with a passage: chi opens holding the passage, ready for them.
+  if ((text === "" && about === undefined) || !assistantUi.available) return;
   let snapshot = assistantSnapshot();
   // The passage the question was typed against: the live selection is gone
   // by the time the reply box hands it over.

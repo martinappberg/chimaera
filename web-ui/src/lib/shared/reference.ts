@@ -132,13 +132,19 @@ export function setReferenceHandler(fn: ReferenceHandler | null): void {
  *  selection: every reference affordance draws a χ beside itself while it
  *  does. The app keeps it and registers what the χ does. */
 export const chiAvailable = writable(false);
-let chiHandler: (() => void) | null = null;
-export function setChiHandler(fn: (() => void) | null): void {
+/** Where the χ that was pressed is: chi opens by it. */
+export interface ChiAt {
+  x: number;
+  y: number;
+}
+let chiHandler: ((at?: ChiAt) => void) | null = null;
+export function setChiHandler(fn: ((at?: ChiAt) => void) | null): void {
   chiHandler = fn;
 }
 /** The χ beside a reference affordance: take the active selection to chi. */
-export function requestChi(): void {
-  chiHandler?.();
+export function requestChi(from?: Element | null): void {
+  const box = from?.getBoundingClientRect();
+  chiHandler?.(box !== undefined ? { x: box.left, y: box.bottom + 8 } : undefined);
 }
 
 /** Invoked by every affordance (buttons and the chord alike). */

@@ -19,7 +19,9 @@ Orientation for coding agents. This area owns chi (χ), the workspace assistant:
 - **No client-side queue beyond the first send.** One set of blocks waits for the session to exist and connect; after that `socket.send` returning `false` is shown as an error, never retried silently.
 - **Agent output is untrusted**: the answer renders through `chat/Markdown.svelte` only. The spoken reply strips markup and is capped.
 - **Three sizes, one width.** `size` is `s` (one row), `m` (latest exchange) or `l` (the whole conversation in a `ChatView`); never give a placement its own width, or dragging resizes the card. `keepIn` translates it back inside the window at any size.
-- **What chi holds is tinted in place.** `hold()` clones the page's selection range into the `chi-held` highlight; the card follows `activeSelection` while open. Do not copy the selection into the card as a quote.
+- **`SpinOff.svelte`** is the session card a "Continue in a new session" ends in; the card and the pane both show it while the latest exchange answers `SPIN_OFF_ASK`.
+- **Never switch the card's animation off and on** (a drag class with `animation: none` replays the opening at every drop).
+- **What chi holds is tinted in place.** `hold()` clones the page's selection range into the `chi-held` highlight; the card follows `activeSelection` while open. It shows in the field as a removable tag, never as a quote line or a placeholder.
 - **The χ beside a reference affordance** goes through `shared/reference.ts` (`chiAvailable`, `requestChi`), so `shared/`, `layout/` and `chat/` never import this area.
 - **One home, never a tab.** The χ is one per window, in the rail footer; do not add a second way in to pane chrome. chi is never placed in the layout tree: `linkCtrl.reveal` opens it where it lives.
 - **The session is the Mastermind's.** Names in code stay `mastermind` (`keys.mastermind`, `mastermind.enabled`, `putMastermind`, `isMastermind`); do not fork a second binding. The old `dashboard/MastermindPanel.svelte` and `MastermindDock.svelte` are kept unmounted.

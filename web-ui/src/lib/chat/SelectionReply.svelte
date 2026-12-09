@@ -32,7 +32,7 @@
     onReply: (passage: string, typed: string) => void;
     /** Ask the workspace assistant about the passage instead (⌘/Ctrl+Enter);
      *  absent where there is no assistant to ask. */
-    onSide?: (passage: string, typed: string) => void;
+    onSide?: (passage: string, typed: string, from?: Element) => void;
   }
   let { column, scroller, host, onSelection, onReply, onSide }: Props = $props();
 
@@ -115,12 +115,14 @@
     const width = Math.min(WIDTH, rows.width);
     const height = expanded ? (root?.offsetHeight ?? 84) : ICON;
     const right = Math.min(rows.right, view.right - GAP);
-    const gutter = rows.right + 8 + ICON <= view.right - 4;
+    // The χ (when chi takes side questions) sits beside the icon: one row.
+    const pair = onSide !== undefined ? ICON * 2 + 4 : ICON;
+    const gutter = rows.right + 8 + pair <= view.right - 4;
     const x = expanded
       ? clamp(last.right - ICON, rows.left, right - width)
       : gutter
         ? rows.right + 8
-        : clamp(last.right + 2, rows.left, right - ICON);
+        : clamp(last.right + 2, rows.left, right - pair);
     const top = !expanded && gutter ? last.top + (last.height - ICON) / 2 : last.bottom + 4;
     const y = clamp(top, view.top + GAP, view.bottom - GAP - height);
     const next = { x: x - frame.left, y: y - frame.top };
@@ -308,17 +310,17 @@
   </button>
   {#if onSide !== undefined}
     <!-- The same passage, taken to chi (the workspace assistant) instead:
-         a second small button under the first, never in its way. -->
+         a second small button beside the first. -->
     <button
       type="button"
       class="reply-icon chi"
       class:hidden={pos === null}
       aria-label="Ask chi about this"
       title="Ask chi about this"
-      style:left={pos !== null ? `${pos.x}px` : undefined}
-      style:top={pos !== null ? `${pos.y + ICON + 4}px` : undefined}
+      style:left={pos !== null ? `${pos.x + ICON + 4}px` : undefined}
+      style:top={pos !== null ? `${pos.y}px` : undefined}
       onpointerdown={(e) => e.preventDefault()}
-      onclick={() => requestChi()}><span aria-hidden="true">χ</span></button
+      onclick={(e) => requestChi(e.currentTarget)}><span aria-hidden="true">χ</span></button
     >
   {/if}
 {:else if open !== null}
@@ -367,14 +369,16 @@
           title={`Ask chi instead (${sideChord})`}
           aria-label="Ask chi instead"
           onpointerdown={(e) => e.preventDefault()}
-          onclick={() => {
-            if (typed.trim() !== "") side();
-            else {
-              // No words yet: chi opens on the passage, ready for them.
-              if (open !== null) settled = open.text;
-              close();
-              requestChi();
-            }
+          onclick={(e) => {
+            const from = e.currentTarget;
+            // With or without words: chi takes the passage itself (the
+            // page's selection is already gone while this box has focus).
+            if (open === null || onSide === undefined) return;
+            const passage = open.text;
+            const words = typed.trim();
+            settled = passage;
+            close();
+            onSide(passage, words, from);
           }}><span aria-hidden="true">χ</span></button
         >
       {/if}
@@ -507,7 +511,7 @@
     background: var(--row-hover);
   }
   .to-chi:focus-visible {
-    outline: var(--focus-ring);
+    outline: 2px solid var(--focus-ring);
   }
   .enter {
     display: inline-flex;

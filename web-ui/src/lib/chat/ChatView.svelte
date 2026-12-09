@@ -102,7 +102,7 @@
   import { EmbedResolver } from "./embeds";
   import { splitPageMessage } from "../shared/pageMessage";
   import { parseThreadContext } from "./threadContext";
-  import { askAssistant, assistantUi } from "../assistant/assistantState.svelte";
+  import { askAssistant, assistantNear, assistantUi } from "../assistant/assistantState.svelte";
   import { parseAssistantMessage } from "../assistant/context";
   import { HoverTargets } from "./hoverTargets";
   import { isMissing, rawUrl, resolveFile, resolveTargets } from "../shared/embed/embed";
@@ -195,6 +195,9 @@
     /** Workspace terminals for @term: mention grants. */
     terminals?: TerminalOption[];
     onOpenTerminal?: (id: string) => void;
+    /** No header row (agent, model, mode, effort): the host shows the
+     *  conversation alone and offers those elsewhere (chi). */
+    bare?: boolean;
     /** What the pane shows of this session in the header: its
      *  links and its changed files (the layout owns both). */
     headerContext?: Snippet;
@@ -233,6 +236,7 @@
   let {
     session,
     focused,
+    bare = false,
     visible = true,
     terminals = [],
     onOpenTerminal,
@@ -3310,9 +3314,11 @@
   const mastermindNeedsMcp = $derived(isMastermind(session));
   /** The reply box's side question: the passage and the words go to the
    *  workspace assistant, this chat untouched. */
-  function askAside(passage: string, typed: string): void {
+  function askAside(passage: string, typed: string, from?: Element): void {
     const name = displayName(session);
     askAssistant(typed, { where: `agent ${name} (${session.id})`, text: passage, label: name });
+    const box = from?.getBoundingClientRect();
+    if (box !== undefined && !assistantUi.attached) assistantNear.at = { x: box.left, y: box.bottom + 8 };
   }
   let mcpRetrying = $state(false);
   let mcpRetryError = $state<string | null>(null);
@@ -3387,7 +3393,7 @@
     running={subagentState?.running ?? null}
     onOpenParent={subagent.onOpenParent}
   />
-  {:else}
+  {:else if !bare}
   <ChatHeader
     {store}
     {agentKind}
@@ -3616,6 +3622,9 @@
           {/if}
           {#if threadContext === null || threadContext.body !== ""}
           <div class="bubble-row">
+            <!-- chi is spun off with a brief (the assistant area), never
+                 forked or rewound: it is not a line of work of its own. -->
+            {#if !mastermindNeedsMcp}
             <button
               class="message-action fork-btn"
               title={threadsOn
@@ -3639,6 +3648,7 @@
               >
                 ↺
               </button>
+            {/if}
             {/if}
             {#if pictureOnly}
               {@render sentImages(block.attachmentPaths)}
@@ -3724,8 +3734,8 @@
             text={item.block.text}
             sentAtMs={item.block.sentAtMs}
             nowMs={messageTimeNowMs}
-            onFork={readOnly ? undefined : () => askFork(item.block, item.index)}
-            onRewind={readOnly || rewindTo === undefined ? undefined : () => askRewind(rewindTo, true)}
+            onFork={readOnly || mastermindNeedsMcp ? undefined : () => askFork(item.block, item.index)}
+            onRewind={readOnly || mastermindNeedsMcp || rewindTo === undefined ? undefined : () => askRewind(rewindTo, true)}
             rewindTitle={agentKind === "claude"
               ? "rewind to here (restores files; optionally forks the conversation)"
               : "rewind the conversation to here"}
@@ -4385,7 +4395,7 @@
     slashCommands={composerCommands}
     workspaceId={session.workspace_id ?? null}
     {terminals}
-    context={session.git ? branchContext : undefined}
+    context={session.git && !mastermindNeedsMcp ? branchContext : undefined}
     contextEnd={sameFile.notesFor(session.id).length > 0 ? fileNotice : undefined}
     {focused}
     {visible}

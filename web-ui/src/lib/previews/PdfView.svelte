@@ -1166,7 +1166,7 @@
   /** Text taken from under a box, before the composer's own excerpt cut. */
   const REGION_TEXT_MAX = 2000;
   /** Room the chip needs inside .pdf-body (px). */
-  const CHIP_W = 170;
+  const CHIP_W = 200;
   const CHIP_H = 28;
 
   function publish(sel: FileSelection, kind: "text" | "area"): void {

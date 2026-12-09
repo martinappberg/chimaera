@@ -22,8 +22,11 @@
   } from "../dashboard/mastermindPanelState.svelte";
   import { untrack } from "svelte";
   import { acquireChat, releaseChat } from "../chat/chatPool";
-  import { assistantUi, setAssistantAttached, setAssistantOpen, takeAssistantAsk } from "./assistantState.svelte";
-  import { composeAssistantMessage } from "./context";
+  import { assistantControls, assistantUi, setAssistantAttached, setAssistantOpen, takeAssistantAsk } from "./assistantState.svelte";
+  import { composeAssistantMessage, latestExchange, SPIN_OFF_ASK } from "./context";
+  import { insertIntoComposer } from "../chat/composerBus";
+  import { contextMenu } from "../shared/contextMenu.svelte";
+  import SpinOff from "./SpinOff.svelte";
 
   interface Props {
     session: Session;
@@ -31,8 +34,10 @@
     hostWidth: number;
     onOpenFile: (path: string) => void;
     onOpenPath: OpenPathFn;
+    /** Start a new agent session from this brief. */
+    onSpinOff: (brief: string) => void;
   }
-  let { session, hostWidth, onOpenFile, onOpenPath }: Props = $props();
+  let { session, hostWidth, onOpenFile, onOpenPath, onSpinOff }: Props = $props();
 
   /** What the panes keep beside a docked pane before it overlays instead. */
   const STAGE_MIN = 560;
@@ -75,21 +80,58 @@
   // into this conversation with its context, as the card would send it.
   // Held until the chat is connected; a refused send says so in the pane.
   let sendError = $state<string | null>(null);
+  let held = $state<ReturnType<typeof acquireChat> | null>(null);
+  const exchange = $derived(latestExchange(held?.store.blocks ?? []));
+  const running = $derived(held?.store.running ?? false);
+  const briefing = $derived(exchange?.question === SPIN_OFF_ASK);
+  let briefGone = $state<string | null>(null);
+  function spinOff(): void {
+    briefGone = null;
+    sendError = held !== null && held.socket.send({ type: "send", blocks: [{ type: "text", text: SPIN_OFF_ASK }] })
+      ? null
+      : "Not connected, so it was not sent. Try again.";
+  }
+  function openMenu(e: MouseEvent): void {
+    const box = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    contextMenu.openAtPoint(
+      box.right,
+      box.bottom + 4,
+      [
+        {
+          label: "Model and settings",
+          checked: assistantControls.shown,
+          onSelect: () => (assistantControls.shown = !assistantControls.shown),
+        },
+        { label: "Continue in a new session", disabled: running || exchange === null, onSelect: spinOff },
+      ],
+      { alignRight: true },
+    );
+  }
   $effect(() => {
     const id = session.id;
     const chat = acquireChat(id);
+    held = chat;
     $effect(() => {
       if (assistantUi.ask === null || !chat.store.connected) return;
       untrack(() => {
         const a = takeAssistantAsk();
         if (a === null) return;
+        if (a.words === "") {
+          // A passage with no words yet: quoted into the composer.
+          const passage = a.snapshot.ctx.selection?.text ?? "";
+          if (passage !== "") insertIntoComposer(id, passage.split("\n").map((l) => `> ${l}`).join("\n"), "block");
+          return;
+        }
         const text = composeAssistantMessage(a.snapshot.ctx, a.words);
         sendError = chat.socket.send({ type: "send", blocks: [{ type: "text", text }] })
           ? null
           : "Not connected, so the side question was not sent. Ask it again.";
       });
     });
-    return () => releaseChat(id);
+    return () => {
+      held = null;
+      releaseChat(id);
+    };
   });
   // A summon (the shortcut, the χ) puts the keyboard in the composer.
   $effect(() => {
@@ -119,6 +161,9 @@
       <span class="glyph" aria-hidden="true">χ</span>
       <span class="name">chi</span>
       <span class="grow"></span>
+      <button type="button" class="act" title="More" aria-label="More" aria-haspopup="menu" onclick={openMenu}>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 12h.01M12 12h.01M18 12h.01" /></svg>
+      </button>
       <button type="button" class="act" title="Float as a card" aria-label="Float as a card" onclick={() => setAssistantAttached(false)}>
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4h9a2 2 0 0 1 2 2v9M4 10a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z" /></svg>
       </button>
@@ -129,13 +174,32 @@
     {#if sendError !== null}<div class="err" role="alert">{sendError}</div>{/if}
     <div class="chat">
       {#key session.id}
-        <ChatView {session} {focused} visible {onOpenFile} {onOpenPath} />
+        <ChatView {session} {focused} bare={!assistantControls.shown} visible {onOpenFile} {onOpenPath} />
       {/key}
     </div>
+    {#if briefing && exchange !== null && briefGone !== exchange.answer}
+      {@const brief = exchange.answer}
+      <div class="spinoff">
+        <SpinOff
+          {brief}
+          writing={running || brief === ""}
+          {onOpenPath}
+          onStart={() => {
+            briefGone = brief;
+            onSpinOff(brief);
+          }}
+          onDismiss={() => (briefGone = brief)}
+        />
+      </div>
+    {/if}
   </div>
 </aside>
 
 <style>
+  .spinoff {
+    flex: none;
+    padding: 0 10px 10px;
+  }
   .chipanel {
     position: relative;
     flex: none;
@@ -266,7 +330,7 @@
     background: var(--row-hover);
   }
   .act:focus-visible {
-    outline: var(--focus-ring);
+    outline: 2px solid var(--focus-ring);
     outline-offset: 1px;
   }
   .act svg {

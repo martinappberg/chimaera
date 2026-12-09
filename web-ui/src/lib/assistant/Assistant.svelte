@@ -19,6 +19,7 @@
   import { tick, untrack } from "svelte";
   import { contextMenu, type ContextMenuEntry } from "../shared/contextMenu.svelte";
   import ChatView from "../chat/ChatView.svelte";
+  import SpinOff from "./SpinOff.svelte";
   import Markdown from "../chat/Markdown.svelte";
   import { acquireChat, releaseChat, type ChatTransport } from "../chat/chatPool";
   import type { OpenPathFn } from "../chat/paths";
@@ -31,6 +32,8 @@
   import { getAgentDefault } from "../workspace/launcher";
   import { putMastermind, type Session } from "../workspace/sessions";
   import {
+    assistantControls,
+    assistantNear,
     assistantSnapshot,
     assistantUi,
     setAssistantAttached,
@@ -40,7 +43,8 @@
     type AssistantPlace,
     type AssistantSnapshot,
   } from "./assistantState.svelte";
-  import { composeAssistantMessage, parseAssistantMessage } from "./context";
+  import { composeAssistantMessage, latestExchange, SPIN_OFF_ASK } from "./context";
+  import { followToBottom } from "../chat/composerBus";
 
   interface Props {
     wsId: string;
@@ -53,8 +57,10 @@
     onOpenFile: (path: string) => void;
     /** It replied unseen, or waits on the user: open on that, not minimal. */
     attention: boolean;
+    /** Start a new agent session from this brief. */
+    onSpinOff: (brief: string) => void;
   }
-  let { wsId, cfg, session, refresh, onOpenPath, onOpenFile, attention }: Props = $props();
+  let { wsId, cfg, session, refresh, onOpenPath, onOpenFile, attention, onSpinOff }: Props = $props();
 
   type Agent = "claude" | "codex";
   const AGENT_KEY = "chimaera.assistant.agent";
@@ -124,9 +130,13 @@
   function hold(): void {
     const sel = document.getSelection();
     const live = sel !== null && !sel.isCollapsed && sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
-    heldRange = snap.ctx.selection !== null && live !== null && !(root?.contains(live.commonAncestorContainer) ?? false)
-      ? live.cloneRange()
-      : null;
+    const held = snap.ctx.selection?.text.replace(/\s+/g, " ").trim() ?? "";
+    const shown = live?.toString().replace(/\s+/g, " ").trim() ?? "";
+    // Only when the page's selection IS what chi holds: a terminal, editor
+    // or region selection lives in its view's own state, and an older text
+    // selection elsewhere must not be tinted in its name.
+    const same = held !== "" && shown !== "" && (shown === held || shown.startsWith(held) || held.startsWith(shown));
+    heldRange = live !== null && same && !(root?.contains(live.commonAncestorContainer) ?? false) ? live.cloneRange() : null;
   }
   $effect(() => {
     const range = snap.ctx.selection !== null ? heldRange : null;
@@ -144,25 +154,51 @@
     const sel = $activeSelection;
     untrack(() => {
       const inCard = root !== null && root.contains(document.activeElement);
+      // Its own conversation (the largest size) is never its subject.
+      const own = root !== null && root.contains(document.getSelection()?.anchorNode ?? null);
+      if (own) return;
       if (sel !== null) {
+        handed = false;
+        unreferenced = false;
         snap = assistantSnapshot();
         hold();
-      } else if (!inCard && snap.ctx.selection !== null) {
+      } else if (!inCard && !handed && snap.ctx.selection !== null) {
         snap = { ...snap, ctx: { ...snap.ctx, selection: null }, image: null };
         heldRange = null;
       }
     });
   });
+  /** The held passage was handed over (the reply box's χ), so the page's
+   *  selection ending does not drop it. */
+  let handed = false;
   /** What the window shows now (the app's layout is reactive state). */
   const now = $derived(assistantSnapshot());
   /** A question's context: the window as it is, with the held selection. */
   function context(): AssistantSnapshot {
     const fresh = assistantSnapshot();
+    if (unreferenced) return { ctx: { ...fresh.ctx, selection: null }, image: null, label: fresh.label };
     if (fresh.ctx.selection !== null || snap.ctx.selection === null) return fresh;
     return { ctx: { ...fresh.ctx, selection: snap.ctx.selection }, image: snap.image, label: snap.label };
   }
-  /** The next question is about a selection (tinted in its own view). */
-  const about = $derived((snap.ctx.selection ?? now.ctx.selection) !== null);
+  /** The user took the reference out of the field: it stays out until
+   *  something else is selected. */
+  let unreferenced = $state(false);
+  /** What the next question is about, shown as a chip in the field (and
+   *  tinted in its own view where it is page text). */
+  const referenced = $derived(unreferenced ? null : (snap.ctx.selection ?? now.ctx.selection));
+  const refLabel = $derived.by(() => {
+    if (referenced === null) return "";
+    const text = referenced.text.replace(/\s+/g, " ").trim();
+    if (text === "") return referenced.image ? "a region" : referenced.where;
+    return text.length > 44 ? `${text.slice(0, 43)}…` : text;
+  });
+  function unreference(): void {
+    unreferenced = true;
+    handed = false;
+    heldRange = null;
+    if (snap.ctx.selection !== null) snap = { ...snap, ctx: { ...snap.ctx, selection: null }, image: null };
+    field?.focus();
+  }
   /** The next finished reply is read aloud (it answers a spoken question). */
   let speakNext = false;
   let speaking = $state(false);
@@ -177,26 +213,22 @@
   const needsYou = $derived(session !== null && session.alive && session.agent_state === "needs_permission");
 
   /** The latest exchange: the last thing asked and what came after it. */
-  const exchange = $derived.by(() => {
-    const blocks = chat?.store.blocks ?? [];
-    let i = blocks.length - 1;
-    while (i >= 0 && blocks[i].kind !== "user") i -= 1;
-    if (i < 0) return null;
-    const user = blocks[i];
-    const question = user.kind === "user" ? (parseAssistantMessage(user.text)?.body ?? user.text) : "";
-    const parts: string[] = [];
-    for (let j = i + 1; j < blocks.length; j += 1) {
-      const b = blocks[j];
-      if (b.kind === "message" && b.text.trim() !== "") parts.push(b.text);
-    }
-    return { question, answer: parts.join("\n\n") };
-  });
+  const exchange = $derived(latestExchange(chat?.store.blocks ?? []));
   // The transcript caught up with what was asked: it is the source again.
   $effect(() => {
     if (asked !== null && exchange !== null && exchange.question === asked) asked = null;
   });
   const question = $derived(asked ?? exchange?.question ?? null);
   const answer = $derived(asked !== null ? "" : (exchange?.answer ?? ""));
+
+  // Spun off: chi writes a brief, and the card it ends in starts a session.
+  const briefing = $derived(question === SPIN_OFF_ASK);
+  let briefGone = $state<string | null>(null);
+  function spinOff(): void {
+    briefGone = null;
+    if (size === "l") size = "m";
+    void ask(SPIN_OFF_ASK, assistantSnapshot(), false);
+  }
 
   function toBase64(blob: Blob): Promise<string> {
     return new Promise((resolve, reject) => {
@@ -254,6 +286,7 @@
     }
     speakNext = spoken;
     asked = text;
+    handed = false;
     if (snap.ctx.selection !== null) snap = { ...snap, ctx: { ...snap.ctx, selection: null }, image: null };
     if (chat !== null && chat.store.connected) deliver(blocks);
     else {
@@ -290,7 +323,14 @@
       const a = takeAssistantAsk();
       if (a !== null) {
         snap = a.snapshot;
-        void ask(a.words, a.snapshot, false);
+        heldRange = null;
+        unreferenced = false;
+        if (a.words === "") {
+          // A passage with no words yet: hold it and wait for them.
+          handed = true;
+          if (size === "l") size = "m";
+          void tick().then(() => field?.focus());
+        } else void ask(a.words, a.snapshot, false);
       }
     });
   });
@@ -303,6 +343,9 @@
       if (active instanceof HTMLElement && root !== null && !root.contains(active)) opener = active;
       snap = assistantSnapshot();
       hold();
+      // The largest size has no field of its own: a selection brought to
+      // chi is asked about from the exchange size, where it travels along.
+      if (size === "l" && snap.ctx.selection !== null) size = "m";
       void tick().then(() => field?.focus());
     });
   });
@@ -408,6 +451,13 @@
   $effect(() => {
     if (size === "l" && live === null) size = "m";
   });
+  // The whole conversation opens where it is now: at its latest words.
+  $effect(() => {
+    if (size !== "l" || live === null) return;
+    const id = live.id;
+    const timers = [0, 120, 400].map((ms) => setTimeout(() => followToBottom(id), ms));
+    return () => timers.forEach(clearTimeout);
+  });
   const expanded = $derived(size !== "s");
   const hasMore = $derived(question !== null || error !== null || failed || needsYou);
 
@@ -466,6 +516,16 @@
     const items: ContextMenuEntry[] = [
       { label: "Answer with Claude", checked: shownAgent === "claude", disabled: busy, onSelect: () => useAgent("claude") },
       { label: "Answer with Codex", checked: shownAgent === "codex", disabled: busy, onSelect: () => useAgent("codex") },
+      {
+        label: "Model and settings",
+        checked: assistantControls.shown,
+        disabled: live === null,
+        onSelect: () => {
+          assistantControls.shown = !assistantControls.shown;
+          if (assistantControls.shown) size = "l";
+        },
+      },
+      { label: "Continue in a new session", disabled: busy || exchange === null, onSelect: spinOff },
     ];
     contextMenu.openAtPoint(box.right, box.bottom + 4, items, { alignRight: true });
   }
@@ -545,6 +605,8 @@
   const where = $derived(
     dragAt !== null
       ? `left:${dragAt.left}px;top:${dragAt.top}px`
+      : assistantNear.at !== null
+        ? `left:${assistantNear.at.x}px;top:${assistantNear.at.y}px`
       : place !== null
         ? `${place.h}:min(${place.x}px, calc(100vw - 120px));${place.v}:min(${place.y}px, calc(100vh - 80px))`
         : `left:${home.left}px;bottom:${home.bottom}px`,
@@ -569,7 +631,19 @@
     void question;
     void tick().then(keepIn);
     window.addEventListener("resize", keepIn);
-    return () => window.removeEventListener("resize", keepIn);
+    // Its own growth too (the field, an answer streaming in), and once the
+    // opening scale has settled (measured mid-way it reads a little short).
+    const el = root;
+    const seen = el !== null ? new ResizeObserver(keepIn) : null;
+    if (el !== null) {
+      seen?.observe(el);
+      el.addEventListener("animationend", keepIn);
+    }
+    return () => {
+      window.removeEventListener("resize", keepIn);
+      seen?.disconnect();
+      el?.removeEventListener("animationend", keepIn);
+    };
   });
   /** Grows away from where it is anchored. */
   const origin = $derived(
@@ -638,13 +712,32 @@
   {#if size === "l" && live !== null}
     <div class="full">
       {#key live.id}
-        <ChatView session={live} focused={within} visible {onOpenFile} onOpenPath={onOpenPath ?? (() => {})} />
+        <ChatView session={live} focused={within} bare={!assistantControls.shown} visible {onOpenFile} onOpenPath={onOpenPath ?? (() => {})} />
       {/key}
     </div>
   {:else if question !== null || error !== null || failed || needsYou}
     <div class="body" aria-live="polite">
+      {#if briefing}
+        {#if briefGone === null || briefGone !== answer}
+          <SpinOff
+            brief={answer}
+            writing={running || waiting || answer === ""}
+            {onOpenPath}
+            onStart={() => {
+              briefGone = answer;
+              onSpinOff(answer);
+            }}
+            onDismiss={() => (briefGone = answer)}
+          />
+        {:else}
+          <div class="quiet">Handed to a new session.</div>
+        {/if}
+      {:else}
       {#if question !== null}<div class="q">{question}</div>{/if}
-      {#if answer !== ""}
+      {/if}
+      {#if briefing}
+        <!-- shown in the card above -->
+      {:else if answer !== ""}
         <div class="a"><Markdown text={answer} streaming={running} visible {onOpenPath} /></div>
       {:else if question !== null && (running || waiting) && error === null}
         <div class="quiet">{creating ? "Starting…" : "Thinking…"}</div>
@@ -660,6 +753,26 @@
 
   {/if}
   {#if size !== "l"}
+  {#if !expanded}
+    <!-- The grip every sheet has: take it here to move the card. -->
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div
+      class="grab"
+      title="Drag to move"
+      onpointerdown={(e) => onDragDown(e)}
+      onpointermove={onDragMove}
+      onpointerup={onDragUp}
+      onpointercancel={onDragUp}
+      ondblclick={() => setAssistantPlace(null)}
+    ><span></span></div>
+    {#if answer !== ""}
+      <!-- Small, but plainly a conversation: its last words, one line,
+           and the way back into it. -->
+      <button type="button" class="last" title="Show the conversation" onclick={() => (size = "m")}>
+        <span class="last-text">{plain(answer).slice(0, 160)}</span>
+      </button>
+    {/if}
+  {/if}
   <div class="ask" class:min={!expanded}>
     {#if !expanded}
       <!-- Minimal: the χ is the handle (drag it) and, where there is an
@@ -685,15 +798,41 @@
     {#if dictation.active}
       <div class="heard" aria-live="polite">{heard === "" ? "Listening…" : heard}</div>
     {:else}
-      <textarea
-        bind:this={field}
-        bind:value={draft}
-        rows="1"
-        placeholder={about ? "Ask chi about the selection" : "Ask chi"}
-        aria-label="Ask chi"
-        spellcheck="true"
-        onkeydown={onFieldKey}
-      ></textarea>
+      <div class="entry">
+        {#if referenced !== null}
+          <!-- What the question is about rides in the field, as a tag the
+               user can take out; nothing else says it. -->
+          <span class="ref" title={referenced.where}>
+            <span class="ref-text">{refLabel}</span>
+            <button
+              type="button"
+              class="ref-x"
+              title="Ask without it"
+              aria-label="Remove the reference"
+              onpointerdown={(e) => e.preventDefault()}
+              onclick={unreference}
+            >
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" /></svg>
+            </button>
+          </span>
+        {/if}
+        <textarea
+          bind:this={field}
+          bind:value={draft}
+          rows="1"
+          placeholder="Ask chi"
+          aria-label="Ask chi"
+          spellcheck="true"
+          onkeydown={(e) => {
+            if (e.key === "Backspace" && draft === "" && referenced !== null) {
+              e.preventDefault();
+              unreference();
+              return;
+            }
+            onFieldKey(e);
+          }}
+        ></textarea>
+      </div>
     {/if}
     {#if hostCanDictate()}
       <button
@@ -755,8 +894,50 @@
     flex-direction: column;
     border-top: 1px solid var(--edge);
   }
-  .chi.dragging {
-    animation: none;
+  /* (No animation switch while dragging: turning it back on at the drop
+     would replay the opening and make the card bounce.) */
+  .last {
+    appearance: none;
+    display: block;
+    width: 100%;
+    padding: 5px 12px 0;
+    border: 0;
+    background: none;
+    font: inherit;
+    font-size: 12.5px;
+    color: var(--muted);
+    text-align: left;
+    cursor: pointer;
+  }
+  .last-text {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .last:hover {
+    color: var(--fg);
+  }
+  .last:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: -2px;
+  }
+  .grab {
+    display: flex;
+    justify-content: center;
+    padding: 5px 0 0;
+    cursor: grab;
+    touch-action: none;
+  }
+  .grab span {
+    width: 30px;
+    height: 3px;
+    border-radius: 2px;
+    background: var(--edge);
+  }
+  .grab:hover span,
+  .chi.dragging .grab span {
+    background: var(--muted);
   }
   .chi:focus-within {
     border-color: var(--focus-edge);
@@ -792,7 +973,7 @@
     touch-action: none;
   }
   .glyph.handle:focus-visible {
-    outline: var(--focus-ring);
+    outline: 2px solid var(--focus-ring);
     outline-offset: 1px;
     border-radius: 4px;
   }
@@ -830,7 +1011,7 @@
   }
   .act:focus-visible,
   .line:focus-visible {
-    outline: var(--focus-ring);
+    outline: 2px solid var(--focus-ring);
     outline-offset: 1px;
   }
   .act svg {
@@ -901,6 +1082,65 @@
     align-items: flex-end;
     gap: 4px;
     padding: 6px 6px 6px 12px;
+  }
+  .entry {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+  }
+  .entry textarea {
+    align-self: stretch;
+  }
+  .ref {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    max-width: 100%;
+    margin-top: 2px;
+    padding: 1px 2px 1px 7px;
+    border-radius: 6px;
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--fg);
+  }
+  .ref-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ref-x {
+    appearance: none;
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 16px;
+    height: 16px;
+    padding: 0;
+    border: 0;
+    border-radius: 4px;
+    background: none;
+    color: var(--muted);
+    cursor: pointer;
+  }
+  .ref-x:hover {
+    color: var(--fg);
+  }
+  .ref-x:focus-visible {
+    outline: 2px solid var(--focus-ring);
+  }
+  .ref-x svg {
+    width: 10px;
+    height: 10px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2.2;
+    stroke-linecap: round;
   }
   textarea,
   .heard {

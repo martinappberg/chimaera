@@ -107,6 +107,7 @@
   import { terminalInput } from "./lib/chat/runCommand";
   import { reconnectingSockets } from "./lib/net/reconnect";
   import { followToBottom, insertIntoComposer } from "./lib/chat/composerBus";
+  import { getAgentDefault } from "./lib/workspace/launcher";
   import { insertReplyTags, quoteTag } from "./lib/chat/replyTags";
   import { flushAllDrafts, volatileChatDrafts } from "./lib/chat/drafts";
   import { imageToAttachment, type ImageAttachment } from "./lib/chat/images";
@@ -2080,24 +2081,31 @@
     }
   }
 
-  /**
-   * The one reference entry point (chord, floating chips, pane-bar button —
-   * parity principle): compose the active selection and type it into the
-   * target agent's input, never submitting.
-   */
   /** The χ beside a reference affordance: the selection goes to chi. A
    *  floating chi opens with it quoted above its field; an attached one
    *  gets it in its composer, as any agent would. */
-  function referenceInChi(): void {
+  /** A spin-off's session card was started: a new agent of the user's
+   *  usual kind, with chi's brief in its input to read, edit and send. */
+  async function spinOffChi(brief: string): Promise<void> {
+    const s = await spawnSession("agent", { agent: getAgentDefault().agent });
+    if (s !== null) typeIntoSession(s.id, brief);
+  }
+
+  function referenceInChi(at?: { x: number; y: number }): void {
     if (!assistantUi.available) return;
     if (assistantUi.attached && mmSession !== null && mmSession.alive && mmSession.ui === "chat") {
       referenceSelection(mmSession);
       setAssistantOpen(true);
       return;
     }
-    openAssistant();
+    openAssistant(at);
   }
 
+  /**
+   * The one reference entry point (chord, floating chips, pane-bar button —
+   * parity principle): compose the active selection and type it into the
+   * target agent's input, never submitting. `to` names chi's own session.
+   */
   function referenceSelection(to?: Session): void {
     const sel = get(activeSelection);
     const target = to ?? refTargetSession;
@@ -6374,6 +6382,7 @@
         hostWidth={bodyWidth}
         onOpenFile={(path) => openFileFromPane(layout.focusedPaneId, path, false)}
         onOpenPath={(path, kind, opts) => void openPath(path, kind, opts)}
+        onSpinOff={(brief) => void spinOffChi(brief)}
       />
     {/if}
   </div>
@@ -6644,6 +6653,7 @@
       onOpenPath={(path, kind, opts) => void openPath(path, kind, opts)}
       onOpenFile={(path) => openFileFromPane(layout.focusedPaneId, path, false)}
       attention={chiAttention}
+      onSpinOff={(brief) => void spinOffChi(brief)}
     />
   {/key}
 {/if}
@@ -8465,7 +8475,7 @@
     color: var(--accent-text);
   }
   .daemon-chi:focus-visible {
-    outline: var(--focus-ring);
+    outline: 2px solid var(--focus-ring);
   }
   .chi-dot {
     position: absolute;

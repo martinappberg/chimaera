@@ -1012,7 +1012,7 @@
           aria-label="ask chi about the selection"
           onclick={(e) => {
             e.stopPropagation();
-            requestChi();
+            requestChi(e.currentTarget);
           }}><span aria-hidden="true">χ</span></button
         >
       {/if}
