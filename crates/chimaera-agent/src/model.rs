@@ -1990,6 +1990,25 @@ pub enum PlanStatus {
     Done,
 }
 
+/// Mode id for launch-gated ACP no-prompt mode (`agy acp
+/// --dangerously-skip-permissions`, `cursor-agent --force acp`). Distinct from
+/// every native ACP mode id so the server knows when a pick crosses the
+/// relaunch boundary.
+pub const ACP_BYPASS_MODE: &str = "bypass-permissions";
+
+/// Consistent display label for the no-prompt mode across every agent (#527).
+pub const NO_PROMPT_MODE_LABEL: &str = "Full access";
+
+/// Whether `mode_id` is a no-prompt / skip-permissions mode on any agent.
+/// Such modes are kept per conversation (surviving resume, restart, and
+/// relaunch) but never saved as a new-chat default in [`crate::journal::AgentPrefsStore`].
+pub fn is_no_prompt_mode(mode_id: &str) -> bool {
+    matches!(
+        mode_id,
+        "full-access" | "bypassPermissions" | "always-approve" | ACP_BYPASS_MODE
+    )
+}
+
 /// One entry of [`AgentEvent::OpenItems`]: a `question` and the agent's
 /// recommendation (`pick`), each one line. The rest is what the agent chose
 /// to add, each omitted when empty: `why` what depends on the choice,

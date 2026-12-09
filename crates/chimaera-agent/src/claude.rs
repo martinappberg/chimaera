@@ -39,10 +39,11 @@ use crate::model::{
     Coalescer, CompactionPhase, CompactionTrigger, ContentBlock, ModeInfo, PermissionOption,
     PermissionOptionKind, PlanEntry, PlanStatus, SlashCommand, ToolContent, ToolKind, ToolStatus,
     Usage, UsageWindow, UserMessageState, WorkflowAgent, BG_LABEL_MAX, BG_PATH_MAX, BG_TASKS_CAP,
-    COMMAND_ID_MAX, DIFF_FILE_BUDGET, DIFF_TURN_BUDGET, PLAN_BLOCKED_CAP, PLAN_DESC_MAX,
-    PLAN_LABEL_MAX, PLAN_TASKS_CAP, SLASH_DESCRIPTION_MAX, SLASH_NAME_MAX, STATUS_DETAIL_MAX,
-    SUBAGENT_RESULT_MAX, TOOL_SUMMARY_IDS_CAP, TOOL_SUMMARY_MAX, UNHANDLED_REQUESTS_CAP,
-    UNHANDLED_REQUEST_NAME_MAX, WF_AGENTS_CAP, WF_AGENTS_SET_BUDGET, WF_AGENT_LABEL_MAX,
+    COMMAND_ID_MAX, DIFF_FILE_BUDGET, DIFF_TURN_BUDGET, NO_PROMPT_MODE_LABEL, PLAN_BLOCKED_CAP,
+    PLAN_DESC_MAX, PLAN_LABEL_MAX, PLAN_TASKS_CAP, SLASH_DESCRIPTION_MAX, SLASH_NAME_MAX,
+    STATUS_DETAIL_MAX, SUBAGENT_RESULT_MAX, TOOL_SUMMARY_IDS_CAP, TOOL_SUMMARY_MAX,
+    UNHANDLED_REQUESTS_CAP, UNHANDLED_REQUEST_NAME_MAX, WF_AGENTS_CAP, WF_AGENTS_SET_BUDGET,
+    WF_AGENT_LABEL_MAX,
 };
 use crate::model::{RemoteControlSnapshot, RemoteControlState};
 use crate::ndjson::{JsonlChild, JsonlSink, JsonlStream};
@@ -137,6 +138,9 @@ pub fn chat_args(model: Option<&str>, resume: Option<&str>) -> Vec<String> {
         "--include-partial-messages",
         "--permission-prompt-tool",
         "stdio",
+        // Unlocks `set_permission_mode bypassPermissions` mid-session without
+        // activating bypass mode at startup (verified live on 2.1.337, #527).
+        "--allow-dangerously-skip-permissions",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -4033,11 +4037,19 @@ impl ClaudeMapper {
                 }
             }
             PendingControl::SetMode { mode, chosen } => {
+                let entered_bypass = mode == "bypassPermissions"
+                    && self.current_mode.as_deref() != Some("bypassPermissions");
                 self.current_mode = Some(mode.clone());
                 step.events.push(AgentEvent::ModeChanged {
                     mode_id: mode,
                     chosen,
                 });
+                if entered_bypass && chosen {
+                    step.events.push(AgentEvent::Notice {
+                        text: "Full access on — Claude Code will run edits, commands and tools without asking for permission."
+                            .into(),
+                    });
+                }
             }
             PendingControl::SetModel(model) => {
                 let from = self.model.replace(model.clone());
@@ -5738,6 +5750,10 @@ fn claude_modes() -> Vec<ModeInfo> {
             id: "dontAsk".into(),
             label: "Don't ask".into(),
         },
+        ModeInfo {
+            id: "bypassPermissions".into(),
+            label: NO_PROMPT_MODE_LABEL.into(),
+        },
     ]
 }
 
@@ -6870,11 +6886,23 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn advertised_modes_exclude_launch_gated_bypass() {
+    fn advertised_modes_include_full_access_and_chat_args_allow_it() {
         let modes = claude_modes();
         assert!(
-            modes.iter().all(|mode| mode.id != "bypassPermissions"),
-            "chat sessions omit --dangerously-skip-permissions, so the CLI rejects this mode"
+            modes
+                .iter()
+                .any(|mode| mode.id == "bypassPermissions" && mode.label == NO_PROMPT_MODE_LABEL),
+            "chat sessions allow switching into bypassPermissions under the consistent Full access label"
+        );
+        let args = chat_args(None, None);
+        assert!(
+            args.iter()
+                .any(|a| a == "--allow-dangerously-skip-permissions"),
+            "chat_args must unlock bypassPermissions without enabling it by default: {args:?}"
+        );
+        assert!(
+            !args.iter().any(|a| a == "--dangerously-skip-permissions"),
+            "chat_args must never enable bypassPermissions at startup"
         );
     }
 

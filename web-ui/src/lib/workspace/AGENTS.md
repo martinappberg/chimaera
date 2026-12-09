@@ -28,7 +28,7 @@ Tests: `*.test.ts` beside the modules.
 | Comms state (`commsStore`) | `comms.svelte.ts` | The class methods. |
 | Knowledge (readable stores) | `knowledge.ts` | Its exported functions. |
 | Compute snapshot (`computeStatus`) | `compute.ts` | The module's fetch loop. |
-| Agent catalog (`agentCatalog`) | `launcher.ts` | The module (read-only `subscribe` export). |
+| Agent catalog (`agentCatalog`) | `launcher.ts` | The module (read-only `subscribe` export). Agent Settings reads the catalog’s optional `enterprise_mcp` status to explain when Claude skips Chimaera’s MCP tools on the host. |
 | `updateState` (`$state`) | `update.svelte.ts` | The module's functions. |
 | `fsEpoch`, `lastFsMutation`, `pendingDelete` | `fsEvents.ts` | Any surface that creates, renames, or deletes; App reads `lastFsMutation` to fix open tabs. |
 | Unread marks, `sameFile`, `clusterOverviews`, file clipboard | Their `*.svelte.ts` modules | Their exported functions. |

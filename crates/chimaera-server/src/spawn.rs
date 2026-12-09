@@ -246,45 +246,46 @@ pub(crate) async fn spawn_session(
             // to wire, so their sessions stay honestly "unknown". The scheme
             // theme rides in the same settings file — unless the user's own
             // settings already set one (respect the explicit choice).
-            let settings = if agent_kind == AgentKind::Claude {
-                let gates = crate::runtimes::claude_settings_gates(
-                    &state.claude_settings_path,
-                    &workspace.root,
-                )
-                .await;
-                let settings_theme = (!gates.theme_set).then_some(spec.theme.as_str());
-                let plugin_tools = crate::plugins::spawn_allow(state, &workspace.id).await;
+            let (settings, mcp_config) = if agent_kind == AgentKind::Claude {
                 // A resumed conversation's own auto-compact pick (its chat
                 // view's switch), else the daemon's setting; the threshold
                 // is the daemon's.
                 let compaction = crate::chat::claude_compaction(state, resume.as_deref());
                 // PTY TUI spawns are never the Mastermind (a chat-only role);
                 // only active plugins' tools may ride a permissions block.
-                match crate::agents::write_settings(
-                    &state.runtime_dir(),
+                match crate::agents::write_claude_launch_files(
+                    state,
                     &id,
                     &key,
-                    state.port,
-                    settings_theme,
-                    gates.statusline.as_ref(),
+                    &workspace.id,
+                    &workspace.root,
+                    &spec.theme,
                     None,
-                    &plugin_tools,
                     compaction,
-                    gates.hook_shell,
-                ) {
-                    Ok(path) => Some(path),
+                    crate::agents::chimaera_mcp_enabled(state, agent_kind).await,
+                )
+                .await
+                {
+                    Ok((settings, mcp)) => (Some(settings), mcp),
                     Err(err) => {
-                        tracing::error!(%err, "failed to write agent settings");
+                        tracing::error!(%err, "failed to write Claude launch files");
+                        crate::agents::remove_session_files_later(state.runtime_dir_later(), &id);
                         return Err(SpawnFailure::Internal(err));
                     }
                 }
             } else if agent_kind == AgentKind::Antigravity {
                 // agy has no hooks to wire per session; its statusLine
                 // reports the conversation id (`agents::write_agy_settings`).
-                crate::agents::agy_session_settings(state, &id, &key, detection.version.as_deref())
-                    .await
+                let settings = crate::agents::agy_session_settings(
+                    state,
+                    &id,
+                    &key,
+                    detection.version.as_deref(),
+                )
+                .await;
+                (settings, None)
             } else {
-                None
+                (None, None)
             };
             // Codex themes via `-c tui.theme=` (config-file override, verified
             // against codex 0.142.5); skipped when the user's own config.toml
@@ -292,25 +293,13 @@ pub(crate) async fn spawn_session(
             let codex_theme = (agent_kind == AgentKind::Codex
                 && !crate::runtimes::codex_user_theme_set(&state.codex_config_path))
             .then(|| crate::runtimes::codex_theme_name(&spec.theme));
-            // Claude also carries the linked-terminals MCP config (per-session
-            // endpoint + key); other agents' MCP integrations come later.
-            let mcp_config = if agent_kind == AgentKind::Claude {
-                match crate::agents::write_mcp_config(&state.runtime_dir(), &id, &key, state.port) {
-                    Ok(path) => Some(path),
-                    Err(err) => {
-                        tracing::error!(%err, "failed to write agent mcp config");
-                        crate::agents::remove_session_files_later(state.runtime_dir_later(), &id);
-                        return Err(SpawnFailure::Internal(err));
-                    }
-                }
-            } else {
-                None
-            };
             // Codex TUIs reach the chimaera endpoint while agent
             // communication is on (default) or a plugin with tools is active
             // here (`spawn_allow`); with neither, the argv and env stay
             // exactly what they were.
-            let codex_plugin_tools = if agent_kind == AgentKind::Codex {
+            let codex_plugin_tools = if agent_kind == AgentKind::Codex
+                && crate::lock(&state.settings).chimaera_mcp_automatic(agent_kind)
+            {
                 crate::plugins::spawn_allow(state, &workspace.id).await
             } else {
                 Vec::new()

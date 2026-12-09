@@ -146,14 +146,56 @@ export function loadDraft(sessionId: string): Draft {
   return { text: "", images: [] };
 }
 
-/** Write-through on every draft change; an empty draft clears both layers
- *  (so a successful send leaves nothing behind). */
-export function saveDraft(
+/** Debounce window for mirroring live typing into sessionStorage. Keeping the
+ *  in-memory map synchronous preserves tab switches/remounts immediately while
+ *  avoiding synchronous WKWebView storage IPC on every keystroke. */
+const STORAGE_DEBOUNCE_MS = 250;
+const pendingTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const pendingWrites = new Map<string, { text: string; images: ImageAttachment[]; tags: { short: string; whole: string }[] }>();
+let flushHooked = false;
+
+function ensureFlushListeners(): void {
+  if (flushHooked || typeof window === "undefined") return;
+  flushHooked = true;
+  window.addEventListener("pagehide", flushAllDrafts);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") flushAllDrafts();
+  });
+}
+
+function flushOne(sessionId: string): void {
+  const timer = pendingTimers.get(sessionId);
+  if (timer !== undefined) {
+    clearTimeout(timer);
+    pendingTimers.delete(sessionId);
+  }
+  const entry = pendingWrites.get(sessionId);
+  if (entry === undefined) return;
+  pendingWrites.delete(sessionId);
+  const textStored = storeText(sessionId, entry.text);
+  storeTags(sessionId, textStored && entry.text.length > 0 ? entry.tags : []);
+  setVolatile(sessionId, entry.images.length > 0 || !textStored);
+}
+
+/** Flush any debounced draft storage writes immediately (before reload/unmount).
+ *  Returns true when at least one pending write was flushed. */
+export function flushAllDrafts(): boolean {
+  if (pendingWrites.size === 0) return false;
+  for (const id of [...pendingWrites.keys()]) flushOne(id);
+  return true;
+}
+
+/** Flush a single session's debounced storage write, if one is queued. */
+export function flushDraft(sessionId: string): void {
+  flushOne(sessionId);
+}
+
+function updateMemoryDraft(
   sessionId: string,
   text: string,
   images: ImageAttachment[],
-  tags: { short: string; whole: string }[] = [],
-) {
+  tags: { short: string; whole: string }[],
+): void {
   if (text.length === 0 && images.length === 0) {
     drafts.delete(sessionId);
     setVolatile(sessionId, false);
@@ -165,6 +207,7 @@ export function saveDraft(
     if (drafts.size > MAX_MEMORY_DRAFTS) {
       for (const k of drafts.keys()) {
         if (k !== sessionId) {
+          flushOne(k);
           drafts.delete(k);
           setVolatile(k, false);
           break;
@@ -172,9 +215,58 @@ export function saveDraft(
       }
     }
   }
+}
+
+/** Write-through on every draft change; an empty draft clears both layers
+ *  (so a successful send leaves nothing behind). */
+export function saveDraft(
+  sessionId: string,
+  text: string,
+  images: ImageAttachment[],
+  tags: { short: string; whole: string }[] = [],
+) {
+  const timer = pendingTimers.get(sessionId);
+  if (timer !== undefined) {
+    clearTimeout(timer);
+    pendingTimers.delete(sessionId);
+  }
+  pendingWrites.delete(sessionId);
+  updateMemoryDraft(sessionId, text, images, tags);
   const textStored = storeText(sessionId, text);
   // Tags only beside a text that was stored: a pair without its draft is
   // an orphan key.
   storeTags(sessionId, textStored && text.length > 0 ? tags : []);
   setVolatile(sessionId, images.length > 0 || !textStored);
+}
+
+/** Live-typing draft persistence: updates the in-memory map and known
+ *  reload-safety state synchronously, and debounces sessionStorage I/O off
+ *  the keystroke hot path (flushing at once on clear, unmount, pagehide,
+ *  tab hide, or before an asset-transition navigation). */
+export function saveDraftLive(
+  sessionId: string,
+  text: string,
+  images: ImageAttachment[],
+  tags: { short: string; whole: string }[] = [],
+) {
+  if (text.length === 0 && images.length === 0) {
+    saveDraft(sessionId, text, images, tags);
+    return;
+  }
+  updateMemoryDraft(sessionId, text, images, tags);
+  // Mark known memory-only state synchronously so reload/move guards never
+  // see a stale safe state during the debounce window (or while continuous
+  // typing resets the timer). Clearing volatile still waits for flushOne()
+  // to confirm sessionStorage accepted the text.
+  if (images.length > 0 || text.length > MAX_STORED_TEXT) {
+    setVolatile(sessionId, true);
+  }
+  ensureFlushListeners();
+  pendingWrites.set(sessionId, { text, images, tags });
+  const prev = pendingTimers.get(sessionId);
+  if (prev !== undefined) clearTimeout(prev);
+  pendingTimers.set(
+    sessionId,
+    setTimeout(() => flushOne(sessionId), STORAGE_DEBOUNCE_MS),
+  );
 }

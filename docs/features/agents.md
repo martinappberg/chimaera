@@ -34,6 +34,10 @@ before Claude and Codex compact on their own (Agent default, or 50–90%), from 
 next start or resume; a chat's usage popover marks where it compacts. A CLI's identity does not
 establish its upstream provider; launcher subtitles describe installation provenance.
 
+**Settings → Agents → Chimaera MCP tools** controls Chimaera’s workspace tools for
+each provider on this host. Claude Code’s **Automatic** setting detects its exclusive
+enterprise MCP configuration. See [the MCP server](linked-terminals.md#the-mcp-server).
+
 Claude Code 2.1.277+ reads `AGENTS.md` as a fallback when `CLAUDE.md` is absent.
 Existing explicit `CLAUDE.md` → `AGENTS.md` bridges remain useful for older
 runtimes and Claude-specific additions; Chimaera does not rewrite them at launch.
@@ -299,9 +303,9 @@ which the free plans still have. Once available, the host's account-specific cat
   terminal executable. Which server a chat uses is decided at launch (`launcher.rs`
   `chat_executable`): an explicit `agents.agy.chatPath` wins (the standalone `agy_acp_server.par`
   or an `agy` CLI — told apart by file name, so a wrapper must keep the name); otherwise the
-  CLI's own `agy acp` once the installed agy reports 1.5.15 or newer (verified on 1.5.25; it brings plan, auto and
-  accept-edits modes (auto only where agy's terminal sandbox runs, so not on Windows Server or
-  Windows before 11 24H2), native question forms and mid-turn messages); otherwise the standalone
+  CLI's own `agy acp` once the installed agy reports 1.5.15 or newer (verified on 1.5.26; it brings plan, auto,
+  accept-edits and launch-gated Full access modes (auto only where agy's terminal sandbox runs, so not on Windows Server or
+  Windows before 11 24H2), built-in `update_steps` task progress, native question forms and mid-turn messages); otherwise the standalone
   server. Windows has no standalone server (Google publishes it for macOS and Linux only), so the
   Windows install skips it and a Windows chat runs `agy acp` also when agy's version is unknown.
   A version is read with `--version` (run with `GOMAXPROCS=1`: agy is a Go program whose start

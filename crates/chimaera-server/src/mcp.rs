@@ -210,33 +210,51 @@ reply. In replies, cite files workspace-relative as `path:line`, \
 also shows on the workspace dashboard.";
 
 /// The plan paragraph: the workbench draws one plan card beside a CHAT from
-/// the agent's plan level-set — a Claude chat through chimaera's own
+/// the agent's plan level-set — a Claude chat (and the deprecated standalone
+/// `agy-acp-server`, which has no plan tool of its own) through chimaera's own
 /// `update_plan` (Claude Code offers no TaskCreate/TaskUpdate under `-p`;
-/// probed on 2.1.300), Codex through its built-in `update_plan`, Cursor
-/// through its built-in TodoWrite (`cursor/update_todos` to the client),
-/// Grok through its `todo_write` (the ACP `plan` update) — and the desktop
-/// apps get that card on every multi-step request only because they ask
-/// for it. Antigravity has no plan tool of its own (asked, 2026-10-15: "I do
-/// not have a built-in plan, task, or todo tool"), so it gets chimaera's, in
-/// Claude's words (its calls are pre-approved and draw no row, PROTOCOL.md
-/// Pass 62). Each paragraph names the cadence agents skip: the update rides
-/// the message that starts the next step (`advance`). A runtime this daemon has
-/// not probed (no record for the session, a legacy kind) gets the neutral
-/// words, since nothing is known about its tools. A plan written as prose
-/// draws nothing, so each runtime is asked in its own tool's words. A
-/// terminal (TUI) session gets no paragraph: its own task list renders in
-/// its terminal, and there is no card to draw. Live-captured shapes:
-/// PROTOCOL.md Pass 45.
+/// probed on 2.1.300), Codex through its built-in `update_plan`, `agy acp`
+/// (`agy_cli`, 1.5.16+) through its built-in `update_steps`, Cursor through its
+/// built-in TodoWrite (`cursor/update_todos` to the client), Grok through its
+/// `todo_write` (the ACP `plan` update) — and the desktop apps get that card on
+/// every multi-step request only because they ask for it. Each paragraph names
+/// the cadence agents skip: the update rides the message that starts the next
+/// step (`advance`). A runtime this daemon has not probed (no record for the
+/// session, a legacy kind) gets the neutral words, since nothing is known about
+/// its tools. A plan written as prose draws nothing, so each runtime is asked
+/// in its own tool's words. A terminal (TUI) session gets no paragraph: its own
+/// task list renders in its terminal, and there is no card to draw.
+/// Live-captured shapes: PROTOCOL.md Pass 45, Pass 62, Pass 73.
 fn task_list_instructions(
     kind: Option<crate::agents::AgentKind>,
     chat: bool,
+    agy_cli: bool,
 ) -> std::borrow::Cow<'static, str> {
     use crate::agents::AgentKind;
     if !chat {
         return "".into();
     }
     let instructions = match kind {
-        Some(AgentKind::Claude) | Some(AgentKind::Antigravity) => {
+        Some(AgentKind::Claude) => {
+            "\n\n\
+Plan card: for any request that edits files or runs more than one command, \
+keep the update_plan TOOL from the chimaera MCP server current (only it \
+draws the card). Steps are a few words each, no explanations. Send the whole \
+list with your first tool call, one step in_progress; at each step boundary, \
+the message that starts the next step also sends {\"advance\": true}; when \
+the work changes, send the whole list again, revised. A list left unchanged \
+while work moves on is wrong."
+        }
+        Some(AgentKind::Antigravity) if agy_cli => {
+            "\n\n\
+Plan card: for any request that edits files or runs more than one command, \
+keep your built-in update_steps TOOL current (only it draws the card). Steps \
+are a few words each, no explanations. Send the whole list with your first \
+tool call, one step in_progress; at each step boundary, the message that \
+starts the next step also updates the list; when the work changes, revise \
+the list. A list left unchanged while work moves on is wrong."
+        }
+        Some(AgentKind::Antigravity) => {
             "\n\n\
 Plan card: for any request that edits files or runs more than one command, \
 keep the update_plan TOOL from the chimaera MCP server current (only it \
@@ -396,8 +414,18 @@ pub(crate) async fn mcp(
     let comms_on = crate::comms::enabled(&state);
     let mastermind = comms_on && mastermind_tier(&state, &agent_id);
     // The runtime and surface decide the plan paragraph and tool: only a chat
-    // has a card to draw, and only Claude lacks a plan tool of its own.
-    let kind = crate::lock(&state.agents).get(&agent_id).map(|r| r.kind);
+    // has a card to draw; Claude and the deprecated standalone `agy-acp-server`
+    // lack a native plan tool, whereas `agy acp` (`shares_conversations`) has
+    // its built-in `update_steps`.
+    let (kind, agy_cli) = crate::lock(&state.agents)
+        .get(&agent_id)
+        .map(|r| {
+            (
+                Some(r.kind),
+                r.kind == crate::agents::AgentKind::Antigravity && r.shares_conversations,
+            )
+        })
+        .unwrap_or((None, false));
     let chat = state.chat.contains(&agent_id);
     // Open items are a chat's notes (a card beside the transcript): every
     // chat runtime, never a terminal, and off with the setting.
@@ -456,6 +484,7 @@ pub(crate) async fn mcp(
                 &params,
                 &agent_id,
                 kind,
+                agy_cli,
                 chat,
                 open_items,
                 chat && threads_enabled(&state),
@@ -469,7 +498,7 @@ pub(crate) async fn mcp(
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({
             "tools": tool_defs(
-                plan_tool_for(kind, chat),
+                plan_tool_for(kind, chat, agy_cli),
                 open_items,
                 chat && threads_enabled(&state),
                 comms_on,
@@ -546,6 +575,7 @@ fn initialize_result(
     params: &Value,
     agent_id: &str,
     kind: Option<crate::agents::AgentKind>,
+    agy_cli: bool,
     chat: bool,
     open_items: bool,
     suggest_thread: bool,
@@ -580,7 +610,7 @@ fn initialize_result(
     if !composed.cut.is_empty() {
         tracing::debug!(session = agent_id, plugins = ?composed.cut, "plugin guidance cut to fit the lead");
     }
-    let plan = task_list_instructions(kind, chat);
+    let plan = task_list_instructions(kind, chat, agy_cli);
     let plan = plan.trim_start();
     let mut instructions = composed.lead;
     // A chat's open-items sentence travels with its plan paragraph, in the
@@ -759,13 +789,18 @@ fn mastermind_tool_defs() -> Vec<Value> {
 }
 
 /// Whether this session is offered chimaera's `update_plan`: a Claude chat
-/// (no task tool under `-p`) or an Antigravity chat (no plan tool at all).
-/// Codex has its built-in `update_plan` — a second tool of the same name
-/// would compete with it — Cursor and Grok report their plans over ACP, and
-/// a terminal has no card to draw.
-fn plan_tool_for(kind: Option<crate::agents::AgentKind>, chat: bool) -> bool {
+/// (no task tool under `-p`) or the deprecated standalone `agy-acp-server`
+/// (`!agy_cli`, no plan tool at all). `agy acp` has its built-in
+/// `update_steps`, Codex has its built-in `update_plan`, Cursor and Grok report
+/// their plans over ACP — a second plan tool competes with the built-in one —
+/// and a terminal has no card to draw.
+fn plan_tool_for(kind: Option<crate::agents::AgentKind>, chat: bool, agy_cli: bool) -> bool {
     use crate::agents::AgentKind;
-    chat && matches!(kind, Some(AgentKind::Claude | AgentKind::Antigravity))
+    chat && match kind {
+        Some(AgentKind::Claude) => true,
+        Some(AgentKind::Antigravity) => !agy_cli,
+        _ => false,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3822,6 +3857,7 @@ mod tests {
                     &json!({}),
                     "test-agent",
                     Some(kind),
+                    false,
                     chat,
                     chat,
                     chat,
@@ -3835,24 +3871,28 @@ mod tests {
                 assert_eq!(instructions.contains(TASK_LIST_FINISH_INSTRUCTIONS), chat);
             }
         }
-        // Antigravity now keeps chimaera's plan tool, so it is told to finish it too.
-        let result = initialize_result(
-            &json!({}),
-            "test-agent",
-            Some(AgentKind::Antigravity),
-            true,
-            true,
-            true,
-            false,
-            false,
-            false,
-            &[],
-            None,
-        );
-        assert!(result["instructions"]
-            .as_str()
-            .unwrap()
-            .contains(TASK_LIST_FINISH_INSTRUCTIONS));
+        // Antigravity (both `agy acp` with `update_steps` and legacy standalone
+        // with chimaera's `update_plan`) is told to finish its list too.
+        for agy_cli in [false, true] {
+            let result = initialize_result(
+                &json!({}),
+                "test-agent",
+                Some(AgentKind::Antigravity),
+                agy_cli,
+                true,
+                true,
+                true,
+                false,
+                false,
+                false,
+                &[],
+                None,
+            );
+            assert!(result["instructions"]
+                .as_str()
+                .unwrap()
+                .contains(TASK_LIST_FINISH_INSTRUCTIONS));
+        }
     }
 
     fn guidance(name: &str, guide: &str, paragraph: &str) -> crate::plugins::lead::Guidance {
@@ -3885,10 +3925,12 @@ mod tests {
         let deck = [guidance("PowerPoint", "deck_guide", &paragraph)];
         for kind in KINDS {
             for chat in [false, true] {
+                let agy_cli = kind == crate::agents::AgentKind::Antigravity;
                 let result = initialize_result(
                     &json!({}),
                     "a",
                     Some(kind),
+                    agy_cli,
                     chat,
                     chat,
                     chat,
@@ -3899,7 +3941,7 @@ mod tests {
                     None,
                 );
                 let text = result["instructions"].as_str().unwrap();
-                let plan = task_list_instructions(Some(kind), chat);
+                let plan = task_list_instructions(Some(kind), chat, agy_cli);
                 let plan = plan.trim_start();
                 let after = text
                     .strip_prefix(&format!("{paragraph}\n\n"))
@@ -3938,10 +3980,12 @@ mod tests {
             .collect();
         for plugins in [&many[..1], &many[..2], &many[..]] {
             for kind in KINDS {
+                let agy_cli = kind == crate::agents::AgentKind::Antigravity;
                 let result = initialize_result(
                     &json!({}),
                     "a",
                     Some(kind),
+                    agy_cli,
                     true,
                     true,
                     true,
@@ -3952,7 +3996,7 @@ mod tests {
                     None,
                 );
                 let text = result["instructions"].as_str().unwrap();
-                let plan = task_list_instructions(Some(kind), true);
+                let plan = task_list_instructions(Some(kind), true, agy_cli);
                 let plan = plan.trim_start();
                 let at = text.find(plan).expect("the plan paragraph");
                 assert!(at <= ROSTER_MAX + 2 + LEAD_MAX, "{at}");
@@ -3991,10 +4035,12 @@ mod tests {
             .collect();
         for plugins in [&many[..0], &many[..1], &many[..]] {
             for kind in KINDS {
+                let agy_cli = kind == crate::agents::AgentKind::Antigravity;
                 let result = initialize_result(
                     &json!({}),
                     "a",
                     Some(kind),
+                    agy_cli,
                     true,
                     true,
                     true,
@@ -4005,7 +4051,7 @@ mod tests {
                     None,
                 );
                 let text = result["instructions"].as_str().unwrap();
-                let plan = task_list_instructions(Some(kind), true);
+                let plan = task_list_instructions(Some(kind), true, agy_cli);
                 let plan = plan.trim_start();
                 let at = text.find(sentence).expect("the open-items sentence");
                 assert!(text[..at].trim_end().ends_with(plan), "{kind:?}");
@@ -4017,6 +4063,7 @@ mod tests {
             &json!({}),
             "a",
             Some(KINDS[0]),
+            false,
             true,
             false,
             false,
@@ -4036,10 +4083,12 @@ mod tests {
     #[test]
     fn without_plugins_the_instructions_open_as_before() {
         for kind in KINDS {
+            let agy_cli = kind == crate::agents::AgentKind::Antigravity;
             let result = initialize_result(
                 &json!({}),
                 "a",
                 Some(kind),
+                agy_cli,
                 true,
                 true,
                 true,
@@ -4050,7 +4099,7 @@ mod tests {
                 None,
             );
             let text = result["instructions"].as_str().unwrap();
-            let plan = task_list_instructions(Some(kind), true);
+            let plan = task_list_instructions(Some(kind), true, agy_cli);
             assert!(text.starts_with(plan.trim_start()), "{kind:?}: {text}");
             assert!(
                 text.len() < crate::plugins::lead::CLAUDE_WINDOW,
@@ -4062,6 +4111,7 @@ mod tests {
             &json!({}),
             "a",
             None,
+            false,
             false,
             false,
             false,
@@ -4114,6 +4164,7 @@ mod tests {
                         &json!({}),
                         "s-0123abcd",
                         Some(kind),
+                        kind == crate::agents::AgentKind::Antigravity,
                         chat,
                         chat,
                         chat,
@@ -4457,47 +4508,60 @@ mod tests {
     #[test]
     fn plan_paragraph_and_tool_follow_runtime_and_surface() {
         use crate::agents::AgentKind;
-        let claude = task_list_instructions(Some(AgentKind::Claude), true);
+        let claude = task_list_instructions(Some(AgentKind::Claude), true, false);
         assert!(claude.contains("update_plan TOOL from the chimaera MCP server"));
-        let codex = task_list_instructions(Some(AgentKind::Codex), true);
+        let codex = task_list_instructions(Some(AgentKind::Codex), true, false);
         assert!(codex.contains("your built-in update_plan TOOL"));
         assert!(!codex.contains("chimaera"));
         // Each ACP agent is told what it really has (live-probed, PROTOCOL.md
-        // Pass 45): Cursor its TodoWrite, Grok its todo_write, Antigravity
-        // nothing that reaches the card.
-        let cursor = task_list_instructions(Some(AgentKind::Cursor), true);
+        // Pass 45, Pass 73): Cursor its TodoWrite, Grok its todo_write,
+        // `agy acp` its built-in update_steps, and the deprecated standalone
+        // agy-acp-server chimaera's update_plan.
+        let cursor = task_list_instructions(Some(AgentKind::Cursor), true, false);
         assert!(cursor.contains("your built-in TodoWrite TOOL"), "{cursor}");
-        let grok = task_list_instructions(Some(AgentKind::Grok), true);
+        let grok = task_list_instructions(Some(AgentKind::Grok), true, false);
         assert!(grok.contains("your built-in todo_write TOOL"), "{grok}");
-        // Antigravity has no plan tool, so it gets chimaera's, in Claude's words.
-        let agy = task_list_instructions(Some(AgentKind::Antigravity), true);
-        assert_eq!(agy, claude);
-        assert!(agy.contains("{\"advance\": true}"), "{agy}");
-        for acp in [cursor, grok] {
+        let agy_cli = task_list_instructions(Some(AgentKind::Antigravity), true, true);
+        assert!(
+            agy_cli.contains("your built-in update_steps TOOL"),
+            "{agy_cli}"
+        );
+        let agy_legacy = task_list_instructions(Some(AgentKind::Antigravity), true, false);
+        assert_eq!(agy_legacy, claude);
+        assert!(agy_legacy.contains("{\"advance\": true}"), "{agy_legacy}");
+        for acp in [cursor, grok, agy_cli] {
             assert!(!acp.contains("update_plan"), "{acp}");
             assert!(!acp.contains("chimaera"), "{acp}");
         }
         for kind in [AgentKind::Grok, AgentKind::Cursor] {
-            assert!(!plan_tool_for(Some(kind), true));
+            assert!(!plan_tool_for(Some(kind), true, false));
         }
-        assert!(plan_tool_for(Some(AgentKind::Antigravity), true));
+        assert!(!plan_tool_for(Some(AgentKind::Antigravity), true, true));
+        assert!(plan_tool_for(Some(AgentKind::Antigravity), true, false));
         assert!(ALWAYS_ALLOWED_TOOLS.contains(&"update_plan"));
-        for kind in [AgentKind::Claude, AgentKind::Codex, AgentKind::Grok] {
-            assert_eq!(task_list_instructions(Some(kind), false), "");
-            assert!(!plan_tool_for(Some(kind), false));
+        for kind in [
+            AgentKind::Claude,
+            AgentKind::Codex,
+            AgentKind::Grok,
+            AgentKind::Antigravity,
+        ] {
+            assert_eq!(task_list_instructions(Some(kind), false, false), "");
+            assert!(!plan_tool_for(Some(kind), false, false));
+            assert_eq!(task_list_instructions(Some(kind), false, true), "");
+            assert!(!plan_tool_for(Some(kind), false, true));
         }
         // An unprobed runtime (no record, a legacy kind) gets the neutral words,
         // never a claim about tools nobody checked.
         for unknown in [None, Some(AgentKind::Gemini)] {
-            let text = task_list_instructions(unknown, true);
+            let text = task_list_instructions(unknown, true, false);
             assert!(text.contains("plan or to-do tool of your own"), "{text}");
             assert!(
                 !text.contains("update_plan") && !text.contains("no plan"),
                 "{text}"
             );
         }
-        assert!(plan_tool_for(Some(AgentKind::Claude), true));
-        assert!(!plan_tool_for(Some(AgentKind::Codex), true));
+        assert!(plan_tool_for(Some(AgentKind::Claude), true, false));
+        assert!(!plan_tool_for(Some(AgentKind::Codex), true, false));
         let listed = |plan: bool| {
             tool_defs(plan, false, false, false, false, false, true, Vec::new())
                 .as_array()

@@ -29,6 +29,21 @@ use chimaera_agent::{ChatInfo, ChatManager};
 use crate::agent_state::{AgentKind, AgentState};
 use crate::AppState;
 
+#[derive(Debug)]
+pub(crate) struct MastermindMcpUnavailable(AgentKind);
+
+impl std::fmt::Display for MastermindMcpUnavailable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{} needs Chimaera MCP tools to run as Mastermind. Check Settings → Agents → Chimaera MCP tools.",
+            self.0.product_name()
+        )
+    }
+}
+
+impl std::error::Error for MastermindMcpUnavailable {}
+
 /// What the ChatManager hooks emit; consumed by the signal task.
 pub(crate) enum ChatSignal {
     Event(String, Arc<SeqEvent>),
@@ -110,6 +125,11 @@ pub(crate) struct ChatRecipe {
     /// it has one; this covers a branch with no native parent to read it
     /// from. `None` everywhere else.
     pub(crate) auto_compact: Option<bool>,
+    /// One-shot permission mode requested for an in-place ACP mode relaunch
+    /// (`agy acp --dangerously-skip-permissions`, `cursor-agent --force acp`,
+    /// #527). Wins over `JournalIndex`/`AgentPrefs` for this spawn, then clears
+    /// from the stored recipe.
+    pub(crate) mode_override: Option<String>,
 }
 
 /// Whether a chat spawn turns claude's Remote Control bridge on after the
@@ -341,7 +361,23 @@ pub(crate) fn spawn_signal_task(state: Arc<AppState>) {
                     if matches!(entry.ev, AgentEvent::TurnStarted { .. }) {
                         crate::episodes::turn_started(&state, &id);
                     }
-                    state.changes.notify_waiters();
+                    // Pure streaming-content/telemetry deltas never alter any
+                    // `/ws/events` session-roster field; waking `state.changes`
+                    // on them triggers 4 Hz full-roster rebuilds and git
+                    // session-tracker passes for every streaming chat.
+                    let roster_relevant = !matches!(
+                        entry.ev,
+                        AgentEvent::MessageChunk { .. }
+                            | AgentEvent::ThoughtChunk { .. }
+                            | AgentEvent::ToolOutputDelta { .. }
+                            | AgentEvent::ThinkingTokens { .. }
+                            | AgentEvent::TurnTokens { .. }
+                            | AgentEvent::ActivityLine { .. }
+                            | AgentEvent::ContextUsage { .. }
+                    );
+                    if roster_relevant {
+                        state.changes.notify_waiters();
+                    }
                 }
                 ChatSignal::Exit(id, exit) => {
                     crate::history::observe_exit(&state, &id, &exit);
@@ -560,22 +596,18 @@ fn apply_chat_event(state: &Arc<AppState>, id: &str, ev: &AgentEvent) {
         return;
     };
     let next = match ev {
-        // A stale Running (one the record kept from before this process,
-        // a view switch's terminal, say) is corrected here. A process with
-        // no turn in flight and no send waiting is idle — without this a
-        // resumed idle conversation reads "running" until its next turn
-        // ends. No turn
-        // ended, so the notice feed is told to take the correction as a
-        // baseline, never a "finished" edge.
+        // An idle Init corrects stale Running from the previous surface or
+        // Errored after an agent starts on retry. No turn ended, so the notice
+        // feed takes the correction as a baseline.
         AgentEvent::Init { .. }
             if record.state == AgentState::Unknown
-                || (record.state == AgentState::Running
+                || (matches!(record.state, AgentState::Running | AgentState::Errored)
                     && !state
                         .chat
                         .input_activity(id)
                         .is_some_and(|(carry, pending)| carry.turn_in_flight || pending)) =>
         {
-            if record.state == AgentState::Running {
+            if record.state != AgentState::Unknown {
                 record.state_corrected = Some(AgentState::Finished);
             }
             Some(AgentState::Finished)
@@ -1333,6 +1365,11 @@ async fn resolve_respawn_inputs(
     theme: &str,
     resume: Option<&str>,
 ) -> Result<(Option<PathBuf>, Option<PathBuf>, PathBuf, Option<String>), String> {
+    let mcp_enabled = crate::agents::chimaera_mcp_enabled(state, kind).await;
+    let mastermind = crate::workspaces::workspace_mastermind_mode(state, workspace_id, id);
+    if mastermind.is_some() && !mcp_enabled {
+        return Err(MastermindMcpUnavailable(kind).to_string());
+    }
     let (settings, mcp_config) = if kind == AgentKind::Claude {
         let settings_path = crate::agents::settings_path(&state.runtime_dir(), id);
         let mcp_path = crate::agents::mcp_config_path(&state.runtime_dir(), id);
@@ -1361,21 +1398,22 @@ async fn resolve_respawn_inputs(
         // regenerated like a scrubbed one: refusing would fail every later
         // rewind and view switch of the session with no way out.
         let reused = tokio::task::spawn_blocking(move || {
-            if !(probe_settings.exists() && probe_mcp.exists()) {
+            if !probe_settings.exists() || (mcp_enabled && !probe_mcp.exists()) {
                 return false;
             }
-            let refreshed = crate::agents::refresh_settings_compaction(&probe_settings, compaction)
-                .and_then(|()| match &hook {
-                    Some((runtime, id, key)) => crate::agents::write_header_file(runtime, id, key)
-                        .and_then(|_| {
-                            let user =
-                                crate::runtimes::claude_statusline_config(&user_settings, &root);
-                            crate::agents::refresh_user_line(runtime, id, user.as_ref())
-                        }),
-                    None => Ok(()),
+            let refreshed =
+                crate::agents::refresh_settings_compaction(&probe_settings, compaction, mcp_enabled)
+                .and_then(|reused| {
+                    if let (true, Some((runtime, id, key))) = (reused, &hook) {
+                        crate::agents::write_header_file(runtime, id, key)?;
+                        let user =
+                            crate::runtimes::claude_statusline_config(&user_settings, &root);
+                        crate::agents::refresh_user_line(runtime, id, user.as_ref())?;
+                    }
+                    Ok(reused)
                 });
             match refreshed {
-                Ok(()) => true,
+                Ok(reused) => reused,
                 Err(err) => {
                     tracing::warn!(%err, path = %probe_settings.display(), "settings file unusable; regenerating");
                     false
@@ -1385,7 +1423,7 @@ async fn resolve_respawn_inputs(
         .await
         .map_err(|err| err.to_string())?;
         if reused {
-            (Some(settings_path), Some(mcp_path))
+            (Some(settings_path), mcp_enabled.then_some(mcp_path))
         } else {
             // Runtime state is explicitly reconstructible: macOS and Linux
             // may scrub it while the durable journal/session is still alive.
@@ -1396,29 +1434,20 @@ async fn resolve_respawn_inputs(
                 .get(id)
                 .map(|record| record.key.clone())
                 .ok_or_else(|| "agent session state is missing".to_string())?;
-            let mastermind = crate::workspaces::workspace_mastermind_mode(state, workspace_id, id);
-            let gates =
-                crate::runtimes::claude_settings_gates(&state.claude_settings_path, workspace_root)
-                    .await;
-            let settings_theme = (!gates.theme_set).then_some(theme);
-            let plugin_tools = crate::plugins::spawn_allow(state, workspace_id).await;
-            let settings = crate::agents::write_settings(
-                &state.runtime_dir(),
+            let (settings, mcp) = crate::agents::write_claude_launch_files(
+                state,
                 id,
                 &key,
-                state.port,
-                settings_theme,
-                gates.statusline.as_ref(),
+                workspace_id,
+                workspace_root,
+                theme,
                 mastermind,
-                &plugin_tools,
                 claude_compaction(state, resume),
-                gates.hook_shell,
+                mcp_enabled,
             )
+            .await
             .map_err(|err| err.to_string())?;
-            let mcp = crate::agents::write_mcp_config(&state.runtime_dir(), id, &key, state.port)
-                .map_err(|err| err.to_string())?;
-            tracing::info!(%id, "regenerated scrubbed chat runtime files");
-            (Some(settings), Some(mcp))
+            (Some(settings), mcp)
         }
     } else {
         (None, None)
@@ -1807,7 +1836,14 @@ pub(crate) async fn switch_view(
             // session answers "Invalid params" (seen live), and there is
             // nothing to resume anyway. A conversation an agy terminal
             // reported has had one there, with no prompt hook to say so.
-            .filter(|_| !relaunch || record.first_prompt.is_some() || record.native_id.is_some())
+            // An explicit resume can fail before its first handshake. Keep
+            // that handle on retry even though this process hasn't had a turn.
+            .filter(|_| {
+                !relaunch
+                    || record.resumed_from.is_some()
+                    || record.first_prompt.is_some()
+                    || record.native_id.is_some()
+            })
     } else {
         terminal_resume_handle(&record)
     };
@@ -1834,14 +1870,6 @@ pub(crate) async fn switch_view(
         other => other,
     };
 
-    // A ProtocolError-dead chat entry is kept in the registry so the surface
-    // can show the failure, but a switch must clear it first (resume handle is
-    // already captured above): otherwise a term target leaves two rows under
-    // one id, and a chat target 500s on the spawn's already-exists guard.
-    if chat_info.as_ref().is_some_and(|c| !c.alive) {
-        state.chat.remove(&id);
-    }
-    state.changes.notify_waiters();
     let result = perform_switch(
         &state,
         &id,
@@ -1944,36 +1972,157 @@ fn mid_turn(state: &AppState, id: &str) -> bool {
             .is_some_and(|r| r.state == AgentState::Running)
 }
 
-/// A turn ended: a chat a sign-in landed on mid-turn starts again now, in
-/// place, so it runs on the new login. Still busy (a queued send started the
+/// A turn ended: a chat a sign-in or launch-gated mode switch landed on
+/// mid-turn starts again now, in place. Still busy (a queued send started the
 /// next turn) defers it to that turn's end.
 fn relaunch_after_turn(state: &Arc<AppState>, id: &str) {
-    let due = crate::lock(&state.agents)
+    let (sign_in_due, mode_due) = crate::lock(&state.agents)
         .get_mut(id)
-        .is_some_and(|r| std::mem::take(&mut r.relaunch_after_turn));
-    if !due {
+        .map(|r| {
+            (
+                std::mem::take(&mut r.relaunch_after_turn),
+                r.relaunch_mode.is_some(),
+            )
+        })
+        .unwrap_or((false, false));
+    if !sign_in_due && !mode_due {
         return;
     }
     let state = state.clone();
     let id = id.to_string();
     tokio::spawn(async move {
         if mid_turn(&state, &id) {
-            if let Some(record) = crate::lock(&state.agents).get_mut(&id) {
-                record.relaunch_after_turn = true;
+            if sign_in_due {
+                if let Some(record) = crate::lock(&state.agents).get_mut(&id) {
+                    record.relaunch_after_turn = true;
+                }
             }
             return;
         }
-        if let Some(record) = crate::lock(&state.agents).get_mut(&id) {
-            record.relaunch_for_sign_in = true;
+        // A pending mode relaunch may have been cancelled before this task ran.
+        let mode_still_due = crate::lock(&state.agents)
+            .get(&id)
+            .is_some_and(|r| r.relaunch_mode.is_some());
+        if !sign_in_due && !mode_still_due {
+            return;
+        }
+        if sign_in_due {
+            if let Some(record) = crate::lock(&state.agents).get_mut(&id) {
+                record.relaunch_for_sign_in = true;
+            }
         }
         match relaunch_chat(&state, &id).await {
-            Ok(()) => tracing::info!(%id, "chat relaunched after its turn, for the new sign-in"),
-            Err(why) => tracing::info!(%id, %why, "chat not relaunched after its turn"),
+            Ok(()) => tracing::info!(
+                %id,
+                sign_in_due,
+                mode_relaunch = mode_still_due,
+                "chat relaunched after its turn"
+            ),
+            Err(why) => {
+                if mode_still_due {
+                    if let Some(record) = crate::lock(&state.agents).get_mut(&id) {
+                        record.relaunch_mode = None;
+                    }
+                }
+                tracing::info!(%id, %why, "chat not relaunched after its turn");
+            }
         }
         if let Some(record) = crate::lock(&state.agents).get_mut(&id) {
             record.relaunch_for_sign_in = false;
         }
     });
+}
+
+/// Intercept an in-session `SetMode` when it crosses the launch-gated bypass
+/// boundary (`agy acp --dangerously-skip-permissions`, `cursor-agent --force
+/// acp`, #527) or cancels a deferred mode relaunch queued mid-turn. Returns
+/// `None` for every ordinary wire mode switch so the caller forwards it to the
+/// live driver as usual.
+pub(crate) async fn handle_mode_command(
+    state: &Arc<AppState>,
+    id: &str,
+    mode_id: &str,
+) -> Option<Result<(), String>> {
+    use chimaera_agent::model::{is_no_prompt_mode, AgentEvent, ACP_BYPASS_MODE};
+    // A Mastermind keeps its own ask/auto mode (#527): never enter a
+    // no-prompt mode on any agent, wire-switched or launch-gated.
+    let ws_id = crate::lock(&state.session_workspaces).get(id).cloned();
+    if let Some(ws_id) = ws_id.as_deref() {
+        if crate::workspaces::workspace_mastermind_mode(state, ws_id, id).is_some() {
+            return is_no_prompt_mode(mode_id)
+                .then(|| Err("Mastermind chats use their own ask/auto mode".into()));
+        }
+    }
+    let (kind, supports_launch_bypass) = {
+        let agents = crate::lock(&state.agents);
+        let record = agents.get(id)?;
+        let supported = match record.kind {
+            AgentKind::Antigravity => record.shares_conversations,
+            AgentKind::Cursor => true,
+            _ => false,
+        };
+        (record.kind, supported)
+    };
+    if !supports_launch_bypass {
+        return None;
+    }
+    let current = state.chat.get(id)?.current_mode;
+    let currently_bypass = current.as_deref() == Some(ACP_BYPASS_MODE);
+    let wants_bypass = mode_id == ACP_BYPASS_MODE;
+    if wants_bypass == currently_bypass {
+        // Staying on the active side of the launch-gated boundary: cancel any
+        // deferred relaunch queued toward the opposite side before the turn
+        // ends, without disturbing a separate deferred sign-in relaunch.
+        let cancelled = crate::lock(&state.agents)
+            .get_mut(id)
+            .and_then(|r| r.relaunch_mode.take());
+        if let Some(prev) = cancelled {
+            let text = if prev == ACP_BYPASS_MODE {
+                "Cancelled pending Full access relaunch."
+            } else {
+                "Cancelled pending relaunch out of Full access."
+            };
+            let _ = state.chat.annotate(
+                id,
+                AgentEvent::Notice {
+                    text: text.to_string(),
+                },
+            );
+        }
+        // Never forward the synthetic `bypass-permissions` mode id to the live
+        // ACP wire when already in Full access; normal modes still forward.
+        return if wants_bypass { Some(Ok(())) } else { None };
+    }
+    let entering = wants_bypass;
+    if mid_turn(state, id) {
+        if let Some(record) = crate::lock(&state.agents).get_mut(id) {
+            record.relaunch_mode = Some(mode_id.to_string());
+        }
+        let text = if entering {
+            "Will relaunch in Full access when this turn ends."
+        } else {
+            "Will relaunch out of Full access when this turn ends."
+        };
+        let _ = state.chat.annotate(
+            id,
+            AgentEvent::Notice {
+                text: text.to_string(),
+            },
+        );
+        return Some(Ok(()));
+    }
+    if let Some(record) = crate::lock(&state.agents).get_mut(id) {
+        record.relaunch_mode = Some(mode_id.to_string());
+    }
+    let res = relaunch_chat(state, id).await;
+    if res.is_err() {
+        if let Some(record) = crate::lock(&state.agents).get_mut(id) {
+            record.relaunch_mode = None;
+        }
+    } else if entering {
+        tracing::info!(%id, kind = kind.as_str(), "chat relaunched in Full access");
+    }
+    Some(res)
 }
 
 /// Start a chat again in place — the view route's `relaunch`, for callers
@@ -2072,6 +2221,13 @@ async fn perform_switch(
     // The Mastermind mode survives a toggle: the binding (not the old
     // recipe) is the source of truth, resolved at respawn time.
     let mastermind = crate::workspaces::workspace_mastermind_mode(state, &workspace_id, id);
+    let mode_override = if relaunch {
+        crate::lock(&state.agents)
+            .get_mut(id)
+            .and_then(|r| r.relaunch_mode.take())
+    } else {
+        None
+    };
 
     // Build the successor recipe before stopping the current process. Besides
     // keeping the kill→respawn interval small, the chat target needs this
@@ -2100,10 +2256,13 @@ async fn perform_switch(
         // today (the ledger path is what fixes resurrection).
         created_at_ms: None,
         auto_compact: None,
+        mode_override,
     };
 
-    // Stop the current process and wait for its slot to free.
-    stop_for_respawn(state, id, currently_chat).await?;
+    // Keep a dead chat registered through preflight so its error and retry
+    // action survive if the replacement cannot be prepared.
+    let stop_chat = currently_chat || state.chat.get(id).is_some_and(|info| !info.alive);
+    stop_for_respawn(state, id, stop_chat).await?;
 
     if target_chat {
         seed_view_switch_history(state, id, &recipe).await;
@@ -2544,6 +2703,7 @@ pub(crate) async fn rewind_session(
             portable_context,
             created_at_ms: None,
             auto_compact: None,
+            mode_override: None,
         };
         spawn_chat_session(&state, id.clone(), recipe, None)
             .await
@@ -3613,6 +3773,12 @@ pub(crate) async fn spawn_fresh_chat_at(
         Err(msg) => return Err(ChatSpawnFailure::AgentUnavailable(msg)),
     };
     let key = crate::agents::fresh_agent_key();
+    let mcp_enabled = crate::agents::chimaera_mcp_enabled(state, spec.kind).await;
+    if spec.mastermind.is_some() && !mcp_enabled {
+        return Err(ChatSpawnFailure::AgentUnavailable(
+            MastermindMcpUnavailable(spec.kind).to_string(),
+        ));
+    }
     // Hook injection + theme (claude-only), unless the user's settings pick a
     // theme themselves. Codex needs no files — its MCP injection rides argv.
     let (settings, mcp_config) = if spec.kind == AgentKind::Claude {
@@ -3621,33 +3787,26 @@ pub(crate) async fn spawn_fresh_chat_at(
         let settings_dir = crate::lock(&state.worktree_setups)
             .get(&id)
             .map_or_else(|| root.clone(), |setup| setup.mirrors.clone());
-        let gates =
-            crate::runtimes::claude_settings_gates(&state.claude_settings_path, &settings_dir)
-                .await;
-        let settings_theme = (!gates.theme_set).then_some(spec.theme.as_str());
-        let plugin_tools = crate::plugins::spawn_allow(state, &workspace.id).await;
         // A branch starts from its parent's pick.
         let mut compaction = claude_compaction(
             state,
             native_fork.as_ref().map(|(source, _)| source.as_str()),
         );
         compaction.enabled = inherited_auto_compact.or(compaction.enabled);
-        let s = crate::agents::write_settings(
-            &state.runtime_dir(),
+        let (settings, mcp) = crate::agents::write_claude_launch_files(
+            state,
             &id,
             &key,
-            state.port,
-            settings_theme,
-            gates.statusline.as_ref(),
+            &workspace.id,
+            &settings_dir,
+            &spec.theme,
             spec.mastermind,
-            &plugin_tools,
             compaction,
-            gates.hook_shell,
+            mcp_enabled,
         )
+        .await
         .map_err(ChatSpawnFailure::Internal)?;
-        let m = crate::agents::write_mcp_config(&state.runtime_dir(), &id, &key, state.port)
-            .map_err(ChatSpawnFailure::Internal)?;
-        (Some(s), Some(m))
+        (Some(settings), mcp)
     } else {
         (None, None)
     };
@@ -3707,6 +3866,7 @@ pub(crate) async fn spawn_fresh_chat_at(
         // Fresh create — the spawn stamps now.
         created_at_ms: None,
         auto_compact: inherited_auto_compact,
+        mode_override: None,
     };
     // A fork's target journal must exist before `ChatManager::spawn` opens it;
     // seeding afterward would race the live writer and violate seq ownership.
@@ -3856,6 +4016,14 @@ pub(crate) async fn spawn_chat_session(
     recipe: ChatRecipe,
     pinned_override: Option<String>,
 ) -> anyhow::Result<ChatInfo> {
+    let mcp_enabled = if recipe.kind == AgentKind::Claude {
+        recipe.mcp_config.is_some()
+    } else {
+        crate::lock(&state.settings).chimaera_mcp_automatic(recipe.kind)
+    };
+    if recipe.mastermind.is_some() && !mcp_enabled {
+        return Err(MastermindMcpUnavailable(recipe.kind).into());
+    }
     let chat_bin = crate::launcher::chat_executable(
         state,
         recipe.kind,
@@ -3921,8 +4089,11 @@ pub(crate) async fn spawn_chat_session(
     );
     let model = start.model;
     let initial_effort = start.effort;
-    let initial_mode = start.mode;
+    let initial_mode = recipe.mode_override.clone().or(start.mode);
     let conversation_auto_compact = start.auto_compact.or(recipe.auto_compact);
+    let launch_bypass = recipe.mastermind.is_none()
+        && (agy_cli || recipe.kind == AgentKind::Cursor)
+        && initial_mode.as_deref() == Some(chimaera_agent::model::ACP_BYPASS_MODE);
     // Legacy recovery and the prune can yield while a concurrent retire
     // removes the shared identity. From here through ChatManager::spawn there
     // are no awaits, so this closes that race without resurrecting an
@@ -3950,16 +4121,10 @@ pub(crate) async fn spawn_chat_session(
     };
     let (argv, pinned): (Vec<String>, Option<String>) = match recipe.kind {
         AgentKind::Claude => {
-            let (settings, mcp) = (
-                recipe
-                    .settings
-                    .as_deref()
-                    .ok_or_else(|| anyhow::anyhow!("chat session needs a settings file"))?,
-                recipe
-                    .mcp_config
-                    .as_deref()
-                    .ok_or_else(|| anyhow::anyhow!("chat session needs an mcp config"))?,
-            );
+            let settings = recipe
+                .settings
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("chat session needs a settings file"))?;
             let pinned = match (&pinned_override, &recipe.resume) {
                 (Some(uuid), _) => Some(uuid.clone()),
                 // A resume's native id arrives via system/init (older claude
@@ -3971,7 +4136,7 @@ pub(crate) async fn spawn_chat_session(
                 crate::launcher::build_chat_command(
                     spawn_bin,
                     settings,
-                    mcp,
+                    recipe.mcp_config.as_deref(),
                     model.as_deref(),
                     recipe.resume.as_deref(),
                     pinned.as_deref(),
@@ -3994,6 +4159,7 @@ pub(crate) async fn spawn_chat_session(
             // (below) and codex sends it as a bearer header.
             let mcp_url = crate::lock(&state.agents)
                 .get(&id)
+                .filter(|_| mcp_enabled)
                 .map(|_| crate::agents::mcp_url_bare(&id, state.port));
             (
                 crate::launcher::build_codex_chat_command(
@@ -4006,7 +4172,7 @@ pub(crate) async fn spawn_chat_session(
             )
         }
         AgentKind::Grok | AgentKind::Antigravity | AgentKind::Cursor => (
-            crate::launcher::build_acp_chat_command(recipe.kind, chat_bin),
+            crate::launcher::build_acp_chat_command(recipe.kind, chat_bin, launch_bypass),
             recipe.resume.clone(),
         ),
         other => anyhow::bail!("no chat driver for {}", other.as_str()),
@@ -4034,7 +4200,11 @@ pub(crate) async fn spawn_chat_session(
     spec.env = crate::api::session_env(state, &id, &recipe.theme, prelude.as_deref());
     spec.pinned_native_id = pinned;
     if recipe.kind.is_acp() {
-        if let Some(key) = crate::lock(&state.agents).get(&id).map(|r| r.key.clone()) {
+        if let Some(key) = crate::lock(&state.agents)
+            .get(&id)
+            .filter(|_| mcp_enabled)
+            .map(|r| r.key.clone())
+        {
             spec.mcp_servers
                 .push(json!({"type":"http","name":"chimaera",
                 "url":crate::agents::mcp_url_bare(&id, state.port),
@@ -4043,6 +4213,7 @@ pub(crate) async fn spawn_chat_session(
         spec.initial_model = model.clone();
         spec.initial_mode = initial_mode.clone();
         spec.initial_effort = initial_effort.clone();
+        spec.launch_bypass = launch_bypass;
     }
     // Cursor's ACP `authenticate` starts a browser login when the host is
     // signed out (PROTOCOL.md, ACP › Cursor). A daemon must never open one:
@@ -4066,7 +4237,7 @@ pub(crate) async fn spawn_chat_session(
     // The codex MCP key rides the env, never argv (see mcp_url_bare): the
     // record is re-read here rather than threaded — the spawn paths insert
     // it before this runs, matching the mcp_url lookup above.
-    if recipe.kind == AgentKind::Codex {
+    if recipe.kind == AgentKind::Codex && mcp_enabled {
         if let Some(key) = crate::lock(&state.agents).get(&id).map(|r| r.key.clone()) {
             spec.env
                 .push((crate::launcher::CODEX_MCP_KEY_ENV.to_string(), key));
@@ -4107,7 +4278,7 @@ pub(crate) async fn spawn_chat_session(
     // An ACP chat (never a Mastermind) gets the same worker consent: ACP has
     // no pre-allow config either, so its driver answers the permission
     // request for a listed chimaera tool itself (PROTOCOL.md Pass 45).
-    if recipe.kind == AgentKind::Codex || recipe.kind.is_acp() {
+    if mcp_enabled && (recipe.kind == AgentKind::Codex || recipe.kind.is_acp()) {
         let plugin_tools = crate::plugins::spawn_allow(state, &recipe.workspace_id).await;
         spec.mcp_auto_approve = Some(chat_mcp_auto_approve(recipe.mastermind, plugin_tools));
     }
@@ -4236,10 +4407,13 @@ pub(crate) async fn spawn_chat_session(
         spec.carried_jobs = recipe.carried.jobs.clone();
         spec.carried_goal = recipe.carried.goal.clone();
     }
+    let entered_launch_bypass = launch_bypass
+        && recipe.mode_override.as_deref() == Some(chimaera_agent::model::ACP_BYPASS_MODE);
     crate::lock(&state.chat_recipes).insert(
         id.clone(),
         ChatRecipe {
             carried: CarriedResume::default(),
+            mode_override: None,
             ..recipe.clone()
         },
     );
@@ -4255,6 +4429,14 @@ pub(crate) async fn spawn_chat_session(
     if info.is_err() {
         crate::lock(&state.chat_recipes).remove(&id);
     } else {
+        if entered_launch_bypass {
+            let _ = state.chat.annotate(
+                &id,
+                chimaera_agent::model::AgentEvent::Notice {
+                    text: "Full access on — permissions are skipped for this chat.".into(),
+                },
+            );
+        }
         crate::runtime_retention::watch(state.clone(), id, usage);
     }
     info
@@ -4308,25 +4490,24 @@ pub(crate) async fn resurrect_chat(
         .is_some_and(|m| m.session_id == entry.id);
     // Regenerate the per-session hook/mcp files (claude only) against THIS
     // daemon's port — the runtime dir is not durable across a restart.
+    let mcp_enabled = crate::agents::chimaera_mcp_enabled(state, agent.kind).await;
+    if mastermind_mode.is_some() && !mcp_enabled {
+        return Err(MastermindMcpUnavailable(agent.kind).into());
+    }
     let (settings, mcp_config) = if agent.kind == AgentKind::Claude {
-        let gates =
-            crate::runtimes::claude_settings_gates(&state.claude_settings_path, &root).await;
-        let settings_theme = (!gates.theme_set).then_some(entry.theme.as_str());
-        let plugin_tools = crate::plugins::spawn_allow(state, &workspace.id).await;
-        let s = crate::agents::write_settings(
-            &state.runtime_dir(),
+        let (settings, mcp) = crate::agents::write_claude_launch_files(
+            state,
             &entry.id,
             &key,
-            state.port,
-            settings_theme,
-            gates.statusline.as_ref(),
+            &workspace.id,
+            &root,
+            &entry.theme,
             mastermind_mode,
-            &plugin_tools,
             claude_compaction(state, agent.resume.as_deref()),
-            gates.hook_shell,
-        )?;
-        let m = crate::agents::write_mcp_config(&state.runtime_dir(), &entry.id, &key, state.port)?;
-        (Some(s), Some(m))
+            mcp_enabled,
+        )
+        .await?;
+        (Some(settings), mcp)
     } else {
         (None, None)
     };
@@ -4438,6 +4619,7 @@ pub(crate) async fn resurrect_chat(
         // no stamp → let the spawn stamp now, as before).
         created_at_ms: (entry.created_at > 0).then(|| entry.created_at * 1000),
         auto_compact: None,
+        mode_override: None,
     };
     // A stop that landed meanwhile: the entry stays in the ledger for the
     // next boot, and no process starts that the stop would not end.
@@ -6098,21 +6280,20 @@ mod tests {
             remote_control_auto_enable: false,
             remote_control: None,
         };
-        let hooked = |state: &AppState| {
-            crate::lock(&state.agents).get_mut(id).unwrap().state = AgentState::Running;
-        };
-        hooked(&state);
-        apply_chat_event(&state, id, &init());
-        assert_eq!(crate::lock(&state.agents)[id].state, AgentState::Finished);
-        // A correction, not a turn end: the notice feed takes it as a baseline.
-        assert_eq!(
-            crate::lock(&state.agents)
-                .get_mut(id)
-                .unwrap()
-                .state_corrected
-                .take(),
-            Some(AgentState::Finished)
-        );
+        for previous in [AgentState::Running, AgentState::Errored] {
+            crate::lock(&state.agents).get_mut(id).unwrap().state = previous;
+            apply_chat_event(&state, id, &init());
+            assert_eq!(crate::lock(&state.agents)[id].state, AgentState::Finished);
+            // The notice feed takes the correction as a baseline.
+            assert_eq!(
+                crate::lock(&state.agents)
+                    .get_mut(id)
+                    .unwrap()
+                    .state_corrected
+                    .take(),
+                Some(AgentState::Finished)
+            );
+        }
 
         // A turn in flight: Claude re-emits Init mid-process.
         let mut live = state.chat.attach(id, 0).unwrap().live;
@@ -6246,6 +6427,7 @@ mod tests {
             portable_context: None,
             created_at_ms: None,
             auto_compact: None,
+            mode_override: None,
         };
 
         seed_view_switch_history(&state, target_id, &recipe).await;
@@ -6513,24 +6695,48 @@ mod tests {
         assert_eq!(
             crate::launcher::build_acp_chat_command(
                 AgentKind::Cursor,
-                std::path::Path::new("/x/cursor-agent")
+                std::path::Path::new("/x/cursor-agent"),
+                false,
             ),
             ["/x/cursor-agent", "acp"]
+        );
+        assert_eq!(
+            crate::launcher::build_acp_chat_command(
+                AgentKind::Cursor,
+                std::path::Path::new("/x/cursor-agent"),
+                true,
+            ),
+            ["/x/cursor-agent", "--force", "acp"]
         );
         // The agy CLI serves ACP as `agy acp`; the standalone server, bare.
         assert_eq!(
             crate::launcher::build_acp_chat_command(
                 AgentKind::Antigravity,
-                std::path::Path::new("/x/agy/1.5.15/bin/agy")
+                std::path::Path::new("/x/agy/1.5.15/bin/agy"),
+                false,
             ),
             ["/x/agy/1.5.15/bin/agy", "acp"]
+        );
+        assert_eq!(
+            crate::launcher::build_acp_chat_command(
+                AgentKind::Antigravity,
+                std::path::Path::new("/x/agy/1.5.26/bin/agy"),
+                true,
+            ),
+            [
+                "/x/agy/1.5.26/bin/agy",
+                "acp",
+                "--dangerously-skip-permissions"
+            ]
         );
         let par = crate::launcher::build_acp_chat_command(
             AgentKind::Antigravity,
             std::path::Path::new("/x/chat/1.4.5/agy_acp_server.par"),
+            true,
         );
         assert_eq!(par[0], "/x/chat/1.4.5/agy_acp_server.par");
         assert!(!par.contains(&"acp".to_string()));
+        assert!(!par.contains(&"--dangerously-skip-permissions".to_string()));
     }
 
     #[test]

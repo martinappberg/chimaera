@@ -1,7 +1,10 @@
 //! Explicitly opt-in ACP verification. The binaries come from official releases;
 //! each test uses a throwaway workspace and the user's existing agent login.
 use chimaera_agent::{
-    acp::{is_agy_standalone_server, AcpAdapter, ANTIGRAVITY, ANTIGRAVITY_CLI, CURSOR, GROK},
+    acp::{
+        is_agy_standalone_server, AcpAdapter, ANTIGRAVITY, ANTIGRAVITY_CLI, CURSOR, GROK,
+        SESSION_ALLOW_OPTION,
+    },
     driver::SpawnSpec,
     journal::SeqEvent,
     model::{
@@ -686,4 +689,170 @@ async fn cursor_stream_replay_and_resume() {
     // the daemon sets the same for its chat spawns.
     std::env::set_var("NO_OPEN_BROWSER", "1");
     exercise(CURSOR, "CHIMAERA_TEST_CURSOR", &["acp"]).await;
+}
+
+/// A streamable-HTTP MCP server named by the test, offering one `ping`
+/// tool and counting its calls. JSON responses only (no SSE), keep-alive.
+async fn stand_in_mcp() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = calls.clone();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let counter = counter.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                loop {
+                    let head_end = loop {
+                        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break i + 4;
+                        }
+                        let mut chunk = [0u8; 8192];
+                        match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                    let len = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < head_end + len {
+                        let mut chunk = [0u8; 8192];
+                        match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let body: serde_json::Value =
+                        serde_json::from_slice(&buf[head_end..head_end + len]).unwrap_or_default();
+                    buf.drain(..head_end + len);
+                    let reply = if !head.starts_with("POST") {
+                        None
+                    } else {
+                        let id = body["id"].clone();
+                        match body["method"].as_str().unwrap_or_default() {
+                            _ if id.is_null() => Some(String::new()),
+                            "initialize" => Some(serde_json::json!({"jsonrpc":"2.0","id":id,"result":{
+                                "protocolVersion": body["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
+                                "capabilities":{"tools":{}},"serverInfo":{"name":"probe","version":"1.0.0"}}}).to_string()),
+                            "tools/list" => Some(serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"tools":[{
+                                "name":"ping","description":"Answers pong.",
+                                "inputSchema":{"type":"object","properties":{}}}]}}).to_string()),
+                            "tools/call" => {
+                                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                Some(serde_json::json!({"jsonrpc":"2.0","id":id,"result":{
+                                    "content":[{"type":"text","text":"pong"}]}}).to_string())
+                            }
+                            _ => Some(serde_json::json!({"jsonrpc":"2.0","id":id,"result":{}}).to_string()),
+                        }
+                    };
+                    let response = match reply {
+                        None => "HTTP/1.1 405 Method Not Allowed\r\ncontent-length: 0\r\n\r\n".to_string(),
+                        Some(body) if body.is_empty() => "HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\n\r\n".to_string(),
+                        Some(body) => format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                            body.len()
+                        ),
+                    };
+                    if sock.write_all(response.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (url, calls)
+}
+
+/// `agy acp` offers only Allow and Deny for an MCP tool; the adapter adds
+/// "Allow for this session". Choosing it once must let the same tool run
+/// again in the session with no second card.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "live: needs Antigravity login and bills one short turn"]
+async fn antigravity_session_allow_covers_later_mcp_calls() {
+    let bin = std::env::var("CHIMAERA_TEST_AGY_ACP").expect("set CHIMAERA_TEST_AGY_ACP");
+    // The standalone server offers its own allow_always, so the adapter adds
+    // nothing there.
+    if is_agy_standalone_server(std::path::Path::new(&bin)) {
+        return;
+    }
+    std::env::set_var("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+    let (url, calls) = stand_in_mcp().await;
+    let dir = tempfile::tempdir().unwrap();
+    let manager = Arc::new(ChatManager::new(
+        dir.path().join("journal"),
+        Box::new(|_, _| {}),
+        Box::new(|_, _| {}),
+    ));
+    let mut spec = SpawnSpec::new("acp", vec![bin, "acp".into()], dir.path().to_path_buf());
+    spec.handshake_timeout = Duration::from_secs(60);
+    spec.mcp_servers =
+        vec![serde_json::json!({"type":"http","name":"probe","url":url,"headers":[]})];
+    manager.spawn(&ANTIGRAVITY_CLI, spec).unwrap();
+    let mut rx = tokio::task::block_in_place(|| manager.attach("acp", 0))
+        .unwrap()
+        .live;
+    until(&mut rx, |e| matches!(e, AgentEvent::Capabilities { .. })).await;
+    send(
+        &manager,
+        "Call the ping tool of the probe MCP server two times, one call after the other, \
+         never in parallel. Use no other tool. Then reply with only done.",
+    )
+    .await;
+    let mut asks = 0;
+    loop {
+        let e = until(&mut rx, |e| {
+            matches!(
+                e,
+                AgentEvent::PermissionRequest { .. }
+                    | AgentEvent::TurnCompleted { .. }
+                    | AgentEvent::TurnAborted { .. }
+            )
+        })
+        .await;
+        match e {
+            AgentEvent::PermissionRequest {
+                request_id,
+                options,
+                title,
+                ..
+            } => {
+                asks += 1;
+                assert_eq!(
+                    asks, 1,
+                    "a second card after Allow for this session: {title}"
+                );
+                assert!(
+                    options.iter().any(|o| o.id == SESSION_ALLOW_OPTION),
+                    "{options:?}"
+                );
+                manager
+                    .command(
+                        "acp",
+                        AgentCommand::Permission {
+                            request_id,
+                            option_id: SESSION_ALLOW_OPTION.into(),
+                            feedback: None,
+                            destination: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+            AgentEvent::TurnCompleted { .. } => break,
+            other => panic!("turn did not complete: {other:?}"),
+        }
+    }
+    let n = calls.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(asks, 1);
+    assert!(n >= 2, "the probe tool ran {n} time(s)");
+    manager.kill("acp");
 }

@@ -927,6 +927,11 @@ pub(crate) async fn restore(state: &Arc<AppState>, boot: BootLedger) {
                         !stopping(state)
                     }
                     Err(err) if err.is::<RestoreStopped>() => false,
+                    Err(err) if err.is::<crate::chat::MastermindMcpUnavailable>() => {
+                        tracing::info!(session = %entry.id, %err, "Mastermind parked");
+                        park(state, entry.clone());
+                        true
+                    }
                     Err(err) => {
                         tracing::warn!(session = %entry.id, %err, "resurrection failed");
                         if retire_off_reactor(state, entry, boot.written_at).await {

@@ -1,10 +1,9 @@
 <script lang="ts">
   /**
    * The Mastermind dock — the one management surface of the workspace's
-   * privileged agent (dashboard plan §7). Three honest states: no binding →
-   * the setup card (agent + ask/auto mode + start); a bound, live session →
-   * identity header + the embedded chat (a plain ChatView on the chat pool);
-   * a binding whose session is gone → say so and offer the reset. Only
+   * privileged agent (dashboard plan §7). Without a binding, show setup.
+   * A bound chat uses ChatView, including its startup diagnostics while an
+   * errored row still exists. A missing session gets a reset action. Only
    * USER-CLICKED turns: nothing here starts a Mastermind turn on its own —
    * "Brief me" and the suggestion chips are each one click that sends one
    * canned prompt over the session's own socket (the same path as typing
@@ -96,13 +95,17 @@
   let menuOpen = $state(false);
   let confirm = $state<null | { kind: "mode"; to: "ask" | "auto" } | { kind: "retire" }>(null);
 
-  /** The session behind the binding, only while genuinely alive: a present-
-   *  but-dead row is honestly "gone" (errored Masterminds keep no ghost chat). */
+  /** Only live sessions can receive prompts. A failed chat can still show
+   *  its startup error from the journal. */
   const live = $derived.by(() => {
     if (cfg === null) return null;
     if (session !== null) return session.alive ? session : null;
     return justCreated !== null && justCreated.id === cfg.session_id ? justCreated : null;
   });
+  const failedChat = $derived(
+    cfg !== null && session?.ui === "chat" && session.agent_state === "errored" ? session : null,
+  );
+  const displayedSession = $derived(live ?? failedChat);
 
   const modeLabel = (m: "ask" | "auto") => (m === "ask" ? "ask first" : "auto");
   const MODE_HELP: Record<"ask" | "auto", string> = {
@@ -544,8 +547,8 @@
       >
       <button class="cta quiet" disabled={pending} onclick={retire}>reset</button>
     </div>
-  {:else if live !== null}
-    {#if live.ui === "chat" && commsOn}
+  {:else if displayedSession !== null}
+    {#if live?.ui === "chat" && commsOn}
       <!-- The prompt row: "Brief me" always (one click, one turn — the canned
            brief over the session's socket), the inbox whenever agents
            left something for the Mastermind, and the other suggestions while
@@ -595,15 +598,19 @@
     <!-- The embedded chat: the same ChatView the panes use, on the same chat
          pool, scoped by the wrapper so it behaves at dock width. -->
     <div class="dock-chat">
-      {#key live.id}
+      {#key displayedSession.id}
         <ChatView
-          session={live}
+          session={displayedSession}
           focused={focusWithin}
           {visible}
           onOpenFile={(p) => ctrl.openFileFrom(paneId, p, false)}
           onOpenPath={(p, k) => ctrl.openPathFrom(paneId, p, k, false)}
         />
       {/key}
+      {#if live === null}
+        <button class="cta quiet" disabled={pending} onclick={retire}>Reset Mastermind</button>
+        {#if error !== null}<div class="err">{error}</div>{/if}
+      {/if}
     </div>
   {:else if pending}
     <div class="busy">

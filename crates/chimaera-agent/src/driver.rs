@@ -171,6 +171,11 @@ pub struct SpawnSpec {
     /// is ready: a new chat opens at once while its worktree is still being
     /// checked out. `None` = spawn now.
     pub start_gate: Option<StartGate>,
+    /// True when this ACP process was launched with its no-prompt flag
+    /// (`agy acp --dangerously-skip-permissions`, `cursor-agent --force acp`).
+    /// The server itself still reports its native mode (`default`/`agent`), so
+    /// the driver reflects [`crate::model::ACP_BYPASS_MODE`] while this is set.
+    pub launch_bypass: bool,
 }
 
 /// What a held spawn waits on. The embedder sends `Some(Ok(()))` once
@@ -225,6 +230,7 @@ impl SpawnSpec {
             carried_goal: None,
             handshake_timeout: HANDSHAKE_TIMEOUT,
             start_gate: None,
+            launch_bypass: false,
         }
     }
 }

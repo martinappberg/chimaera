@@ -29,6 +29,8 @@ export interface AgentInfo {
   /** The resolved binary lives under ~/.chimaera/agents — installed (or
    *  updated) by chimaera's managed-runtime flow, not the user's own PATH. */
   managed: boolean;
+  /** Claude Code's exclusive enterprise MCP config is present on the host. */
+  enterpriseMcp?: boolean;
   /** The resolved binary came from the user's explicit `agents.<id>.path`
    *  setting (a runnable one) — provenance for the Agents settings panel. */
   explicit: boolean;
@@ -273,6 +275,7 @@ export function normalizeAgentCatalog(body: unknown): AgentInfo[] {
         explicit: a.explicit === true,
         path: typeof a.path === "string" ? a.path : null,
         managedInstall: a.managed_install === true,
+        enterpriseMcp: a.enterprise_mcp === true,
         installUrl: typeof install.url === "string" ? install.url : null,
         models: Array.isArray(a.models)
           ? a.models.slice(0, 64).flatMap((m): { id: string; label: string }[] => {

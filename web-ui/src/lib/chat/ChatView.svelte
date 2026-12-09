@@ -7,9 +7,11 @@
     closeThreadSuggestion,
     displayName,
     forkSession,
+    isMastermind,
     rewindSession,
     renameSession,
     sendToParent,
+    switchSessionView,
     type Session,
   } from "../workspace/sessions";
   import ThreadSuggestionCard from "./ThreadSuggestionCard.svelte";
@@ -50,6 +52,14 @@
   import { formatElapsedSeconds, messageTimestampRefreshIn } from "../shared/time";
   import { formatTokenCount } from "../shared/format";
   import ChatHeader from "./ChatHeader.svelte";
+  import ConfirmDialog from "../shared/ConfirmDialog.svelte";
+  import {
+    hasConfirmedNoPrompt,
+    isNoPromptMode,
+    markConfirmedNoPrompt,
+    nextCycledMode,
+    noPromptWarning,
+  } from "./modeGuard";
   import ChatFind from "./ChatFind.svelte";
   import { legacyCapabilities } from "./capabilities";
   import Markdown from "./Markdown.svelte";
@@ -106,6 +116,7 @@
   import { openItemReveal } from "./openReveal.svelte";
   import { planShows } from "./planCard";
   import { openSettingsAt } from "../settings/jump";
+  import { chimaeraMcpSettingId } from "../settings/schema";
   import { ACCOUNT_USAGE_IN_CHAT, getAgentUsage, type AgentUsage } from "../settings/agentUsage";
   import WakeRequestBar from "./WakeRequestBar.svelte";
   import { commsStore, wakeRequestFor } from "../workspace/comms.svelte";
@@ -154,6 +165,7 @@
   import {
     advanceTailWindow,
     autoPageEarlier,
+    followAfterScroll,
     keepInReach,
     pageAround,
     pageEarlier,
@@ -164,13 +176,14 @@
     restoreWindow,
     spacerNeedsRebalance,
     spacerTarget,
+    spacerZeroForTailFill,
     tailWindow,
     trimShift,
     type PagePlan,
   } from "./transcriptWindow";
   import { measureShift, rowsInReach, selectAnchor, type ReadingAnchor } from "./readingAnchor";
   import { HistoryWeights, tailWeights, unfoldedFrom, weightAt } from "./heightModel";
-  import { activeTheme, getSetting, setSetting, threadsEnabled } from "../settings/store.svelte";
+  import { activeTheme, flushSettings, getSetting, setSetting, threadsEnabled } from "../settings/store.svelte";
   import { hostCanDictate, voiceProblem } from "./voice.svelte";
   import { keyHint } from "../shared/keybindings";
   import { basename } from "../shared/paths";
@@ -768,10 +781,12 @@
       if (spacerNeedsRebalance(laterPx, later)) setLater(later);
     }
     // A followed tail shorter than the viewport is still filling from the
-    // sentinel; blank space above it would only push the rows down. A short
-    // history page keeps its room, or the next page could not be absorbed.
+    // sentinel only while `autoPageEarlier` can grow it; once a folded
+    // tool-heavy tail reaches `TRANSCRIPT_WINDOW` with earlier history above,
+    // zeroing the spacer would leave zero scrollable room to scroll up.
     const target =
-      atBottom && column.offsetHeight < el.clientHeight
+      spacerZeroForTailFill({ start: renderStart, end: renderEnd }, store.blocks.length, atBottom) &&
+      column.offsetHeight < el.clientHeight
         ? 0
         : spacerTarget(
             historyWeights.upTo(store.blocks, renderStart, charsPerLine(), historyGeneration()),
@@ -1166,9 +1181,34 @@
    *  scrolling thread still owns the position — an idle rebalance's scroll
    *  write then was snapped back, landing the reader thousands of px away in
    *  a spacer. Wheel input keeps a pending idle waiting until it stops. */
-  function onWheel(): void {
+  function cancelFollow(): void {
+    forceFollow = false;
+    if (followFrame !== null) {
+      cancelAnimationFrame(followFrame);
+      followFrame = null;
+    }
+  }
+
+  function onWheel(e: WheelEvent): void {
     noteScrollIntent();
     if (idleTimer !== null || idleFrame !== null) scheduleScrollIdle();
+    const el = transcriptEl;
+    if (
+      e.deltaY < 0 &&
+      el !== null &&
+      renderStart > 0 &&
+      !pagingTranscript &&
+      !store.hydrating &&
+      (el.scrollTop <= 0 || el.scrollHeight - el.clientHeight < 48)
+    ) {
+      // Pushing upward when no scrollable room exists above the mounted window
+      // (e.g. a folded tool-heavy tail before spacer rebalance) still pages
+      // into earlier history instead of dead-ending at the bottom.
+      atBottom = false;
+      cancelFollow();
+      revealEarlier();
+      return;
+    }
     // Pushing against the top produces wheel input but no scroll event.
     if (!atBottom) holdTopEdge();
   }
@@ -1202,16 +1242,24 @@
     // Only a real move carries the reader's gesture on: the follow writer's
     // own (non-moving) echoes must not keep a stale intent alive all stream.
     if (byReader && moved) scrollIntentAt = now;
-    const nearEnd = el.scrollHeight - top - el.clientHeight < 40;
-    // A pinned follower leaves the live edge only by its own hand. WebKit
-    // dispatches the follow writer's scroll event a frame late, after rows
-    // that landed in between already grew the transcript (a follower who
-    // never moved), and it clamps scrollTop wherever a streamed re-render
-    // momentarily shrinks the content under the reader (an up-move nobody
-    // made). Idle, geometry alone decides, so a find or focus scroll holds.
-    const held =
-      atBottom && !nearEnd && (!moved || (up && !byReader && store.running));
-    atBottom = renderEnd >= store.blocks.length && (nearEnd || held);
+    const distanceFromEnd = el.scrollHeight - top - el.clientHeight;
+    // A pinned follower leaves the live edge on any deliberate upward scroll
+    // by the reader, but holds against late WebKit follow echoes and streaming
+    // layout shrinks the reader did not cause.
+    const verdict = followAfterScroll({
+      atBottom,
+      atLiveEdge: renderEnd >= store.blocks.length,
+      distanceFromEnd,
+      top,
+      moved,
+      up,
+      byReader,
+      running: store.running,
+      hasEarlier: renderStart > 0,
+    });
+    const held = verdict.held;
+    atBottom = verdict.atBottom;
+    if (!atBottom && up && byReader) cancelFollow();
     if (held && atBottom) queueBottomScroll();
     if (atBottom) {
       // Reaching the actual live edge is an explicit resume signal even after
@@ -2521,21 +2569,40 @@
     );
   }
 
-  function pickMode(id: string): boolean {
+  let pendingBypassMode = $state<string | null>(null);
+
+  function applyMode(id: string): boolean {
     if (store.pendingModel !== null) return false;
     if (!sendCommand({ type: "set_mode", mode_id: id }, "mode change not sent")) return false;
     menu = null;
     return true;
   }
 
+  function pickMode(id: string): boolean {
+    if (store.pendingModel !== null) return false;
+    if (mastermindNeedsMcp && isNoPromptMode(id)) return false;
+    if (isNoPromptMode(id) && store.currentMode !== id && !hasConfirmedNoPrompt(agentKind)) {
+      menu = null;
+      pendingBypassMode = id;
+      return true;
+    }
+    return applyMode(id);
+  }
+
+  function confirmBypassMode() {
+    const id = pendingBypassMode;
+    pendingBypassMode = null;
+    if (!id) return;
+    markConfirmedNoPrompt(agentKind);
+    applyMode(id);
+  }
+
   /** Shift+Tab from the composer advances to the next permission mode, wrapping
-   *  round — the same cycle the agent TUIs offer. No-op when the agent exposes
-   *  no modes; an unknown current mode starts the cycle at the first entry. */
+   *  round — skipping no-prompt modes so cycling never drops permission checks
+   *  by accident. When already in Full access, Shift+Tab steps back out. */
   function cycleMode() {
-    if (store.modes.length === 0) return;
-    const cur = store.modes.findIndex((m) => m.id === store.currentMode);
-    const next = store.modes[(cur + 1) % store.modes.length];
-    if (next.id !== store.currentMode) pickMode(next.id);
+    const next = nextCycledMode(store.modes, store.currentMode);
+    if (next !== null) applyMode(next);
   }
 
   function pickEffort(id: string): boolean {
@@ -3259,6 +3326,32 @@
    *  subagent view, or a session that ended, degraded or failed. */
   const composerDisabled = $derived(chatSendBlocked(store, { readOnly, signInNeeded }));
   const incompatibleRuntime = $derived(/GLIBC_[\d.]+[^\n]*not found/.test(store.fatalError ?? ""));
+  const enterpriseMcpConflict = $derived(agentKind === "claude" &&
+    store.fatalError?.includes("You cannot dynamically configure MCP servers when an enterprise MCP config is present") === true);
+  const requiredChimaeraMcpFailed = $derived(agentKind === "codex" &&
+    /required MCP servers failed to initialize:\s*chimaera:/i.test(store.fatalError ?? ""));
+  const mcpSetting = chimaeraMcpSettingId(agentKind);
+  const mastermindNeedsMcp = $derived(isMastermind(session));
+  let mcpRetrying = $state(false);
+  let mcpRetryError = $state<string | null>(null);
+
+  async function retryWithoutChimaeraMcp(): Promise<void> {
+    if (mcpSetting === null || mastermindNeedsMcp) return;
+    mcpRetrying = true;
+    mcpRetryError = null;
+    try {
+      setSetting(mcpSetting, "off");
+      if (!(await flushSettings())) {
+        mcpRetryError = "Couldn’t save the setting. Try again.";
+        return;
+      }
+      await switchSessionView(session.id, "chat");
+    } catch (error) {
+      mcpRetryError = error instanceof Error ? error.message : "Couldn’t restart the chat.";
+    } finally {
+      mcpRetrying = false;
+    }
+  }
 
   /** The selection reply box's selection, published for the reference
    *  chord (App quotes it into this view's draft as a tag). A drag fires
@@ -3323,6 +3416,7 @@
     {allowCustomModel}
     canPickModel={supports("set_model") && (modelChoices.length > 0 || allowCustomModel) && store.connected && store.exited === null && store.fatalError === null && store.pendingModel === null}
     canPickMode={supports("set_mode")}
+    hideNoPromptMode={mastermindNeedsMcp}
     {modelChoices}
     {modelLabel}
     {modeLabel}
@@ -3910,7 +4004,28 @@
         }} onDismiss={signInRequested ? () => { signInRequested = false; } : undefined} />
       </div>
     {/if}
-    {#if store.fatalError !== null && signInNeeded}
+    {#if store.fatalError !== null && mcpSetting !== null && (enterpriseMcpConflict || requiredChimaeraMcpFailed)}
+      <div class="notice error runtime-error">
+        <strong>{enterpriseMcpConflict ? "Claude Code requires your organization’s MCP configuration" : "Codex couldn’t start the required Chimaera MCP server"}</strong>
+        {#if mastermindNeedsMcp}
+          <p>Mastermind needs Chimaera’s MCP tools. Restore access to them, or reset this Mastermind and choose another provider.</p>
+        {:else}
+          <p>Retry with Chimaera’s MCP tools turned off for {agentName} on this host. The agent still uses its own MCP configuration.</p>
+        {/if}
+        {#if !readOnly}
+          <div class="mcp-recovery-actions">
+            {#if !mastermindNeedsMcp}
+              <button class="mcp-settings-action" disabled={mcpRetrying} onclick={retryWithoutChimaeraMcp}>
+                {mcpRetrying ? "Retrying…" : getSetting(mcpSetting) === "off" ? "Retry chat" : "Turn off and retry"}
+              </button>
+            {/if}
+            <button class="mcp-settings-action" class:quiet={!mastermindNeedsMcp} onclick={() => openSettingsAt(mcpSetting)}>Open MCP settings</button>
+          </div>
+          {#if mcpRetryError}<p role="alert">{mcpRetryError}</p>{/if}
+        {/if}
+        <details><summary>Startup details</summary><pre>{store.fatalError}</pre></details>
+      </div>
+    {:else if store.fatalError !== null && signInNeeded}
       <!-- The startup failed because the CLI is signed out: the card is the
            whole story, the raw error stays in the journal. -->
     {:else if store.fatalError !== null && incompatibleRuntime}
@@ -4252,6 +4367,18 @@
        announced politely in the same words as its note. Mounted
        throughout, so it is read when it appears. -->
   <span class="sr-only" role="status" aria-live="polite">{armedConfirm?.spoken ?? ""}</span>
+
+  {#if pendingBypassMode !== null}
+    {@const warning = noPromptWarning(agentName, pendingBypassMode, agentBusy)}
+    <ConfirmDialog
+      title={warning.title}
+      body={warning.body}
+      confirmLabel={warning.confirmLabel}
+      danger={true}
+      onConfirm={confirmBypassMode}
+      onCancel={() => (pendingBypassMode = null)}
+    />
+  {/if}
 
   {#if !readOnly}
   {#snippet branchContext()}
@@ -4759,6 +4886,38 @@
   .runtime-error p {
     color: var(--fg);
     margin: 8px 0 12px;
+  }
+  .mcp-recovery-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 10px;
+  }
+  .mcp-settings-action {
+    width: fit-content;
+    padding: 4px 10px;
+    border: 1px solid var(--edge);
+    border-radius: 6px;
+    background: var(--bg);
+    color: var(--fg);
+    font: inherit;
+    cursor: pointer;
+  }
+  .mcp-settings-action.quiet {
+    background: transparent;
+    border-color: transparent;
+    color: var(--muted);
+  }
+  .mcp-settings-action:hover:enabled {
+    background: var(--row-hover);
+  }
+  .mcp-settings-action:disabled {
+    color: var(--muted);
+    cursor: wait;
+  }
+  .mcp-settings-action:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 2px;
   }
   .runtime-error details {
     color: var(--muted);

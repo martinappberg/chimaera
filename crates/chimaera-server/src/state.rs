@@ -241,6 +241,8 @@ pub(crate) struct AppState {
     /// an explicit theme there suppresses chimaera's theme injection. Tests
     /// point it at a fixture.
     pub(crate) claude_settings_path: PathBuf,
+    /// Claude Code's exclusive MCP config on this host. Tests use a fixture.
+    pub(crate) claude_managed_mcp_path: Option<PathBuf>,
     /// The user's own Antigravity CLI settings
     /// (`~/.gemini/antigravity-cli/settings.json`): its statusLine keeps
     /// rendering through an agy terminal's session settings. Tests point it
@@ -402,6 +404,11 @@ impl AppState {
             agent_plugin_installs: Default::default(),
             agent_auth: crate::agent_auth::AuthState::default(),
             claude_settings_path: home.join(".claude").join("settings.json"),
+            claude_managed_mcp_path: if cfg!(test) {
+                Some(data_dir.join("managed-mcp.json"))
+            } else {
+                agents::claude_managed_mcp_path()
+            },
             agy_settings_path: home.join(".gemini/antigravity-cli/settings.json"),
             codex_config_path: codex_home(&home, std::env::var_os("CODEX_HOME"))
                 .join("config.toml"),

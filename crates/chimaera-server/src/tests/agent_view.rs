@@ -227,7 +227,7 @@ fn worker_generated_settings_and_codex_argv_are_unchanged() {
         Some("dark"),
         None,
         None,
-        &[],
+        Some(&[]),
         crate::agents::Compaction::default(),
         None,
     )

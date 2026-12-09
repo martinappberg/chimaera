@@ -9,6 +9,7 @@
    */
   import type { Snippet } from "svelte";
   import { toolbarPopover } from "../shared/toolbarPopover";
+  import { isNoPromptMode } from "./modeGuard";
   import SessionGlyph from "../shared/SessionGlyph.svelte";
   import EffortPopover from "./EffortPopover.svelte";
   import { copyText } from "../shared/clipboard";
@@ -36,6 +37,8 @@
     canPickModel: boolean;
     allowCustomModel?: boolean;
     canPickMode: boolean;
+    /** Hide no-prompt modes (Mastermind chats keep their own ask/auto mode). */
+    hideNoPromptMode?: boolean;
     modelChoices: ModelChoice[];
     modelLabel: string | null;
     modeLabel: string | null;
@@ -102,6 +105,7 @@
     canPickModel,
     allowCustomModel = false,
     canPickMode,
+    hideNoPromptMode = false,
     modelChoices,
     modelLabel,
     modeLabel,
@@ -127,6 +131,9 @@
   /** The current mode runs commands with no sandbox (Windows only says). */
   const modeUnsandboxed = $derived(sandboxNote?.unsandboxed.has(store.currentMode ?? "") ?? false);
   const modeTitle = $derived(`Permission mode: ${modeLabel ?? "mode"}${modeUnsandboxed ? " · commands run without a sandbox" : ""}`);
+  const modeChoices = $derived(
+    hideNoPromptMode ? store.modes.filter((m) => !isNoPromptMode(m.id)) : store.modes,
+  );
   const rc = $derived(store.remoteControl);
   const rcShown = $derived(store.remoteControlAvailable || rc !== null);
   /** The plan windows this chat knows: every window the agent reported, else
@@ -189,7 +196,7 @@
 {/snippet}
 
 <div class="chat-header">
-<header class="strip" class:no-mode={!canPickMode || store.modes.length === 0} class:no-effort={!hasEffort}>
+<header class="strip" class:no-mode={!canPickMode || modeChoices.length === 0} class:no-effort={!hasEffort}>
   <span class="agent-id" title="{agentName} chat session">
     <SessionGlyph kind="agent" {agentKind} size={11} />
     <span class="agent-name">{agentName}</span>
@@ -218,11 +225,12 @@
       <ModelPicker choices={modelChoices} currentId={store.pendingModel ?? store.model} {allowCustomModel} onPick={onPickModel} onClose={() => (menu = null)} />
     {/if}
   </div>
-  {#if canPickMode && store.modes.length > 0}
+  {#if canPickMode && modeChoices.length > 0}
     <div class="menu-host primary-picker mode-picker">
       {#snippet modeButton(label: string)}
       <button
         class="chip pick"
+        class:mode-bypass={isNoPromptMode(store.currentMode)}
         title={modeTitle}
         aria-label={modeTitle}
         disabled={store.pendingModel !== null}
@@ -241,7 +249,7 @@
       {:else}{@render modeButton(modeLabel ?? "mode")}{/if}
       {#if menu === "mode"}
         <div class="overlay-surface menu" use:toolbarPopover={{ onClose: () => (menu = null) }} role="menu" aria-label="permission mode">
-          {#each store.modes as m (m.id)}
+          {#each modeChoices as m (m.id)}
             <button
               class="overlay-row menu-row"
               class:current={m.id === store.currentMode}
@@ -637,6 +645,7 @@
   .primary-picker { flex: 0 1 auto; min-width: 0; }
   .primary-picker .chip { max-width: 100%; }
   .pick-label { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  .chip.mode-bypass { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 40%, var(--edge)); }
   .more { width: var(--pane-control-size); justify-content: center; padding: 0; background: none; color: var(--muted); cursor: pointer; }
   .extras { flex: none; }
   .options-menu { min-width: 240px; }

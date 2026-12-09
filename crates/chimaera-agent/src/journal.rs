@@ -854,6 +854,9 @@ impl AgentPrefsStore {
             .cloned()
             .unwrap_or_default();
         prefs.model = prefs.model.filter(|m| crate::model::is_real_model(m));
+        // A no-prompt mode belongs to the conversation that picked it, never
+        // to the default a fresh chat opens with (#527).
+        prefs.mode = prefs.mode.filter(|m| !crate::model::is_no_prompt_mode(m));
         prefs
     }
 
@@ -871,8 +874,11 @@ impl AgentPrefsStore {
     }
 
     /// Remember the permission/approval mode the user picked. Blocking fs.
+    /// No-prompt modes are conversation-only (#527) and are never stored here.
     pub fn record_mode(&self, agent: &str, mode: &str) {
-        self.update(agent, |p| p.mode = Some(mode.to_string()));
+        if !crate::model::is_no_prompt_mode(mode) {
+            self.update(agent, |p| p.mode = Some(mode.to_string()));
+        }
     }
 
     fn update(&self, agent: &str, apply: impl FnOnce(&mut AgentPrefs)) {
@@ -1880,5 +1886,36 @@ mod prefs_tests {
             &"x".repeat(crate::model::COMMAND_SELECTOR_MAX + 1),
         );
         assert_eq!(again.get("claude").model.as_deref(), Some("opus[1m]"));
+    }
+
+    #[test]
+    fn no_prompt_modes_are_never_remembered_as_new_chat_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AgentPrefsStore::load(dir.path());
+        store.record_mode("codex", "auto");
+        for bypass in [
+            "full-access",
+            "bypassPermissions",
+            "always-approve",
+            crate::model::ACP_BYPASS_MODE,
+        ] {
+            store.record_mode("codex", bypass);
+            store.record_mode("claude", bypass);
+            store.record_mode("agy", bypass);
+        }
+        let reloaded = AgentPrefsStore::load(dir.path());
+        assert_eq!(reloaded.get("codex").mode.as_deref(), Some("auto"));
+        assert_eq!(reloaded.get("claude").mode, None);
+        assert_eq!(reloaded.get("agy").mode, None);
+
+        // Even a legacy prefs.json carrying a no-prompt mode is filtered on read.
+        std::fs::write(
+            dir.path().join("prefs.json"),
+            r#"{"codex":{"mode":"full-access","ts":1},"grok":{"mode":"always-approve","ts":1}}"#,
+        )
+        .unwrap();
+        let legacy = AgentPrefsStore::load(dir.path());
+        assert_eq!(legacy.get("codex").mode, None);
+        assert_eq!(legacy.get("grok").mode, None);
     }
 }

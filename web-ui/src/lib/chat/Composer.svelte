@@ -22,7 +22,7 @@
     IMAGE_MAX_ATTACHMENTS,
     type ImageAttachment,
   } from "./images";
-  import { loadDraft, saveDraft } from "./drafts";
+  import { flushDraft, loadDraft, saveDraft, saveDraftLive } from "./drafts";
   import { getSetting, setSetting } from "../settings/store.svelte";
   import { contextMenu, type ContextMenuEntry } from "../shared/contextMenu.svelte";
   import { keyHintSuffix, matchAction } from "../shared/keybindings";
@@ -205,17 +205,19 @@
     return true;
   }
 
-  // Write-through persistence: every draft/attachment change (typing, paste,
-  // popover picks, the post-send clear) lands in the session's draft slot.
-  // snapshot, not the proxy: it tracks in-place pushes (onPaste mutates) and
-  // stores plain data. Reads $state, writes the module map — no read+write
-  // loop, no timer.
-  $effect(() => persistDraft());
-  function persistDraft(): void {
+  // Live-typing persistence: keeps the in-memory draft map synchronous while
+  // debouncing sessionStorage writes off the keystroke path, flushing on unmount.
+  $effect(() => persistDraft(false));
+  $effect(() => () => {
+    if (sessionId !== null) flushDraft(sessionId);
+  });
+  function persistDraft(immediate = true): void {
     const text = expandUploadMentions(draft, uploadTokens, true);
     const imgs = $state.snapshot(images);
     if (sessionId === null) return;
-    saveDraft(sessionId, text, imgs, draftTags(draft, uploadTokens));
+    const tags = draftTags(draft, uploadTokens);
+    if (immediate) saveDraft(sessionId, text, imgs, tags);
+    else saveDraftLive(sessionId, text, imgs, tags);
   }
   let el = $state<HTMLTextAreaElement | null>(null);
   /** The New thread card, open with the draft it was opened on. */
@@ -290,7 +292,9 @@
         if (result.text.length > 64_000) return;
         lastNativeText = result.text; draft = result.text;
         caret = Math.max(0, Math.min(draft.length, Number(result.cursor) || 0));
-        nativeDecorations = result.decorations ?? [];
+        const nextDec = result.decorations ?? [];
+        const bothEmpty = Array.isArray(nextDec) && nextDec.length === 0 && Array.isArray(nativeDecorations) && nativeDecorations.length === 0;
+        if (!bothEmpty) nativeDecorations = nextDec;
         void tick().then(() => { if (el && document.activeElement === el) el.setSelectionRange(caret, caret); });
       }).catch(() => {});
     }, by === "person" ? 35 : 0);

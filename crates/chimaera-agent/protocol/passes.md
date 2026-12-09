@@ -2291,6 +2291,72 @@ The trigger: a Claude chat ran a `run_in_background` command, the daemon restart
 - Hermetic: `claude::tests::a_result_before_the_sent_message_is_read_does_not_end_its_turn` (the result before and after the `queued` frame), `a_result_ends_the_turn_unless_it_is_known_to_be_the_clis_own`, `a_waiting_opener_the_cli_drops_ends_its_turn`; `tests/manager.rs` `a_result_before_the_first_message_is_read_leaves_its_turn_open` against fake-claude's `resume-notice` mode, which replays the captured startup frames (it failed before the change with `start t1, done t1, start t2, done t2`).
 - Live: the probes above, against claude 2.1.337 (the pin is 2.1.332). `just chat-smoke` was not run, and no case in it resumes a conversation with a background shell left unfinished.
 
+## Pass 72 — 2026-12-07 — Chimaera MCP startup and recovery (issue #565)
+
+- **Claude Code 2.1.337.** Issue #565 records the startup rejection when
+  `--mcp-config` is present alongside the organization’s exclusive
+  `managed-mcp.json`. The daemon skips Chimaera’s MCP arguments when it detects
+  the system file. The desktop recovery was exercised with a stand-in emitting
+  the reported rejection. The installed runtime opened a chat with the opt-out.
+- **Codex 0.164.0 and 0.172.0.** An unreachable loopback endpoint emitted
+  `mcpServer/startupStatus/updated` with `starting` and `failed` and allowed
+  `thread/start` with the optional server. With `required=true` the RPC failed
+  instead and named `chimaera` in the required-servers error. The adapter retains
+  the optional failure from startup and the running stream.
+- **Grok 1.0.70 and Cursor 2026.10.14-941492e.** Both opened a session with an
+  unreachable endpoint. Grok reported the named server as `unavailable` with
+  reason `handshake_failed`. A deliberately malformed ACP transport elicited
+  Grok’s untagged `McpServer` decode failure and Cursor’s validation issue at
+  `["mcpServers",0]`. The adapter retries the rejected session request once
+  without Chimaera’s entry.
+- **Antigravity 1.5.18 and companion 1.4.5.** Both opened with an unreachable
+  endpoint and with a deliberately malformed transport. The CLI still omits
+  the HTTP capability, and the companion advertises it. Registration and
+  endpoint probes did not exercise organization-managed accounts.
+
+## Pass 73 — 2026-12-08 — `agy acp` 1.5.26 lazy `call_mcp_tool`, native `update_steps`, and no-prompt mode across all agents (#527)
+
+### Findings
+
+- **Antigravity `agy acp` 1.5.26 (live-probed):**
+  - Switched client MCP tool invocations from eager `name: "mcp_<server>_<tool>"` (1.5.12–1.5.18) to lazy loading through `name: "call_mcp_tool"`, `kind: "execute"`, `title: "MCP Tool <ToolName>"`, `rawInput: {"ServerName": "<server>", "ToolName": "<tool>", "Arguments": {...}}`, no `_meta`, options `allow` (`allow_once`) and `deny` (`reject_once`). Even in `mode: "auto"`, `autoReview` escalates `call_mcp_tool` (`decision: "escalated", trigger: {type: "default_fallback"}`). Because `acp.rs::mcp_call` only matched `mcp_<server>_<tool>` and `_meta.is_mcp_tool_call`, every pre-approved Chimaera tool (including `update_plan`, `open_items`, and all 10 read-only `browser_*` tools) raised a permission card on every call.
+  - Emits its built-in `update_steps` as `tool_call` / `tool_call_update` with `name: "update_steps"`, `rawInput.steps: [{title, status: "pending"|"in_progress"|"done"|"skipped"|"failed"}]`, `title: "Run update_steps"` (no ACP `plan` frame).
+  - `agy acp --dangerously-skip-permissions` resumed an existing session (`session/resume`), ran both a shell command (`echo agy-bypass-ok > bypass.txt`) and a non-pre-approved MCP call (`call_mcp_tool` for `browser_click`) with 0 permission requests, while still reporting `modes: ["default", "accept-edits", "auto", "plan"]` and `currentModeId: "default"`.
+  - Chained mid-turn steers work arbitrarily deep: sending `session/prompt` #2 while #1 runs resolves #1 with `stopReason: "end_turn"`, and sending `session/prompt` #3 while #2 runs resolves #2 with `stopReason: "end_turn"` and delivers both steers inside the same turn (#3 carried both `MANGO` and `PAPAYA`).
+- **Claude Code 2.1.337 (live-probed):**
+  - Spawning with `--allow-dangerously-skip-permissions` keeps the session in normal mode at startup and unlocks `set_permission_mode {mode: "bypassPermissions"}` mid-session (`control_response` success, `system/status` `permissionMode: "bypassPermissions"`, bash command ran with 0 `can_use_tool` asks; `set_permission_mode {mode: "default"}` switched back cleanly).
+- **Cursor CLI `cursor-agent` 2026.10.14-941492e (live-probed):**
+  - Normal `cursor-agent acp` raised 1 `session/request_permission` on `printf ok > normal.txt`; `cursor-agent --force acp` ran `printf ok > force.txt` with 0 asks while still reporting `modes: ["agent", "plan", "ask"]` and `currentModeId: "agent"`.
+
+### Adopted
+
+- `acp.rs`: bumped `TESTED_AGY_CLI_VERSION` to `"1.5.26"`; `mcp_call`, `hidden_call`, and `agy_row` recognize `call_mcp_tool` (`rawInput.{ServerName, ToolName}`, `title: "MCP Tool <ToolName>"`, row formatted as `<server>: <tool>` / `ToolKind::Other`); `update_steps` maps directly to `AgentEvent::Plan` (`done`/`completed` → `Done`, `in_progress` → `InProgress`, `skipped` omitted, rest `Todo`) and hides its tool row; a handed-off steer promotes its pending `wire_id` to `Pending::Prompt` and clears `self.steer` so subsequent mid-turn steers keep steering instead of falling back to `"after this turn"`.
+- `mcp.rs`: `agy acp` sessions (`shares_conversations`) use their built-in `update_steps` without a competing Chimaera `update_plan` MCP tool; deprecated standalone `agy-acp-server` keeps `update_plan`.
+- No-prompt mode (#527): consistent `"Full access"` label (`NO_PROMPT_MODE_LABEL`) across Claude (`bypassPermissions`, unlocked via `--allow-dangerously-skip-permissions`), Codex (`full-access`), Grok (`always-approve`), Antigravity `agy acp` (`bypass-permissions`, shown beside `auto`, relaunched in place with `--dangerously-skip-permissions`), and Cursor (`bypass-permissions`, relaunched in place with `--force`). Deferred between turns when mid-turn (`chat::handle_mode_command`, `relaunch_after_turn`). Conversation-only (`JournalIndex` preserves across resume/restart/relaunch; `AgentPrefsStore` never remembers a no-prompt mode as a new-chat default). Web UI (`modeGuard.ts`, `ChatView.svelte`, `ChatHeader.svelte`) warns on first pick via `ConfirmDialog`, skips Full access in `Shift+Tab` cycling, and tints the active Full access chip with `--warn`.
+
+### Gate (Pass 73)
+
+- `CHIMAERA_TEST_AGY_ACP=~/.chimaera/agents/agy/1.5.26/bin/agy cargo test -p chimaera-agent --test acp_live antigravity_stream_replay_and_resume -- --ignored --test-threads=1 --nocapture` — passed (`agy 1.5.26`, 63.76 s).
+- `CHIMAERA_TEST_CURSOR=~/.local/bin/cursor-agent cargo test -p chimaera-agent --test acp_live cursor_stream_replay_and_resume -- --ignored --test-threads=1 --nocapture` — passed (`cursor-agent 2026.10.14-941492e`, 28.22 s).
+- `cargo test -p chimaera-agent --test live driver_stack_end_to_end_against_real_claude -- --ignored --test-threads=1 --nocapture` and `claude_permission_roundtrip_allow_then_deny` — both passed (`claude 2.1.337`).
+- Isolated live daemon + Chromium UI verification (`serve-isolated.sh` + headless WS driver + `browser_navigate {engine: "chromium"}`): verified `agy acp 1.5.26` `update_steps` → `AgentEvent::Plan` with 0 tool rows, `call_mcp_tool` for `notify` with 0 permission prompts and `"chimaera: notify"` row, Full access first-pick `ConfirmDialog`, in-place relaunch resuming the same `native_session_id` with 0 shell prompts, seamless reconnect across relaunch (caught and fixed a `ws.rs` race where a completed relaunch sent `exited` instead of triggering reconnect), Full access survival across daemon restart, switching back to Default and back to Full access without re-prompting, Claude mid-session `bypassPermissions` switch + bash with 0 asks, and `AgentPrefsStore` never persisting no-prompt modes.
+
+
+
+## Pass 74 — 2026-12-08 — `agy acp` 1.5.26: Allow for this session on MCP asks
+
+### Findings
+
+- `agy acp` 1.5.26 still offers only `allow` (`allow_once`) and `deny` (`reject_once`) on a `call_mcp_tool` permission request, and `auto` mode escalates every MCP call (Pass 73). A tool outside `mcp::ALWAYS_ALLOWED_TOOLS` (`browser_click`, `browser_navigate`, `browser_type`, …) therefore asked on every call, with no way to stop it short of Full access.
+
+### Adopted
+
+- `acp.rs`: an MCP ask in the pinned shape with `allow_once` and no `allow_always` gets `SESSION_ALLOW_OPTION` ("Allow for this session", kind `allow_always`). Choosing it replies with the agent's `allow_once` and remembers the (server, tool) pair for the process (≤ 64); later asks for it are answered with no card. Agents that offer `allow_always` keep their own option ([acp.md](acp.md#mcp-tool-calls-and-pre-approval)).
+
+### Gate (Pass 74)
+
+- `CHIMAERA_TEST_AGY_ACP=~/.chimaera/agents/agy/1.5.26/bin/agy cargo test -p chimaera-agent --test acp_live antigravity_session_allow_covers_later_mcp_calls -- --ignored --test-threads=1 --nocapture` — passed (`agy 1.5.26`, 11 s): a stand-in `probe` MCP server, two `ping` calls in one turn, one card answered with Allow for this session, the second call ran with no card. `antigravity_stream_replay_and_resume` (stream, replay, resume, approvals, controls) — passed on the same build (58 s). `grok_stream_replay_and_resume` (grok 1.0.70) and `cursor_stream_replay_and_resume` (cursor-agent 2026.10.14-941492e) — passed, unchanged by this path (their asks offer `allow_always`).
+
 ## Pass 75 — 2026-12-05: the Claude half of `just chat-smoke` on native Windows (claude 2.1.337)
 
 The Claude tests of `tests/live.rs` against the real, signed-in Claude Code 2.1.337 on Windows Server 2025 (Git for Windows, Node 26, no Python), haiku. A first full Claude run passed 22 and failed 5; this pass made the failing tests portable and ran each of them again alone, plus the one that had passed on a failed `python3`.

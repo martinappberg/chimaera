@@ -723,22 +723,40 @@ const PREFETCH_INTERVAL_MS = 300;
 export function registerPathLinks(term: Terminal, sessionId: string, host: LinkHost): () => void {
   const provider = term.registerLinkProvider(new PathLinkProvider(term, sessionId, host));
 
+  /** Fast text-only wrapped-line join for viewport prefetch (no per-cell
+   *  getCell() loop or unused cellOf/rowOf coordinate tables). */
+  const prefetchTexts = (): string[] => {
+    const buf = term.buffer.active;
+    const texts: string[] = [];
+    const last = Math.min(buf.length - 1, buf.viewportY + term.rows - 1);
+    for (let row = buf.viewportY; row <= last; ) {
+      let start = row;
+      while (start > 0 && buf.getLine(start)?.isWrapped) start -= 1;
+      let end = row;
+      while (end + 1 < buf.length && buf.getLine(end + 1)?.isWrapped) end += 1;
+      let text = "";
+      for (let y = start; y <= end; y++) {
+        const line = buf.getLine(y);
+        if (line === undefined) break;
+        text += line.translateToString(y === end);
+      }
+      texts.push(text);
+      row = end + 1;
+    }
+    return texts;
+  };
+
   let timer: ReturnType<typeof setTimeout> | null = null;
   const prefetch = () => {
     timer = null;
-    const buf = term.buffer.active;
-    const groups: GroupRun[] = [];
-    const last = buf.viewportY + term.rows - 1;
-    for (let row = buf.viewportY; row <= last; ) {
-      const g = groupText(term, row);
-      if (g === null) break;
-      groups.push(g);
-      row = g.end + 1;
-    }
     const ctx = host.context(sessionId);
     const windows = windowsHost(ctx);
-    const texts = windows ? groups.map((g) => nativeToWire(g.g.text)) : groups.map((g) => g.g.text);
-    const raws = texts.flatMap((t) => extractCandidates(t, false, windows).map((c) => c.raw));
+    const lines = prefetchTexts();
+    const texts = windows ? lines.map((t) => nativeToWire(t)) : lines;
+    const raws: string[] = [];
+    for (const t of texts) {
+      for (const c of extractCandidates(t, false, windows)) raws.push(c.raw);
+    }
     // Spaced Windows paths are absolute: cheap to check ahead. Listing
     // entries wait for a hover, like bare names.
     if (windows) for (const t of texts) for (const c of spacedPaths(t)) raws.push(c.raw);

@@ -13,9 +13,9 @@
  *   effect re-runs on every dirty-state change and would drop the pending
  *   retry with it.
  */
-import { fromStore } from "svelte/store";
+import { fromStore, get } from "svelte/store";
 import { untrack } from "svelte";
-import { volatileChatDrafts } from "../chat/drafts";
+import { flushAllDrafts, volatileChatDrafts } from "../chat/drafts";
 import { dirtyFiles } from "../shared/editing";
 import { pageVisible } from "../shared/visibility";
 import {
@@ -57,8 +57,17 @@ export function installAssetGate(): void {
   let deferredAssetRearm: { revision: number; keepForce: boolean } | null = null;
   $effect(() => {
     const transition = transitionStore.current;
+    const dirtyCount = dirty.current.size;
+    let volatileCount = volatile.current.size;
     if (transition === null || !transition.requested) return;
-    const blocked = dirty.current.size > 0 || volatile.current.size > 0;
+    // Flush debounced draft storage writes before checking reload safety: a
+    // storable draft lands in sessionStorage ahead of navigation, and a
+    // storage failure (quota/disabled) marks the draft volatile in time to
+    // block an unforced reload.
+    if (untrack(() => flushAllDrafts())) {
+      volatileCount = untrack(() => get(volatileChatDrafts).size);
+    }
+    const blocked = dirtyCount > 0 || volatileCount > 0;
     if (blocked && !transition.forced) return;
     if (transition.revision === handledAssetRevision) return;
     handledAssetRevision = transition.revision;

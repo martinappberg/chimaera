@@ -231,8 +231,15 @@
       if (all || !img.isConnected || !slot.isConnected) {
         card?.destroy();
         slot.remove();
+        // Detach the hidden <img> placeholder on unmount so Blink's
+        // HTMLImageElement::ViewportChangeListener cannot retain the whole
+        // detached ChatView subtree across open/close cycles.
+        if (all) img.remove();
         mountedEmbeds.delete(slot);
       }
+    }
+    if (all && el !== null) {
+      for (const img of el.querySelectorAll("img[data-md-embed]")) img.remove();
     }
   }
 
@@ -1273,6 +1280,8 @@
 
   // Settled (and blocks that never streamed): the canonical parse landed in
   // the DOM via `{@html html}` — decorate it fully, once per content change.
+  // A hidden parked block defers decoration (copy/run/path/table layout reads
+  // and embed mounts) until it becomes visible again.
   let lastSettledHtml: string | null = null;
   $effect(() => {
     if (streaming) {
@@ -1280,6 +1289,7 @@
       linkedWith = null;
       return;
     }
+    if (!visible) return;
     resetStreamState();
     const current = html; // dep: the canonical parse (lazily computed here)
     if (el === null) return;
@@ -1301,7 +1311,7 @@
   // linked with this matcher on mount).
   $effect(() => {
     const m = refMatcher; // dep
-    if (m === null || streaming || el === null) return;
+    if (!visible || m === null || streaming || el === null) return;
     untrack(() => {
       const last = linkedWith;
       if (last !== null && last.root === el && !relinkNeeded(last.matcher, last.unresolved, m)) return;

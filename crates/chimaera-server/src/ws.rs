@@ -16,6 +16,8 @@ use axum::extract::ws::{close_code, CloseFrame, Message, WebSocket, WebSocketUpg
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
+use futures::stream::SplitSink;
+use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
@@ -399,9 +401,67 @@ async fn handle(mut socket: WebSocket, id: String, state: Arc<AppState>) {
     // never twice.
     let mut close_at: Option<tokio::time::Instant> = None;
     let mut exited_sent = false;
-    let mut input_open = true;
     let close_sleep = tokio::time::sleep(Duration::ZERO);
     tokio::pin!(close_sleep);
+
+    // Split the socket so incoming client input (keystrokes, Ctrl-C) is read
+    // and forwarded to the PTY independently of output sends and repaints:
+    // an output flood + TCP backpressure must never starve Ctrl-C.
+    enum PtyClientCtrl {
+        Text(String),
+        InputClosed,
+        Closed,
+    }
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::channel::<PtyClientCtrl>(32);
+    let reader_input = attachment.input.clone();
+    let _reader_guard = AbortOnDrop(tokio::spawn(async move {
+        let mut input_open = true;
+        while let Some(msg) = ws_rx.next().await {
+            match msg {
+                Ok(Message::Binary(bytes)) => {
+                    for chunk in bytes.chunks(TERMINAL_INPUT_CHUNK) {
+                        if !input_open {
+                            break;
+                        }
+                        if reader_input
+                            .send(Bytes::copy_from_slice(chunk))
+                            .await
+                            .is_err()
+                        {
+                            // The PTY writer is gone: the session is ending.
+                            // Keep forwarding its last words and its Exited
+                            // (with the real status) through the linger.
+                            input_open = false;
+                            let _ = ctrl_tx.send(PtyClientCtrl::InputClosed).await;
+                        }
+                    }
+                }
+                Ok(Message::Text(text)) => {
+                    if ctrl_tx
+                        .send(PtyClientCtrl::Text(text.to_string()))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(Message::Close(_)) | Err(_) => {
+                    let _ = ctrl_tx.send(PtyClientCtrl::Closed).await;
+                    break;
+                }
+                Ok(_) => {} // ping/pong are handled by axum
+            }
+        }
+        let _ = ctrl_tx.send(PtyClientCtrl::Closed).await;
+    }));
+
     // Once the close is armed, nothing repaints: `repaint` re-attaches BY ID,
     // and an id respawned inside the linger (a view switch) would swap this
     // closing connection onto the live successor — which the close would
@@ -413,22 +473,35 @@ async fn handle(mut socket: WebSocket, id: String, state: Arc<AppState>) {
                 let flushed = if exited_sent {
                     // The batch holds bytes that arrived after `exited` (the
                     // reader's final drain); they follow it, as they happened.
-                    send_batch(&mut socket, &mut batch).await
+                    send_batch_tx(&mut ws_tx, &mut batch).await
                 } else {
                     // Ordered send: the batched final bytes precede `exited`.
                     // The session vanished without its Exited event reaching
                     // this connection (input died first, or the event was
                     // lost to a lagged subscription): gone, status unknown.
-                    send_ordered_json(&mut socket, &mut batch, &frames::exited(None)).await
+                    send_ordered_json_tx(&mut ws_tx, &mut batch, &frames::exited(None)).await
                 };
                 if flushed {
-                    close_gracefully(&mut socket).await;
+                    let frame = CloseFrame {
+                        code: close_code::NORMAL,
+                        reason: "".into(),
+                    };
+                    if ws_tx.send(Message::Close(Some(frame))).await.is_ok() {
+                        let _ = tokio::time::timeout(CLOSE_HANDSHAKE_TIMEOUT, async {
+                            while let Some(ctrl) = ctrl_rx.recv().await {
+                                if matches!(ctrl, PtyClientCtrl::Closed) {
+                                    break;
+                                }
+                            }
+                        })
+                        .await;
+                    }
                 }
                 return;
             },
             _ = &mut resync_sleep, if resync_at.is_some() && close_at.is_none() => {
                 resync_at = None;
-                if !repaint(&mut socket, &id, &state, &mut attachment,
+                if !repaint_tx(&mut ws_tx, &id, &state, &mut attachment,
                             &mut batch, &mut flush_at, &mut output_open).await {
                     return;
                 }
@@ -438,7 +511,7 @@ async fn handle(mut socket: WebSocket, id: String, state: Arc<AppState>) {
                     // The window elapsed idle: disarm so the next chunk leads.
                     flush_at = None;
                 } else {
-                    if !send_batch(&mut socket, &mut batch).await {
+                    if !send_batch_tx(&mut ws_tx, &mut batch).await {
                         return;
                     }
                     // Still streaming: keep flushing at the window cadence.
@@ -466,14 +539,14 @@ async fn handle(mut socket: WebSocket, id: String, state: Arc<AppState>) {
                     if matches!(drain_err, Some(TryRecvError::Lagged(_))) && close_at.is_none() {
                         tracing::debug!(%id, "ws output lagged; resyncing");
                         resync_at = None;
-                        if !repaint(&mut socket, &id, &state, &mut attachment,
+                        if !repaint_tx(&mut ws_tx, &id, &state, &mut attachment,
                                     &mut batch, &mut flush_at, &mut output_open).await {
                             return;
                         }
                     } else {
                         let closed = matches!(drain_err, Some(TryRecvError::Closed));
                         if flush_at.is_none() || batch.is_full() || closed {
-                            if !send_batch(&mut socket, &mut batch).await {
+                            if !send_batch_tx(&mut ws_tx, &mut batch).await {
                                 return;
                             }
                             flush_at = if closed {
@@ -495,7 +568,7 @@ async fn handle(mut socket: WebSocket, id: String, state: Arc<AppState>) {
                 Err(RecvError::Lagged(skipped)) => {
                     tracing::debug!(%id, skipped, "ws output lagged; resyncing");
                     resync_at = None;
-                    if !repaint(&mut socket, &id, &state, &mut attachment,
+                    if !repaint_tx(&mut ws_tx, &id, &state, &mut attachment,
                                 &mut batch, &mut flush_at, &mut output_open).await {
                         return;
                     }
@@ -503,7 +576,7 @@ async fn handle(mut socket: WebSocket, id: String, state: Arc<AppState>) {
                 Err(RecvError::Closed) => {
                     // The child died inside a window: the batched tail is its
                     // last words — flush before going quiet.
-                    if !send_batch(&mut socket, &mut batch).await {
+                    if !send_batch_tx(&mut ws_tx, &mut batch).await {
                         return;
                     }
                     flush_at = None;
@@ -516,19 +589,11 @@ async fn handle(mut socket: WebSocket, id: String, state: Arc<AppState>) {
                         chimaera_pty::SessionEvent::Resized { cols, rows } => Some((*cols, *rows)),
                         _ => None,
                     };
-                    // Exited while parked: do NOT drain the ring here. The
-                    // Exited broadcast races the reader thread's final bytes
-                    // (session.rs sends the event, then sleeps, then reaps),
-                    // and a lagged/overflowing ring cannot promise a coherent
-                    // escape stream anyway. The honest final screen comes
-                    // from the last-words replay: the client latches its
-                    // parked buffer desynced on an exit while parked, and
-                    // adopt resyncs into a fresh attach that replays it.
                     match frames::pty_event(&event) {
                         Ok(value) => {
                             // Ordered send: batched output first, so an event
                             // never overtakes the bytes it postdates.
-                            if !send_ordered_json(&mut socket, &mut batch, &value).await {
+                            if !send_ordered_json_tx(&mut ws_tx, &mut batch, &value).await {
                                 return;
                             }
                             if matches!(event, chimaera_pty::SessionEvent::Exited { .. }) {
@@ -538,13 +603,6 @@ async fn handle(mut socket: WebSocket, id: String, state: Arc<AppState>) {
                         }
                         Err(err) => tracing::warn!(%id, %err, "failed to serialize session event"),
                     }
-                    // A resize this connection did NOT request reflowed the
-                    // server grid out from under the client's xterm; repaint
-                    // from the authoritative grid (tmux redraw semantics).
-                    // The initiator is skipped: its xterm already reflowed.
-                    // Parked, the repaint is deferred to unpark instead —
-                    // rendering a snapshot nobody displays is the waste this
-                    // protocol exists to avoid.
                     if let Some(dims) = resized_to {
                         if client_dims != Some(dims) {
                             if parked {
@@ -559,41 +617,19 @@ async fn handle(mut socket: WebSocket, id: String, state: Arc<AppState>) {
                 }
                 Err(RecvError::Lagged(_)) => {}
                 Err(RecvError::Closed) => {
-                    // The session object is gone (events close only when it
-                    // drops), whether or not its Exited reached us.
                     events_open = false;
                     arm_close(&mut close_at, close_sleep.as_mut());
                 }
             },
-            msg = socket.recv() => match msg {
-                Some(Ok(Message::Binary(bytes))) => {
-                    for chunk in bytes.chunks(TERMINAL_INPUT_CHUNK) {
-                        if !input_open {
-                            break;
-                        }
-                        if attachment
-                            .input
-                            .send(Bytes::copy_from_slice(chunk))
-                            .await
-                            .is_err()
-                        {
-                            // The PTY writer is gone: the session is ending.
-                            // Keep forwarding its last words and its Exited
-                            // (with the real status) through the linger.
-                            input_open = false;
-                            arm_close(&mut close_at, close_sleep.as_mut());
-                        }
-                    }
+            ctrl = ctrl_rx.recv() => match ctrl {
+                Some(PtyClientCtrl::InputClosed) => {
+                    arm_close(&mut close_at, close_sleep.as_mut());
                 }
-                Some(Ok(Message::Text(text))) => {
+                Some(PtyClientCtrl::Text(text)) => {
                     match serde_json::from_str::<ClientMessage>(&text) {
                         Ok(ClientMessage::Resize { cols, rows }) => {
                             client_dims = Some((cols, rows));
-                            // Flush output rendered at the old width before
-                            // the grid reflows under it — the initiator is
-                            // excluded from resync, so an inverted flush
-                            // here would never be repaired.
-                            if !send_batch(&mut socket, &mut batch).await {
+                            if !send_batch_tx(&mut ws_tx, &mut batch).await {
                                 return;
                             }
                             resize_off_reactor(&state, &id, cols, rows, "ws resize").await;
@@ -606,12 +642,10 @@ async fn handle(mut socket: WebSocket, id: String, state: Arc<AppState>) {
                                 attachment.view.park();
                                 // Bytes already read from the ring must not
                                 // be dropped — the client buffers them.
-                                if !send_batch(&mut socket, &mut batch).await {
+                                if !send_batch_tx(&mut ws_tx, &mut batch).await {
                                     return;
                                 }
                                 flush_at = None;
-                                // A pending foreign-resize repaint defers to
-                                // the unpark repaint.
                                 if resync_at.take().is_some() {
                                     unpark_repaint = true;
                                 }
@@ -638,25 +672,17 @@ async fn handle(mut socket: WebSocket, id: String, state: Arc<AppState>) {
                                     || attachment.output.len() > UNPARK_REPLAY_MAX_CHUNKS
                                 {
                                     unpark_repaint = false;
-                                    if !repaint(&mut socket, &id, &state, &mut attachment,
+                                    if !repaint_tx(&mut ws_tx, &id, &state, &mut attachment,
                                                 &mut batch, &mut flush_at, &mut output_open).await {
                                         return;
                                     }
                                 }
-                                // Otherwise the re-enabled output arm resumes
-                                // from the ring; an overflow surfaces as
-                                // Lagged there and repaints through the
-                                // existing path.
                             }
                         }
-                        // Ignore re-auth, the events-bus frames, and unknown
-                        // message types.
                         Ok(_) | Err(_) => {}
                     }
                 }
-                // Client went away: drop the attachment, the session lives on.
-                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
-                Some(Ok(_)) => {} // ping/pong are handled by axum
+                Some(PtyClientCtrl::Closed) | None => return,
             },
         }
     }
@@ -734,12 +760,19 @@ async fn close_gracefully(socket: &mut WebSocket) {
     .await;
 }
 
-/// Send the batched output as one frame, if any; false = socket gone.
-async fn send_batch(socket: &mut WebSocket, batch: &mut OutputBatch) -> bool {
+/// Send the batched output as one frame over a split sink, if any; false = socket gone.
+async fn send_batch_tx(ws_tx: &mut SplitSink<WebSocket, Message>, batch: &mut OutputBatch) -> bool {
     match batch.take_frame() {
-        Some(frame) => socket.send(Message::Binary(frame)).await.is_ok(),
+        Some(frame) => ws_tx.send(Message::Binary(frame)).await.is_ok(),
         None => true,
     }
+}
+
+async fn send_json_tx(
+    ws_tx: &mut SplitSink<WebSocket, Message>,
+    value: &serde_json::Value,
+) -> Result<(), axum::Error> {
+    ws_tx.send(Message::Text(value.to_string().into())).await
 }
 
 /// Send a JSON side-channel frame, flushing batched output FIRST: an event
@@ -747,29 +780,17 @@ async fn send_batch(socket: &mut WebSocket, batch: &mut OutputBatch) -> bool {
 /// output, `resized` before pre-reflow output — and the resize initiator is
 /// excluded from resync, so an inverted flush there would never be
 /// repaired). False = socket gone.
-async fn send_ordered_json(
-    socket: &mut WebSocket,
+async fn send_ordered_json_tx(
+    ws_tx: &mut SplitSink<WebSocket, Message>,
     batch: &mut OutputBatch,
     value: &serde_json::Value,
 ) -> bool {
-    send_batch(socket, batch).await && send_json(socket, value).await.is_ok()
+    send_batch_tx(ws_tx, batch).await && send_json_tx(ws_tx, value).await.is_ok()
 }
 
-/// Repaint the client from the authoritative grid: fresh attach (off the
-/// reactor), a dims-tagged resync frame (the client resizes BEFORE replaying
-/// — a snapshot replayed at any other width re-wraps into garbage), then the
-/// snapshot, sent adjacent to the resync frame (the client's parked
-/// write-through path relies on the next binary frame after a reset being
-/// the complete snapshot). Batched output is discarded first: those bytes
-/// were already parsed into the grid this snapshot renders. The events
-/// subscription is deliberately kept: swapping it could drop an Exited/Title
-/// event broadcast during the swap; the output receiver IS swapped, so it is
-/// re-opened even after a Closed. Returns false when the connection is done
-/// — socket gone, or the re-attach failed (closing lets the client's normal
-/// reconnect self-heal with a fresh snapshot instead of silently streaming
-/// onto a stale grid whose resync trigger was already consumed).
-async fn repaint(
-    socket: &mut WebSocket,
+/// Repaint the client from the authoritative grid over a split sink.
+async fn repaint_tx(
+    ws_tx: &mut SplitSink<WebSocket, Message>,
     id: &str,
     state: &Arc<AppState>,
     attachment: &mut chimaera_pty::Attachment,
@@ -791,11 +812,11 @@ async fn repaint(
         }
     };
     let frame = frames::pty_resync(fresh.info.cols, fresh.info.rows);
-    if send_json(socket, &frame).await.is_err() {
+    if send_json_tx(ws_tx, &frame).await.is_err() {
         return false;
     }
     let snapshot = Bytes::from(std::mem::take(&mut fresh.snapshot));
-    if socket.send(Message::Binary(snapshot)).await.is_err() {
+    if ws_tx.send(Message::Binary(snapshot)).await.is_err() {
         return false;
     }
     attachment.info = fresh.info;
@@ -969,6 +990,14 @@ async fn handle_chat(mut socket: WebSocket, id: String, state: Arc<AppState>) {
                         Some("term") => frames::chat_degraded(),
                         Some("closed") => frames::exited(None),
                         Some(_) => frames::error_coded("unknown_session", "session switching"),
+                        // A relaunch (sign-in or launch-gated mode switch) can
+                        // finish before this loop sees the old driver's closed
+                        // broadcast channel: if a fresh live driver already
+                        // owns `id`, tell the client to reconnect instead of
+                        // freezing the pane as exited.
+                        None if state.chat.get(&id).is_some_and(|c| c.alive) => {
+                            frames::error_coded("unknown_session", "session switching")
+                        }
                         None if state.sessions.get(&id).is_some() => frames::chat_degraded(),
                         None => frames::exited(state.chat.get(&id).and_then(|c| c.exit_status)),
                     };
@@ -1026,6 +1055,27 @@ async fn handle_chat(mut socket: WebSocket, id: String, state: Arc<AppState>) {
                                     | chimaera_agent::model::AgentCommand::SendAfterTurn { .. }
                                     | chimaera_agent::model::AgentCommand::SendNow { .. }
                             );
+                            // Launch-gated ACP no-prompt modes (`agy acp`,
+                            // `cursor-agent acp`) switch by relaunching the
+                            // session in place rather than sending a wire RPC.
+                            if let chimaera_agent::model::AgentCommand::SetMode { mode_id } = &cmd {
+                                if let Some(result) =
+                                    crate::chat::handle_mode_command(&state, &id, mode_id).await
+                                {
+                                    if let Err(err) = result {
+                                        tracing::debug!(%id, %err, "mode relaunch failed");
+                                        let _ = send_json(
+                                            &mut socket,
+                                            &frames::error_coded(
+                                                "command_failed",
+                                                "could not switch permission mode",
+                                            ),
+                                        )
+                                        .await;
+                                    }
+                                    continue;
+                                }
+                            }
                             let sent = state.chat.command_as(&id, cmd, origin).await;
                             if sent.is_ok() && prompt {
                                 crate::comms::user_stepped_in(&state, &id);

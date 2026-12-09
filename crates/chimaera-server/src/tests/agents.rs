@@ -54,6 +54,7 @@ async fn handshake_failure_for_every_provider(submit: bool) {
                 portable_context: None,
                 created_at_ms: None,
                 auto_compact: None,
+                mode_override: None,
             },
         );
         let mut spec = chimaera_agent::driver::SpawnSpec::new(id.clone(), swallow_stdin(), dir);
@@ -178,6 +179,7 @@ async fn only_cursor_chat_spawns_disable_the_browser_login() {
             portable_context: None,
             created_at_ms: None,
             auto_compact: None,
+            mode_override: None,
         };
         chat::spawn_chat_session(&state, id.clone(), recipe, None)
             .await
@@ -270,6 +272,7 @@ async fn agy_cli_chat_switches_off_the_updater_only_for_a_managed_agy() {
             portable_context: None,
             created_at_ms: None,
             auto_compact: None,
+            mode_override: None,
         };
         chat::spawn_chat_session(&state, id.clone(), recipe, None)
             .await
@@ -374,6 +377,7 @@ async fn resumed_handshake_failure_keeps_chat_for_every_provider() {
                 portable_context: None,
                 created_at_ms: None,
                 auto_compact: None,
+                mode_override: None,
             },
         );
         let mut spec =
@@ -606,6 +610,150 @@ async fn create_agent_spawns_command_with_generated_settings() {
         format!("http://127.0.0.1:45678/api/v1/agent-events/{id}?key={key}")
     );
     state.sessions.kill(&id).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_mcp_respects_enterprise_policy_and_opt_out_on_launch() {
+    let state = test_state();
+    preset_agent(
+        &state,
+        agents::AgentKind::Claude,
+        Ok(write_fake_claude("claude-mcp-policy")),
+        Some("9.9.9-fake"),
+    );
+    let workspace = make_workspace(&state, "claude-mcp-policy").await;
+    let managed = state.claude_managed_mcp_path.as_ref().unwrap();
+    let runtime = state.runtime_dir();
+
+    for (ui, enterprise, setting, enabled) in [
+        ("chat", false, "auto", true),
+        ("chat", true, "auto", false),
+        ("term", true, "auto", false),
+        ("chat", false, "off", false),
+        ("term", false, "auto", true),
+    ] {
+        if enterprise {
+            std::fs::write(managed, r#"{"mcpServers":{}}"#).unwrap();
+        } else if managed.exists() {
+            std::fs::remove_file(managed).unwrap();
+        }
+        let (status, _) = request(
+            &state,
+            Method::PUT,
+            "/api/v1/settings",
+            Some(serde_json::json!({"agents.claude.mcp": setting})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, row) = request(
+            &state,
+            Method::POST,
+            "/api/v1/sessions",
+            Some(serde_json::json!({"workspace_id": workspace, "kind": "agent", "ui": ui})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{row}");
+        let id = row["id"].as_str().unwrap();
+        let settings: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(agents::settings_path(&runtime, id)).unwrap())
+                .unwrap();
+        assert!(settings["hooks"]["SessionStart"].is_array());
+        assert_eq!(settings.get("permissions").is_some(), enabled);
+        assert_eq!(agents::mcp_config_path(&runtime, id).exists(), enabled);
+        let (status, _) = request(
+            &state,
+            Method::DELETE,
+            &format!("/api/v1/sessions/{id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_mcp_retry_preserves_the_failed_chat_and_its_resume_handle() {
+    let store = test_dir("claude-mcp-retry-store");
+    let state = test_state_with_claude_store(store.clone());
+    let workspace = make_workspace(&state, "claude-mcp-retry").await;
+    let root = lock(&state.workspaces).get(&workspace).unwrap().root;
+    let native = "00000000-0000-4000-8000-000000000055";
+    let transcript = claude_store::derived(&store, &root, native);
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    std::fs::write(
+        transcript,
+        concat!(
+            r#"{"type":"user","message":{"role":"user","content":"Previous conversation"}}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+
+    let bin = write_fake_claude("claude-mcp-retry-bin");
+    let handshake = std::fs::read_to_string(&bin).unwrap();
+    std::fs::write(
+        &bin,
+        format!(
+            "#!/bin/sh\nfor arg do\n  if [ \"$arg\" = --mcp-config ]; then\n    \
+             printf '%s\\n' 'You cannot dynamically configure MCP servers when an enterprise MCP config is present' >&2\n    \
+             exit 1\n  fi\ndone\n{}",
+            handshake.strip_prefix("#!/bin/sh\n").unwrap()
+        ),
+    )
+    .unwrap();
+    preset_agent(
+        &state,
+        agents::AgentKind::Claude,
+        Ok(bin),
+        Some("9.9.9-fake"),
+    );
+    let (status, row) = request(
+        &state,
+        Method::POST,
+        "/api/v1/sessions",
+        Some(serde_json::json!({
+            "workspace_id": workspace, "kind": "agent", "ui": "chat", "resume": native,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    let id = row["id"].as_str().unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let dead = state.chat.get(id).is_some_and(|chat| !chat.alive);
+            let errored = lock(&state.agents)[id].state == agent_state::AgentState::Errored;
+            if dead && errored {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("enterprise refusal should settle");
+
+    let (status, _) = request(
+        &state,
+        Method::PUT,
+        "/api/v1/settings",
+        Some(serde_json::json!({"agents.claude.mcp": "off"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let settings = agents::settings_path(&state.runtime_dir(), id);
+    std::fs::remove_file(&settings).unwrap();
+    std::fs::create_dir(&settings).unwrap();
+    let retry = format!("/api/v1/sessions/{id}/view");
+    let body = serde_json::json!({"ui": "chat"});
+    let (status, row) = request(&state, Method::POST, &retry, Some(body.clone())).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{row}");
+    assert!(state.chat.get(id).is_some_and(|chat| !chat.alive));
+
+    std::fs::remove_dir(&settings).unwrap();
+    let (status, row) = request(&state, Method::POST, &retry, Some(body)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{row}");
+    let recipes = lock(&state.chat_recipes);
+    assert_eq!(recipes[id].resume.as_deref(), Some(native));
+    assert!(recipes[id].mcp_config.is_none());
 }
 
 /// A session's runtime files (settings, MCP config, the key's header) go
@@ -855,6 +1003,7 @@ async fn agents_endpoint_lists_catalog_with_installed_and_missing() {
     // A known-newer upstream release marks it update_available.
     let claude = &list[0];
     assert_eq!(claude["name"], "Claude Code");
+    assert_eq!(claude["enterprise_mcp"], false);
     assert_eq!(claude["installed"], true);
     assert_eq!(claude["path"], "/bin/echo");
     assert_eq!(claude["version"], "2.1.196 (Claude Code)");
@@ -3164,4 +3313,133 @@ async fn agent_sandbox_report_is_windows_only_and_authed() {
         .await;
         assert_eq!(status, StatusCode::CONFLICT);
     }
+}
+
+/// Selecting a normal mode while a mid-turn launch-gated Full access relaunch
+/// is queued cancels the pending bypass relaunch and forwards the normal mode
+/// to the driver (without disturbing a separate deferred sign-in relaunch).
+/// Symmetrically, re-selecting Full access while an exit relaunch is queued
+/// cancels the exit without forwarding the synthetic mode id to the wire.
+#[tokio::test]
+async fn pending_bypass_relaunch_cancels_or_replaces_before_turn_end() {
+    use chimaera_agent::model::{AgentEvent, ACP_BYPASS_MODE};
+
+    let state = test_state();
+    preset_agent(
+        &state,
+        agents::AgentKind::Claude,
+        Ok(write_fake_claude("mode-relaunch-cancel")),
+        Some("9.9.9-fake"),
+    );
+    let workspace_id = make_workspace(&state, "mode-relaunch-cancel-ws").await;
+    let (status, created) = request(
+        &state,
+        Method::POST,
+        "/api/v1/sessions",
+        Some(serde_json::json!({
+            "kind": "agent",
+            "agent": "claude",
+            "ui": "chat",
+            "workspace_id": workspace_id,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let id = created["id"].as_str().unwrap().to_string();
+
+    // Mark the session as an `agy acp` chat mid-turn, with a separate deferred
+    // sign-in relaunch already pending.
+    {
+        let mut agents = lock(&state.agents);
+        let rec = agents.get_mut(&id).unwrap();
+        rec.kind = agents::AgentKind::Antigravity;
+        rec.shares_conversations = true;
+        rec.state = agent_state::AgentState::Running;
+        rec.relaunch_after_turn = true;
+    }
+    let set_live_mode = |state: Arc<AppState>, id: String, mode: &'static str| async move {
+        state
+            .chat
+            .annotate(
+                &id,
+                AgentEvent::ModeChanged {
+                    mode_id: mode.into(),
+                    chosen: false,
+                },
+            )
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while state.chat.get(&id).and_then(|c| c.current_mode).as_deref() != Some(mode) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("mode_changed absorbed");
+    };
+    set_live_mode(state.clone(), id.clone(), "default").await;
+
+    // Queue Full access mid-turn, then pick a safer normal mode before turn end.
+    assert_eq!(
+        chat::handle_mode_command(&state, &id, ACP_BYPASS_MODE).await,
+        Some(Ok(()))
+    );
+    assert_eq!(
+        lock(&state.agents)
+            .get(&id)
+            .unwrap()
+            .relaunch_mode
+            .as_deref(),
+        Some(ACP_BYPASS_MODE)
+    );
+    assert!(
+        chat::handle_mode_command(&state, &id, "plan")
+            .await
+            .is_none(),
+        "normal mode still forwards to the live driver"
+    );
+    {
+        let agents = lock(&state.agents);
+        let rec = agents.get(&id).unwrap();
+        assert_eq!(rec.relaunch_mode, None, "pending bypass relaunch cancelled");
+        assert!(
+            rec.relaunch_after_turn,
+            "separate deferred sign-in relaunch must remain intact"
+        );
+    }
+
+    // Symmetrically, while active in Full access mid-turn: queue exit to
+    // `default`, replace with `plan`, then cancel back to Full access.
+    set_live_mode(state.clone(), id.clone(), ACP_BYPASS_MODE).await;
+    assert_eq!(
+        chat::handle_mode_command(&state, &id, "default").await,
+        Some(Ok(()))
+    );
+    assert_eq!(
+        lock(&state.agents)
+            .get(&id)
+            .unwrap()
+            .relaunch_mode
+            .as_deref(),
+        Some("default")
+    );
+    assert_eq!(
+        chat::handle_mode_command(&state, &id, "plan").await,
+        Some(Ok(()))
+    );
+    assert_eq!(
+        lock(&state.agents)
+            .get(&id)
+            .unwrap()
+            .relaunch_mode
+            .as_deref(),
+        Some("plan")
+    );
+    assert_eq!(
+        chat::handle_mode_command(&state, &id, ACP_BYPASS_MODE).await,
+        Some(Ok(())),
+        "synthetic bypass id is absorbed rather than forwarded to the ACP wire"
+    );
+    assert_eq!(lock(&state.agents).get(&id).unwrap().relaunch_mode, None);
+
+    state.chat.kill(&id);
 }

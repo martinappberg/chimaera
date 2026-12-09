@@ -148,6 +148,10 @@
     stopRendering();
     opened?.pdf.destroy();
     opened = null;
+    if (canvas !== null) {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
   });
 </script>
 

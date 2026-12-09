@@ -97,6 +97,21 @@ impl SgrState {
     }
 }
 
+/// Append decimal ASCII digits of `n` directly into `out` (zero heap allocations).
+#[inline]
+fn push_u8(out: &mut Vec<u8>, n: u8) {
+    if n >= 100 {
+        out.push(b'0' + n / 100);
+        out.push(b'0' + (n / 10) % 10);
+        out.push(b'0' + n % 10);
+    } else if n >= 10 {
+        out.push(b'0' + n / 10);
+        out.push(b'0' + n % 10);
+    } else {
+        out.push(b'0' + n);
+    }
+}
+
 /// Append `;<sgr color params>` for a foreground (`fg = true`) or background
 /// color. Default fg/bg emit nothing (SGR 0 already restored them).
 fn emit_color(out: &mut Vec<u8>, color: Color, fg: bool) {
@@ -140,18 +155,25 @@ fn emit_color(out: &mut Vec<u8>, color: Color, fg: bool) {
                 _ => None,
             };
             if let Some(code) = code {
-                out.extend_from_slice(format!(";{code}").as_bytes());
+                out.push(b';');
+                push_u8(out, code as u8);
             }
         }
         Color::Indexed(idx) => {
             out.push(b';');
             out.extend_from_slice(extended);
-            out.extend_from_slice(format!(";5;{idx}").as_bytes());
+            out.extend_from_slice(b";5;");
+            push_u8(out, idx);
         }
         Color::Spec(rgb) => {
             out.push(b';');
             out.extend_from_slice(extended);
-            out.extend_from_slice(format!(";2;{};{};{}", rgb.r, rgb.g, rgb.b).as_bytes());
+            out.extend_from_slice(b";2;");
+            push_u8(out, rgb.r);
+            out.push(b';');
+            push_u8(out, rgb.g);
+            out.push(b';');
+            push_u8(out, rgb.b);
         }
     }
 }
@@ -245,7 +267,17 @@ pub(crate) fn render_snapshot<T>(term: &Term<T>, title: Option<&str>) -> Vec<u8>
     let cols = grid.columns();
     let screen_lines = grid.screen_lines() as i32;
 
-    let mut out: Vec<u8> = Vec::with_capacity(4096);
+    // Oldest scrollback line first, through the last visible row. On the
+    // alternate screen there is no history.
+    let first_line = if alt_screen {
+        0
+    } else {
+        -(grid.history_size() as i32)
+    };
+    let last_line = screen_lines - 1;
+    let total_lines = (last_line - first_line + 1).max(1) as usize;
+    let mut out: Vec<u8> =
+        Vec::with_capacity(total_lines.saturating_mul(64).clamp(4096, 1024 * 1024));
 
     // Full reset, so the stream is self-contained on any fresh terminal.
     out.extend_from_slice(b"\x1bc");
@@ -255,15 +287,6 @@ pub(crate) fn render_snapshot<T>(term: &Term<T>, title: Option<&str>) -> Vec<u8>
     if alt_screen {
         out.extend_from_slice(b"\x1b[?1049h");
     }
-
-    // Oldest scrollback line first, through the last visible row. On the
-    // alternate screen there is no history.
-    let first_line = if alt_screen {
-        0
-    } else {
-        -(grid.history_size() as i32)
-    };
-    let last_line = screen_lines - 1;
 
     let mut sgr = SgrState::default_state();
     let mut char_buf = [0u8; 4];

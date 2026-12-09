@@ -464,7 +464,9 @@ impl Session {
                                 {
                                     let mut term = lock_unpoisoned(&term);
                                     parser.advance(&mut *term, chunk);
-                                    let _ = output_tx.send(Bytes::copy_from_slice(chunk));
+                                    if output_tx.receiver_count() > 0 {
+                                        let _ = output_tx.send(Bytes::copy_from_slice(chunk));
+                                    }
                                 }
                                 let now = marks.phase();
                                 if now != phase {

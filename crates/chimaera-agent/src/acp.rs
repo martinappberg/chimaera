@@ -19,9 +19,9 @@ pub const TESTED_GROK_VERSION: &str = "1.0.70";
 /// CLI's built-in `agy acp`, a different server.
 pub const TESTED_AGY_VERSION: &str = "1.4.5";
 /// The agy CLI whose own `agy acp` server was probed (PROTOCOL.md Pass 62
-/// on 1.5.12, Pass 64 on 1.5.18, Pass 78 on 1.5.25). Chat prefers it from
-/// [`AGY_CLI_CHAT_MIN`] (the daemon's launcher).
-pub const TESTED_AGY_CLI_VERSION: &str = "1.5.25";
+/// on 1.5.12, Pass 64 on 1.5.18, Pass 78 on 1.5.25, Pass 73 on 1.5.26). Chat
+/// prefers it from [`AGY_CLI_CHAT_MIN`] (the daemon's launcher).
+pub const TESTED_AGY_CLI_VERSION: &str = "1.5.26";
 /// The first agy CLI whose `agy acp` keeps a turn open while a subagent it
 /// started still runs: 1.5.12 ended the turn first, and 1.5.15 fixed it per
 /// agy's changelog. Verified live on 1.5.18 (Pass 64: `end_turn` came after
@@ -31,6 +31,13 @@ pub const AGY_CLI_CHAT_MIN: (u64, u64, u64) = (1, 5, 15);
 /// (PROTOCOL.md, ACP › Cursor; Pass 59).
 pub const TESTED_CURSOR_VERSION: &str = "2026.12.04-3564be9";
 const MAX_PENDING: usize = 64;
+/// The option Chimaera adds to an MCP tool ask that offers no lasting
+/// allow of its own (`agy acp` 1.5.26 sends only Allow and Deny): the
+/// driver remembers the server and tool and answers their later asks with
+/// the offered `allow_once` until this process ends.
+pub const SESSION_ALLOW_OPTION: &str = "chimaera-session-allow";
+/// Distinct (server, tool) pairs a session may allow this way.
+const MAX_SESSION_ALLOWED: usize = 64;
 const MAX_CHOICES: usize = 64;
 
 /// A distribution supplies identity/auth policy; the protocol engine is shared.
@@ -59,6 +66,11 @@ pub struct AcpAdapter {
     /// Pass 62): the running prompt answers `end_turn` and the work goes on
     /// under the new request.
     pub steers: bool,
+    /// The server supports a launch-gated no-prompt flag (`agy acp
+    /// --dangerously-skip-permissions`, `cursor-agent --force acp`, #527):
+    /// advertised as [`ACP_BYPASS_MODE`] / [`NO_PROMPT_MODE_LABEL`] and
+    /// toggled by relaunching the session in place.
+    pub launch_bypass: bool,
 }
 /// Grok's own name for the mode and for the slash command that toggles it.
 const ALWAYS_APPROVE: &str = "always-approve";
@@ -71,6 +83,7 @@ pub const GROK: AcpAdapter = AcpAdapter {
     sign_in: false,
     elicitation: false,
     steers: false,
+    launch_bypass: false,
 };
 /// Google's standalone `agy-acp-server` (`agy_acp_server.par`). Deprecated: it serves a chat
 /// only when the installed agy predates `agy acp` (`AGY_CLI_CHAT_MIN`) or
@@ -85,6 +98,7 @@ pub const ANTIGRAVITY: AcpAdapter = AcpAdapter {
     sign_in: false,
     elicitation: false,
     steers: false,
+    launch_bypass: false,
 };
 /// The agy CLI's own server, `agy acp`: the same agent kind and frames
 /// family, its own version line, form questions and mid-turn prompts.
@@ -92,6 +106,7 @@ pub const ANTIGRAVITY_CLI: AcpAdapter = AcpAdapter {
     tested_version: TESTED_AGY_CLI_VERSION,
     elicitation: true,
     steers: true,
+    launch_bypass: true,
     ..ANTIGRAVITY
 };
 pub const CURSOR: AcpAdapter = AcpAdapter {
@@ -103,6 +118,7 @@ pub const CURSOR: AcpAdapter = AcpAdapter {
     sign_in: true,
     elicitation: false,
     steers: false,
+    launch_bypass: true,
 };
 
 /// Whether an Antigravity chat executable is Google's standalone ACP server
@@ -207,6 +223,32 @@ fn needs_sign_in(error: &Value) -> bool {
     }
 }
 
+/// Known registration errors from the session RPC itself. A timeout, denial
+/// of an unrelated operation, or a generic invalid-params reply may have
+/// already opened a conversation and must not be retried here.
+fn rejects_mcp_registration(error: &Value) -> bool {
+    match error["code"].as_i64() {
+        Some(-32602) => error["data"].as_str().is_some_and(|data| {
+            data.contains("did not match any variant of untagged enum McpServer")
+        }),
+        Some(-32603) => error["data"].as_array().is_some_and(|issues| {
+            !issues.is_empty()
+                && issues.iter().all(|issue| {
+                    issue["code"] == "invalid_union" && issue["path"][0] == "mcpServers"
+                })
+        }),
+        _ => false,
+    }
+}
+
+fn without_chimaera_mcp(params: &mut Value) -> bool {
+    params["mcpServers"].as_array_mut().is_some_and(|servers| {
+        let before = servers.len();
+        servers.retain(|server| server["name"] != CHIMAERA_SERVER);
+        servers.len() != before
+    })
+}
+
 impl AcpAdapter {
     /// The words the host and the UI act on (`model::sign_in_failure`): the
     /// chat shows this agent's sign-in card, never a terminal instruction.
@@ -284,7 +326,19 @@ impl Driver for AcpAdapter {
             "session/new"
         };
         crate::driver::startup_progress(progress, "Opening conversation and loading tools…").await;
-        let session = rpc(sink, stream, 3, method, params).await?;
+        // agy acp omits the capability even when it supports HTTP. An
+        // explicit false is a refusal, but omission alone is inconclusive.
+        let mut mcp_skipped = init["agentCapabilities"]["mcpCapabilities"]["http"] == false
+            && without_chimaera_mcp(&mut params);
+        let session = match rpc(sink, stream, 3, method, params.clone()).await {
+            Err(err)
+                if rejects_mcp_registration(&err.error) && without_chimaera_mcp(&mut params) =>
+            {
+                mcp_skipped = true;
+                rpc(sink, stream, 4, method, params).await?
+            }
+            result => result?,
+        };
         let native = session["sessionId"]
             .as_str()
             .or(spec.pinned_native_id.as_deref())
@@ -293,14 +347,28 @@ impl Driver for AcpAdapter {
             return Err("Invalid ACP sessionId".into());
         }
         let mut mapper = AcpMapper::new(native.to_owned(), &init, &session, self.kind);
-        mapper.mcp_auto_approve = spec.mcp_auto_approve.clone();
+        if !mcp_skipped {
+            mapper.mcp_auto_approve = spec.mcp_auto_approve.clone();
+        }
         mapper.cwd = spec.cwd.clone();
+        mapper.launch_bypass_active = spec.launch_bypass && self.launch_bypass;
         mapper.adopt(self);
         mapper.offer_grok_modes(self.kind);
         // ACP has no portable system-context field. Hold the bounded handoff
         // until a real user send: opening a fork must stay idle and unbilled.
         mapper.portable_context = spec.portable_context.clone();
         let mut initial = vec![mapper.config_state(false)];
+        if mcp_skipped {
+            initial.push(DriverStep {
+                events: vec![AgentEvent::Notice {
+                    text: format!(
+                        "{} opened this chat without Chimaera MCP tools because it did not accept their configuration.",
+                        self.name
+                    ),
+                }],
+                ..Default::default()
+            });
+        }
         // Settings use the same acknowledged protocol path as user changes,
         // but restoring one is not a pick: its ack must not overwrite the
         // remembered preference with this conversation's own value.
@@ -311,6 +379,9 @@ impl Driver for AcpAdapter {
             }),
             spec.initial_mode
                 .as_ref()
+                // Launch-gated bypass is already active from the launch flag;
+                // the server rejects `bypass-permissions` over `session/set_mode`.
+                .filter(|v| v.as_str() != ACP_BYPASS_MODE && !mapper.launch_bypass_active)
                 .map(|v| AgentCommand::SetMode { mode_id: v.clone() }),
             spec.initial_effort
                 .as_ref()
@@ -331,6 +402,9 @@ impl Driver for AcpAdapter {
 struct Ask {
     wire_id: Value,
     options: Vec<PermissionOption>,
+    /// The MCP (server, tool) and the agent's `allow_once` id when the ask
+    /// carries `SESSION_ALLOW_OPTION`.
+    session_allow: Option<(String, String, String)>,
 }
 enum Pending {
     Prompt(String),
@@ -376,14 +450,15 @@ impl Queued {
         }
     }
 }
-/// A message sent into the running turn and not yet settled.
+/// A message sent into the running turn and not yet handed off. Once the
+/// active `Pending::Prompt` answers `end_turn`, the steer's own pending
+/// request (`wire_id`) is promoted to `Pending::Prompt` and `self.steer`
+/// clears so another mid-turn steer can follow cleanly.
 struct Steer {
+    wire_id: u64,
     item: Queued,
     /// `SendIfRunning`: a refusal settles it `Dropped`, never a later turn.
     if_running: bool,
-    /// The turn's earlier prompt answered `end_turn` while this one was in
-    /// flight: the agent took it, and the turn now ends with ITS answer.
-    handed_off: bool,
 }
 /// One `agy acp` form question: `q<N>` with its option consts, parallel to
 /// the [`Question`]'s options, and whether `q<N>_other` takes free text.
@@ -464,11 +539,16 @@ pub struct AcpMapper {
     /// The embedder's standing consent (`SpawnSpec.mcp_auto_approve`),
     /// applied at the permission request — ACP has no pre-allow config.
     mcp_auto_approve: Option<crate::driver::McpAutoApprove>,
+    mcp_unavailable: bool,
     /// Cursor names the MCP server and tool only on the `tool_call_update`
     /// that precedes its permission request (whose `toolCall` carries no
     /// `rawInput`): `toolCallId` → (provider, tool), dropped when the call
     /// ends or the turn does.
     mcp_calls: HashMap<String, (String, String)>,
+    /// MCP (server, tool) pairs the user allowed for this session
+    /// (`SESSION_ALLOW_OPTION`); held by this process only, so a relaunch
+    /// asks again.
+    session_allowed: HashSet<(String, String)>,
     /// Calls of the agent's own plan tool: the plan card is their whole
     /// surface, so they draw no row (as claude's TodoWrite).
     hidden_calls: HashSet<String>,
@@ -493,6 +573,10 @@ pub struct AcpMapper {
     questions: HashMap<String, AskedQuestion>,
     /// Open non-question forms (`agy acp`): request id → (wire id, form).
     forms: HashMap<String, (Value, crate::elicitation::Elicitation)>,
+    /// `AcpAdapter::launch_bypass`: advertise [`ACP_BYPASS_MODE`] in `modes`.
+    launch_bypass_offered: bool,
+    /// Process was started with its no-prompt launch flag (`SpawnSpec.launch_bypass`).
+    launch_bypass_active: bool,
 }
 /// A prompt response's `usage` (ACP's unstable `PromptResponse.usage`):
 /// the turn's own tokens, which `agy acp` (1.5.18, Pass 65) and agy-acp
@@ -807,7 +891,9 @@ impl AcpMapper {
             deferred_effort: None,
             kind,
             mcp_auto_approve: None,
+            mcp_unavailable: false,
             mcp_calls: HashMap::new(),
+            session_allowed: HashSet::new(),
             hidden_calls: HashSet::new(),
             open_rows: HashMap::new(),
             todos: Vec::new(),
@@ -817,6 +903,8 @@ impl AcpMapper {
             steer: None,
             questions: HashMap::new(),
             forms: HashMap::new(),
+            launch_bypass_offered: false,
+            launch_bypass_active: false,
         };
         // Both Antigravity servers ask questions (Pass 62); the others never do.
         if kind == ANTIGRAVITY.kind {
@@ -831,14 +919,36 @@ impl AcpMapper {
         mapper.set_config(&session["configOptions"]);
         mapper
     }
-    /// What the adapter itself brings to its sessions: form questions, and
-    /// mid-turn prompts with the `send_if_running` control they make real.
+    /// What the adapter itself brings to its sessions: form questions,
+    /// mid-turn prompts with the `send_if_running` control they make real, and
+    /// launch-gated no-prompt mode (#527).
     fn adopt(&mut self, adapter: &AcpAdapter) {
         self.elicitation = adapter.elicitation;
         self.steers = adapter.steers;
+        self.launch_bypass_offered = adapter.launch_bypass;
         self.caps.commands.retain(|c| c != "send_if_running");
         if adapter.steers {
             self.caps.commands.push("send_if_running".into());
+        }
+        self.apply_launch_bypass();
+    }
+    /// Append the launch-gated Full access entry to `modes` (when the adapter
+    /// supports it) and keep `self.mode` pinned to [`ACP_BYPASS_MODE`] while
+    /// this process runs with its no-prompt flag.
+    fn apply_launch_bypass(&mut self) {
+        if self.launch_bypass_offered {
+            if !self.modes.iter().any(|m| m.id == ACP_BYPASS_MODE) {
+                self.modes.push(ModeInfo {
+                    id: ACP_BYPASS_MODE.into(),
+                    label: NO_PROMPT_MODE_LABEL.into(),
+                });
+            }
+            if !self.caps.commands.iter().any(|c| c == "set_mode") {
+                self.caps.commands.push("set_mode".into());
+            }
+        }
+        if self.launch_bypass_active {
+            self.mode = Some(ACP_BYPASS_MODE.into());
         }
     }
     /// Grok 1.0.46 advertises no modes, but its `/always-approve on|off`
@@ -860,13 +970,16 @@ impl AcpMapper {
         let listed = self.commands.iter().any(|c| c.name == ALWAYS_APPROVE);
         let before = self.modes.len();
         self.modes = if listed {
-            [("default", "Normal"), (ALWAYS_APPROVE, "Always-approve")]
-                .into_iter()
-                .map(|(id, label)| ModeInfo {
-                    id: id.into(),
-                    label: label.into(),
-                })
-                .collect()
+            [
+                ("default", "Normal"),
+                (ALWAYS_APPROVE, NO_PROMPT_MODE_LABEL),
+            ]
+            .into_iter()
+            .map(|(id, label)| ModeInfo {
+                id: id.into(),
+                label: label.into(),
+            })
+            .collect()
         } else {
             Vec::new()
         };
@@ -924,6 +1037,7 @@ impl AcpMapper {
             return;
         };
         let prompt = Self::prompt_blocks(&item);
+        let wire_id = self.next_id;
         let before = self.pending.len();
         self.request(
             "session/prompt",
@@ -934,17 +1048,17 @@ impl AcpMapper {
         if self.pending.len() == before {
             // Refused for capacity: it waits for the turn's end, or misses it.
             self.steer = Some(Steer {
+                wire_id,
                 item,
                 if_running,
-                handed_off: false,
             });
             self.unsteer(step);
             return;
         }
         self.steer = Some(Steer {
+            wire_id,
             item,
             if_running,
-            handed_off: false,
         });
     }
     /// A steer the agent refused or cancelled before taking it: an ordinary
@@ -1124,6 +1238,7 @@ impl AcpMapper {
                 self.caps.commands.push(command.into());
             }
         }
+        self.apply_launch_bypass();
     }
     fn config_state(&self, chosen: bool) -> DriverStep {
         let mut step = DriverStep::default();
@@ -1531,18 +1646,60 @@ impl AcpMapper {
             .as_str()
             .is_some_and(|id| id.starts_with("interaction_"))
             && update.get("kind").is_none_or(Value::is_null);
-        // `agy acp` names an MCP call `mcp_<server>_<tool>`; agy-acp 1.4.5
-        // carries `_meta.mcp {server, tool}` (Pass 45, Pass 62).
+        // `agy acp` 1.5.26 wraps client MCP calls in `call_mcp_tool`
+        // (`rawInput {ServerName, ToolName}`); 1.5.12–1.5.18 named them
+        // `mcp_<server>_<tool>`; agy-acp 1.4.5 carries `_meta.mcp {server,
+        // tool}` (Pass 45, Pass 62, Pass 73).
         let mcp = &update["_meta"]["mcp"];
+        let input = &update["rawInput"];
         let own = ["update_plan", CHIMAERA_OPEN_ITEMS_TOOL]
             .iter()
             .any(|tool| {
-                name == format!("mcp_{CHIMAERA_SERVER}_{tool}")
+                (name == "call_mcp_tool"
+                    && input["ServerName"] == CHIMAERA_SERVER
+                    && input["ToolName"] == *tool)
+                    || name == format!("mcp_{CHIMAERA_SERVER}_{tool}")
                     || (update["_meta"]["is_mcp_tool_call"] == true
                         && mcp["server"] == CHIMAERA_SERVER
                         && mcp["tool"] == *tool)
             });
-        name == "ask_question" || interaction || own
+        // `agy acp`'s own `update_steps` tool draws the plan card directly
+        // (`agy_update_steps`); hiding its tool row matches TodoWrite /
+        // todo_write / updateTodos.
+        name == "ask_question" || name == "update_steps" || interaction || own
+    }
+    /// Map `agy acp`'s built-in `update_steps` call (`rawInput.steps` /
+    /// `args.steps`: `[{title, status}]`, Pass 73) into a `Plan` level-set.
+    /// `skipped` steps leave the card (as Cursor's `cancelled` to-dos do);
+    /// `failed` stays `Todo` so unfinished work never reads as done.
+    fn agy_update_steps(update: &Value) -> Option<Vec<PlanEntry>> {
+        let steps = update["rawInput"]["steps"]
+            .as_array()
+            .or_else(|| update["args"]["steps"].as_array())?;
+        let entries = steps
+            .iter()
+            .take(PLAN_TASKS_CAP)
+            .filter_map(|s| {
+                let status = s["status"].as_str().unwrap_or_default();
+                if status == "skipped" {
+                    return None;
+                }
+                let title = s["title"].as_str().map(str::trim).unwrap_or_default();
+                if title.is_empty() {
+                    return None;
+                }
+                Some(PlanEntry {
+                    content: truncate_label(title, PLAN_LABEL_MAX),
+                    status: match status {
+                        "done" | "completed" => PlanStatus::Done,
+                        "in_progress" => PlanStatus::InProgress,
+                        _ => PlanStatus::Todo,
+                    },
+                    ..Default::default()
+                })
+            })
+            .collect();
+        Some(entries)
     }
     /// The file an Antigravity row is about, as the row should name it:
     /// workspace-relative under the session's folder, else the file's name
@@ -1591,6 +1748,15 @@ impl AcpMapper {
         } else {
             name
         };
+        if tool == "call_mcp_tool" {
+            let input = &update["rawInput"];
+            if let (Some(server), Some(mcp_tool)) = (
+                identifier(&input["ServerName"]),
+                identifier(&input["ToolName"]),
+            ) {
+                return (format!("{server}: {mcp_tool}"), ToolKind::Other);
+            }
+        }
         if tool == "invoke_subagent" {
             let input = &update["rawInput"];
             let label = input["Role"]
@@ -1702,12 +1868,22 @@ impl AcpMapper {
                     .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
         };
         let (server, tool, pinned) = match self.kind {
-            // agy-acp 1.2.1: `_meta {mcp: {server, tool}, is_mcp_tool_call}`,
-            // title `<server>_<tool>`.
-            // `agy acp` 1.5.12: no `_meta`; `name: "mcp_<server>_<tool>"`,
+            // agy-acp 1.2.1 / 1.4.5: `_meta {mcp: {server, tool},
+            // is_mcp_tool_call}`, title `<server>_<tool>`.
+            // `agy acp` 1.5.26: lazy MCP wrapper `name: "call_mcp_tool"`,
+            // `rawInput {ServerName, ToolName}`, title `MCP Tool <ToolName>`
+            // (Pass 73).
+            // `agy acp` 1.5.12–1.5.18: no `_meta`; `name: "mcp_<server>_<tool>"`,
             // title `Run <name>` (Pass 62). The server half is ambiguous in
             // the name alone (both halves may hold `_`), so only the
             // consented server is ever read out of it.
+            k if k == ANTIGRAVITY.kind && call["name"] == "call_mcp_tool" => {
+                let input = &call["rawInput"];
+                let server = identifier(&input["ServerName"])?;
+                let tool = identifier(&input["ToolName"])?;
+                let pinned = title == format!("MCP Tool {tool}");
+                (server, tool, pinned)
+            }
             k if k == ANTIGRAVITY.kind && call["_meta"]["is_mcp_tool_call"] != true => {
                 let name = identifier(&call["name"])?;
                 let server = self.mcp_auto_approve.as_ref()?.server.clone();
@@ -1785,6 +1961,43 @@ impl AcpMapper {
             .find(|o| o.kind == PermissionOptionKind::AllowOnce)
             .map(|o| o.id.clone())
     }
+    /// An MCP tool ask the agent offers no lasting allow for: the (server,
+    /// tool, `allow_once` id) the user can allow for the rest of this
+    /// session, with `SESSION_ALLOW_OPTION` added to `options` while room
+    /// is left. Only a call in the agent's exact pinned shape (`mcp_call`
+    /// names the tool) qualifies, so a reworded title never inherits a
+    /// consent. An agent that offers `allow_always` keeps its own.
+    fn session_allow(
+        &self,
+        call: &Value,
+        options: &mut Vec<PermissionOption>,
+    ) -> Option<(String, String, String)> {
+        if options
+            .iter()
+            .any(|o| o.kind == PermissionOptionKind::AllowAlways)
+        {
+            return None;
+        }
+        let allow_once = options
+            .iter()
+            .find(|o| o.kind == PermissionOptionKind::AllowOnce)?
+            .id
+            .clone();
+        let (server, tool) = self.mcp_call(call)?;
+        let key = (server, tool?);
+        if self.session_allowed.contains(&key) {
+            return Some((key.0, key.1, allow_once));
+        }
+        if self.session_allowed.len() >= MAX_SESSION_ALLOWED {
+            return None;
+        }
+        options.push(PermissionOption {
+            id: SESSION_ALLOW_OPTION.into(),
+            label: "Allow for this session".into(),
+            kind: PermissionOptionKind::AllowAlways,
+        });
+        Some((key.0, key.1, allow_once))
+    }
     /// Fold a `cursor/update_todos` into the session's list (`merge: false`
     /// replaces it, `true` upserts by id, order of first sight) and return
     /// the plan card's entries. The card has no "cancelled" state, so a
@@ -1818,6 +2031,12 @@ impl AcpMapper {
             .collect()
     }
     fn config_command(&mut self, category: &str, value: &str, step: &mut DriverStep) {
+        if category == "mode" && (value == ACP_BYPASS_MODE || self.launch_bypass_active) {
+            step.events.push(AgentEvent::Notice {
+                text: "Switching Full access relaunches this chat session.".into(),
+            });
+            return;
+        }
         let model_in_flight = self.pending.values().any(Pending::changes_model);
         if category == "thought_level" && model_in_flight {
             self.deferred_effort = Some((value.into(), !self.restoring));
@@ -2053,13 +2272,44 @@ impl Mapper for AcpMapper {
                 option_id,
                 ..
             } => {
-                if self
-                    .asks
-                    .get(&request_id)
-                    .is_some_and(|a| a.options.iter().any(|o| o.id == option_id))
-                {
+                // The session option is answerable only on an ask that
+                // carries it (the agent's own options never use its id).
+                if self.asks.get(&request_id).is_some_and(|a| {
+                    a.options.iter().any(|o| o.id == option_id)
+                        && (option_id != SESSION_ALLOW_OPTION || a.session_allow.is_some())
+                }) {
                     let ask = self.asks.remove(&request_id).unwrap();
-                    step.outbound.push(json!({"jsonrpc":"2.0","id":ask.wire_id,"result":{"outcome":{"outcome":"selected","optionId":option_id}}}));
+                    let mut wire_option = option_id.as_str();
+                    if option_id == SESSION_ALLOW_OPTION {
+                        let (server, tool, allow_once) =
+                            ask.session_allow.as_ref().expect("checked above");
+                        if self.session_allowed.len() < MAX_SESSION_ALLOWED {
+                            self.session_allowed.insert((server.clone(), tool.clone()));
+                        }
+                        wire_option = allow_once;
+                        // Cards already open for the same tool are covered
+                        // by the same consent.
+                        let covered: Vec<String> = self
+                            .asks
+                            .iter()
+                            .filter(|(_, a)| {
+                                a.session_allow
+                                    .as_ref()
+                                    .is_some_and(|(s, t, _)| s == server && t == tool)
+                            })
+                            .map(|(id, _)| id.clone())
+                            .collect();
+                        for id in covered {
+                            let other = self.asks.remove(&id).unwrap();
+                            let (_, _, once) = other.session_allow.unwrap();
+                            step.outbound.push(json!({"jsonrpc":"2.0","id":other.wire_id,"result":{"outcome":{"outcome":"selected","optionId":once}}}));
+                            step.events.push(AgentEvent::PermissionResolved {
+                                request_id: id,
+                                option_id: once,
+                            });
+                        }
+                    }
+                    step.outbound.push(json!({"jsonrpc":"2.0","id":ask.wire_id,"result":{"outcome":{"outcome":"selected","optionId":wire_option}}}));
                     step.events.push(AgentEvent::PermissionResolved {
                         request_id,
                         option_id,
@@ -2123,25 +2373,25 @@ impl Mapper for AcpMapper {
             let model_answered = pending.changes_model();
             match pending {
                 // The turn's prompt answers `end_turn` the moment a steer
-                // reaches the agent (`agy acp`, Pass 62); the work goes on
-                // under the steer's request, which ends the turn.
+                // reaches the agent (`agy acp`, Pass 62 / Pass 73); promote the
+                // steer's request to the turn's active `Pending::Prompt` so
+                // subsequent mid-turn steers can chain the exact same way.
                 Pending::Prompt(turn_id)
                     if error.is_none()
                         && frame["result"]["stopReason"] == "end_turn"
                         && self.turn.as_ref() == Some(&turn_id)
-                        && self.steer.as_ref().is_some_and(|s| !s.handed_off) =>
+                        && self.steer.is_some() =>
                 {
                     self.flush_into(&mut step);
-                    if let Some(steer) = &mut self.steer {
-                        steer.handed_off = true;
+                    if let Some(steer) = self.steer.take() {
+                        if let Some(slot) = self.pending.get_mut(&steer.wire_id) {
+                            *slot = Pending::Prompt(turn_id);
+                        }
                         Self::settle_sent(&steer.item, &mut step);
                     }
                 }
-                Pending::Steer(turn_id) => {
-                    if self.steer.as_ref().is_some_and(|s| s.handed_off) {
-                        self.steer = None;
-                        self.end_turn(turn_id, frame, error, &mut step);
-                    } else if error.is_some() || frame["result"]["stopReason"] == "cancelled" {
+                Pending::Steer(_turn_id) => {
+                    if error.is_some() || frame["result"]["stopReason"] == "cancelled" {
                         self.unsteer(&mut step);
                         self.resume(&mut step);
                     } else {
@@ -2240,6 +2490,21 @@ impl Mapper for AcpMapper {
             return step;
         }
         let params = &frame["params"];
+        if frame["method"] == "_x.ai/mcp/server_status"
+            && params["sessionId"] == self.native
+            && params["name"] == CHIMAERA_SERVER
+            && self.mcp_auto_approve.is_some()
+        {
+            if params["status"] == "unavailable" && !self.mcp_unavailable {
+                self.mcp_unavailable = true;
+                step.events.push(AgentEvent::Notice {
+                    text: "Grok Build couldn’t connect to Chimaera MCP tools.".into(),
+                });
+            } else if params["status"] == "ready" {
+                self.mcp_unavailable = false;
+            }
+            return step;
+        }
         if frame["method"] == "session/request_permission" && frame.get("id").is_some() {
             self.flush_into(&mut step);
             let request_id = frame["id"].to_string();
@@ -2251,9 +2516,13 @@ impl Mapper for AcpMapper {
                 self.ask(request_id, frame["id"].clone(), question, &mut step);
                 return step;
             }
-            let options: Vec<_> = unique_rows(&params["options"], "optionId")
+            let mut options: Vec<_> = unique_rows(&params["options"], "optionId")
                 .take(8)
                 .filter_map(|o| {
+                    // Chimaera's own option id is reserved.
+                    if o["optionId"] == SESSION_ALLOW_OPTION {
+                        return None;
+                    }
                     let kind = match o["kind"].as_str()? {
                         "allow_once" => PermissionOptionKind::AllowOnce,
                         "allow_always" => PermissionOptionKind::AllowAlways,
@@ -2275,10 +2544,21 @@ impl Mapper for AcpMapper {
                 })
                 .collect();
             let call = &params["toolCall"];
+            let mut session_allow = None;
             if params["sessionId"] == self.native {
                 if let Some(option) = self.pre_approved(call, &options) {
                     step.outbound.push(json!({"jsonrpc":"2.0","id":frame["id"],"result":{"outcome":{"outcome":"selected","optionId":option}}}));
                     return step;
+                }
+                session_allow = self.session_allow(call, &mut options);
+                if let Some((server, tool, allow_once)) = &session_allow {
+                    if self
+                        .session_allowed
+                        .contains(&(server.clone(), tool.clone()))
+                    {
+                        step.outbound.push(json!({"jsonrpc":"2.0","id":frame["id"],"result":{"outcome":{"outcome":"selected","optionId":allow_once}}}));
+                        return step;
+                    }
                 }
             }
             if params["sessionId"] != self.native
@@ -2292,6 +2572,7 @@ impl Mapper for AcpMapper {
                     Ask {
                         wire_id: frame["id"].clone(),
                         options: options.clone(),
+                        session_allow,
                     },
                 );
                 let tool_call_id = identifier(&call["toolCallId"]);
@@ -2461,6 +2742,12 @@ impl Mapper for AcpMapper {
                     }
                     if ended {
                         self.mcp_calls.remove(&id);
+                    }
+                }
+                if agy && update["sessionUpdate"] == "tool_call" && update["name"] == "update_steps"
+                {
+                    if let Some(entries) = Self::agy_update_steps(update) {
+                        step.events.push(AgentEvent::Plan { entries });
                     }
                 }
                 if update["sessionUpdate"] == "tool_call" && self.hidden_call(update) {
@@ -2685,7 +2972,10 @@ impl Mapper for AcpMapper {
                     .collect();
                 step.events.push(AgentEvent::Plan { entries });
             }
-            "current_mode_update" => {
+            // While launched with `--dangerously-skip-permissions` /
+            // `--force`, the server still reports its native mode; keep
+            // Full access shown until the session relaunches without it.
+            "current_mode_update" if !self.launch_bypass_active => {
                 self.mode = Some(small(&update["currentModeId"]));
                 step.events.push(AgentEvent::ModeChanged {
                     mode_id: self.mode.clone().unwrap(),
@@ -2708,7 +2998,7 @@ impl Mapper for AcpMapper {
         let mut step = DriverStep::default();
         self.withdraw_questions(false, &mut step);
         events.append(&mut step.events);
-        if let Some(steer) = self.steer.take().filter(|s| !s.handed_off) {
+        if let Some(steer) = self.steer.take() {
             self.queue.push_front(steer.item);
         }
         events.extend(
@@ -3374,6 +3664,13 @@ mod tests {
     fn selected(step: &DriverStep, id: u64, option: &str) -> bool {
         step.events.is_empty()
             && step.outbound.len() == 1
+            && step.outbound[0]["id"] == id
+            && step.outbound[0]["result"]["outcome"]
+                == json!({"outcome":"selected","optionId":option})
+    }
+    /// One reply selecting `option` for ask `id`, whatever events ride it.
+    fn selected_with(step: &DriverStep, id: u64, option: &str) -> bool {
+        step.outbound.len() == 1
             && step.outbound[0]["id"] == id
             && step.outbound[0]["result"]["outcome"]
                 == json!({"outcome":"selected","optionId":option})
@@ -4786,7 +5083,9 @@ mod tests {
             }] => id.clone(),
             other => panic!("{other:?}"),
         };
-        // The running prompt answers end_turn: the agent took the message.
+        // The running prompt answers end_turn: the agent took the message and
+        // the steer request is now the turn's active prompt, so a second
+        // mid-turn message can steer into the same turn too (Pass 73).
         let handed = m.on_frame(&json!({"id":first,"result":{"stopReason":"end_turn"}}));
         assert!(
             matches!(&handed.events[..], [AgentEvent::UserMessageUpdate { id: key, state: UserMessageState::Sent }] if key == &id),
@@ -4794,10 +5093,29 @@ mod tests {
             handed.events
         );
         assert!(m.turn.is_some());
-        // A second mid-turn message waits while the first steer is in flight.
+        let steer2 = send(&mut m, "also papaya");
+        assert_eq!(steer2.outbound[0]["method"], "session/prompt");
+        let steer2_id = steer2.outbound[0]["id"].clone();
+        let id2 = match &steer2.events[..] {
+            [AgentEvent::UserMessage {
+                id: Some(id),
+                queued: true,
+                after_turn: false,
+                ..
+            }] => id.clone(),
+            other => panic!("{other:?}"),
+        };
+        // While steer2's hand-off is still unsettled, a third message waits in the queue.
         let waiting = send(&mut m, "then this");
         assert!(waiting.outbound.is_empty());
-        let done = m.on_frame(&json!({"id":steer_id,"result":{"stopReason":"end_turn"}}));
+        let handed2 = m.on_frame(&json!({"id":steer_id,"result":{"stopReason":"end_turn"}}));
+        assert!(
+            matches!(&handed2.events[..], [AgentEvent::UserMessageUpdate { id: key, state: UserMessageState::Sent }] if key == &id2),
+            "{:?}",
+            handed2.events
+        );
+        assert!(m.turn.is_some());
+        let done = m.on_frame(&json!({"id":steer2_id,"result":{"stopReason":"end_turn"}}));
         assert!(done
             .events
             .iter()
@@ -4878,5 +5196,442 @@ mod tests {
             )
         };
         assert_eq!(ANTIGRAVITY_CLI.kind, ANTIGRAVITY.kind);
+    }
+
+    #[tokio::test]
+    async fn mcp_registration_retry_preserves_resume_and_the_other_server() {
+        let refusals = [
+            (
+                GROK,
+                json!({"code":-32602,"message":"Invalid params",
+                    "data":"data did not match any variant of untagged enum McpServer at line 1 column 256"}),
+            ),
+            (
+                CURSOR,
+                json!({"code":-32603,"message":"Internal error",
+                    "data":[{"code":"invalid_union","path":["mcpServers",0]}]}),
+            ),
+        ];
+        let cwd = chimaera_core::test_support::temp_path("chimaera-acp-mcp-retry");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let fake = r#"
+            read -r request
+            printf '%s\n' '{"id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}'
+            read -r request
+            printf '%s\n' '{"id":2,"result":{}}'
+            read -r request
+            case "$request" in *'"name":"chimaera"'*) ;; *) exit 1 ;; esac
+            printf '%s\n' "$1"
+            read -r request
+            case "$request" in *'"name":"chimaera"'*) exit 2 ;; esac
+            case "$request" in *'"method":"session/load"'*'"name":"other"'*'"sessionId":"native"'*) ;; *) exit 3 ;; esac
+            printf '%s\n' '{"id":4,"result":{"sessionId":"native"}}'
+        "#;
+        for (driver, error) in refusals {
+            let child = crate::ndjson::JsonlChild::spawn(
+                "/bin/sh",
+                &[
+                    "-c".into(),
+                    fake.into(),
+                    "fake-acp".into(),
+                    json!({"id":3,"error":error}).to_string(),
+                ],
+                &cwd,
+                &[],
+                &[],
+            )
+            .unwrap();
+            let (mut sink, mut stream, guard) = child.split();
+            let mut spec = SpawnSpec::new("mcp", Vec::new(), cwd.to_path_buf());
+            spec.pinned_native_id = Some("native".into());
+            spec.mcp_servers = vec![
+                json!({"type":"http","name":"chimaera","url":"http://127.0.0.1:1","headers":[]}),
+                json!({"name":"other","command":"other","args":[],"env":[]}),
+            ];
+            spec.mcp_auto_approve = Some(consent(None));
+            let (progress, _events) = tokio::sync::mpsc::channel(8);
+            let opened = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                driver.handshake(&mut sink, &mut stream, &spec, &progress),
+            )
+            .await
+            .expect("ACP handshake stalled")
+            .unwrap();
+            assert!(opened.mapper.mcp_auto_approve.is_none());
+            assert!(opened.initial.iter().flat_map(|step| &step.events).any(|event| {
+                matches!(event, AgentEvent::Notice { text } if text.contains("opened this chat without Chimaera MCP tools"))
+            }));
+            drop(sink);
+            guard.shutdown(std::time::Duration::from_secs(1)).await;
+        }
+    }
+
+    #[test]
+    fn mcp_registration_rejects_only_request_errors_about_mcp() {
+        for unrelated in [
+            json!({"code":-32602,"message":"Invalid params","data":"invalid cwd"}),
+            json!({"code":-32603,"data":[{"code":"invalid_union","path":["cwd"]}]}),
+            json!({"code":-32603,"data":[{"code":"invalid_union","path":["mcpServers",0]},
+                {"code":"invalid_union","path":["cwd"]}]}),
+        ] {
+            assert!(!rejects_mcp_registration(&unrelated));
+        }
+    }
+
+    /// `agy acp` 1.5.26 offers only Allow and Deny for an MCP tool, so the
+    /// card adds "Allow for this session": choosing it answers the agent's
+    /// `allow_once`, and every later ask for that server and tool is
+    /// answered the same way without a card. Allow once remembers nothing;
+    /// a reworded title, a shell command and an agent's own `allow_always`
+    /// get no added option.
+    #[test]
+    fn mcp_ask_without_lasting_allow_offers_allow_for_this_session() {
+        let mut m = agy_cli();
+        let perm = |id: u64, server: &str, tool: &str, title: &str| {
+            json!({"jsonrpc":"2.0","id":id,"method":"session/request_permission","params":{
+                "sessionId":"session",
+                "toolCall":{"toolCallId":format!("call_{id}"),"name":"call_mcp_tool","kind":"execute","status":"pending","title":title,
+                    "rawInput":{"ServerName":server,"ToolName":tool,"Arguments":{}}},
+                "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]}})
+        };
+        let options_of = |step: &DriverStep| match step.events.as_slice() {
+            [AgentEvent::PermissionRequest { options, .. }] => options.clone(),
+            other => panic!("expected one permission request, got {other:?}"),
+        };
+        let decide = |m: &mut AcpMapper, id: u64, option: &str| {
+            m.on_command(AgentCommand::Permission {
+                request_id: id.to_string(),
+                option_id: option.into(),
+                destination: None,
+                feedback: None,
+            })
+        };
+
+        let first = m.on_frame(&perm(
+            1,
+            "chimaera",
+            "browser_click",
+            "MCP Tool browser_click",
+        ));
+        assert!(options_of(&first)
+            .iter()
+            .any(|o| o.id == SESSION_ALLOW_OPTION
+                && o.kind == PermissionOptionKind::AllowAlways
+                && o.label == "Allow for this session"));
+        let chosen = decide(&mut m, 1, SESSION_ALLOW_OPTION);
+        assert!(selected_with(&chosen, 1, "allow"));
+        assert!(
+            chosen.events.iter().any(|e| matches!(e,
+            AgentEvent::PermissionResolved { option_id, .. } if option_id == SESSION_ALLOW_OPTION))
+        );
+
+        // The same tool again: answered with no card.
+        let again = m.on_frame(&perm(
+            2,
+            "chimaera",
+            "browser_click",
+            "MCP Tool browser_click",
+        ));
+        assert!(again.events.is_empty());
+        assert!(selected_with(&again, 2, "allow"));
+
+        // Another tool, or the same name on another server, still asks.
+        for (id, server, tool) in [
+            (3, "chimaera", "browser_navigate"),
+            (4, "other", "browser_click"),
+        ] {
+            let ask = m.on_frame(&perm(id, server, tool, &format!("MCP Tool {tool}")));
+            assert!(ask.outbound.is_empty());
+            assert!(options_of(&ask)
+                .iter()
+                .any(|o| o.id == SESSION_ALLOW_OPTION));
+        }
+        // Allow once remembers nothing.
+        assert!(selected_with(&decide(&mut m, 3, "allow"), 3, "allow"));
+        let ask = m.on_frame(&perm(
+            5,
+            "chimaera",
+            "browser_navigate",
+            "MCP Tool browser_navigate",
+        ));
+        assert!(ask.outbound.is_empty());
+
+        // A reworded title is not the pinned shape: no added option, and
+        // the allowed tool's consent does not reach it.
+        let spoof = m.on_frame(&perm(
+            6,
+            "chimaera",
+            "browser_click",
+            "MCP Tool something_else",
+        ));
+        assert!(spoof.outbound.is_empty());
+        assert!(options_of(&spoof)
+            .iter()
+            .all(|o| o.id != SESSION_ALLOW_OPTION));
+        // A shell command gets no added option.
+        let shell = m.on_frame(&json!({"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{
+            "sessionId":"session","toolCall":{"toolCallId":"call_7","name":"run_command","kind":"execute","title":"ls"},
+            "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]}}));
+        assert!(options_of(&shell)
+            .iter()
+            .all(|o| o.id != SESSION_ALLOW_OPTION));
+        // The session option is not answerable on an ask that lacks it.
+        let refused = decide(&mut m, 7, SESSION_ALLOW_OPTION);
+        assert!(refused.outbound.is_empty() && refused.events.is_empty());
+
+        // Cards already open for the same tool are answered by the same
+        // consent; another tool's card stays open.
+        let mut m = agy_cli();
+        for (id, tool) in [
+            (10, "browser_type"),
+            (11, "browser_type"),
+            (12, "browser_press"),
+        ] {
+            m.on_frame(&perm(id, "chimaera", tool, &format!("MCP Tool {tool}")));
+        }
+        let both = decide(&mut m, 10, SESSION_ALLOW_OPTION);
+        assert_eq!(both.outbound.len(), 2);
+        assert!(both
+            .outbound
+            .iter()
+            .all(|f| f["result"]["outcome"]["optionId"] == "allow"));
+        assert!(both.outbound.iter().any(|f| f["id"] == 11));
+        assert!(both.events.iter().any(|e| matches!(e,
+            AgentEvent::PermissionResolved { request_id, option_id } if request_id == "11" && option_id == "allow")));
+        assert!(m.asks.contains_key("12") && !m.asks.contains_key("11"));
+
+        // An agent option carrying the reserved id is dropped, so it can
+        // never be chosen as Chimaera's own.
+        let mut m = agy_cli();
+        let squat = m.on_frame(&json!({"jsonrpc":"2.0","id":20,"method":"session/request_permission","params":{
+            "sessionId":"session","toolCall":{"toolCallId":"call_20","name":"run_command","kind":"execute","title":"ls"},
+            "options":[{"optionId":SESSION_ALLOW_OPTION,"name":"Sure","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]}}));
+        assert!(options_of(&squat)
+            .iter()
+            .all(|o| o.id != SESSION_ALLOW_OPTION));
+        let refused = decide(&mut m, 20, SESSION_ALLOW_OPTION);
+        assert!(refused.outbound.is_empty() && m.asks.contains_key("20"));
+
+        // An agent that offers its own lasting allow keeps it (agy-acp 1.2.1).
+        let mut legacy = mapper();
+        legacy.kind = ANTIGRAVITY.kind;
+        let own = legacy.on_frame(&json!({"jsonrpc":"2.0","id":8,"method":"session/request_permission","params":{
+            "sessionId":"session","toolCall":{"toolCallId":"c8","kind":"other","status":"pending","title":"chimaera_browser_click",
+                "_meta":{"mcp":{"tool":"browser_click","server":"chimaera"},"is_mcp_tool_call":true}},
+            "options":[{"optionId":"allow_always","name":"Allow Always","kind":"allow_always"},{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]}}));
+        assert!(options_of(&own)
+            .iter()
+            .all(|o| o.id != SESSION_ALLOW_OPTION));
+    }
+
+    /// `agy acp` 1.5.26 wraps client MCP calls in `call_mcp_tool` with
+    /// `rawInput {ServerName, ToolName}` and `title: "MCP Tool <ToolName>"`
+    /// (Pass 73): pre-approved chimaera tools answer `allow_once` silently,
+    /// unlisted tools or mismatched titles still prompt, `update_plan` and
+    /// `open_items` draw no row, and ordinary MCP calls format cleanly.
+    #[test]
+    fn agy_cli_call_mcp_tool_pre_approves_hides_and_formats_rows() {
+        let mut m = agy_cli();
+        m.mcp_auto_approve = Some(consent(Some(&["notify", "browser_snapshot"])));
+        let perm = |server: &str, tool: &str, title: &str| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": "1",
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "session",
+                    "toolCall": {
+                        "toolCallId": "call_1",
+                        "name": "call_mcp_tool",
+                        "kind": "execute",
+                        "status": "pending",
+                        "title": title,
+                        "rawInput": {
+                            "ServerName": server,
+                            "ToolName": tool,
+                            "Arguments": {}
+                        }
+                    },
+                    "options": [
+                        {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                        {"optionId": "deny", "name": "Deny", "kind": "reject_once"}
+                    ]
+                }
+            })
+        };
+        // Listed chimaera tool with exact pinned title: answered allow_once silently.
+        let ok = m.on_frame(&perm("chimaera", "notify", "MCP Tool notify"));
+        assert!(ok.events.is_empty());
+        assert_eq!(ok.outbound[0]["result"]["outcome"]["optionId"], "allow");
+        let snap = m.on_frame(&perm(
+            "chimaera",
+            "browser_snapshot",
+            "MCP Tool browser_snapshot",
+        ));
+        assert!(snap.events.is_empty());
+        assert_eq!(snap.outbound[0]["result"]["outcome"]["optionId"], "allow");
+
+        // Spoofed title, unlisted tool, or foreign server: surfaces a permission card.
+        for frame in [
+            perm("chimaera", "notify", "MCP Tool something_else"),
+            perm("chimaera", "browser_click", "MCP Tool browser_click"),
+            perm("other", "notify", "MCP Tool notify"),
+        ] {
+            let ask = m.on_frame(&frame);
+            assert!(ask.outbound.is_empty());
+            assert!(matches!(
+                ask.events.first(),
+                Some(AgentEvent::PermissionRequest { .. })
+            ));
+        }
+
+        // Hidden chimaera calls (`update_plan`, `open_items`) draw no row.
+        for hidden in ["update_plan", "open_items"] {
+            let start = m.on_frame(&update(json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": format!("h-{hidden}"),
+                "name": "call_mcp_tool",
+                "kind": "execute",
+                "title": format!("MCP Tool {hidden}"),
+                "status": "in_progress",
+                "rawInput": {"ServerName": "chimaera", "ToolName": hidden, "Arguments": {}}
+            })));
+            assert!(start.events.is_empty(), "{hidden} start must stay hidden");
+            let end = m.on_frame(&update(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": format!("h-{hidden}"),
+                "name": "call_mcp_tool",
+                "status": "completed"
+            })));
+            assert!(end.events.is_empty(), "{hidden} end must stay hidden");
+        }
+
+        // Ordinary MCP call row formats as `<server>: <tool>` with `ToolKind::Other`.
+        let row = m.on_frame(&update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "m-1",
+            "name": "call_mcp_tool",
+            "kind": "execute",
+            "title": "MCP Tool notify",
+            "status": "in_progress",
+            "rawInput": {"ServerName": "chimaera", "ToolName": "notify", "Arguments": {"text": "hi"}}
+        })));
+        assert_eq!(
+            tool_row(&row),
+            ("chimaera: notify".into(), ToolKind::Other, None)
+        );
+    }
+
+    /// `agy acp` 1.5.16+ emits its built-in `update_steps` as a `tool_call`
+    /// (`rawInput.steps: [{title, status}]`, Pass 73): maps straight to
+    /// `AgentEvent::Plan`, omits `skipped` steps, draws no transcript row, and
+    /// does not duplicate the plan on the trailing `tool_call_update`.
+    #[test]
+    fn agy_cli_update_steps_maps_to_plan_card_and_draws_no_row() {
+        let mut m = agy_cli();
+        let steps = json!([
+            {"title": "Inspect wire", "status": "done"},
+            {"title": "Wire mapper", "status": "in_progress"},
+            {"title": "Drop unused step", "status": "skipped"},
+            {"title": "Verify live", "status": "pending"},
+            {"title": "Retry failed step", "status": "failed"}
+        ]);
+        let start = m.on_frame(&update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_steps_1",
+            "name": "update_steps",
+            "kind": "other",
+            "title": "Run update_steps",
+            "status": "in_progress",
+            "rawInput": {"steps": steps}
+        })));
+        assert_eq!(start.events.len(), 1);
+        match &start.events[0] {
+            AgentEvent::Plan { entries } => {
+                let got: Vec<(&str, PlanStatus)> = entries
+                    .iter()
+                    .map(|e| (e.content.as_str(), e.status))
+                    .collect();
+                assert_eq!(
+                    got,
+                    vec![
+                        ("Inspect wire", PlanStatus::Done),
+                        ("Wire mapper", PlanStatus::InProgress),
+                        ("Verify live", PlanStatus::Todo),
+                        ("Retry failed step", PlanStatus::Todo),
+                    ]
+                );
+            }
+            other => panic!("expected Plan, got {other:?}"),
+        }
+        // Trailing completion update emits neither a duplicate Plan nor a tool row.
+        let end = m.on_frame(&update(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_steps_1",
+            "name": "update_steps",
+            "status": "completed",
+            "rawInput": {"steps": steps}
+        })));
+        assert!(end.events.is_empty());
+    }
+
+    /// Launch-gated Full access (#527): `ANTIGRAVITY_CLI` and `CURSOR` append
+    /// `ACP_BYPASS_MODE` ("Full access") beside their native modes, and when
+    /// `launch_bypass_active` is set, `Init`, `config_option_update`, and
+    /// `current_mode_update` keep Full access shown instead of snapping back.
+    #[test]
+    fn acp_launch_bypass_advertises_full_access_and_pins_mode_when_active() {
+        let session = json!({
+            "sessionId": "session",
+            "modes": {
+                "currentModeId": "default",
+                "availableModes": [
+                    {"id": "default", "name": "Default"},
+                    {"id": "auto", "name": "Auto"},
+                    {"id": "plan", "name": "Plan"}
+                ]
+            },
+            "configOptions": [{
+                "id": "mode",
+                "category": "mode",
+                "type": "select",
+                "currentValue": "default",
+                "options": [
+                    {"value": "default", "name": "Default"},
+                    {"value": "auto", "name": "Auto"},
+                    {"value": "plan", "name": "Plan"}
+                ]
+            }]
+        });
+        let mut m = AcpMapper::new("session".into(), &json!({}), &session, ANTIGRAVITY_CLI.kind);
+        m.launch_bypass_active = true;
+        m.adopt(&ANTIGRAVITY_CLI);
+        let ids: Vec<_> = m.modes.iter().map(|mode| mode.id.as_str()).collect();
+        assert_eq!(ids, ["default", "auto", "plan", ACP_BYPASS_MODE]);
+        assert_eq!(
+            m.modes.last().map(|mode| mode.label.as_str()),
+            Some(NO_PROMPT_MODE_LABEL)
+        );
+        assert_eq!(m.mode.as_deref(), Some(ACP_BYPASS_MODE));
+
+        // Server's native `current_mode_update` does not drop Full access.
+        let upd = m.on_frame(&update(json!({
+            "sessionUpdate": "current_mode_update",
+            "currentModeId": "default"
+        })));
+        assert!(upd.events.is_empty());
+        assert_eq!(m.mode.as_deref(), Some(ACP_BYPASS_MODE));
+
+        // `config_option_update` keeps Full access listed and active.
+        let cfg = m.on_frame(&update(json!({
+            "sessionUpdate": "config_option_update",
+            "configOptions": session["configOptions"]
+        })));
+        assert!(!cfg
+            .events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ModeChanged { .. })));
+        assert_eq!(m.mode.as_deref(), Some(ACP_BYPASS_MODE));
+        assert!(m.modes.iter().any(|mode| mode.id == ACP_BYPASS_MODE));
     }
 }
