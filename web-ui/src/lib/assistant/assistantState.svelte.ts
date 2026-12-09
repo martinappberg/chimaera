@@ -132,6 +132,43 @@ export function setAssistantAvailable(on: boolean): void {
   if (assistantUi.available !== on) assistantUi.available = on;
 }
 
+// A selection handed to the attached chi stays marked where it was made
+// (the composer taking the keyboard ends the page's selection). The card
+// keeps its own (`Assistant.svelte`), under the same highlight name.
+type RangeSet = { add(r: Range): void; delete(r: Range): boolean; size: number };
+let marked: Range | null = null;
+function markSet(make: boolean): { registry: Map<string, RangeSet>; set: RangeSet } | null {
+  const registry = typeof CSS !== "undefined" ? (CSS as { highlights?: Map<string, RangeSet> }).highlights : undefined;
+  const Highlight = (globalThis as { Highlight?: new (...ranges: Range[]) => RangeSet }).Highlight;
+  if (registry === undefined || Highlight === undefined) return null;
+  const set = registry.get("chi-reference") ?? (make ? new Highlight() : null);
+  return set === null ? null : { registry, set };
+}
+export function dropAssistantMark(): void {
+  const range = marked;
+  marked = null;
+  const m = markSet(false);
+  if (range === null || m === null) return;
+  m.set.delete(range);
+  if (m.set.size === 0) m.registry.delete("chi-reference");
+}
+/** Something else is selected now than what is marked. */
+export function assistantMarkStale(): boolean {
+  const sel = document.getSelection();
+  if (marked === null || sel === null || sel.isCollapsed) return false;
+  return sel.toString() !== marked.toString();
+}
+export function holdAssistantMark(): void {
+  dropAssistantMark();
+  const sel = document.getSelection();
+  if (sel === null || sel.rangeCount === 0 || sel.isCollapsed) return;
+  const m = markSet(true);
+  if (m === null) return;
+  marked = sel.getRangeAt(0).cloneRange();
+  m.set.add(marked);
+  m.registry.set("chi-reference", m.set);
+}
+
 export function assistantSnapshot(): AssistantSnapshot {
   return provider?.() ?? EMPTY;
 }

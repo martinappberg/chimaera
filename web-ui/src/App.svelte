@@ -78,6 +78,7 @@
     assistantUi,
     setAssistantAvailable,
     setAssistantContextProvider,
+    holdAssistantMark,
     openAssistant,
     setAssistantOpen,
     summonAssistant,
@@ -2125,6 +2126,7 @@
   function referenceInChi(at?: { x: number; y: number }): void {
     if (!assistantUi.available) return;
     if (assistantUi.attached && mmSession !== null && mmSession.alive && mmSession.ui === "chat") {
+      holdAssistantMark();
       referenceSelection(mmSession);
       setAssistantOpen(true);
       return;

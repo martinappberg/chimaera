@@ -22,7 +22,8 @@
   } from "../dashboard/mastermindPanelState.svelte";
   import { untrack } from "svelte";
   import { acquireChat, releaseChat } from "../chat/chatPool";
-  import { assistantControls, assistantUi, setAssistantAttached, setAssistantOpen, takeAssistantAsk } from "./assistantState.svelte";
+  import { assistantControls, assistantMarkStale, assistantUi, dropAssistantMark, setAssistantAttached, setAssistantOpen, takeAssistantAsk } from "./assistantState.svelte";
+  import { activeSelection } from "../shared/reference";
   import { composeAssistantMessage, latestExchange, SPIN_OFF_ASK } from "./context";
   import { insertIntoComposer } from "../chat/composerBus";
   import { contextMenu } from "../shared/contextMenu.svelte";
@@ -101,6 +102,12 @@
       onSpinOff(words === "" ? brief : `${brief}\n\n${words}`, how);
     });
   });
+  // The passage handed over stays marked until it is asked about, another
+  // selection is made, or the pane goes.
+  $effect(() => {
+    if (running || ($activeSelection !== null && assistantMarkStale())) dropAssistantMark();
+  });
+  $effect(() => () => dropAssistantMark());
   /** The hand-off's options card (the one a thread starts from), open. */
   let handing = $state(false);
   let onward = $state<HTMLElement | null>(null);

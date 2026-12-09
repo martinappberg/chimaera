@@ -135,8 +135,11 @@
         handed = false;
         unreferenced = false;
         snap = assistantSnapshot();
+        mark = null;
+        grabMark();
       } else if (!inCard && !handed && snap.ctx.selection !== null) {
         snap = { ...snap, ctx: { ...snap.ctx, selection: null }, image: null };
+        mark = null;
       }
     });
   });
@@ -171,11 +174,39 @@
     if (snap.ctx.selection !== null) snap = { ...snap, ctx: { ...snap.ctx, selection: null }, image: null };
     field?.focus();
   }
+  /** Taking the keyboard ends the page's selection, so what chi was handed
+   *  stays marked where it was selected by a highlight of its own (the CSS
+   *  Custom Highlight API; a terminal's or a region's selection is not
+   *  text in the page, and is named by the tag alone). */
+  let mark = $state.raw<Range | null>(null);
+  function grabMark(): void {
+    const sel = document.getSelection();
+    if (sel === null || sel.rangeCount === 0 || sel.isCollapsed) return;
+    const range = sel.getRangeAt(0);
+    if (root !== null && root.contains(range.commonAncestorContainer)) return;
+    mark = range.cloneRange();
+  }
+  type RangeSet = { add(r: Range): void; delete(r: Range): boolean; size: number };
+  $effect(() => {
+    const range = mark;
+    const registry = typeof CSS !== "undefined" ? (CSS as { highlights?: Map<string, RangeSet> }).highlights : undefined;
+    const Highlight = (globalThis as { Highlight?: new (...ranges: Range[]) => RangeSet }).Highlight;
+    if (range === null || referenced === null || registry === undefined || Highlight === undefined) return;
+    const set = registry.get("chi-reference") ?? new Highlight();
+    set.add(range);
+    registry.set("chi-reference", set);
+    return () => {
+      set.delete(range);
+      if (set.size === 0) registry.delete("chi-reference");
+    };
+  });
   /** The next finished reply is read aloud (it answers a spoken question). */
   let speakNext = false;
   let speaking = $state(false);
 
   let root = $state<HTMLElement | null>(null);
+  // Opened on a selection: mark it before the field takes the keyboard.
+  grabMark();
   let field = $state<HTMLTextAreaElement | null>(null);
   /** What had the keyboard before the card took it. */
   let opener: HTMLElement | null = null;
@@ -338,6 +369,7 @@
       if (a !== null) {
         stay();
         snap = a.snapshot;
+        grabMark();
         unreferenced = false;
         if (a.words === "") {
           // A passage with no words yet: hold it and wait for them.
@@ -356,6 +388,7 @@
       const active = document.activeElement;
       if (active instanceof HTMLElement && root !== null && !root.contains(active)) opener = active;
       snap = assistantSnapshot();
+      grabMark();
       void tick().then(() => field?.focus());
     });
   });
@@ -473,7 +506,7 @@
       // unpersisted
     }
   }
-  const LEAVE_MS = 150;
+  const LEAVE_MS = 180;
   /** Going back: it shrinks toward the χ, then closes. */
   let leaving = $state(false);
   let leaveOrigin = $state("bottom left");
@@ -541,6 +574,7 @@
       const active = document.activeElement;
       if (active instanceof HTMLElement) opener = active;
       snap = assistantSnapshot();
+      grabMark();
     }
   }
 
@@ -998,7 +1032,7 @@
     /* Its width is its own (one of a few steps), never its place's: moving
        it never resizes it. Size changes ease; moves do not. */
     width: min(var(--chi-w, 340px), calc(100vw - 16px));
-    --chi-ease: 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
+    --chi-ease: 0.28s cubic-bezier(0.25, 0.9, 0.3, 1);
     transition: width var(--chi-ease);
     display: flex;
     flex-direction: column;
@@ -1011,7 +1045,7 @@
     box-shadow: var(--overlay-shadow);
     overflow: hidden;
     outline: none;
-    animation: chi-open 0.14s ease-out;
+    animation: chi-open 0.2s cubic-bezier(0.2, 0.8, 0.2, 1);
   }
   /* Where it will attach when let go at the window's right edge. */
   .dock {
@@ -1377,18 +1411,22 @@
   @keyframes chi-open {
     from {
       opacity: 0;
-      transform: scale(0.96);
+      transform: scale(0.98);
     }
   }
-  /* Back into the χ: it shrinks toward it (the origin is the χ itself). */
+  /* Back into the χ: it fades while drifting a little toward it (the origin
+     is the χ itself; a full shrink across the window read as a jump). */
+  :global(::highlight(chi-reference)) {
+    background-color: color-mix(in srgb, var(--accent) 22%, transparent);
+  }
   .chi.leaving {
-    animation: chi-leave 0.15s ease-in forwards;
+    animation: chi-leave 0.18s ease-in forwards;
     pointer-events: none;
   }
   @keyframes chi-leave {
     to {
       opacity: 0;
-      transform: scale(0.08);
+      transform: scale(0.94);
     }
   }
   @keyframes chi-think {
