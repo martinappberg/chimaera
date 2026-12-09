@@ -507,7 +507,7 @@
       // unpersisted
     }
   }
-  const LEAVE_MS = 90;
+  const LEAVE_MS = 70;
   /** Going back: it shrinks away where it stands, then closes. */
   let leaving = $state(false);
   let leaveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -866,8 +866,10 @@
     }}
   >
     <span class="glyph" class:busy={running || waiting} aria-hidden="true">χ</span>
-    <span class="name">kai</span>
-    {#if keyHint("mastermind") !== ""}<span class="chord" aria-hidden="true">{keyHint("mastermind")}</span>{/if}
+    <span class="title"
+      ><span class="name">kai</span>{#if keyHint("mastermind") !== ""}<span class="chord" aria-hidden="true">{keyHint("mastermind")}</span
+        >{/if}</span
+    >
     <span class="grow"></span>
     <button
       type="button"
@@ -1159,8 +1161,15 @@
     font-size: var(--text-sm);
     color: var(--muted);
   }
+  /* One line of text: the chord sits on the name's baseline. */
+  .title {
+    display: inline-flex;
+    align-items: baseline;
+    line-height: 1;
+  }
   .chord {
     margin-left: 6px;
+    font-family: var(--name-font);
     font-size: var(--text-xs, 11px);
     color: var(--muted);
     opacity: 0.6;
@@ -1429,7 +1438,7 @@
     background-color: color-mix(in srgb, var(--accent) 22%, transparent);
   }
   .chi.leaving {
-    animation: chi-leave 0.09s ease-out forwards;
+    animation: chi-leave 0.07s ease-out forwards;
     pointer-events: none;
   }
   @keyframes chi-leave {
