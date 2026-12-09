@@ -597,7 +597,6 @@
     const box = (e.currentTarget as HTMLElement).getBoundingClientRect();
     const busy = waiting || running;
     const items: ContextMenuEntry[] = [
-      { label: "Attach as a side pane", disabled: chatId === null, onSelect: () => setAssistantAttached(true) },
       { label: "Answer with Claude", checked: shownAgent === "claude", disabled: busy, onSelect: () => useAgent("claude") },
       { label: "Answer with Codex", checked: shownAgent === "codex", disabled: busy, onSelect: () => useAgent("codex") },
       {
@@ -885,6 +884,17 @@
     <button type="button" class="act" title="More" aria-label="More" aria-haspopup="menu" onclick={openMenu}>
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 12h.01M12 12h.01M18 12h.01" /></svg>
     </button>
+    {#if chatId !== null}
+      <button
+        type="button"
+        class="act"
+        title="Dock: the whole conversation, beside your panes"
+        aria-label="Dock kai as a side pane"
+        onclick={() => setAssistantAttached(true)}
+      >
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6M10 20H4v-6M20 4l-7 7M4 20l7-7" /></svg>
+      </button>
+    {/if}
     <button type="button" class="act" title={`Close${keyHintSuffix("mastermind")}`} aria-label="Close kai" onclick={() => leave(true)}>
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" /></svg>
     </button>
@@ -1255,9 +1265,16 @@
     -webkit-mask-image: linear-gradient(#000 50%, transparent);
     mask-image: linear-gradient(#000 50%, transparent);
   }
+  /* What was asked reads as a sent message, as in any chat here: to the
+     right, in the user's bubble. */
   .q {
-    color: var(--muted);
-    font-size: var(--text-sm);
+    width: fit-content;
+    max-width: 88%;
+    margin: 4px 0 8px auto;
+    padding: 5px 11px;
+    border-radius: 13px;
+    background: color-mix(in srgb, var(--fg) 6%, transparent);
+    color: var(--fg);
     white-space: pre-wrap;
     overflow-wrap: anywhere;
     display: -webkit-box;
@@ -1265,7 +1282,6 @@
     line-clamp: 3;
     -webkit-box-orient: vertical;
     overflow: hidden;
-    margin-bottom: 4px;
   }
   .a {
     font-size: var(--text-md);
