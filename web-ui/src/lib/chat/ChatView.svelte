@@ -148,7 +148,7 @@
   import SelectionReply from "./SelectionReply.svelte";
   import ReplyMarks from "./ReplyMarks.svelte";
   import UserFold from "./UserFold.svelte";
-  import { findPassageBlock } from "./replyMarks";
+  import { findPassageBlock, publishQuotes, type DraftQuote } from "./replyMarks";
   import { insertReplyTags, openItemTag, quoteTag } from "./replyTags";
   import { get } from "svelte/store";
   import { skillBlocksForText, type ComposerCommand } from "./composer";
@@ -3365,18 +3365,25 @@
   function replyToPassage(passage: string, typed: string, range: Range): void {
     const tag = quoteTag(passage);
     if (tag === null) return;
-    if (keepsMarks) marksApi?.add(tag.whole, range);
-    insertReplyTags(session.id, [tag], { trailing: typed, view: quoteOwner });
+    marksApi?.add(tag.whole, range);
+    insertReplyTags(session.id, [{ ...tag, from: session.id }], { trailing: typed, view: quoteOwner });
   }
 
   // --- a reply's passages: marked while drafted, led back to once sent ----
   let marksApi = $state<ReplyMarks>();
   /** What the draft's quote tags stand for, as the composer tells it; null
    *  until it has. */
-  let draftQuotes = $state.raw<string[] | null>(null);
-  /** kai's own chat keeps no marks: a passage there is asked about, not
-   *  replied to over a draft. */
-  const keepsMarks = $derived(!mastermindNeedsMcp);
+  let draftQuotes = $state.raw<DraftQuote[] | null>(null);
+  const dropQuote = (whole: string) => composerApi?.dropTag(whole);
+  // Told to the window: each passage is marked in the transcript it was
+  // selected in, which for kai's docked composer is another chat's. kai's
+  // marks carry no × (a passage there is asked about, not replied to).
+  $effect(() => {
+    const quotes = composerDisabled ? null : draftQuotes;
+    if (quotes === null) return;
+    publishQuotes(quoteOwner, { session: session.id, quotes, drop: mastermindNeedsMcp ? null : dropQuote });
+    return () => publishQuotes(quoteOwner, null);
+  });
   /** The user's own long messages the reader unfolded (`UserFold`), kept
    *  here so a row the window unmounts comes back as it was left. */
   const unfoldedUsers = new SvelteSet<number>();
@@ -4246,9 +4253,8 @@
     column={columnEl}
     scroller={transcriptEl}
     host={chatEl}
-    live={keepsMarks && !composerDisabled ? draftQuotes : null}
+    ready={draftQuotes !== null}
     blocks={() => store.blocks}
-    onDrop={(whole) => composerApi?.dropTag(whole)}
   />
 
   {#snippet agentsTray(embedded: boolean, shown = true)}
@@ -4476,7 +4482,7 @@
     {onSubmit}
     {voiceTerms}
     onDraftState={(active) => (composerEngaged = active)}
-    onQuoteTags={(wholes) => (draftQuotes = wholes)}
+    onQuoteTags={(quotes) => (draftQuotes = quotes)}
     onInterrupt={interrupt}
     {stopConfirm}
     onCycleMode={cycleMode}

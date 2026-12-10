@@ -183,6 +183,12 @@ export function holdAssistantMark(as?: AssistantSnapshot, range?: Range): void {
   if (m === null) return;
   marked = given ?? sel!.getRangeAt(0).cloneRange();
   markedAs = as ?? assistantSnapshot();
+  // A passage of a chat's transcript goes into the docked composer as a
+  // quote tag, and the tag keeps it marked (`chat/ReplyMarks.svelte`: found
+  // again after a reload or a remount, which a held range is not). It is
+  // still held here, unpainted, so it can follow kai to the card.
+  const at = marked.startContainer;
+  if ((at instanceof Element ? at : at.parentElement)?.closest("[data-block-uid]") != null) return;
   m.set.add(marked);
   m.registry.set("chi-reference", m.set);
 }

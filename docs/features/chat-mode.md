@@ -633,15 +633,19 @@ unused week reads 0%); an
     in the unsent draft, the passage it quotes stays highlighted in the transcript, with a small
     × over the end of the marked text. The × lets the passage go: the tag leaves the draft (the
     words typed after it stay) and the mark goes with it. Sending, deleting the tag or clearing
-    the draft ends the mark the same way, because the draft is the one owner: the composer tells
-    the view which passages its tags quote (`onQuoteTags`), and a mark exists only for one of
-    those. Several tags each keep their own mark. A mark is a range painted by the CSS Custom
+    the draft ends the mark the same way, because the draft is the one owner: every chat
+    composer in the window says which passages its tags quote (`onQuoteTags` →
+    `replyMarks.ts` `publishQuotes`), and a mark exists only for one of those. Several tags each
+    keep their own mark. The mark follows the tag, not the composer: a tag remembers the chat
+    its passage came from (`from`, saved with the draft), and that chat's transcript marks it
+    wherever it is mounted, so a passage handed to kai's docked pane stays marked in the chat
+    it was selected in while the tag sits in kai's draft. That one has no ×: kai's tag is
+    taken out in kai's own composer. A mark is a range painted by the CSS Custom
     Highlight API, so the message's DOM is never touched; a range dies when the transcript's
     window unmounts its row (or a streaming reply re-renders it), and is found again when the row
     is back, by where it was made (block uid and offset) and its words, so the same sentence
     twice in a transcript marks the one that was selected. After a reload, or for a tag the
     reference chord made, there is no such memory and the mark is found by its words alone.
-    kai's own chat keeps no marks.
   - **A sent reply looks like what was composed and leads back.** A sent message (waiting or
     delivered) draws each quoted passage as the tag the composer showed, the words about it after
     it on the same line, not as a block of `>` lines; the agent still got the quoted lines, and a

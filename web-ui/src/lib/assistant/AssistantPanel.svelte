@@ -28,6 +28,7 @@
   import { activeSelection } from "../shared/reference";
   import { composeAssistantMessage, latestExchange, SPIN_OFF_ASK } from "./context";
   import { insertIntoComposer } from "../chat/composerBus";
+  import { insertReplyTags, quoteTag } from "../chat/replyTags";
   import { contextMenu } from "../shared/contextMenu.svelte";
   import NewThreadPopover from "../chat/NewThreadPopover.svelte";
   import ThreadGlyph from "../chat/ThreadGlyph.svelte";
@@ -110,8 +111,10 @@
       onSpinOff(words === "" ? brief : `${brief}\n\n${words}`, how);
     });
   });
-  // The passage handed over stays marked until it is asked about, another
-  // selection is made, or the pane goes.
+  // A passage handed over that is not a chat's (a file's selection) stays
+  // marked by the range kai holds until it is asked about, another
+  // selection is made, or the pane goes. A chat's passage is marked by its
+  // tag in this pane's draft instead (`chat/ReplyMarks.svelte`).
   $effect(() => {
     if (running || ($activeSelection !== null && assistantMarkStale())) dropAssistantMark();
   });
@@ -181,8 +184,15 @@
         if (a === null) return;
         if (a.words === "") {
           // A passage with no words yet: quoted into the composer.
-          const passage = a.snapshot.ctx.selection?.text ?? "";
-          if (passage !== "") insertIntoComposer(id, passage.split("\n").map((l) => `> ${l}`).join("\n"), "block");
+          const sel = a.snapshot.ctx.selection;
+          const passage = sel?.text ?? "";
+          // A chat's passage (its place reads "agent NAME (ID)") goes in
+          // as a quote tag that names that chat, so it stays marked there
+          // while the tag is in this draft; anything else as quoted lines.
+          const from = /^agent .* \(([^()\s]+)\)$/.exec(sel?.where ?? "")?.[1];
+          const tag = from !== undefined ? quoteTag(passage) : null;
+          if (tag !== null) insertReplyTags(id, [{ ...tag, from }]);
+          else if (passage !== "") insertIntoComposer(id, passage.split("\n").map((l) => `> ${l}`).join("\n"), "block");
           return;
         }
         const text = composeAssistantMessage(a.snapshot.ctx, a.words);

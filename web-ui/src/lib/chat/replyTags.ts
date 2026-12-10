@@ -37,6 +37,11 @@ export type ReplyTagKind = "open" | "quote";
 export interface ReplyTag {
   short: string;
   whole: string;
+  /** A quote tag's source: the session whose transcript the passage was
+   *  selected in, when that is known. The passage is kept marked there
+   *  while the tag is in a draft, whichever chat's draft it is
+   *  (`replyMarks.ts`). Never sent. */
+  from?: string;
 }
 
 /** Which kind of tag a short form is, by its mark; null for any other
@@ -124,7 +129,7 @@ export function insertReplyTags(
   // The composer builds the lines from the short forms it gives the tags
   // (`build`), so a renamed one never touches the words.
   insertIntoComposer(sessionId, tagLines(tags.map((t) => t.short), trailing), "line", opts.view, undefined, {
-    tags: tags.map((t) => ({ short: t.short, whole: t.whole })),
+    tags: tags.map((t) => (t.from !== undefined ? { short: t.short, whole: t.whole, from: t.from } : { short: t.short, whole: t.whole })),
     build: { trailing },
     caret: "firstLine",
   });

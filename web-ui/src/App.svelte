@@ -2158,6 +2158,8 @@
   function referenceInChi(at?: { x: number; y: number }, held = false): void {
     if (!assistantUi.available) return;
     if (assistantUi.attached && mmSession !== null && mmSession.alive && mmSession.ui === "chat") {
+      // Held for the card to take if kai is floated; a chat passage is
+      // painted by its tag in kai's draft instead (`holdAssistantMark`).
       holdAssistantMark();
       referenceSelection(mmSession);
       setAssistantOpen(true);
@@ -2191,7 +2193,10 @@
       // on a new line of its draft (`chat/replyTags.ts`, the reply box's
       // own path): that chat is on screen (the selection is in it, maybe in
       // the Mastermind panel rather than a pane), so nothing is split open.
-      const tag = quoteTag(sel.text);
+      // The tag names the chat it was selected in: the passage stays marked
+      // there while the tag is in a draft, kai's included.
+      const quoted = quoteTag(sel.text);
+      const tag = quoted !== null ? { ...quoted, from: sel.sessionId } : null;
       if (to !== undefined && tag !== null) insertReplyTags(targetId, [tag]);
       else if (targetId === sel.sessionId && tag !== null) insertReplyTags(targetId, [tag], { view: sel.view });
       return;

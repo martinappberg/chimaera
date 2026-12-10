@@ -7,7 +7,10 @@ import {
   looseKey,
   nearest,
   passageOf,
+  publishQuotes,
+  quotesFrom,
   sessionAnchors,
+  watchQuotes,
   squeeze,
 } from "./replyMarks";
 import type { ChatBlock } from "./store.svelte";
@@ -80,5 +83,38 @@ describe("a quoted passage, found again", () => {
     expect([...sessionAnchors("s1").keys()]).toEqual(["> b"]);
     keepAnchors("s1", []);
     expect(sessionAnchors("s1").size).toBe(0);
+  });
+});
+
+describe("what the window's drafts quote", () => {
+  it("marks a passage in the session it was selected in, whichever draft quotes it", () => {
+    const chat = {};
+    const kai = {};
+    const dropped: string[] = [];
+    let told = 0;
+    const stop = watchQuotes(() => told++);
+    publishQuotes(chat, { session: "s1", quotes: [{ whole: "> own", from: "s1" }, { whole: "> untagged" }], drop: (w) => dropped.push(w) });
+    // kai's docked composer quotes a passage of s1's transcript: no ×.
+    publishQuotes(kai, { session: "kai", quotes: [{ whole: "> handed", from: "s1" }, { whole: "> kai's own" }], drop: null });
+    expect(told).toBe(2);
+    const s1 = quotesFrom("s1");
+    expect(s1.map((q) => q.whole)).toEqual(["> own", "> untagged", "> handed"]);
+    expect(s1.map((q) => q.drop !== null)).toEqual([true, true, false]);
+    s1[0].drop?.();
+    expect(dropped).toEqual(["> own"]);
+    // A tag with no source is its own draft's session's.
+    expect(quotesFrom("kai").map((q) => q.whole)).toEqual(["> kai's own"]);
+    expect(quotesFrom("elsewhere")).toEqual([]);
+    // The same words quoted by both: one mark, with the × the chat offers.
+    publishQuotes(kai, { session: "kai", quotes: [{ whole: "> own", from: "s1" }], drop: null });
+    expect(quotesFrom("s1").filter((q) => q.whole === "> own").map((q) => q.drop !== null)).toEqual([true]);
+    // A composer that goes takes its quotes with it.
+    publishQuotes(chat, null);
+    expect(quotesFrom("s1").map((q) => [q.whole, q.drop])).toEqual([["> own", null]]);
+    publishQuotes(kai, null);
+    expect(quotesFrom("s1")).toEqual([]);
+    publishQuotes(kai, null);
+    expect(told).toBe(5);
+    stop();
   });
 });

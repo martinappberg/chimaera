@@ -136,3 +136,68 @@ export function keepAnchors(sessionId: string, wholes: readonly string[]): void 
   for (const whole of [...own.keys()]) if (!wholes.includes(whole)) own.delete(whole);
   if (own.size === 0) anchors.delete(sessionId);
 }
+
+// --- the window's drafted quotes ---------------------------------------------
+// A passage is marked where it was selected, which need not be the chat
+// whose draft quotes it (a passage of an agent's reply handed to kai's
+// docked composer). So every mounted composer tells what its draft quotes,
+// and every mounted transcript marks the ones selected in its session.
+
+/** A passage a draft's quote tag stands for: the tag's whole text, and the
+ *  session it was selected in (absent: the draft's own). */
+export interface DraftQuote {
+  whole: string;
+  from?: string;
+}
+
+/** What one mounted composer's draft quotes. `drop`: let one go (the × at
+ *  its mark); null where marks carry no × (kai's composer). */
+export interface QuotePublisher {
+  session: string;
+  quotes: readonly DraftQuote[];
+  drop: ((whole: string) => void) | null;
+}
+
+const publishers = new Map<object, QuotePublisher>();
+const watchers = new Set<() => void>();
+
+/** A composer's draft quotes these passages now; null when it is gone. */
+export function publishQuotes(owner: object, publisher: QuotePublisher | null): void {
+  if (publisher === null) {
+    if (!publishers.delete(owner)) return;
+  } else {
+    publishers.set(owner, publisher);
+  }
+  for (const watch of [...watchers]) watch();
+}
+
+/** Called at every change to what the window's drafts quote. Returns the
+ *  unsubscribe. */
+export function watchQuotes(watch: () => void): () => void {
+  watchers.add(watch);
+  return () => watchers.delete(watch);
+}
+
+/** A passage to keep marked in one session's transcript. */
+export interface SessionQuote {
+  whole: string;
+  /** Take its tag out of the draft that holds it; null for no ×. */
+  drop: (() => void) | null;
+}
+
+/** The passages the window's drafts quote from `session`'s transcript, once
+ *  each (two drafts quoting the same words share a mark; a × if either
+ *  offers one). */
+export function quotesFrom(session: string): SessionQuote[] {
+  const out = new Map<string, SessionQuote>();
+  for (const publisher of publishers.values()) {
+    for (const quote of publisher.quotes) {
+      if ((quote.from ?? publisher.session) !== session) continue;
+      const drop = publisher.drop;
+      const known = out.get(quote.whole);
+      if (known === undefined) out.set(quote.whole, { whole: quote.whole, drop: drop !== null ? () => drop(quote.whole) : null });
+      else if (known.drop === null && drop !== null) known.drop = () => drop(quote.whole);
+    }
+  }
+  return [...out.values()];
+}

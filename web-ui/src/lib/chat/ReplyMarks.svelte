@@ -1,16 +1,19 @@
 <script lang="ts">
   import { untrack } from "svelte";
-  import { findPassageBlock, keepAnchors, passageOf, sessionAnchors, type MarkAnchor } from "./replyMarks";
+  import { findPassageBlock, keepAnchors, passageOf, quotesFrom, sessionAnchors, watchQuotes, type MarkAnchor, type SessionQuote } from "./replyMarks";
   import { anchorOf, markRange, passageRange } from "./replyMarksDom";
   import type { ChatBlock } from "./store.svelte";
 
   /**
-   * The passages a draft's reply tags quote, kept marked in the transcript
-   * for as long as each tag is in the draft, each with a small × at its end
-   * that lets it go (the composer drops the tag, and the mark goes with
-   * it). The draft is the one owner: `live` is what its tags stand for, and
-   * a mark exists only for one of those, so a send, a deleted tag and a
-   * cleared draft all end it.
+   * The passages that drafts' reply tags quote from this transcript, kept
+   * marked for as long as each tag is in its draft, each with a small × at
+   * its end that lets it go (the composer drops the tag, and the mark goes
+   * with it). The drafts are the one owner: every mounted composer tells
+   * what its tags quote and from which session (`replyMarks.ts`
+   * `publishQuotes`), and a mark exists only for one of those, so a send, a
+   * deleted tag and a cleared draft all end it. The draft need not be this
+   * chat's: a passage handed to kai's docked composer is marked here, where
+   * it was selected, without a × (kai's composer offers none).
    *
    * A mark is a `Range` painted by the CSS Custom Highlight API (the
    * message's DOM is never touched). A range dies when the transcript's
@@ -29,15 +32,24 @@
     scroller: HTMLElement | null;
     /** The positioned element the × floats in (the chat root). */
     host: HTMLElement | null;
-    /** What the draft's quote tags stand for (each tag's whole text); null
-     *  until the composer has said, and where marks are not kept. */
-    live: readonly string[] | null;
+    /** This view's own composer has told what its draft quotes: only then
+     *  is a remembered anchor with no tag known to be stale. */
+    ready: boolean;
     /** The conversation, for a mark with no memory of where it was made. */
     blocks: () => readonly ChatBlock[];
-    /** The × was pressed: take this tag out of the draft. */
-    onDrop: (whole: string) => void;
   }
-  let { sessionId, column, scroller, host, live, blocks, onDrop }: Props = $props();
+  let { sessionId, column, scroller, host, ready, blocks }: Props = $props();
+
+  /** What the window's drafts quote from this session's transcript. */
+  let live = $state.raw<SessionQuote[]>([]);
+  $effect(() => {
+    const id = sessionId;
+    const read = () => {
+      live = quotesFrom(id);
+    };
+    read();
+    return watchQuotes(read);
+  });
 
   const SIZE = 16;
   /** How long a way back keeps its passage marked. */
@@ -47,7 +59,7 @@
    *  registry is the picture, `spots` the ×s. */
   const marks = new Map<string, { range: Range; unmark: () => void }>();
   /** Where each × sits, in the host's box; none for a mark out of view. */
-  let spots = $state.raw<{ whole: string; x: number; y: number }[]>([]);
+  let spots = $state.raw<{ whole: string; x: number; y: number; drop: () => void }[]>([]);
   /** A mark with no anchor was looked for in this many blocks, in vain. */
   const sought = new Map<string, number>();
   let frame = 0;
@@ -56,7 +68,7 @@
     !range.collapsed && range.startContainer.isConnected && column !== null && column.contains(range.startContainer);
 
   /** The reply box made a tag for the passage in `range`: mark it now (the
-   *  composer names the tag in `live` in the same task), and remember where. */
+   *  composer publishes the tag in the same task), and remember where. */
   export function add(whole: string, range: Range): void {
     const anchor = anchorOf(range);
     if (anchor !== null) sessionAnchors(sessionId).set(whole, anchor);
@@ -99,7 +111,7 @@
 
   /** Every tag's passage marked where its row is mounted; nothing else. */
   function refresh(): void {
-    const wholes = live ?? [];
+    const wholes = live.map((q) => q.whole);
     for (const [whole, mark] of marks) {
       if (wholes.includes(whole)) continue;
       mark.unmark();
@@ -133,7 +145,8 @@
     const view = scroller.getBoundingClientRect();
     const next: typeof spots = [];
     for (const [whole, { range }] of marks) {
-      if (!alive(range)) continue;
+      const drop = live.find((q) => q.whole === whole)?.drop ?? null;
+      if (drop === null || !alive(range)) continue;
       let last: DOMRect | null = null;
       for (const rect of range.getClientRects()) if (rect.width > 0) last = rect;
       if (last === null) continue;
@@ -142,7 +155,7 @@
       const x = Math.min(last.right - SIZE / 2, view.right - SIZE - 2);
       const y = last.top - SIZE + 4;
       if (y < view.top || y + SIZE > view.bottom) continue;
-      next.push({ whole, x: Math.round(x - frameBox.left), y: Math.round(y - frameBox.top) });
+      next.push({ whole, x: Math.round(x - frameBox.left), y: Math.round(y - frameBox.top), drop });
     }
     const same = next.length === spots.length && next.every((s, i) => s.whole === spots[i].whole && s.x === spots[i].x && s.y === spots[i].y);
     if (!same) spots = next;
@@ -158,7 +171,8 @@
 
   // The draft's tags changed (or the rows' element arrived): the marks follow.
   $effect(() => {
-    if (live !== null) keepAnchors(sessionId, live);
+    const wholes = live.map((q) => q.whole);
+    if (ready) keepAnchors(sessionId, wholes);
     void column;
     void scroller;
     void host;
@@ -168,7 +182,7 @@
 
   // While there is something to mark: rows mounting, unmounting and
   // re-rendering revive or drop ranges; scrolling and reflow move the ×s.
-  const watching = $derived((live?.length ?? 0) > 0);
+  const watching = $derived(live.length > 0);
   $effect(() => {
     const rows = column;
     const view = scroller;
@@ -212,7 +226,7 @@
       // The composer keeps the keyboard, and the page its selection.
       e.preventDefault();
     }}
-    onclick={() => onDrop(spot.whole)}
+    onclick={() => spot.drop()}
   >
     <svg viewBox="0 0 16 16" width="8" height="8" aria-hidden="true"><path d="M3.5 3.5l9 9M12.5 3.5l-9 9" /></svg>
   </button>
