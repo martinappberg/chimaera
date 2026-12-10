@@ -1726,7 +1726,26 @@
       blocks.push({ type: "image", media_type: img.media_type, data: img.data });
     }
     if (blocks.length === 0) return false;
-    return socket.send({ type: afterTurn ? "send_after_turn" : "send", blocks });
+    if (!socket.send({ type: afterTurn ? "send_after_turn" : "send", blocks })) return false;
+    // A sleeping chat holds the message for the process it now starts; it
+    // shows as sent meanwhile.
+    store.holdSleepSend(text, blocks.filter((b) => b.type === "image").length);
+    store.markWakeAsked();
+    return true;
+  }
+
+  /** At most one `wake` this often while the chat is awake: there it only
+   *  counts as activity, so the chat is not put to sleep under the user. */
+  const WAKE_EVERY_MS = 30_000;
+  let lastWakeAt = 0;
+  /** The user is writing: a sleeping chat starts its process now, so it is
+   *  ready by the time they send. Once per sleep. */
+  function wakeForTyping(): void {
+    const now = Date.now();
+    if (store.asleep ? store.resuming : now - lastWakeAt < WAKE_EVERY_MS) return;
+    if (!socket.send({ type: "wake" })) return;
+    lastWakeAt = now;
+    store.markWakeAsked();
   }
 
   /** A thread's reply, sent to the conversation it was started from. The
@@ -4125,6 +4144,31 @@
          page with newer transcript rows omitted in between. Page forward or
          jump first, so chronology remains visually honest. -->
     {#if !visible || atLiveEdge}
+    <!-- Sent to a sleeping chat: drawn as the delivered message its echo
+         replaces in place once the woken process reads it. -->
+    {#each store.sleepSends as send (send.key)}
+      <div class="msg user">
+        {#if send.text.length > 0}
+          <div class="bubble-row">
+            <div class="bubble">
+              <UserFold>
+                <UserText {terminals} {onOpenTerminal}
+                  text={send.text}
+                  onOpenPath={openProsePath}
+                  resolvePaths={prosePaths}
+                  openQuestions={store.openQuestions}
+                />
+              </UserFold>
+            </div>
+          </div>
+        {/if}
+        {#if send.attachments > 0}
+          <span class="bubble-meta">
+            <span class="attach">{unsavedImages({ attachments: send.attachments, attachmentPaths: [] })}</span>
+          </span>
+        {/if}
+      </div>
+    {/each}
     {#each pinnedPermissions as request (request.requestId)}
       {#if request.plan !== null}
         <PlanApprovalCard
@@ -4187,6 +4231,15 @@
             <span></span>
           </span>
         {/if}
+      </div>
+    {:else if store.resuming}
+      <!-- A sleeping chat's process starting: the thinking line's place, the
+           transcript untouched. -->
+      <div class="status-row" aria-live={visible ? "polite" : "off"}>
+        <span class="status-spark">
+          <SessionGlyph kind="agent" {agentKind} size={12} state="alive" />
+        </span>
+        <span class="status-label">{store.startupDetail ?? "Resuming…"}</span>
       </div>
     {/if}
 
@@ -4626,6 +4679,7 @@
     {onSubmit}
     {voiceTerms}
     onDraftState={(active) => (composerEngaged = active)}
+    onIntent={wakeForTyping}
     onQuoteTags={(quotes) => (draftQuotes = quotes)}
     onInterrupt={interrupt}
     {stopConfirm}

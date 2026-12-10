@@ -111,6 +111,7 @@ export type SettingsMap = {
   "mastermind.enabled": boolean;
   "agents.autoCompact": "agent" | "on" | "off";
   "agents.autoCompactAt": "agent" | "50" | "55" | "60" | "65" | "70" | "75" | "80" | "85" | "90";
+  "agents.sleepAfterMinutes": number;
   "dashboard.landing": "auto" | "never";
   "dashboard.cardDensity": "auto" | "comfortable" | "compact";
   "notifications.turnFinished": boolean;
@@ -415,6 +416,22 @@ const DEFS = {
     ],
     scope: "daemon",
     note: "Applies to sessions started or resumed after the change.",
+  },
+  // Read by the daemon's idle sweep (chat/sleep.rs); it caps the value at a
+  // week. Claude, Codex and Antigravity chats sleep on their own; others
+  // only by hand (their resume is too slow to go unnoticed).
+  "agents.sleepAfterMinutes": {
+    title: "Sleep Idle Chats After",
+    category: "Agents",
+    description:
+      "Minutes a chat sits idle before its agent process is stopped to free memory. The chat stays open and starts again on your next message. 0 keeps every agent running.",
+    type: "integer",
+    default: 60,
+    min: 0,
+    max: 10080,
+    step: 5,
+    unit: "min",
+    scope: "daemon",
   },
 
   // --- Dashboard ---------------------------------------------------------------

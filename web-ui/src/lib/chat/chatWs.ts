@@ -25,6 +25,9 @@ export interface ChatSessionInfo {
   id: string;
   agent: string;
   alive: boolean;
+  /** The idle chat's process is stopped and the chat stays open (`alive`
+   *  stays true); absent when false. */
+  asleep?: boolean;
   exit_status: number | null;
   native_session_id: string | null;
   model: string | null;

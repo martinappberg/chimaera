@@ -2356,3 +2356,21 @@ The trigger: a Claude chat ran a `run_in_background` command, the daemon restart
 ### Gate (Pass 74)
 
 - `CHIMAERA_TEST_AGY_ACP=~/.chimaera/agents/agy/1.5.26/bin/agy cargo test -p chimaera-agent --test acp_live antigravity_session_allow_covers_later_mcp_calls -- --ignored --test-threads=1 --nocapture` — passed (`agy 1.5.26`, 11 s): a stand-in `probe` MCP server, two `ping` calls in one turn, one card answered with Allow for this session, the second call ran with no card. `antigravity_stream_replay_and_resume` (stream, replay, resume, approvals, controls) — passed on the same build (58 s). `grok_stream_replay_and_resume` (grok 1.0.70) and `cursor_stream_replay_and_resume` (cursor-agent 2026.10.14-941492e) — passed, unchanged by this path (their asks offer `allow_always`).
+
+
+
+## Pass 75 — 2026-12-10 — Sleep and wake: what a resume drops, how fast each agent comes back
+
+### Findings
+
+- Start-to-ready times for a resumed process, per agent, and the cache read of a resumed 498k-token Claude conversation: [cross-agent.md](cross-agent.md#sleep-and-wake).
+- Claude 2.1.337: a `destination: "session"` permission rule is gone after `--resume`; `apply_flag_settings {settings: {permissions}}` restores rules and additional directories, merged over the `--settings` file ([claude-code.md](claude-code.md#models-effort-ultracode-and-fallbacks)). `SessionStart` hooks fire on every resume.
+- One Codex app-server can hold several threads and unloads an unsubscribed one after about a minute (four threads: about 630 MB loaded, about 190 MB after 70 s), and one `agy acp` process can hold several sessions. Not adopted: a process per chat keeps a crash to one chat, and stopping it frees everything.
+- Neither Codex nor the ACP agents report work a tool left running, and stopping the process ends it.
+
+### Adopted
+
+- `lib.rs`: a session outlives its process (`Process::{Live, Stopping, Asleep}`), `ChatManager::{sleep, wake, busy, adopt_asleep, fail_wake}`, `AgentEvent::Asleep`, `DriverExit::Slept`, `ChatInfo.asleep`, held commands and `AgentCommand::while_asleep`, `SessionGrants` and the remembered process-only settings.
+- `claude.rs`, `codex.rs`, `acp.rs`: each records its session grants and gives them to the next process.
+- Server: `chat/sleep.rs` (the idle sweep, the wake, `POST /sessions/{id}/sleep`, the check for a command still running under Codex and ACP agents), and a restart that leaves chats with nothing to pick up asleep.
+

@@ -430,7 +430,8 @@ A chat session's truth is spread across several `AppState` locks. When you touch
 
 | Lock | Holds | Watch out for |
 |---|---|---|
-| `state.chat` (the `ChatManager`) | the live driver registry | dead `ProtocolError` entries are kept visible — presence ≠ alive. |
+| `state.chat` (the `ChatManager`) | the live driver registry | dead `ProtocolError` entries are kept visible — presence ≠ alive. A sleeping chat is `alive` with no process: ask `has_process()` before a kill or a wait, and close one with `chat::close_without_process`. |
+| `state.chat_waking` | sleeping chats whose process is being started | one wake per id; a sleep is refused meanwhile. |
 | `state.agents` | `AgentRecord` (state, title, files, `custom_title`) | survives a view switch; the identity that both surfaces share. |
 | `state.chat_recipes` | respawn recipe per id | retained by a PTY successor when launch/portable context must survive a round trip; always remove when the session ends. |
 | `state.chat_switching` | ids mid view-switch or startup cleanup | serialize entry (one switch per id); the exit path keys on it; startup cleanup uses "closed" and never creates a placeholder. |
@@ -474,6 +475,16 @@ CLI arguments always come from the matched manifest entry.
 ### Auth every new route
 
 **Auth every new route.** Chat WS uses first-frame token auth (`chat_authenticate`), same token as the rest. Don't add an unauthenticated endpoint.
+
+### Sleeping chats
+
+`chat/sleep.rs`. A chat that sat idle for `agents.sleepAfterMinutes` (default 60, 0 = never) has its agent process stopped and stays what it was: the same row, journal, recipe, `AgentRecord`, MCP key and attached sockets (`ChatManager::sleep`; the engine's side is in [cross-agent.md](../chimaera-agent/protocol/cross-agent.md#sleep-and-wake)). Nothing in the daemon has to know a chat is asleep to reach it: every sender goes through `ChatManager::command_as`, which holds the command and calls the wake hook registered by `sleep::start`; `wake` respawns the chat from its stored recipe, resuming the native conversation, and the held commands reach the new process first. A wake that cannot start a process ends the chat with the reason in its transcript (`fail_wake`).
+
+- **What keeps a chat awake.** The engine's `busy()` (a turn, a waiting message, a pending ask, background or scheduled work, a goal, Remote Control), then what only the daemon knows: an `AgentState` of running or needs-permission, a view switch, a worktree still being checked out, a wake in progress, a missing recipe. Codex and the ACP agents do not report work a tool left running, so for them `leaves_processes` reads the process table (`ps -axo pid=,ppid=,etime=`) and refuses while any descendant of the agent started after its first tool call: older ones are the MCP servers it launched itself. An unreadable table counts as busy. A refusal by the sweep restarts the chat's idle clock, so `ps` runs once per idle period, not every minute.
+- **Which chats sleep by themselves.** `sleeps_by_itself`: Claude, Codex and Antigravity, whose resumed process is ready in well under two seconds. Cursor and Grok Build sleep only through the route.
+- **The exit path.** `DriverExit::Slept` settles nothing: `handle_chat_exit` returns at once and the signal task drops only the stopped process's unwritten edits. A chat closed while asleep gets no exit, so `delete_session`, close-all and the Mastermind retire call `close_without_process`.
+- **Restart.** `resurrect_chat` leaves a chat asleep (`ChatManager::adopt_asleep`) when it resumes a conversation and its ledger carryover holds nothing to pick up: no interrupted work, jobs, running goal or bridge. Its row and transcript are there at once and its process starts with the first message. Everything else starts at boot as before.
+- **The window's part.** `{"type":"wake"}` on the chat socket when the user starts typing: a sleeping chat starts now, a running one counts it as activity. The row and the `ready` frame carry `asleep: true` (absent otherwise); `alive` stays true.
 
 ### Kill-then-respawn
 

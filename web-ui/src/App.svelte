@@ -54,6 +54,7 @@
     listWorkspaces,
     renameSession,
     moveSession,
+    sleepSession,
     setNewInWorktree,
     wantsWorktree,
     worktreeInUse,
@@ -4588,6 +4589,11 @@
     }
   }
 
+  /** The rail's "Put to sleep": the daemon says why a chat stays awake. */
+  function putToSleep(id: string): void {
+    sleepSession(id).catch((err) => showFlash(err instanceof Error ? err.message : String(err)));
+  }
+
   /** The rail's "New thread…": the composer's card, beside the row it was
    *  asked from, loaded with the first ask (it stays out of the entry). */
   let NewThreadView = $state<typeof NewThreadPopover | null>(null);
@@ -5522,6 +5528,9 @@
                   { label: "Rename…", onSelect: () => startRename(s) },
                   ...(wt !== null
                     ? [{ label: "Open worktree in new window", onSelect: () => void keptWorktree.openWindow(wt) }]
+                    : []),
+                  ...(s.ui === "chat" && s.alive && s.asleep !== true
+                    ? [{ label: "Put to sleep", onSelect: () => putToSleep(s.id) }]
                     : []),
                   { label: "Kill session", onSelect: () => requestKill(s) },
                 ]);

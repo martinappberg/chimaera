@@ -155,6 +155,19 @@ Pass 32). What the process held is `Carryover`; the server snapshots it
 BEFORE the stop, because the teardown journals the bridge off and an empty
 background set.
 
+### A session outlives its process
+
+An idle session's process can be stopped while the session stays registered
+(`ChatManager::sleep`): `ChatInfo.alive` stays true and `asleep` is set, so
+`contains(id)` and `alive` both hold for a session with no process. Ask
+`ChatInfo::has_process()` before stopping or waiting on one; `kill` returns
+false for a sleeping session and no exit will follow. `ChatSession::busy()`
+is the only place that decides whether a session is idle enough to stop: a
+new kind of pending work belongs there. Commands for a sleeping session are
+held, never refused, and `AgentCommand::while_asleep` (an exhaustive match)
+says which of them start a process. The whole contract:
+[cross-agent.md](protocol/cross-agent.md#sleep-and-wake).
+
 ### Remote Control is process-owned
 
 Remote Control is process-owned on both wires: claude's bridge dies with the

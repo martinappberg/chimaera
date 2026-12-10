@@ -131,6 +131,12 @@ export interface Session {
    */
   ui?: "chat" | "term";
   /**
+   * A chat whose idle agent process the daemon stopped; the chat stays open
+   * (`alive` stays true) and starts again on its next message. Absent when
+   * false and on old daemons.
+   */
+  asleep?: boolean;
+  /**
    * The agent's own post-turn status line (claude post_turn_summary,
    * latest-wins): a one-line "where things stand" shown as the rail row's
    * second line. Chat sessions only; null/absent elsewhere or on old
@@ -873,6 +879,13 @@ export async function closeThreadSuggestion(
       body: JSON.stringify({ state }),
     }),
   );
+}
+
+/** Stop chat `id`'s agent process and keep the chat (the rail's "Put to
+ *  sleep"). Rejects with the daemon's finished sentence when it must stay
+ *  awake. */
+export async function sleepSession(id: string): Promise<void> {
+  await json<void>(await api(`/sessions/${id}/sleep`, { method: "POST" }));
 }
 
 /** Hand `text` (a reply of the thread `id`) to the agent it is a thread of,
