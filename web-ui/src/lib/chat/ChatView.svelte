@@ -2656,8 +2656,8 @@
     const next = !thinkingOn;
     store.setThinking(next);
     if (!sendCommand({ type: "set_thinking", enabled: next }, "thinking change not sent")) {
-      // Keep the user's preference, but mark it unsynchronized so the existing
-      // connected-effect retries it on the next ready frame.
+      // Keep the user's preference, but mark it unsynchronized so the push
+      // effect retries it once the next connection has caught up.
       store.markThinkingPending();
     }
   }
@@ -2668,7 +2668,10 @@
   // re-syncs, and is marked only once the send actually leaves so an
   // undelivered push retries instead of stranding the chip out of sync.
   $effect(() => {
-    if (!hasThinking || !store.connected || store.thinkingPushed) return;
+    // Only once replay reaches the head: a fork's copied history carries the
+    // source agent's controls, and pushing on them mid-replay reached an
+    // agent without the switch as "does not support that chat control".
+    if (!hasThinking || !store.caughtUp || store.thinkingPushed) return;
     if (socket.send({ type: "set_thinking", enabled: thinkingOn })) {
       store.markThinkingPushed();
     }

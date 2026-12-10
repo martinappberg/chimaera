@@ -79,7 +79,18 @@ pub struct AcpAdapter {
     /// advertised as [`ACP_BYPASS_MODE`] / [`NO_PROMPT_MODE_LABEL`] and
     /// toggled by relaunching the session in place.
     pub launch_bypass: bool,
+    /// The most bytes of prompt text the agent reads: it cuts the rest off
+    /// the end, unannounced to the client. `agy acp` 1.5.x keeps 192,000
+    /// bytes of a `session/prompt`'s text (live, 2026-12-10), so a fork's
+    /// copied conversation is fitted beside the user's words rather than
+    /// pushing them past the cut. `None`: no cap known.
+    pub prompt_text_cap: Option<usize>,
 }
+/// See [`AcpAdapter::prompt_text_cap`].
+const AGY_PROMPT_TEXT_CAP: usize = 192_000;
+/// Room kept under a prompt cap for what the agent wraps around the text
+/// (agy's `<USER_REQUEST>` tags, the joins between blocks).
+const PROMPT_CAP_MARGIN: usize = 4 * 1024;
 /// Grok's own name for the mode and for the slash command that toggles it.
 const ALWAYS_APPROVE: &str = "always-approve";
 pub const GROK: AcpAdapter = AcpAdapter {
@@ -97,6 +108,7 @@ pub const GROK: AcpAdapter = AcpAdapter {
     // the turn's end, as live-verified.
     interjects: false,
     launch_bypass: false,
+    prompt_text_cap: None,
 };
 /// Google's standalone `agy-acp-server` (`agy_acp_server.par`). Deprecated: it serves a chat
 /// only when the installed agy predates `agy acp` (`AGY_CLI_CHAT_MIN`) or
@@ -113,6 +125,7 @@ pub const ANTIGRAVITY: AcpAdapter = AcpAdapter {
     steers: false,
     interjects: false,
     launch_bypass: false,
+    prompt_text_cap: Some(AGY_PROMPT_TEXT_CAP),
 };
 /// The agy CLI's own server, `agy acp`: the same agent kind and frames
 /// family, its own version line, form questions and mid-turn prompts.
@@ -134,6 +147,7 @@ pub const CURSOR: AcpAdapter = AcpAdapter {
     steers: false,
     interjects: false,
     launch_bypass: true,
+    prompt_text_cap: None,
 };
 
 /// Whether an Antigravity chat executable is Google's standalone ACP server
@@ -571,6 +585,10 @@ pub struct AcpMapper {
     interrupted: bool,
     coalescer: Coalescer,
     portable_context: Option<String>,
+    /// [`AcpAdapter::prompt_text_cap`].
+    prompt_text_cap: Option<usize>,
+    /// The running turn's prompt carried `portable_context`.
+    context_in_prompt: bool,
     restoring: bool,
     /// Grok advertises no modes; this adapter offers its always-approve
     /// toggle as one (see `offer_grok_modes`).
@@ -996,6 +1014,8 @@ impl AcpMapper {
             interrupted: false,
             coalescer: Coalescer::new(),
             portable_context: None,
+            prompt_text_cap: None,
+            context_in_prompt: false,
             restoring: false,
             grok_modes: false,
             rate_limit_sent: None,
@@ -1049,6 +1069,7 @@ impl AcpMapper {
         self.steers = adapter.steers;
         self.interjects = adapter.interjects;
         self.launch_bypass_offered = adapter.launch_bypass;
+        self.prompt_text_cap = adapter.prompt_text_cap;
         self.caps.commands.retain(|c| c != "send_if_running");
         if adapter.steers || adapter.interjects {
             self.caps.commands.push("send_if_running".into());
@@ -1528,8 +1549,33 @@ impl AcpMapper {
             return;
         }
         let mut prompt = Self::prompt_blocks(&item);
+        self.context_in_prompt = false;
         if let Some(context) = &self.portable_context {
-            prompt.insert(0, json!({"type":"text","text":context}));
+            // The handoff goes first, so an agent that cuts long prompts off
+            // the end would cut the user's own words: fit it beside them.
+            let fitted = match self.prompt_text_cap {
+                Some(cap) => {
+                    let words: usize = prompt
+                        .iter()
+                        .filter_map(|block| block["text"].as_str())
+                        .map(str::len)
+                        .sum();
+                    crate::model::fit_fork_context(
+                        context,
+                        cap.saturating_sub(words + PROMPT_CAP_MARGIN),
+                    )
+                }
+                None => Some(std::borrow::Cow::Borrowed(context.as_str())),
+            };
+            match fitted {
+                Some(context) => {
+                    prompt.insert(0, json!({"type":"text","text":context}));
+                    self.context_in_prompt = true;
+                }
+                None => step.events.push(AgentEvent::Notice {
+                    text: "This message is too long to send with the copied conversation: the agent gets it alone, and the conversation goes with your next message".into(),
+                }),
+            }
         }
         let turn = fresh_uuid();
         self.request(
@@ -2087,7 +2133,9 @@ impl AcpMapper {
         self.resume(step);
     }
     fn accept_context(&mut self, step: &mut DriverStep) {
-        if self.turn.is_some() && self.portable_context.take().is_some() {
+        // A prompt sent without the copy (it did not fit beside the
+        // message) leaves it held for the next one.
+        if self.turn.is_some() && self.context_in_prompt && self.portable_context.take().is_some() {
             step.events.push(AgentEvent::ForkContextConsumed);
         }
     }
@@ -3753,6 +3801,85 @@ mod tests {
                 .len(),
             1
         );
+    }
+    /// agy keeps 192,000 bytes of a prompt's text and cuts the rest off the
+    /// end (live, 2026-12-10): a long fork's copy once pushed the user's own
+    /// message past the cut. Fitted, both fit, and the newest row stays.
+    #[test]
+    fn a_fork_copy_is_fitted_under_antigravitys_prompt_cap() {
+        use crate::model::{FORK_OMISSION_ROW, FORK_TRANSCRIPT_BEGIN, FORK_TRANSCRIPT_END};
+        let rows: Vec<String> = (0..300)
+            .map(|n| {
+                format!(
+                    r#"{{"role":"user","content":"row {n} {}"}}"#,
+                    "z".repeat(900)
+                )
+            })
+            .collect();
+        let context = format!(
+            "frame\n{FORK_TRANSCRIPT_BEGIN}{}{FORK_TRANSCRIPT_END}",
+            rows.join("\n")
+        );
+        assert!(context.len() > AGY_PROMPT_TEXT_CAP);
+        let words = "w".repeat(20_000);
+        let mut m = mapper();
+        m.adopt(&ANTIGRAVITY_CLI);
+        m.portable_context = Some(context.clone());
+        let step = send(&mut m, &words);
+        let prompt = step.outbound[0]["params"]["prompt"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let sent = prompt[0]["text"].as_str().unwrap();
+        assert!(sent.len() + words.len() + PROMPT_CAP_MARGIN <= AGY_PROMPT_TEXT_CAP);
+        assert!(sent.contains("row 0 ") && sent.contains("row 299 "));
+        assert!(sent.contains(FORK_OMISSION_ROW));
+        assert_eq!(prompt[1]["text"], words);
+        // The whole copy is kept for a retry; only this prompt was fitted.
+        assert_eq!(m.portable_context.as_deref(), Some(context.as_str()));
+
+        // An agent with no known cap gets the copy as it is.
+        let mut grok = mapper();
+        grok.adopt(&GROK);
+        grok.portable_context = Some(context.clone());
+        let step = send(&mut grok, "go");
+        assert_eq!(step.outbound[0]["params"]["prompt"][0]["text"], context);
+    }
+    /// A first message too long to carry the copy goes alone, and the copy
+    /// stays held for the next message instead of being marked consumed.
+    #[test]
+    fn a_copy_that_did_not_fit_waits_for_the_next_message() {
+        use crate::model::{FORK_TRANSCRIPT_BEGIN, FORK_TRANSCRIPT_END};
+        let context = format!(
+            "frame\n{FORK_TRANSCRIPT_BEGIN}{}{FORK_TRANSCRIPT_END}",
+            r#"{"role":"user","content":"old"}"#
+        );
+        let mut m = mapper();
+        m.adopt(&ANTIGRAVITY_CLI);
+        m.portable_context = Some(context.clone());
+        let huge = "h".repeat(AGY_PROMPT_TEXT_CAP);
+        let step = send(&mut m, &huge);
+        let prompt = step.outbound[0]["params"]["prompt"].as_array().unwrap();
+        assert_eq!(prompt.len(), 1, "the message alone");
+        assert!(step
+            .events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Notice { .. })));
+        let id = step.outbound[0]["id"].clone();
+        let reply = m.on_frame(&json!({"method":"session/update","params":{"sessionId":"session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok"}}}}));
+        assert!(!reply
+            .events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ForkContextConsumed)));
+        m.on_frame(&json!({"id":id,"result":{"stopReason":"end_turn"}}));
+        let next = send(&mut m, "short");
+        assert_eq!(next.outbound[0]["params"]["prompt"][0]["text"], context);
+        let id = next.outbound[0]["id"].clone();
+        let done = m.on_frame(&json!({"id":id,"result":{"stopReason":"end_turn"}}));
+        assert!(done
+            .events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ForkContextConsumed)));
     }
     #[test]
     fn rejected_first_prompt_keeps_context_until_provider_accepts_it() {

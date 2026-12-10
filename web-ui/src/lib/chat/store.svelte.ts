@@ -1063,7 +1063,14 @@ export class ChatStore {
    *  never reached the daemon (its socket dropped), so it may be sent again. */
   liveEpoch = $state(0);
   /** A `ready` whose replay has not yet reached {@link replayHead}. */
-  private catchingUp = false;
+  private catchingUp = $state(false);
+  /** Connected and replayed up to the head the daemon advertised: the
+   *  controls and `init` the store holds are the live process's. Mid-replay
+   *  they can be an older process's, a fork's source agent among them, so
+   *  nothing is pushed to the driver on their word until then. */
+  get caughtUp(): boolean {
+    return this.connected && !this.catchingUp;
+  }
   /** Local clock minus the daemon's journal clock, sampled only from frames
    *  the socket delivered live past the replay head (a replayed frame's `ts`
    *  is its original time, so sampling one would read its age as skew): a

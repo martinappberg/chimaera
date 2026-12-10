@@ -2404,3 +2404,19 @@ Method: each CLI updated to its latest release, then three raw-client probes (st
 - `just chat-smoke-acp`: `antigravity_stream_replay_and_resume` and `antigravity_session_allow_covers_later_mcp_calls` passed on agy 1.5.28. `grok_stream_replay_and_resume` passed on grok 1.0.106 before the adoptions (the 1.0.70 driver against the new CLI); after them it could not complete: the login's rolling usage allowance ran out ("Rate limited"). The Full access resume was seen live in a raw-client probe (on mid-turn, the same turn's later `rm` and MCP call unasked; off again; a fresh process reports `yolo: false`) and in the first part of one driver run. `cursor_stream_replay_and_resume` fails on both 2026.12.10 and 2026.10.14 with "Upgrade your plan to continue": the login's plan state, which is why the Cursor pin did not move.
 - The `Interrupt` hook through a real daemon (isolated state dir, a Claude terminal on 2.1.341): `running` with a now-line during a shell call; Esc; `finished` within a second, now-line cleared, the Timeline episode closed as interrupted. Against the older builds: 2.1.333 `-p` warns about the unknown hook and its TUI stops on a settings dialog; 2.1.336 takes it.
 - `just check`: passed.
+
+## Pass 77 — 2026-12-10 — Antigravity cuts a long prompt off the end
+
+### Findings
+
+- A Claude chat forked to `agy acp` 1.5.28 answered that the copied conversation was cut and it could not see the user's message. agy's own transcript log of the first prompt holds `<USER_REQUEST>\n` and the text cut at exactly 192,000 bytes, then `<truncated 32180 bytes>`: the daemon's handoff (head 32 KiB + tail 184 KiB of rows, plus the host frame) went first, so the cut took the newest rows and the user's words ([acp.md](acp.md#turns-queue-and-cancellation)).
+- The same fork showed eight "This agent does not support that chat control" notices before its first message: the web UI pushed `set_thinking` while it replayed the copied Claude history, whose `capabilities` listed the switch, and the Antigravity driver answered each. Not a wire fact; fixed in the web UI (a setting is pushed only once replay reaches the head).
+
+### Adopted
+
+- `AcpAdapter::prompt_text_cap` (192,000 for both Antigravity servers) and `model::fit_fork_context`: the copy is fitted beside the user's text when the prompt is sent; the whole copy stays held for a retry.
+
+### Gate (Pass 77)
+
+- Live on `agy acp` 1.5.28 with Gemini 4 Neon: `antigravity_long_fork_copy_keeps_the_users_words` (a 250 KB copy, a code word in the user's message and another in the newest copied row: the reply named both) and `antigravity_stream_replay_and_resume` passed. Grok and Cursor were not run: their adapters have no cap and their prompts are unchanged.
+- Live in the app (isolated daemon, a stand-in Claude chat forked to `agy acp`): the UI without the fix journaled "This agent does not support that chat control" on opening the fork; with the fix, none.

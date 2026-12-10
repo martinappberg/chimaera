@@ -1438,7 +1438,11 @@ unused week reads 0%); an
   boundary the native API cannot represent exactly, or a source with no reusable native id — copies
   the normalized visible Chimaera prefix and installs a bounded vendor-neutral transcript as quiet
   system/developer context for Claude/Codex. ACP attaches it to the first real user prompt,
-  without an initialization turn. Copies include messages/tool results but not image bytes,
+  without an initialization turn. Antigravity reads only 192,000 bytes of a prompt and cuts the rest
+  off the end, so there the copy is fitted beside the user's words when they send, leaving out whole
+  rows from the middle (`acp.rs` `prompt_text_cap`, `model.rs` `fit_fork_context`). While a fork's
+  view replays the copied history it sends no setting to the new agent: the copy carries the source
+  agent's controls, not the destination's. Copies include messages/tool results but not image bytes,
   private reasoning or running tasks. The new journal retains the full copied visible prefix; only the
   model-facing handoff is head/tail capped. Neither path rolls files back, kills the source process,
   truncates its journal, or asks the destination agent to speak before the user sends something.
