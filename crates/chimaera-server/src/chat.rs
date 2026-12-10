@@ -379,6 +379,12 @@ pub(crate) fn spawn_signal_task(state: Arc<AppState>) {
                         state.changes.notify_waiters();
                     }
                 }
+                ChatSignal::Exit(id, DriverExit::Slept) => {
+                    // The chat lives on (`sleep`): only what belonged to
+                    // the stopped process goes.
+                    pending_edits.retain(|(s, _), _| s != &id);
+                    state.changes.notify_waiters();
+                }
                 ChatSignal::Exit(id, exit) => {
                     crate::history::observe_exit(&state, &id, &exit);
                     // A view switch / rewind respawns under the same id, and a
@@ -779,8 +785,36 @@ fn apply_chat_event(state: &Arc<AppState>, id: &str, ev: &AgentEvent) {
     }
 }
 
+/// Close a chat that has no process to stop: a sleeping one, or a dead one
+/// kept visible after an error. What the exit path does for a running chat
+/// (`spawn_signal_task`, [`handle_chat_exit`]) is done here directly, since
+/// no exit will come.
+pub(crate) fn close_without_process(state: &Arc<AppState>, info: &ChatInfo) {
+    let id = info.id.as_str();
+    state.chat.remove(id);
+    crate::mcp::forget_plan(id);
+    crate::mcp::forget_open_items(id);
+    crate::mcp::forget_thread_suggestions(id);
+    crate::lock(&state.chat_catalogs).remove(id);
+    state.comms.forget_session(id);
+    crate::plugins::runtime::session_ended(state, id);
+    crate::recents::retire_with_resume(
+        state,
+        id,
+        None,
+        None,
+        chimaera_agent::model::SessionUi::Chat,
+        info.native_session_id.clone(),
+    );
+}
+
 /// Settle the driver's exit without changing the user's chosen surface.
 async fn handle_chat_exit(state: &Arc<AppState>, id: &str, exit: DriverExit) {
+    // A sleep ends the process and nothing else: the chat, its plan, its
+    // open items and its recipe wait for the wake (`sleep`).
+    if matches!(exit, DriverExit::Slept) {
+        return;
+    }
     // What `update_plan`'s `advance` steps from, and the open items the
     // next `open_items` call stamps from, belong to this process.
     crate::mcp::forget_plan(id);
@@ -901,6 +935,7 @@ async fn handle_chat_exit(state: &Arc<AppState>, id: &str, exit: DriverExit) {
                 record.state = AgentState::Errored;
             }
         }
+        DriverExit::Slept => {}
         DriverExit::Clean(_) | DriverExit::Killed => {
             let resume = state
                 .chat
@@ -1218,6 +1253,11 @@ pub(crate) fn chat_session_json(
     // plan, no item, or the process is gone. Set after the literal, which is
     // at `json!`'s recursion limit.
     row["plan"] = json!(info.plan);
+    // Additive, and absent while a process runs: the chat is open with its
+    // agent process stopped (`sleep`).
+    if info.asleep {
+        row["asleep"] = json!(true);
+    }
     row["open_items"] = if info.open_items.is_empty() {
         serde_json::Value::Null
     } else {
@@ -1315,7 +1355,7 @@ async fn stop_for_respawn(
     currently_chat: bool,
 ) -> Result<(), String> {
     if currently_chat {
-        if state.chat.get(id).is_some_and(|i| i.alive) {
+        if state.chat.get(id).is_some_and(|i| i.has_process()) {
             state.chat.kill(id);
             wait_until_freed(
                 || !state.chat.contains(id),
@@ -2406,6 +2446,7 @@ fn control_only_switch_journal(path: &std::path::Path) -> bool {
             | AgentEvent::RemoteControl { .. }
             | AgentEvent::Schedule { .. }
             | AgentEvent::Goal { ended: None, .. }
+            | AgentEvent::Asleep
             | AgentEvent::Exited { .. } => {}
             _ => return false,
         }
@@ -4589,6 +4630,64 @@ pub(crate) async fn resurrect_chat(
         auto_compact: None,
         mode_override: None,
     };
+    // A chat with nothing to pick up comes back asleep: its row and its
+    // transcript are there at once, and its process starts with the first
+    // thing said to it (`sleep`) — a restart no longer starts every open
+    // chat's agent together. One the restart cut off mid-work, or that
+    // holds scheduled work, a running goal or the Remote Control bridge,
+    // starts now as before.
+    let nothing_waits = carry.as_ref().is_none_or(|c| {
+        !c.interrupted_work()
+            && !c.remote_control
+            && c.jobs.is_empty()
+            && c.goal.as_ref().is_none_or(|g| g.status == "paused")
+    });
+    let bridge_at_start = carry.is_none() && crate::lock(&state.settings).remote_control_at_start();
+    if let (true, Some(native)) = (
+        nothing_waits
+            && !bridge_at_start
+            && sleep::sleeps_by_itself(agent.kind)
+            && crate::lock(&state.settings).sleep_after().is_some()
+            && !state.stopping.load(std::sync::atomic::Ordering::Relaxed),
+        recipe.resume.clone(),
+    ) {
+        if let Some(record) = crate::lock(&state.agents).get_mut(&entry.id) {
+            record.spawn_cwd = Some(recipe.workspace_root.clone());
+        }
+        let seed = chimaera_agent::AsleepSeed {
+            id: entry.id.clone(),
+            agent: agent
+                .kind
+                .chat_adapter()
+                .map(|adapter| adapter.kind())
+                .unwrap_or(agent.kind.as_str())
+                .to_string(),
+            cwd: recipe.workspace_root.clone(),
+            created_at_ms: recipe.created_at_ms,
+            native_session_id: native,
+            model: recipe.model.clone(),
+            mode: None,
+            conversation_auto_compact: None,
+            carryover: carry.clone().unwrap_or_default(),
+        };
+        crate::lock(&state.chat_recipes).insert(entry.id.clone(), recipe);
+        return match state.chat.adopt_asleep(seed).await {
+            Ok(_) => {
+                crate::agents::spawn_agent_watch(
+                    state.clone(),
+                    entry.id.clone(),
+                    crate::history::StartedBy::Restart,
+                );
+                Ok(())
+            }
+            Err(err) => {
+                crate::lock(&state.chat_recipes).remove(&entry.id);
+                crate::lock(&state.agents).remove(&entry.id);
+                crate::lock(&state.session_workspaces).remove(&entry.id);
+                Err(err)
+            }
+        };
+    }
     // A stop that landed meanwhile: the entry stays in the ledger for the
     // next boot, and no process starts that the stop would not end.
     let spawned = if state.stopping.load(std::sync::atomic::Ordering::Relaxed) {
@@ -4707,7 +4806,7 @@ pub(crate) async fn stop_all_for_exit(state: &Arc<AppState>) {
         .chat
         .list()
         .into_iter()
-        .filter(|c| c.alive)
+        .filter(|c| c.has_process())
         .map(|c| c.id)
         .collect();
     if live.is_empty() {
@@ -4720,7 +4819,7 @@ pub(crate) async fn stop_all_for_exit(state: &Arc<AppState>) {
     // wait only outlasts a stalled pump.
     let stopped = || {
         live.iter()
-            .all(|id| !state.chat.get(id).is_some_and(|c| c.alive))
+            .all(|id| !state.chat.get(id).is_some_and(|c| c.has_process()))
     };
     match wait_until_freed(stopped, "chat agents still stopping at exit").await {
         Ok(()) => tracing::info!(
@@ -4869,6 +4968,8 @@ fn restart_message(carry: &chimaera_agent::Carryover, now_ms: u64) -> Option<Str
     Some(text)
 }
 
+pub(crate) mod sleep;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5000,6 +5101,7 @@ mod tests {
             cwd: std::path::PathBuf::from("/tmp"),
             created_at_ms: 0,
             alive: true,
+            asleep: false,
             exit_status: None,
             native_session_id: None,
             model: None,

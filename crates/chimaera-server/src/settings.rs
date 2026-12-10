@@ -234,6 +234,18 @@ impl SettingsStore {
         ((50..=90).contains(&percent) && percent % 5 == 0).then_some(percent)
     }
 
+    /// Daemon-consumed key: how long a chat sits idle before its agent
+    /// process is stopped (`chat::sleep`); `None` = never (0). Default an
+    /// hour: Claude's prompt cache lasts that long on a subscription, so a
+    /// chat woken later would have paid to re-read its context anyway.
+    pub(crate) fn sleep_after(&self) -> Option<std::time::Duration> {
+        let minutes = match self.map.get("agents.sleepAfterMinutes") {
+            Some(value) => value.as_u64().or_else(|| value.as_str()?.parse().ok())?,
+            None => 60,
+        };
+        (minutes > 0).then(|| std::time::Duration::from_secs(minutes.min(7 * 24 * 60) * 60))
+    }
+
     /// Daemon-consumed key: when a restart cut a chat's work off (a running
     /// turn, background commands / monitors / workflows), send the resumed
     /// agent one message saying what stopped (see `chat::resurrect_chat`).

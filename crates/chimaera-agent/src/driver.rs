@@ -245,6 +245,9 @@ pub struct DriverIo {
     pub native_ui_events: broadcast::Sender<Arc<NativeUiEvent>>,
     /// Ephemeral reads of driver-held state (a subagent's conversation).
     pub queries: mpsc::Receiver<DriverQuery>,
+    /// The child's pid once it is spawned (0 before): the id of the process
+    /// group a stop signals, so the host can see what a stop would end.
+    pub pid: Arc<std::sync::atomic::AtomicU32>,
 }
 
 /// How a driver task ended — the server's degrade logic keys on this. Clone
@@ -261,6 +264,10 @@ pub enum DriverExit {
     ProtocolError(String),
     /// We killed it (session close or toggle).
     Killed,
+    /// We stopped it because the chat was idle ([`crate::ChatManager::sleep`]).
+    /// The session stays registered, asleep, and is woken by its next
+    /// command. Reported by the manager's pump, never by a driver.
+    Slept,
 }
 
 pub trait AgentAdapter: Send + Sync {
@@ -541,7 +548,13 @@ pub async fn run_driver<D: Driver>(driver: D, spec: SpawnSpec, mut io: DriverIo)
         &env,
         &spec.env_remove,
     ) {
-        Ok(child) => child,
+        Ok(child) => {
+            io.pid.store(
+                child.pid().unwrap_or(0),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            child
+        }
         Err(err) => {
             let reason = format!("spawn failed: {err:#}");
             report_startup_failure(&io, driver.kind(), driver.executable(), &reason, "", None)

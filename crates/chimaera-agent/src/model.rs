@@ -656,6 +656,12 @@ pub enum AgentEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         status: Option<i32>,
     },
+    /// The agent process was stopped because the chat sat idle; the chat
+    /// stays open and the next command starts a process that resumes the
+    /// native conversation ([`crate::ChatManager::sleep`]). Journaled in
+    /// place of that process's `Exited`, and again when a daemon restart
+    /// leaves a chat asleep. An `Init` ends it.
+    Asleep,
     /// Delivery resolution for a `queued` UserMessage, matched by `id`:
     /// claude flushes its held FIFO after the current turn settles; codex
     /// resolves when the FIFO opens its next turn or the steer RPC answers.

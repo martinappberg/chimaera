@@ -34,8 +34,8 @@ pub mod transcript;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -51,6 +51,9 @@ use native_ui::{NativeUiCommand, NativeUiEvent, UI_EVENT_QUEUE, UI_QUEUE};
 pub type EventHook = Box<dyn Fn(&str, &Arc<SeqEvent>) + Send + Sync>;
 /// Called once when a driver ends (server: settle failed startup or retire).
 pub type ExitHook = Box<dyn Fn(&str, &DriverExit) + Send + Sync>;
+/// Called when a command arrives for a session that is asleep (server:
+/// start its process again). May fire more than once per wake; never blocks.
+pub type WakeHook = Box<dyn Fn(&str) + Send + Sync>;
 
 /// Bounded channels: an unresponsive driver stalls its callers instead of
 /// growing queues (login-node discipline).
@@ -248,6 +251,14 @@ impl Drop for EnqueueReservation<'_> {
     }
 }
 
+impl ChatInfo {
+    /// Whether an agent process is running for the session: a sleeping
+    /// session is `alive` without one.
+    pub fn has_process(&self) -> bool {
+        self.alive && !self.asleep
+    }
+}
+
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct ChatInfo {
     pub id: String,
@@ -255,6 +266,12 @@ pub struct ChatInfo {
     pub cwd: PathBuf,
     pub created_at_ms: u64,
     pub alive: bool,
+    /// The chat is open but has no agent process: it was idle, so its
+    /// process was stopped, and the next command starts one that resumes the
+    /// native conversation. `alive` stays true — nothing about the chat
+    /// ended. Additive.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub asleep: bool,
     pub exit_status: Option<i32>,
     /// The agent's own session/thread id — the toggle's resume handle.
     pub native_session_id: Option<String>,
@@ -490,7 +507,7 @@ impl BackgroundWork {
             } => {
                 self.agents.remove(id);
             }
-            AgentEvent::Exited { .. } => {
+            AgentEvent::Exited { .. } | AgentEvent::Asleep => {
                 self.tasks = 0;
                 self.agents.clear();
             }
@@ -615,7 +632,8 @@ impl MainThread {
             } => self.calls.retain(|c| &c.id != id),
             AgentEvent::TurnCompleted { .. }
             | AgentEvent::TurnAborted { .. }
-            | AgentEvent::Exited { .. } => {
+            | AgentEvent::Exited { .. }
+            | AgentEvent::Asleep => {
                 self.turn_since_ms = None;
                 self.calls.clear();
             }
@@ -755,7 +773,7 @@ impl Carryover {
                         set_at_ms: g.set_at_ms,
                     });
             }
-            AgentEvent::Exited { .. } => *self = Carryover::default(),
+            AgentEvent::Exited { .. } | AgentEvent::Asleep => *self = Carryover::default(),
             _ => {}
         }
     }
@@ -835,35 +853,202 @@ fn fold_session_metadata(info: &mut ChatInfo, ev: &AgentEvent) {
             info.plan = None;
             info.open_items.clear();
         }
+        // A sleeping chat is still open: its task list and open items stay
+        // on the row. Only what a process owns goes.
+        AgentEvent::Asleep => {
+            info.remote_control_url = None;
+            info.next_wake = None;
+        }
         _ => {}
     }
 }
 
-struct ChatSession {
-    /// Cleared by initialization or a submitted prompt; prior history also
-    /// makes a startup non-disposable. Kept off the public session wire.
-    unused_startup: AtomicBool,
+/// The channels into one driver process. They fail once it has exited.
+struct DriverLink {
     /// The pump's own event queue, weakly: the daemon's `annotate` rides it
     /// so its events take a seq in order with the driver's, while the
     /// channel still closes (ending the pump) when the driver drops its
     /// sender.
     annotate_tx: mpsc::WeakSender<AgentEvent>,
+    cmd_tx: mpsc::Sender<AgentCommand>,
+    native_ui_tx: mpsc::Sender<NativeUiCommand>,
+    query_tx: mpsc::Sender<subagent::DriverQuery>,
+    kill_tx: watch::Sender<bool>,
+    /// The child's pid once spawned (0 before); see [`DriverIo::pid`].
+    pid: Arc<AtomicU32>,
+}
+
+/// Where a session stands with its agent process. A session outlives its
+/// processes: the journal, the broadcast and the folded info are the
+/// session's, so an attached client stays attached across a sleep and a wake.
+enum Process {
+    Live(DriverLink),
+    /// Asked to stop for a sleep. The link is kept until the exit so the
+    /// stop signal stays readable; commands no longer go to it.
+    Stopping(DriverLink),
+    Asleep,
+}
+
+struct ProcessState {
+    process: Process,
+    /// Commands that arrived while no process could take them, in order.
+    /// The next process is handed them first. At most [`CMD_QUEUE`].
+    held: VecDeque<AgentCommand>,
+    /// The stopped process's [`Carryover`], for the wake to re-establish
+    /// what a resume does not (ultracode).
+    slept: Carryover,
+}
+
+/// Why [`ChatManager::sleep`] left a session running. The words are shown to
+/// a user who asked for the sleep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Busy(pub &'static str);
+
+impl fmt::Display for Busy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for Busy {}
+
+struct ChatSession {
+    /// Cleared by initialization or a submitted prompt; prior history also
+    /// makes a startup non-disposable. Kept off the public session wire.
+    unused_startup: AtomicBool,
+    /// The running process reported `Init`: before that a stop would cut a
+    /// handshake, not an idle agent.
+    initialized: AtomicBool,
+    /// When the session was last busy or took a command (epoch ms): what
+    /// an idle timeout counts from. Events an idle agent keeps reporting
+    /// (usage, limits) do not move it.
+    last_activity_ms: AtomicU64,
+    /// When the running process made its first tool call (epoch ms, 0
+    /// before one): a child process older than this is the agent's own (an
+    /// MCP server it launched), a younger one may be something a tool left
+    /// running.
+    first_tool_ms: AtomicU64,
+    process: Mutex<ProcessState>,
+    /// One `absorb` at a time: an event journaled for a sleeping session
+    /// must not reach clients out of seq order with a waking driver's.
+    absorb_order: tokio::sync::Mutex<()>,
     info: Mutex<ChatInfo>,
     background_work: Mutex<BackgroundWork>,
     main_thread: Mutex<MainThread>,
     pending_asks: Mutex<HashSet<(u8, String)>>,
     carryover: Mutex<Carryover>,
     journal: Arc<Journal>,
-    cmd_tx: mpsc::Sender<AgentCommand>,
     events_tx: broadcast::Sender<Arc<SeqEvent>>,
-    native_ui_tx: mpsc::Sender<NativeUiCommand>,
     native_ui_events: broadcast::Sender<Arc<NativeUiEvent>>,
-    query_tx: mpsc::Sender<subagent::DriverQuery>,
-    kill_tx: watch::Sender<bool>,
     /// Serializes reservations with channel enqueue so driver echoes consume
     /// the manager's FIFO in exactly the command order.
     command_order: tokio::sync::Mutex<()>,
     command_budget: Mutex<CommandBudget>,
+}
+
+impl ChatSession {
+    fn is_asleep(&self) -> bool {
+        self.info.lock().expect("info lock").asleep
+    }
+
+    fn stopping(&self) -> bool {
+        matches!(
+            self.process.lock().expect("process lock").process,
+            Process::Stopping(_)
+        )
+    }
+
+    /// Read the live process's channels; `None` while there is none to
+    /// talk to (stopping for a sleep, or asleep).
+    fn link<T>(&self, read: impl FnOnce(&DriverLink) -> T) -> Option<T> {
+        match &self.process.lock().expect("process lock").process {
+            Process::Live(link) => Some(read(link)),
+            Process::Stopping(_) | Process::Asleep => None,
+        }
+    }
+
+    /// Ask the process to stop (polite, then SIGKILL after the grace
+    /// period). False when there is none or it is already gone.
+    fn stop_process(&self) -> bool {
+        match &self.process.lock().expect("process lock").process {
+            Process::Live(link) | Process::Stopping(link) => link.kill_tx.send(true).is_ok(),
+            Process::Asleep => false,
+        }
+    }
+
+    /// The one answer to "would stopping this process cut anything off or
+    /// lose anything a resume does not bring back?". Everything here is
+    /// folded from the driver's own events.
+    fn busy(&self) -> Option<Busy> {
+        let (alive, asleep, background_running) = {
+            let info = self.info.lock().expect("info lock");
+            (info.alive, info.asleep, info.background_running)
+        };
+        if !alive || asleep || self.link(|_| ()).is_none() {
+            return Some(Busy("it is not running"));
+        }
+        if !self.initialized.load(Ordering::Relaxed) {
+            return Some(Busy("it is still starting"));
+        }
+        let carry = self.carryover.lock().expect("carryover lock").clone();
+        let in_turn = self
+            .main_thread
+            .lock()
+            .expect("main thread lock")
+            .snapshot()
+            .is_some();
+        if carry.turn_in_flight || in_turn {
+            return Some(Busy("it is working"));
+        }
+        if self
+            .command_budget
+            .lock()
+            .expect("command budget lock")
+            .sends
+            != 0
+        {
+            return Some(Busy("a message is waiting to be delivered"));
+        }
+        if !self
+            .pending_asks
+            .lock()
+            .expect("pending asks lock")
+            .is_empty()
+        {
+            return Some(Busy("it is waiting for an answer"));
+        }
+        if background_running > 0 || !carry.background.is_empty() {
+            return Some(Busy("it has work running in the background"));
+        }
+        // A wakeup dies with the process, and jobs fire only while one runs.
+        if carry.wakeup.is_some() || !carry.jobs.is_empty() {
+            return Some(Busy("it has scheduled work"));
+        }
+        // A goal starts the agent's next turn by itself.
+        if carry.goal.is_some_and(|goal| goal.status != "paused") {
+            return Some(Busy("it is working toward a goal"));
+        }
+        if carry.remote_control {
+            return Some(Busy("Remote Control is on"));
+        }
+        None
+    }
+}
+
+/// What [`ChatManager::adopt_asleep`] needs to stand a session up without a
+/// process.
+pub struct AsleepSeed {
+    pub id: String,
+    /// The adapter kind (`"claude"`, `"codex"`, an ACP agent's).
+    pub agent: String,
+    pub cwd: PathBuf,
+    pub created_at_ms: Option<u64>,
+    pub native_session_id: String,
+    pub model: Option<String>,
+    pub mode: Option<String>,
+    pub conversation_auto_compact: Option<bool>,
+    /// What the last process held (the restart ledger's), for the wake.
+    pub carryover: Carryover,
 }
 
 /// What a WS bridge gets on attach. `replay` covers everything after the
@@ -910,6 +1095,7 @@ pub struct ChatManager {
     index: Arc<JournalIndex>,
     on_event: EventHook,
     on_exit: ExitHook,
+    on_wake: OnceLock<WakeHook>,
     /// The newest model catalog each agent kind advertised on an `Init`
     /// (claude `initialize.models`, codex `model/list`) — the launcher's
     /// live source for a launch-time model list, replacing the curated
@@ -938,6 +1124,7 @@ impl ChatManager {
             journal_dir,
             on_event,
             on_exit,
+            on_wake: OnceLock::new(),
             latest_models: Mutex::new(HashMap::new()),
             journals: Mutex::new(HashMap::new()),
         }
@@ -986,13 +1173,17 @@ impl ChatManager {
         mut spec: SpawnSpec,
     ) -> Result<ChatInfo> {
         let id = spec.session_id.clone();
-        {
+        // A sleeping session is woken by a spawn under its id: the same
+        // session takes the new process. Any other session under this id
+        // refuses the spawn.
+        let sleeper = {
             let sessions = self.sessions.lock().expect("sessions lock");
-            anyhow::ensure!(
-                !sessions.contains_key(&id),
-                "chat session {id} already exists"
-            );
-        }
+            match sessions.get(&id) {
+                Some(session) if session.is_asleep() => Some(Arc::clone(session)),
+                Some(_) => anyhow::bail!("chat session {id} already exists"),
+                None => None,
+            }
+        };
 
         // A respawn of the same id while the previous process's journal is
         // still alive continues THAT journal: same writer thread, same ring,
@@ -1004,7 +1195,10 @@ impl ChatManager {
         // still in flight, and leave two writers on one file. Nothing
         // interleaves: `Exited` is the harness's last event, so the previous
         // pump appends nothing after it.
-        let journal = self.journal_for(&id)?;
+        let journal = match &sleeper {
+            Some(session) => Arc::clone(&session.journal),
+            None => self.journal_for(&id)?,
+        };
         // A resumed conversation's row starts with the task list and open
         // items its journal last held, so a restart does not blank them
         // until the agent next restates them. Nothing is journaled for it:
@@ -1040,9 +1234,14 @@ impl ChatManager {
         }
         let (cmd_tx, cmd_rx) = mpsc::channel(CMD_QUEUE);
         let (ev_tx, mut ev_rx) = mpsc::channel::<AgentEvent>(EVENT_QUEUE);
-        let (events_tx, _) = broadcast::channel(BROADCAST_QUEUE);
         let (native_ui_tx, native_ui_rx) = mpsc::channel(UI_QUEUE);
-        let (native_ui_events, _) = broadcast::channel(UI_EVENT_QUEUE);
+        let (events_tx, native_ui_events) = match &sleeper {
+            Some(session) => (session.events_tx.clone(), session.native_ui_events.clone()),
+            None => (
+                broadcast::channel(BROADCAST_QUEUE).0,
+                broadcast::channel(UI_EVENT_QUEUE).0,
+            ),
+        };
         let (query_tx, query_rx) = mpsc::channel(subagent::QUERY_QUEUE);
         let (kill_tx, kill_rx) = watch::channel(false);
 
@@ -1106,7 +1305,7 @@ impl ChatManager {
                 .expect("fresh driver event queue has room for lifecycle reset");
         }
 
-        let info = ChatInfo {
+        let fresh_info = ChatInfo {
             id: id.clone(),
             agent: adapter.kind().to_string(),
             cwd: spec.cwd.clone(),
@@ -1114,6 +1313,7 @@ impl ChatManager {
             // age survives the restart; a fresh spawn stamps now.
             created_at_ms: spec.created_at_ms.unwrap_or_else(now_ms),
             alive: true,
+            asleep: false,
             exit_status: None,
             native_session_id: spec.pinned_native_id.clone(),
             model: spec.initial_model.clone(),
@@ -1131,24 +1331,14 @@ impl ChatManager {
             conversation_auto_compact: spec.conversation_auto_compact,
             steers_running: false,
         };
-        let session = Arc::new(ChatSession {
-            unused_startup: AtomicBool::new(journal.last_seq() == 0),
+        let link = DriverLink {
             annotate_tx: ev_tx.downgrade(),
-            info: Mutex::new(info.clone()),
-            background_work: Mutex::new(BackgroundWork::default()),
-            main_thread: Mutex::new(MainThread::default()),
-            pending_asks: Mutex::new(HashSet::new()),
-            carryover: Mutex::new(Carryover::default()),
-            journal: Arc::clone(&journal),
             cmd_tx,
-            events_tx: events_tx.clone(),
             native_ui_tx,
-            native_ui_events: native_ui_events.clone(),
             query_tx,
             kill_tx,
-            command_order: tokio::sync::Mutex::new(()),
-            command_budget: Mutex::new(CommandBudget::default()),
-        });
+            pid: Arc::new(AtomicU32::new(0)),
+        };
 
         let handle = adapter
             .spawn(
@@ -1158,42 +1348,91 @@ impl ChatManager {
                     events: ev_tx,
                     kill: kill_rx,
                     native_ui_commands: native_ui_rx,
-                    native_ui_events,
+                    native_ui_events: native_ui_events.clone(),
                     queries: query_rx,
+                    pid: Arc::clone(&link.pid),
                 },
             )
             .context("spawn agent driver")?;
 
-        // Authoritative uniqueness check: the early `ensure!` is only a
-        // fast-path guard, so re-validate at insert time. A concurrent spawn
-        // of the same id that slipped past the first check would otherwise
-        // orphan this just-spawned driver (its Arc dropped from the registry
-        // while the child keeps running). On a lost race, signal the driver to
-        // shut down and bail — no unkillable orphan.
-        {
-            use std::collections::hash_map::Entry;
-            let mut sessions = self.sessions.lock().expect("sessions lock");
-            match sessions.entry(id.clone()) {
-                Entry::Occupied(_) => {
-                    let _ = session.kill_tx.send(true);
-                    anyhow::bail!("chat session {id} already exists");
+        let (session, info) = match sleeper {
+            Some(session) => {
+                {
+                    let mut state = session.process.lock().expect("process lock");
+                    // Two wakes can both have seen the session asleep; the
+                    // first to get here owns it. The loser's driver is told
+                    // to stop, and its events die with its unread queue.
+                    if !matches!(state.process, Process::Asleep) {
+                        let _ = link.kill_tx.send(true);
+                        anyhow::bail!("chat session {id} already exists");
+                    }
+                    // What arrived while it slept goes first, in order. The
+                    // queue is new and holds at most CMD_QUEUE commands.
+                    while let Some(cmd) = state.held.pop_front() {
+                        let _ = link.cmd_tx.try_send(cmd);
+                    }
+                    state.process = Process::Live(link);
                 }
-                Entry::Vacant(slot) => {
-                    slot.insert(Arc::clone(&session));
-                }
+                session.initialized.store(false, Ordering::Relaxed);
+                session.first_tool_ms.store(0, Ordering::Relaxed);
+                session.last_activity_ms.store(now_ms(), Ordering::Relaxed);
+                let info = {
+                    let mut info = session.info.lock().expect("info lock");
+                    info.asleep = false;
+                    info.clone()
+                };
+                (session, info)
             }
-        }
+            None => {
+                let session = Arc::new(ChatSession {
+                    unused_startup: AtomicBool::new(journal.last_seq() == 0),
+                    initialized: AtomicBool::new(false),
+                    last_activity_ms: AtomicU64::new(now_ms()),
+                    first_tool_ms: AtomicU64::new(0),
+                    process: Mutex::new(ProcessState {
+                        process: Process::Live(link),
+                        held: VecDeque::new(),
+                        slept: Carryover::default(),
+                    }),
+                    absorb_order: tokio::sync::Mutex::new(()),
+                    info: Mutex::new(fresh_info.clone()),
+                    background_work: Mutex::new(BackgroundWork::default()),
+                    main_thread: Mutex::new(MainThread::default()),
+                    pending_asks: Mutex::new(HashSet::new()),
+                    carryover: Mutex::new(Carryover::default()),
+                    journal: Arc::clone(&journal),
+                    events_tx,
+                    native_ui_events,
+                    command_order: tokio::sync::Mutex::new(()),
+                    command_budget: Mutex::new(CommandBudget::default()),
+                });
+                // Authoritative uniqueness check: the early lookup is only a
+                // fast-path guard, so re-validate at insert time. A
+                // concurrent spawn of the same id that slipped past it would
+                // otherwise orphan this just-spawned driver (its Arc dropped
+                // from the registry while the child keeps running). On a
+                // lost race, signal the driver to shut down and bail — no
+                // unkillable orphan.
+                use std::collections::hash_map::Entry;
+                let mut sessions = self.sessions.lock().expect("sessions lock");
+                match sessions.entry(id.clone()) {
+                    Entry::Occupied(_) => {
+                        session.stop_process();
+                        anyhow::bail!("chat session {id} already exists");
+                    }
+                    Entry::Vacant(slot) => {
+                        slot.insert(Arc::clone(&session));
+                    }
+                }
+                (session, fresh_info)
+            }
+        };
 
         let manager = Arc::clone(self);
         tokio::spawn(async move {
             while let Some(ev) = ev_rx.recv().await {
                 manager.absorb(&id, &session, ev).await;
             }
-            session
-                .command_budget
-                .lock()
-                .expect("command budget lock")
-                .clear();
             // Driver dropped its event sender. Drain the journal writer before
             // announcing the exit, so the registry slot only frees once the
             // file is settled — otherwise a view toggle's append_marker could
@@ -1204,6 +1443,29 @@ impl ChatManager {
                 Ok(exit) => exit,
                 Err(err) => DriverExit::ProtocolError(format!("driver task panicked: {err}")),
             };
+            let slept = {
+                let mut state = session.process.lock().expect("process lock");
+                let stopping = matches!(state.process, Process::Stopping(_));
+                if stopping {
+                    state.process = Process::Asleep;
+                }
+                stopping
+            };
+            if slept {
+                // A driver that ended without its `Exited` (a panic) left
+                // nothing for `absorb` to turn into the sleep's own event.
+                if !session.is_asleep() {
+                    manager.absorb(&id, &session, AgentEvent::Asleep).await;
+                    session.journal.sync_async().await;
+                }
+                (manager.on_exit)(&id, &DriverExit::Slept);
+                return;
+            }
+            session
+                .command_budget
+                .lock()
+                .expect("command budget lock")
+                .clear();
             {
                 let mut info = session.info.lock().expect("info lock");
                 info.alive = false;
@@ -1219,6 +1481,23 @@ impl ChatManager {
 
     /// Journal + broadcast one event and fold it into the session info.
     async fn absorb(&self, id: &str, session: &ChatSession, mut ev: AgentEvent) {
+        let _order = session.absorb_order.lock().await;
+        // A process stopped for a sleep did not end the chat: its exit is
+        // journaled as the sleep it was.
+        if matches!(ev, AgentEvent::Exited { .. }) && session.stopping() {
+            ev = AgentEvent::Asleep;
+        }
+        if matches!(ev, AgentEvent::ToolCall { .. }) {
+            let _ = session.first_tool_ms.compare_exchange(
+                0,
+                now_ms(),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
+        if matches!(ev, AgentEvent::Init { .. }) {
+            session.initialized.store(true, Ordering::Relaxed);
+        }
         if matches!(ev, AgentEvent::Init { .. } | AgentEvent::UserMessage { .. }) {
             session.unused_startup.store(false, Ordering::Relaxed);
         }
@@ -1283,7 +1562,9 @@ impl ChatManager {
                 AgentEvent::TurnCompleted { .. } | AgentEvent::TurnAborted { .. } => {
                     asks.retain(|(kind, _)| *kind == 2)
                 }
-                AgentEvent::Init { .. } | AgentEvent::Exited { .. } => asks.clear(),
+                AgentEvent::Init { .. } | AgentEvent::Exited { .. } | AgentEvent::Asleep => {
+                    asks.clear()
+                }
                 _ => {}
             }
             !asks.is_empty()
@@ -1427,8 +1708,10 @@ impl ChatManager {
                 }
                 AgentEvent::Exited { status } => {
                     info.alive = false;
+                    info.asleep = false;
                     info.exit_status = *status;
                 }
+                AgentEvent::Asleep => info.asleep = true,
                 _ => {}
             }
         }
@@ -1488,6 +1771,9 @@ impl ChatManager {
         }
         let entry = session.journal.append(ev).await;
         let _ = session.events_tx.send(Arc::clone(&entry));
+        if session.busy().is_some() {
+            session.last_activity_ms.store(now_ms(), Ordering::Relaxed);
+        }
         (self.on_event)(id, &entry);
     }
 
@@ -1522,7 +1808,8 @@ impl ChatManager {
     /// Ephemeral UI requests never reserve a turn or enter the journal.
     pub fn native_ui(&self, id: &str, command: NativeUiCommand) -> Result<()> {
         self.get_session(id)?
-            .native_ui_tx
+            .link(|link| link.native_ui_tx.clone())
+            .context("Native UI is busy or disconnected")?
             .try_send(command)
             .map_err(|_| anyhow::anyhow!("Native UI is busy or disconnected"))
     }
@@ -1538,8 +1825,17 @@ impl ChatManager {
         live: bool,
     ) -> Result<subagent::SubagentTranscript> {
         let (reply, answer) = tokio::sync::oneshot::channel();
-        self.get_session(id)?
-            .query_tx
+        let session = self.get_session(id)?;
+        let Some(query_tx) = session.link(|link| link.query_tx.clone()) else {
+            // The read needs the live driver: start it, and let the view's
+            // own retry find it.
+            if session.is_asleep() {
+                self.wake(id);
+                anyhow::bail!("the agent is starting; try again in a moment");
+            }
+            anyhow::bail!("the agent is no longer running");
+        };
+        query_tx
             .try_send(subagent::DriverQuery::SubagentTranscript {
                 agent_id: agent_id.to_string(),
                 live,
@@ -1576,9 +1872,12 @@ impl ChatManager {
         };
         // Socket teardown must release Claude's attached window even when a
         // burst of renders has temporarily filled the command queue.
+        let Some(native_ui_tx) = session.link(|link| link.native_ui_tx.clone()) else {
+            return;
+        };
         let _ = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            session.native_ui_tx.send(command),
+            native_ui_tx.send(command),
         )
         .await;
     }
@@ -1609,7 +1908,35 @@ impl ChatManager {
         } else {
             None
         };
-        let permit = session.cmd_tx.reserve().await.context("driver gone")?;
+        session.last_activity_ms.store(now_ms(), Ordering::Relaxed);
+        let cmd_tx = {
+            let mut state = session.process.lock().expect("process lock");
+            match &state.process {
+                Process::Live(link) => link.cmd_tx.clone(),
+                // No process can take it now: hold it for the next one and
+                // ask for that process. A session whose wake failed is dead
+                // (`fail_wake`), not asleep.
+                Process::Stopping(_) | Process::Asleep => {
+                    anyhow::ensure!(
+                        matches!(state.process, Process::Stopping(_)) || session.is_asleep(),
+                        "driver gone"
+                    );
+                    anyhow::ensure!(
+                        state.held.len() < CMD_QUEUE,
+                        "the agent is still starting; try again in a moment"
+                    );
+                    state.held.push_back(cmd);
+                    drop(state);
+                    session.unused_startup.store(false, Ordering::Relaxed);
+                    if let Some(reservation) = &mut reservation {
+                        reservation.disarm();
+                    }
+                    self.wake(id);
+                    return Ok(());
+                }
+            }
+        };
+        let permit = cmd_tx.reserve().await.context("driver gone")?;
         if reservation.is_some() {
             // Mark before enqueue: an exit can race the first prompt while
             // the driver is still negotiating and has not echoed it yet.
@@ -1629,20 +1956,244 @@ impl ChatManager {
     /// pump's own queue, so it takes its seq in order with the driver's
     /// events. Never waits: a dead session or a full queue is an error the
     /// caller reports.
-    pub fn annotate(&self, id: &str, ev: AgentEvent) -> Result<()> {
+    pub fn annotate(self: &Arc<Self>, id: &str, ev: AgentEvent) -> Result<()> {
         let session = self.get_session(id)?;
-        let tx = session.annotate_tx.upgrade().context("driver gone")?;
-        tx.try_send(ev)
-            .map_err(|err| anyhow::anyhow!("event queue unavailable: {err}"))
+        match session.link(|link| link.annotate_tx.clone()) {
+            Some(tx) => tx
+                .upgrade()
+                .context("driver gone")?
+                .try_send(ev)
+                .map_err(|err| anyhow::anyhow!("event queue unavailable: {err}")),
+            // A sleeping session has no pump: journal it directly. `absorb`
+            // serializes per session, so it still takes its seq in order.
+            None if session.is_asleep() || session.stopping() => {
+                let manager = Arc::clone(self);
+                let id = id.to_string();
+                tokio::spawn(async move {
+                    manager.absorb(&id, &session, ev).await;
+                });
+                Ok(())
+            }
+            None => anyhow::bail!("driver gone"),
+        }
     }
 
     /// Ask the driver to shut the child down (polite, then SIGKILL after the
     /// grace period). The pump reports the exit through the usual hooks.
     pub fn kill(&self, id: &str) -> bool {
         match self.get_session(id) {
-            Ok(session) => session.kill_tx.send(true).is_ok(),
+            Ok(session) => session.stop_process(),
             Err(_) => false,
         }
+    }
+
+    /// The server's way to start a sleeping session's process again
+    /// ([`ChatManager::spawn`] with a resuming spec). Set once at startup.
+    pub fn on_wake(&self, hook: WakeHook) {
+        let _ = self.on_wake.set(hook);
+    }
+
+    /// Ask for a sleeping session's process: what a command does, and what
+    /// a client does when its user is about to type. Nothing for a session
+    /// that is running.
+    pub fn wake(&self, id: &str) {
+        let asleep = self
+            .get_session(id)
+            .is_ok_and(|session| session.is_asleep() || session.stopping());
+        if asleep {
+            if let Some(hook) = self.on_wake.get() {
+                hook(id);
+            }
+        }
+    }
+
+    /// Stop an idle session's process and keep the session: its row, its
+    /// journal and its attached clients stay, and the next command starts a
+    /// process that resumes the native conversation. Refused with the reason
+    /// while anything would be cut off or lost: a turn, a held or queued
+    /// message, a pending answer, background or scheduled work, an active
+    /// goal, the Remote Control bridge. The exit is reported to the exit
+    /// hook as [`DriverExit::Slept`] once the process is gone.
+    pub async fn sleep(&self, id: &str) -> std::result::Result<(), Busy> {
+        let Ok(session) = self.get_session(id) else {
+            return Err(Busy("it is not running"));
+        };
+        // Commands are ordered behind this lock, so none can slip into the
+        // process between the check and the stop.
+        let _order = session.command_order.lock().await;
+        if let Some(busy) = session.busy() {
+            return Err(busy);
+        }
+        let carry = session.carryover.lock().expect("carryover lock").clone();
+        let mut state = session.process.lock().expect("process lock");
+        let Process::Live(link) = std::mem::replace(&mut state.process, Process::Asleep) else {
+            return Err(Busy("it is not running"));
+        };
+        if link.kill_tx.send(true).is_err() {
+            // The driver is already gone; its own exit is on the way.
+            state.process = Process::Live(link);
+            return Err(Busy("it is not running"));
+        }
+        state.slept = carry;
+        state.process = Process::Stopping(link);
+        Ok(())
+    }
+
+    /// Why [`Self::sleep`] would refuse right now; `None` when it would not.
+    pub fn busy(&self, id: &str) -> Option<Busy> {
+        match self.get_session(id) {
+            Ok(session) => session.busy(),
+            Err(_) => Some(Busy("it is not running")),
+        }
+    }
+
+    /// The live process's group id (its child's pid): every process a stop
+    /// would signal is in it. `None` without a spawned process.
+    pub fn process_group(&self, id: &str) -> Option<u32> {
+        let session = self.get_session(id).ok()?;
+        let pid = session.link(|link| link.pid.load(Ordering::Relaxed))?;
+        (pid != 0).then_some(pid)
+    }
+
+    /// When the running process made its first tool call (epoch ms); `None`
+    /// before one, and for a session without a process.
+    pub fn first_tool_ms(&self, id: &str) -> Option<u64> {
+        let session = self.get_session(id).ok()?;
+        session.link(|_| ())?;
+        let at = session.first_tool_ms.load(Ordering::Relaxed);
+        (at != 0).then_some(at)
+    }
+
+    /// Whether the session is asleep with its process gone: what a wake
+    /// waits for (the `asleep` flag is set as soon as the stop is seen).
+    pub fn is_asleep(&self, id: &str) -> bool {
+        self.get_session(id).is_ok_and(|session| {
+            let state = session.process.lock().expect("process lock");
+            matches!(state.process, Process::Asleep)
+        })
+    }
+
+    /// Count the user's attention as activity: an idle timeout starts over.
+    pub fn touch(&self, id: &str) {
+        if let Ok(session) = self.get_session(id) {
+            session.last_activity_ms.store(now_ms(), Ordering::Relaxed);
+        }
+    }
+
+    /// How long the session has been idle: since it was last busy, took a
+    /// command or was touched.
+    pub fn idle_ms(&self, id: &str) -> Option<u64> {
+        let session = self.get_session(id).ok()?;
+        Some(now_ms().saturating_sub(session.last_activity_ms.load(Ordering::Relaxed)))
+    }
+
+    /// What the process stopped by the last [`Self::sleep`] held, for the
+    /// wake to re-establish.
+    pub fn slept_carryover(&self, id: &str) -> Option<Carryover> {
+        let session = self.get_session(id).ok()?;
+        let state = session.process.lock().expect("process lock");
+        Some(state.slept.clone())
+    }
+
+    /// Register a session with no process: a chat a daemon restart leaves
+    /// asleep instead of starting. Its journal is reopened, so an attaching
+    /// client replays the conversation, and the first command wakes it.
+    pub async fn adopt_asleep(self: &Arc<Self>, seed: AsleepSeed) -> Result<ChatInfo> {
+        let id = seed.id.clone();
+        anyhow::ensure!(!self.contains(&id), "chat session {id} already exists");
+        let journal = self.journal_for(&id)?;
+        let reopened = journal.reopened();
+        let info = ChatInfo {
+            id: id.clone(),
+            agent: seed.agent,
+            cwd: seed.cwd,
+            created_at_ms: seed.created_at_ms.unwrap_or_else(now_ms),
+            alive: true,
+            asleep: true,
+            exit_status: None,
+            native_session_id: Some(seed.native_session_id),
+            model: seed.model,
+            current_mode: seed.mode,
+            pending_permission: false,
+            status_detail: None,
+            status_category: None,
+            status_needs_action: false,
+            remote_control_url: None,
+            background_running: 0,
+            next_wake: None,
+            goal: None,
+            plan: reopened.plan.clone(),
+            open_items: reopened.open_items.clone(),
+            conversation_auto_compact: seed.conversation_auto_compact,
+            steers_running: false,
+        };
+        let session = Arc::new(ChatSession {
+            unused_startup: AtomicBool::new(false),
+            initialized: AtomicBool::new(false),
+            last_activity_ms: AtomicU64::new(now_ms()),
+            first_tool_ms: AtomicU64::new(0),
+            process: Mutex::new(ProcessState {
+                process: Process::Asleep,
+                held: VecDeque::new(),
+                slept: seed.carryover,
+            }),
+            absorb_order: tokio::sync::Mutex::new(()),
+            info: Mutex::new(info.clone()),
+            background_work: Mutex::new(BackgroundWork::default()),
+            main_thread: Mutex::new(MainThread::default()),
+            pending_asks: Mutex::new(HashSet::new()),
+            carryover: Mutex::new(Carryover::default()),
+            journal,
+            events_tx: broadcast::channel(BROADCAST_QUEUE).0,
+            native_ui_events: broadcast::channel(UI_EVENT_QUEUE).0,
+            command_order: tokio::sync::Mutex::new(()),
+            command_budget: Mutex::new(CommandBudget::default()),
+        });
+        {
+            use std::collections::hash_map::Entry;
+            let mut sessions = self.sessions.lock().expect("sessions lock");
+            match sessions.entry(id.clone()) {
+                Entry::Occupied(_) => anyhow::bail!("chat session {id} already exists"),
+                Entry::Vacant(slot) => {
+                    slot.insert(Arc::clone(&session));
+                }
+            }
+        }
+        // The journal ends with the old daemon's `Exited` (or mid-stream,
+        // after a hard stop): say what the chat is now, so a replay does
+        // not read as an ended one.
+        self.absorb(&id, &session, AgentEvent::Asleep).await;
+        Ok(info)
+    }
+
+    /// A sleeping session's process could not be started. The session ends
+    /// here, visibly: the reason is journaled as a fatal error, what was
+    /// held for the process is dropped, and the entry stays in the registry
+    /// dead, like any session whose driver broke.
+    pub async fn fail_wake(&self, id: &str, message: String) {
+        let Ok(session) = self.get_session(id) else {
+            return;
+        };
+        {
+            let mut state = session.process.lock().expect("process lock");
+            if !matches!(state.process, Process::Asleep) {
+                return;
+            }
+            state.held.clear();
+        }
+        self.absorb(
+            id,
+            &session,
+            AgentEvent::Error {
+                message,
+                fatal: true,
+                sign_in: false,
+            },
+        )
+        .await;
+        // `Exited` clears the Send budget and marks the info dead.
+        self.absorb(id, &session, AgentEvent::Exited { status: None })
+            .await;
     }
 
     /// Drop a (dead) session from the registry. The journal file stays — it
@@ -1785,6 +2336,7 @@ mod tests {
             cwd: PathBuf::from("/workspace"),
             created_at_ms: 0,
             alive: true,
+            asleep: false,
             exit_status: None,
             native_session_id: None,
             model: model.map(str::to_string),

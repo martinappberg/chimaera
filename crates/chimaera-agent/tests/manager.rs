@@ -3533,3 +3533,146 @@ async fn a_start_gate_holds_the_agent_until_its_folder_is_ready() {
         "a closed chat holds no gate, which is how the embedder knows to undo its folder"
     );
 }
+
+/// An idle session's process is stopped and the session stays: the same
+/// attachment sees the sleep as `Asleep` (never `Exited`), the next send is
+/// held, asks for a process, and reaches the resumed one first, in seq order.
+#[tokio::test]
+async fn an_idle_session_sleeps_and_its_next_send_wakes_it() {
+    let mut fx = fixture();
+    let (wake_tx, mut wakes) = mpsc::unbounded_channel();
+    fx.manager.on_wake(Box::new(move |id| {
+        let _ = wake_tx.send(id.to_string());
+    }));
+    fx.manager
+        .spawn(&ClaudeAdapter, spec("s-z", &fx.cwd, "normal"))
+        .expect("spawn");
+    let att = fx.manager.attach("s-z", 0).expect("attach");
+    let (mut seen, mut rx) = (att.replay.clone(), att.live);
+    assert_eq!(
+        fx.manager.busy("s-z").map(|b| b.0),
+        Some("it is still starting")
+    );
+    if !seen.iter().any(|e| matches!(e.ev, AgentEvent::Init { .. })) {
+        wait_for(&mut rx, &mut seen, "Init", |ev| {
+            matches!(ev, AgentEvent::Init { .. })
+        })
+        .await;
+    }
+    assert_eq!(fx.manager.busy("s-z"), None);
+
+    fx.manager.sleep("s-z").await.expect("sleep");
+    wait_for(&mut rx, &mut seen, "Asleep", |ev| {
+        matches!(ev, AgentEvent::Asleep)
+    })
+    .await;
+    assert_eq!(fx.exits.recv().await.as_deref(), Some("s-z:Slept"));
+    assert!(!seen
+        .iter()
+        .any(|e| matches!(e.ev, AgentEvent::Exited { .. })));
+    let info = fx.manager.get("s-z").expect("still registered");
+    assert!(info.alive && info.asleep);
+    assert_eq!(
+        fx.manager.sleep("s-z").await.map_err(|b| b.0),
+        Err("it is not running")
+    );
+    assert!(!fx.manager.kill("s-z"), "no process to stop");
+
+    send_text(&fx, "s-z", "run it").await;
+    assert_eq!(wakes.recv().await.as_deref(), Some("s-z"));
+    let mut again = spec("s-z", &fx.cwd, "normal");
+    again.resumes = true;
+    let info = fx.manager.spawn(&ClaudeAdapter, again).expect("wake");
+    assert!(info.alive && !info.asleep);
+    wait_for(
+        &mut rx,
+        &mut seen,
+        "the held send",
+        |ev| matches!(ev, AgentEvent::UserMessage { text, .. } if text == "run it"),
+    )
+    .await;
+    wait_for(&mut rx, &mut seen, "TurnStarted", |ev| {
+        matches!(ev, AgentEvent::TurnStarted { .. })
+    })
+    .await;
+    let seqs: Vec<u64> = dedup_by_seq(&seen).iter().map(|e| e.seq).collect();
+    assert!(seqs.windows(2).all(|w| w[0] < w[1]), "seq order: {seqs:?}");
+    assert_eq!(fx.manager.busy("s-z").map(|b| b.0), Some("it is working"));
+    assert!(fx.manager.sleep("s-z").await.is_err());
+    assert!(fx.manager.kill("s-z"));
+}
+
+/// A session that will resume itself is never put to sleep: a job fires
+/// only while its process runs.
+#[tokio::test]
+async fn a_session_with_scheduled_work_does_not_sleep() {
+    let fx = fixture();
+    let mut first = spec("s-job", &fx.cwd, "loop");
+    first.env = vec![("FAKE_LOOP_TICKS".into(), "0".into())];
+    fx.manager.spawn(&ClaudeAdapter, first).expect("spawn");
+    let att = fx.manager.attach("s-job", 0).expect("attach");
+    let (mut seen, mut rx) = (att.replay.clone(), att.live);
+    send_text(&fx, "s-job", "/loop check the deploy").await;
+    wait_for(&mut rx, &mut seen, "turn end", |ev| {
+        matches!(ev, AgentEvent::TurnCompleted { .. })
+    })
+    .await;
+    assert_eq!(
+        fx.manager.sleep("s-job").await.map_err(|b| b.0),
+        Err("it has scheduled work")
+    );
+    assert!(fx
+        .manager
+        .get("s-job")
+        .is_some_and(|i| i.alive && !i.asleep));
+    assert!(fx.manager.kill("s-job"));
+}
+
+/// A wake that cannot start a process ends the session visibly: the reason
+/// is journaled as a fatal error and later commands are refused.
+#[tokio::test]
+async fn a_failed_wake_ends_the_session_with_its_reason() {
+    let mut fx = fixture();
+    fx.manager
+        .spawn(&ClaudeAdapter, spec("s-f", &fx.cwd, "normal"))
+        .expect("spawn");
+    let att = fx.manager.attach("s-f", 0).expect("attach");
+    let (mut seen, mut rx) = (att.replay.clone(), att.live);
+    if !seen.iter().any(|e| matches!(e.ev, AgentEvent::Init { .. })) {
+        wait_for(&mut rx, &mut seen, "Init", |ev| {
+            matches!(ev, AgentEvent::Init { .. })
+        })
+        .await;
+    }
+    fx.manager.sleep("s-f").await.expect("sleep");
+    assert_eq!(fx.exits.recv().await.as_deref(), Some("s-f:Slept"));
+    send_text(&fx, "s-f", "hello").await;
+    fx.manager
+        .fail_wake("s-f", "the agent could not be started".into())
+        .await;
+    wait_for(
+        &mut rx,
+        &mut seen,
+        "the fatal error",
+        |ev| matches!(ev, AgentEvent::Error { fatal: true, message, .. } if message.contains("could not be started")),
+    )
+    .await;
+    wait_for(&mut rx, &mut seen, "Exited", |ev| {
+        matches!(ev, AgentEvent::Exited { .. })
+    })
+    .await;
+    let info = fx.manager.get("s-f").expect("kept, dead");
+    assert!(!info.alive && !info.asleep);
+    let refused = fx
+        .manager
+        .command(
+            "s-f",
+            AgentCommand::Send {
+                blocks: vec![ContentBlock::Text {
+                    text: "again".into(),
+                }],
+            },
+        )
+        .await;
+    assert!(refused.is_err());
+}
