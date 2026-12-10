@@ -3673,15 +3673,48 @@ async fn a_sleeping_session_hands_over_what_it_held() {
     send_text(&fx, "s-held", "for the next one").await;
     let held = fx.manager.take_held("s-held");
     assert!(
-        matches!(held.as_slice(), [AgentCommand::Send { .. }]),
+        matches!(held.as_slice(), [(AgentCommand::Send { .. }, None)]),
         "held: {held:?}"
     );
     assert!(fx.manager.take_held("s-held").is_empty());
     assert!(fx.manager.annotations_settled("s-held"));
-
-    assert!(fx.manager.fail_wake("s-held", "no binary".into()).await);
+    // Retired: nothing more is held by a session nobody will wake.
     assert!(fx.manager.get("s-held").is_some_and(|info| !info.alive));
-    assert!(!fx.manager.fail_wake("s-held", "again".into()).await);
+    let late = fx
+        .manager
+        .command(
+            "s-held",
+            AgentCommand::Send {
+                blocks: vec![ContentBlock::Text {
+                    text: "too late".into(),
+                }],
+            },
+        )
+        .await;
+    assert!(late.is_err(), "a retired session refuses commands");
+    assert!(!fx.manager.fail_wake("s-held", "gone".into()).await);
+}
+
+/// A wake that cannot start a process ends the sleeping session, once.
+#[tokio::test]
+async fn a_failed_wake_ends_the_session_once() {
+    let mut fx = fixture();
+    fx.manager
+        .spawn(&ClaudeAdapter, spec("s-fail", &fx.cwd, "normal"))
+        .expect("spawn");
+    let att = fx.manager.attach("s-fail", 0).expect("attach");
+    let (mut seen, mut rx) = (att.replay.clone(), att.live);
+    if !seen.iter().any(|e| matches!(e.ev, AgentEvent::Init { .. })) {
+        wait_for(&mut rx, &mut seen, "Init", |ev| {
+            matches!(ev, AgentEvent::Init { .. })
+        })
+        .await;
+    }
+    fx.manager.sleep("s-fail").await.expect("sleep");
+    assert_eq!(fx.exits.recv().await.as_deref(), Some("s-fail:Slept"));
+    assert!(fx.manager.fail_wake("s-fail", "no binary".into()).await);
+    assert!(fx.manager.get("s-fail").is_some_and(|info| !info.alive));
+    assert!(!fx.manager.fail_wake("s-fail", "again".into()).await);
 }
 
 /// A session that will resume itself is never put to sleep: a job fires

@@ -892,8 +892,9 @@ enum Process {
 struct ProcessState {
     process: Process,
     /// Commands that arrived while no process could take them, in order.
-    /// The next process is handed them first. At most [`CMD_QUEUE`].
-    held: VecDeque<AgentCommand>,
+    /// The next process is handed them first. At most [`CMD_QUEUE`]. Each
+    /// keeps the origin it was sent with, for a successor session.
+    held: VecDeque<(AgentCommand, Option<&'static str>)>,
     /// The stopped process's [`Carryover`], for the wake to re-establish
     /// what a resume does not (ultracode).
     slept: Carryover,
@@ -1442,7 +1443,8 @@ impl ChatManager {
                     // Settings the stopped process held in memory, then what
                     // arrived since. Both lists are capped at CMD_QUEUE; a
                     // held setting that repeats a remembered one wins.
-                    let held: Vec<AgentCommand> = state.held.drain(..).collect();
+                    let held: Vec<AgentCommand> =
+                        state.held.drain(..).map(|(cmd, _)| cmd).collect();
                     let sticky = state
                         .sticky
                         .iter()
@@ -2037,13 +2039,13 @@ impl ChatManager {
                     }
                     if class == model::WhileAsleep::Hold {
                         // The latest of a setting is the one that counts.
-                        state.held.retain(|held| !held.same_setting(&cmd));
+                        state.held.retain(|(held, _)| !held.same_setting(&cmd));
                     }
                     anyhow::ensure!(
                         state.held.len() < CMD_QUEUE,
                         "the agent is still starting; try again in a moment"
                     );
-                    state.held.push_back(cmd);
+                    state.held.push_back((cmd, origin));
                     // A setting waits for the process something else starts;
                     // during a stop one is coming anyway only if asked for.
                     let wake = class == model::WhileAsleep::Wake;
@@ -2109,13 +2111,21 @@ impl ChatManager {
                 let id = id.to_string();
                 tokio::spawn(async move {
                     let _turn = session.annotation_order.lock().await;
+                    // The event leaves the queue only once it is journaled:
+                    // an empty queue means settled (`annotations_settled`).
                     let next = session
                         .annotations
                         .lock()
                         .expect("annotations lock")
-                        .pop_front();
+                        .front()
+                        .cloned();
                     if let Some(ev) = next {
                         manager.absorb(&id, &session, ev).await;
+                        session
+                            .annotations
+                            .lock()
+                            .expect("annotations lock")
+                            .pop_front();
                     }
                 });
                 Ok(())
@@ -2368,16 +2378,24 @@ impl ChatManager {
         true
     }
 
-    /// Take what a session without a process holds for its next one: a
-    /// session about to be replaced under its id hands these to the
-    /// successor. Empty for a session with a process.
-    pub fn take_held(&self, id: &str) -> Vec<AgentCommand> {
+    /// Retire a session without a process that is about to be replaced
+    /// under its id, and take what it held for its next process, each with
+    /// the origin it was sent with: the successor is handed these. From
+    /// here the session refuses commands ("driver gone"), so none is held
+    /// by a session nobody will wake. Empty, and nothing retired, for a
+    /// session with a process.
+    pub fn take_held(&self, id: &str) -> Vec<(AgentCommand, Option<&'static str>)> {
         let Ok(session) = self.get_session(id) else {
             return Vec::new();
         };
         let mut state = session.process.lock().expect("process lock");
-        if matches!(state.process, Process::Live(_)) {
+        if !matches!(state.process, Process::Asleep) {
             return Vec::new();
+        }
+        {
+            let mut info = session.info.lock().expect("info lock");
+            info.asleep = false;
+            info.alive = false;
         }
         state.held.drain(..).collect()
     }

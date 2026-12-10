@@ -246,8 +246,25 @@ async fn process_table() -> Option<Vec<ProcessRow>> {
 /// Start a sleeping chat's process again. One wake per chat at a time; a
 /// failure ends the chat with the reason in its transcript.
 pub(crate) async fn wake(state: &Arc<AppState>, id: &str) {
-    if !crate::lock(&state.chat_waking).insert(id.to_string()) {
-        return;
+    // A view switch, rewind or fork owns the chat's lifecycle while its
+    // guard is held: wait for it, unmarked, so the switch's own exit
+    // handling is not refused. `ChatSwitchGuard::acquire` refuses while
+    // this wake is marked, and the mark is set before each look, so of a
+    // switch and a wake that start together exactly one goes on. A switch
+    // that replaced the chat took what it held (`stop_for_respawn`).
+    let deadline = tokio::time::Instant::now() + SWITCH_WAIT;
+    loop {
+        if !crate::lock(&state.chat_waking).insert(id.to_string()) {
+            return;
+        }
+        if !crate::lock(&state.chat_switching).contains_key(id) {
+            break;
+        }
+        crate::lock(&state.chat_waking).remove(id);
+        if tokio::time::Instant::now() >= deadline {
+            return;
+        }
+        tokio::time::sleep(STOP_WAIT_POLL).await;
     }
     let result = wake_inner(state, id).await;
     crate::lock(&state.chat_waking).remove(id);
@@ -275,18 +292,6 @@ async fn wake_inner(state: &Arc<AppState>, id: &str) -> Result<(), String> {
     };
     if !info.asleep || state.stopping.load(std::sync::atomic::Ordering::Relaxed) {
         return Ok(());
-    }
-    // A view switch, rewind or fork owns the chat's lifecycle while its
-    // guard is held: wait for it. `ChatSwitchGuard::acquire` refuses while
-    // this wake is marked, and the mark was set before this look, so of a
-    // switch and a wake that start together exactly one goes on. A switch
-    // that replaced the chat took what it held (`stop_for_respawn`).
-    let deadline = tokio::time::Instant::now() + SWITCH_WAIT;
-    while crate::lock(&state.chat_switching).contains_key(id) {
-        if tokio::time::Instant::now() >= deadline {
-            return Ok(());
-        }
-        tokio::time::sleep(STOP_WAIT_POLL).await;
     }
     // The sleep's stop may still be running: the session takes a new
     // process only once the old one is gone. The driver bounds its own stop

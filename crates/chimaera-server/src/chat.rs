@@ -57,6 +57,9 @@ pub(crate) struct CarriedResume {
     pub(crate) goal: Option<chimaera_agent::model::GoalState>,
 }
 
+/// A command a sleeping chat held, with the origin it was sent with.
+pub(crate) type HeldCommand = (chimaera_agent::model::AgentCommand, Option<&'static str>);
+
 /// Everything needed to respawn a chat session as a PTY TUI (the
 /// view toggle and lifecycle recovery).
 #[derive(Clone)]
@@ -4496,8 +4499,8 @@ pub(crate) async fn spawn_chat_session(
         // A sleeping chat this spawn replaced under its id held these for
         // its next process (`stop_for_respawn`).
         let held = crate::lock(&state.chat_held_over).remove(&id);
-        for cmd in held.into_iter().flatten() {
-            if let Err(err) = state.chat.command(&id, cmd).await {
+        for (cmd, origin) in held.into_iter().flatten() {
+            if let Err(err) = state.chat.command_as(&id, cmd, origin).await {
                 tracing::warn!(%id, %err, "a held command did not reach the new process");
             }
         }

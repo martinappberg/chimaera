@@ -49,7 +49,8 @@ export interface ChatSocketHandlers {
   onError(message: string): void;
   /** One command was refused (`command_failed` or `invalid_command`): the
    *  socket stays up and keeps reconnecting — surface it, don't die. */
-  onCommandFailed(message: string): void;
+  /** `wasSend`: the last command this socket sent was a message. */
+  onCommandFailed(message: string, wasSend: boolean): void;
   /** The socket dropped and is reconnecting; the UI is no longer live. */
   onDisconnected(): void;
   /** Highest seq applied so far — sent with auth so reconnects replay only the gap. */
@@ -122,7 +123,7 @@ export class ChatSocket {
           this.handlers.onError(delivery.message);
           break;
         case "command_failed":
-          this.handlers.onCommandFailed(delivery.message);
+          this.handlers.onCommandFailed(delivery.message, this.lastSent === "send");
           break;
         case "disconnected":
           this.handlers.onDisconnected();
@@ -278,8 +279,11 @@ export class ChatSocket {
   send(command: Record<string, unknown>): boolean {
     if (this.ws?.readyState !== WebSocket.OPEN) return false;
     this.ws.send(JSON.stringify(command));
+    this.lastSent = typeof command.type === "string" ? command.type : null;
     return true;
   }
+  /** The type of the last command sent: a refusal is that command's. */
+  private lastSent: string | null = null;
 
   close(): void {
     this.closed = true;

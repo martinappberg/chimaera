@@ -85,7 +85,7 @@ pub(crate) struct AppState {
     /// successor is handed them, and the switch's guard drops what is left.
     /// At most the engine's command queue per id.
     pub(crate) chat_held_over:
-        Mutex<std::collections::HashMap<String, Vec<chimaera_agent::model::AgentCommand>>>,
+        Mutex<std::collections::HashMap<String, Vec<crate::chat::HeldCommand>>>,
     /// The wake hook and the idle sweep are running (`chat::sleep::start`).
     pub(crate) chat_sleep_started: std::sync::atomic::AtomicBool,
     /// Chats opened before their worktree is checked out (id -> the gate
