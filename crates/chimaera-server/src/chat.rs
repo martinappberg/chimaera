@@ -36,7 +36,7 @@ impl std::fmt::Display for MastermindMcpUnavailable {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             formatter,
-            "{} needs Chimaera MCP tools to run as Mastermind. Check Settings → Agents → Chimaera MCP tools.",
+            "{} needs Chimaera MCP tools to run as kai. Check Settings → Agents → Chimaera MCP tools.",
             self.0.product_name()
         )
     }
@@ -1456,6 +1456,7 @@ async fn resolve_respawn_inputs(
         // The presence checks and the refresh (a read, maybe a rewrite) are
         // blocking fs: one trip off the reactor.
         let (probe_settings, probe_mcp) = (settings_path.clone(), mcp_path.clone());
+        let interrupt_hook = crate::agents::claude_interrupt_hook_now(state).await;
         // The reused settings name the SessionStart hook script and its
         // header file: written again, since a scrub may have taken them
         // alone (the hook would fail at every start and compaction).
@@ -1475,7 +1476,12 @@ async fn resolve_respawn_inputs(
                 return false;
             }
             let refreshed =
-                crate::agents::refresh_settings_compaction(&probe_settings, compaction, mcp_enabled)
+                crate::agents::refresh_settings_compaction(
+                    &probe_settings,
+                    compaction,
+                    mcp_enabled,
+                    interrupt_hook,
+                )
                 .and_then(|reused| {
                     if let (true, Some((runtime, id, key, port))) = (reused, &hook) {
                         crate::agents::write_hook_script(runtime, id, key, *port)?;
@@ -2120,7 +2126,7 @@ pub(crate) async fn handle_mode_command(
     if let Some(ws_id) = ws_id.as_deref() {
         if crate::workspaces::workspace_mastermind_mode(state, ws_id, id).is_some() {
             return is_no_prompt_mode(mode_id)
-                .then(|| Err("Mastermind chats use their own ask/auto mode".into()));
+                .then(|| Err("kai chats use their own ask/auto mode".into()));
         }
     }
     let (kind, supports_launch_bypass) = {
@@ -6816,7 +6822,7 @@ mod tests {
             "nothing was cut off"
         );
         assert!(!send(Some(&cut_off), false, false, true), "booted fresh");
-        assert!(!send(Some(&cut_off), true, true, true), "a Mastermind");
+        assert!(!send(Some(&cut_off), true, true, true), "kai");
         assert!(!send(Some(&cut_off), true, false, false), "setting off");
 
         let looping = Carryover {

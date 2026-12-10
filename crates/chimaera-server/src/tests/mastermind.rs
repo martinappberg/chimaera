@@ -405,7 +405,7 @@ async fn mcp_tier_gates_on_the_binding() {
     assert_eq!(
         listed,
         worker_tools(),
-        "workers get the base tier plus agent communication — never the Mastermind tier"
+        "workers get the base tier plus agent communication — never kai's tier"
     );
 
     // The call gate matches the listing: a worker naming a mastermind tool
@@ -425,7 +425,7 @@ async fn mcp_tier_gates_on_the_binding() {
         out["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("Mastermind"),
+            .contains("belongs to kai"),
         "{out}"
     );
 
@@ -623,7 +623,7 @@ async fn mastermind_messages_carry_direction_and_never_type_into_tuis() {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         let content = std::fs::read_to_string(&journal).unwrap_or_default();
-        if content.contains("from the workspace Mastermind")
+        if content.contains("from kai")
             && content.contains("status check: report progress")
             && content.contains("\"origin\":\"mastermind\"")
         {
@@ -660,7 +660,7 @@ async fn mastermind_messages_carry_direction_and_never_type_into_tuis() {
         .as_str()
         .unwrap_or("");
     assert!(
-        context.contains("from the workspace Mastermind") && context.contains("do the thing"),
+        context.contains("from kai") && context.contains("do the thing"),
         "{answer}"
     );
 
@@ -858,7 +858,7 @@ async fn workers_message_the_mastermind_and_ask_mode_keeps_it_in_the_inbox() {
         serde_json::json!({"to": "mastermind", "text": "hello?"}),
     )
     .await;
-    assert!(is_err && text.contains("no Mastermind"), "{text}");
+    assert!(is_err && text.contains("no kai"), "{text}");
 
     bind_as_mastermind(&state, &ws, &mm);
     let (is_err, text) = mcp_tool_call(
@@ -906,7 +906,7 @@ async fn workers_message_the_mastermind_and_ask_mode_keeps_it_in_the_inbox() {
         .as_str()
         .unwrap_or("");
     assert!(
-        context.contains("to the Mastermind") && context.contains("the loader API changed"),
+        context.contains("to kai") && context.contains("the loader API changed"),
         "{answer}"
     );
 
@@ -974,7 +974,10 @@ async fn switched_off_a_bound_mastermind_is_retired_for_agents() {
         )
         .await;
         let text = init["result"]["instructions"].as_str().unwrap();
-        assert!(!text.contains("Mastermind"), "{text}");
+        assert!(
+            !text.contains("belongs to kai") && !text.contains("from kai"),
+            "{text}"
+        );
         assert!(!text.contains("\"mastermind\""), "{text}");
     }
 
@@ -1014,7 +1017,7 @@ async fn switched_off_a_bound_mastermind_is_retired_for_agents() {
         serde_json::json!({"to": "mastermind", "text": "hello?"}),
     )
     .await;
-    assert!(is_err && text.contains("no Mastermind"), "{text}");
+    assert!(is_err && text.contains("no kai"), "{text}");
     let (is_err, text) = mcp_tool_call(
         &state,
         &worker,
@@ -1168,7 +1171,7 @@ async fn a_retired_mastermind_waits_unspawned_and_follows_the_setting() {
     );
     assert!(
         lock(&state.recents).list(&ws).is_empty(),
-        "a Mastermind never lands in Recents"
+        "kai never lands in Recents"
     );
 
     async fn wait(what: &str, done: impl Fn() -> bool) {

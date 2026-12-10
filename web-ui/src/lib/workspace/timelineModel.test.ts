@@ -237,7 +237,7 @@ describe("messages", () => {
     expect(messageRecipient(note({ to: "s2", to_name: "fix CI" }), nameOf)).toBe("fix CI");
     expect(messageRecipient(note({ to: "s2" }), nameOf)).toBe("fix CI (renamed)");
     expect(messageRecipient(note({ to: "s-gone" }), nameOf)).toBe("s-gone");
-    expect(messageRecipient(note({ to: "mastermind", to_name: "Mastermind" }), nameOf)).toBe("the Mastermind");
+    expect(messageRecipient(note({ to: "mastermind", to_name: "kai" }), nameOf)).toBe("kai");
     expect(messageRecipient(note(), nameOf)).toBe("everyone");
     expect(messageRecipient(note({ to: "everyone" }), nameOf)).toBe("everyone");
   });

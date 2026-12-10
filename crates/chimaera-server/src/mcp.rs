@@ -345,7 +345,7 @@ problem you merely notice, you mention. What the user asks for, you do here.";
 
 /// Extra instructions when the session is its workspace's Mastermind.
 const MASTERMIND_INSTRUCTIONS: &str = "\n\n\
-This session is the workspace's assistant (its Mastermind): the one agent \
+This session is the workspace's assistant (kai): the one agent \
 the user keeps beside their work to ask, look and steer. Extra tools: \
 workspace_status (the roster + git digest), read_timeline (what happened: \
 finished turns, failed commands, ended jobs, knowledge changes, messages), \
@@ -1190,8 +1190,7 @@ async fn highlight_result(state: &Arc<AppState>, agent_id: &str, args: &Value) -
     };
     if mastermind_of(state, agent_id) {
         return tool_error(
-            "the Mastermind watches the workspace; it doesn't put results on its dashboard"
-                .to_string(),
+            "kai watches the workspace; it doesn't put results on its dashboard".to_string(),
         );
     }
     let Some(workspace) = workspace_of(state, agent_id) else {
@@ -2399,9 +2398,9 @@ async fn tools_call(
         return Err((
             -32602,
             format!(
-                "{name} belongs to the workspace Mastermind, and this session \
+                "{name} belongs to kai, and this session \
                  is not it. Ask the user to appoint one from the workspace \
-                 dashboard, or to ask the Mastermind on your behalf."
+                 dashboard, or to ask kai on your behalf."
             ),
         ));
     }
@@ -3103,7 +3102,7 @@ fn render_timeline_entry(e: &crate::timeline::Entry, now: u64) -> String {
                 line.push_str(&format!(" · {}", crate::comms::age(ms)));
             }
             if e.via.as_deref() == Some("mastermind") {
-                line.push_str(" · relayed by the Mastermind");
+                line.push_str(" · relayed by kai");
             }
             match &e.title {
                 Some(t) => line.push_str(&format!(" · asked: \"{t}\"")),
@@ -3181,13 +3180,13 @@ fn render_timeline_entry(e: &crate::timeline::Entry, now: u64) -> String {
             Some(n) if n.delivery.is_some() => {
                 let to = match n.to.as_deref() {
                     None => "everyone".to_string(),
-                    Some("mastermind") => "the Mastermind".to_string(),
+                    Some("mastermind") => "kai".to_string(),
                     Some(sid) => format!("{} ({sid})", n.to_name.as_deref().unwrap_or(sid)),
                 };
                 format!(
                     "- [{ago} ago] message #{} from {}{} ({}) to {to}{}: \"{}\"",
                     e.seq,
-                    if n.mastermind { "the Mastermind " } else { "" },
+                    if n.mastermind { "kai " } else { "" },
                     n.from_name,
                     n.from_sid,
                     n.reply_to.map(|r| format!(", re #{r}")).unwrap_or_default(),
@@ -3265,7 +3264,7 @@ fn live_workspace_sessions(state: &Arc<AppState>, workspace_id: &str) -> usize {
 /// tool error, so the Mastermind reports the wall instead of retrying.
 fn spawn_ceiling_error(live: usize) -> Value {
     tool_error(format!(
-        "this workspace already has {live} live sessions — the Mastermind may \
+        "this workspace already has {live} live sessions — kai may \
          not spawn past {MASTERMIND_SPAWN_CEILING}. Ask the user to close or \
          retire sessions (or to spawn manually) if more are truly needed.",
     ))

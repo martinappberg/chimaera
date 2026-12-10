@@ -3906,7 +3906,7 @@
               {:else if block.origin === "restart"}
                 <span class="origin auto" title="chimaera sent this itself: the daemon restarted while this chat had work running, so it asked the resumed agent to pick that work back up (setting: Pick Up Interrupted Work After a Restart)">sent by chimaera after a restart</span>
               {:else if block.origin === "worker"}
-                <span class="origin auto" title="a worker in this workspace sent this to the Mastermind (before agent communication); chimaera delivered it because the Mastermind acts on its own (auto)">from a worker</span>
+                <span class="origin auto" title="a worker in this workspace sent this to kai (before agent communication); chimaera delivered it because kai acts on its own (auto)">from a worker</span>
               {/if}
               {#if unsavedImages(block) !== ""}
                 <span class="attach">{unsavedImages(block)}</span>
@@ -4273,7 +4273,7 @@
       <div class="notice error runtime-error">
         <strong>{enterpriseMcpConflict ? "Claude Code requires your organization’s MCP configuration" : "Codex couldn’t start the required Chimaera MCP server"}</strong>
         {#if mastermindNeedsMcp}
-          <p>Mastermind needs Chimaera’s MCP tools. Restore access to them, or reset this Mastermind and choose another provider.</p>
+          <p>kai needs Chimaera’s MCP tools. Restore access to them, or reset kai and choose another provider.</p>
         {:else}
           <p>Retry with Chimaera’s MCP tools turned off for {agentName} on this host. The agent still uses its own MCP configuration.</p>
         {/if}

@@ -135,7 +135,7 @@ export { setAgentNames } from "./agentNameLookup";
 /** A recipient as a sentence says it: the two reserved addresses in words,
  *  a session id by its name. */
 function targetLabel(target: string): string {
-  if (target === "mastermind") return "the Mastermind";
+  if (target === "mastermind") return "kai";
   if (target === "everyone") return "everyone";
   if (/^s-[0-9a-f]{6,}$/.test(target)) return agentName(target) ?? target;
   return target;

@@ -1081,7 +1081,10 @@ async fn highlight_result_names_one_checked_file_on_the_timeline() {
         serde_json::json!({"path": abs("figs/other.png"), "caption": "Mine"}),
     )
     .await;
-    assert!(is_error && text.contains("Mastermind"), "{text}");
+    assert!(
+        is_error && text.contains("kai watches the workspace"),
+        "{text}"
+    );
     assert_eq!(highlights(&state).await.len(), 1);
     state.sessions.kill(&mm).ok();
 

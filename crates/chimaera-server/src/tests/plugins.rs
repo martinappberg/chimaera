@@ -860,6 +860,7 @@ async fn worker_settings_pre_allow_only_active_plugin_tools() {
         None,
         Some(&tools),
         crate::agents::Compaction::default(),
+        false,
     )
     .unwrap();
     let value: serde_json::Value =
