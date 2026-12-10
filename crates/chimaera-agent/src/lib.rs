@@ -897,6 +897,26 @@ struct ProcessState {
     /// The stopped process's [`Carryover`], for the wake to re-establish
     /// what a resume does not (ultracode).
     slept: Carryover,
+    /// Settings a process keeps only in memory and no resume restores
+    /// (thinking, an MCP server switched off): the last of each, given to
+    /// every later process of the session. At most [`CMD_QUEUE`].
+    sticky: Vec<AgentCommand>,
+}
+
+impl ProcessState {
+    /// Remember a process-only setting for the session's later processes.
+    fn remember(&mut self, cmd: &AgentCommand) {
+        if !matches!(
+            cmd,
+            AgentCommand::SetThinking { .. } | AgentCommand::SetMcpEnabled { .. }
+        ) {
+            return;
+        }
+        self.sticky.retain(|held| !held.same_setting(cmd));
+        if self.sticky.len() < CMD_QUEUE {
+            self.sticky.push(cmd.clone());
+        }
+    }
 }
 
 /// Why [`ChatManager::sleep`] left a session running. The words are shown to
@@ -929,6 +949,8 @@ struct ChatSession {
     /// running.
     first_tool_ms: AtomicU64,
     process: Mutex<ProcessState>,
+    /// What the user allowed "for this session", across its processes.
+    grants: driver::SessionGrants,
     /// One `absorb` at a time: an event journaled for a sleeping session
     /// must not reach clients out of seq order with a waking driver's.
     absorb_order: tokio::sync::Mutex<()>,
@@ -1199,6 +1221,13 @@ impl ChatManager {
             Some(session) => Arc::clone(&session.journal),
             None => self.journal_for(&id)?,
         };
+        // The session's own list, whatever the caller built: a woken
+        // process is handed what the user allowed its predecessors.
+        spec.session_grants = match &sleeper {
+            Some(session) => session.grants.clone(),
+            None => driver::SessionGrants::default(),
+        };
+        let grants = spec.session_grants.clone();
         // A resumed conversation's row starts with the task list and open
         // items its journal last held, so a restart does not blank them
         // until the agent next restates them. Nothing is journaled for it:
@@ -1368,7 +1397,16 @@ impl ChatManager {
                     }
                     // What arrived while it slept goes first, in order. The
                     // queue is new and holds at most CMD_QUEUE commands.
-                    while let Some(cmd) = state.held.pop_front() {
+                    // Settings the stopped process held in memory, then what
+                    // arrived since. Both lists are capped at CMD_QUEUE; a
+                    // held setting that repeats a remembered one wins.
+                    let held: Vec<AgentCommand> = state.held.drain(..).collect();
+                    let sticky = state
+                        .sticky
+                        .iter()
+                        .filter(|kept| !held.iter().any(|cmd| cmd.same_setting(kept)))
+                        .cloned();
+                    for cmd in sticky.chain(held.iter().cloned()).take(CMD_QUEUE) {
                         let _ = link.cmd_tx.try_send(cmd);
                     }
                     state.process = Process::Live(link);
@@ -1393,7 +1431,9 @@ impl ChatManager {
                         process: Process::Live(link),
                         held: VecDeque::new(),
                         slept: Carryover::default(),
+                        sticky: Vec::new(),
                     }),
+                    grants,
                     absorb_order: tokio::sync::Mutex::new(()),
                     info: Mutex::new(fresh_info.clone()),
                     background_work: Mutex::new(BackgroundWork::default()),
@@ -1911,6 +1951,7 @@ impl ChatManager {
         session.last_activity_ms.store(now_ms(), Ordering::Relaxed);
         let cmd_tx = {
             let mut state = session.process.lock().expect("process lock");
+            state.remember(&cmd);
             match &state.process {
                 Process::Live(link) => link.cmd_tx.clone(),
                 // No process can take it now: hold it for the next one and
@@ -1921,17 +1962,30 @@ impl ChatManager {
                         matches!(state.process, Process::Stopping(_)) || session.is_asleep(),
                         "driver gone"
                     );
+                    let class = cmd.while_asleep();
+                    if class == model::WhileAsleep::Drop {
+                        return Ok(());
+                    }
+                    if class == model::WhileAsleep::Hold {
+                        // The latest of a setting is the one that counts.
+                        state.held.retain(|held| !held.same_setting(&cmd));
+                    }
                     anyhow::ensure!(
                         state.held.len() < CMD_QUEUE,
                         "the agent is still starting; try again in a moment"
                     );
                     state.held.push_back(cmd);
+                    // A setting waits for the process something else starts;
+                    // during a stop one is coming anyway only if asked for.
+                    let wake = class == model::WhileAsleep::Wake;
                     drop(state);
-                    session.unused_startup.store(false, Ordering::Relaxed);
                     if let Some(reservation) = &mut reservation {
                         reservation.disarm();
                     }
-                    self.wake(id);
+                    if wake {
+                        session.unused_startup.store(false, Ordering::Relaxed);
+                        self.wake(id);
+                    }
                     return Ok(());
                 }
             }
@@ -2136,7 +2190,9 @@ impl ChatManager {
                 process: Process::Asleep,
                 held: VecDeque::new(),
                 slept: seed.carryover,
+                sticky: Vec::new(),
             }),
+            grants: driver::SessionGrants::default(),
             absorb_order: tokio::sync::Mutex::new(()),
             info: Mutex::new(info.clone()),
             background_work: Mutex::new(BackgroundWork::default()),

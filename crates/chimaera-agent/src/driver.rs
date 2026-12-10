@@ -84,6 +84,10 @@ pub struct SpawnSpec {
     /// pick when it differs from the agent's opening mode. The daemon's
     /// per-agent prefs feed it; `None` = the agent's own default.
     pub initial_mode: Option<String>,
+    /// What the user allowed "for this session" so far. The manager sets
+    /// it to the session's own list, so a process started for a sleeping
+    /// session answers as the stopped one would have.
+    pub session_grants: SessionGrants,
     /// Turn claude's session-scoped ultracode on after the handshake, like a
     /// header pick but not recorded as one (a resurrected session had it on
     /// when the daemon restarted). Codex has no ultracode and ignores it.
@@ -212,6 +216,7 @@ impl SpawnSpec {
             initial_model: None,
             initial_effort: None,
             initial_mode: None,
+            session_grants: SessionGrants::default(),
             initial_ultracode: false,
             conversation_auto_compact: None,
             auto_compact_at: None,
@@ -248,6 +253,38 @@ pub struct DriverIo {
     /// The child's pid once it is spawned (0 before): the id of the process
     /// group a stop signals, so the host can see what a stop would end.
     pub pid: Arc<std::sync::atomic::AtomicU32>,
+}
+
+/// Most grants a session keeps ([`SessionGrants`]); later ones are asked
+/// again after a sleep.
+pub const SESSION_GRANTS_MAX: usize = 128;
+
+/// What the user allowed "for this session" in one chat. An agent keeps
+/// such a grant in its process, so a chat whose idle process was stopped
+/// ([`crate::ChatManager::sleep`]) would ask again for what the user
+/// already allowed. The session keeps this list across its processes, each
+/// driver records its grants here in a shape of its own, and gives them
+/// back to a new process: Claude as flag-settings permission rules, Codex
+/// and ACP by answering a repeat of a granted request.
+#[derive(Clone, Debug, Default)]
+pub struct SessionGrants(Arc<std::sync::Mutex<Vec<Value>>>);
+
+impl SessionGrants {
+    /// Record a grant once; past [`SESSION_GRANTS_MAX`] it is dropped.
+    pub fn add(&self, grant: Value) {
+        let mut grants = self.0.lock().expect("grants lock");
+        if grants.len() < SESSION_GRANTS_MAX && !grants.contains(&grant) {
+            grants.push(grant);
+        }
+    }
+
+    pub fn all(&self) -> Vec<Value> {
+        self.0.lock().expect("grants lock").clone()
+    }
+
+    pub fn any(&self, matches: impl Fn(&Value) -> bool) -> bool {
+        self.0.lock().expect("grants lock").iter().any(matches)
+    }
 }
 
 /// How a driver task ended — the server's degrade logic keys on this. Clone

@@ -3676,3 +3676,40 @@ async fn a_failed_wake_ends_the_session_with_its_reason() {
         .await;
     assert!(refused.is_err());
 }
+
+/// A setting sent to a sleeping session waits for its next process without
+/// starting one (a client re-sends its settings whenever it connects), and
+/// an answer to something only a running process had is dropped.
+#[tokio::test]
+async fn a_setting_does_not_wake_a_sleeping_session() {
+    let mut fx = fixture();
+    let (wake_tx, mut wakes) = mpsc::unbounded_channel();
+    fx.manager.on_wake(Box::new(move |id| {
+        let _ = wake_tx.send(id.to_string());
+    }));
+    fx.manager
+        .spawn(&ClaudeAdapter, spec("s-set", &fx.cwd, "normal"))
+        .expect("spawn");
+    let att = fx.manager.attach("s-set", 0).expect("attach");
+    let (mut seen, mut rx) = (att.replay.clone(), att.live);
+    if !seen.iter().any(|e| matches!(e.ev, AgentEvent::Init { .. })) {
+        wait_for(&mut rx, &mut seen, "Init", |ev| {
+            matches!(ev, AgentEvent::Init { .. })
+        })
+        .await;
+    }
+    fx.manager.sleep("s-set").await.expect("sleep");
+    assert_eq!(fx.exits.recv().await.as_deref(), Some("s-set:Slept"));
+    for cmd in [
+        AgentCommand::SetThinking { enabled: true },
+        AgentCommand::SetThinking { enabled: false },
+        AgentCommand::Interrupt,
+    ] {
+        fx.manager.command("s-set", cmd).await.expect("accepted");
+    }
+    assert!(wakes.try_recv().is_err(), "nothing asked for a process");
+    assert!(fx.manager.get("s-set").is_some_and(|i| i.asleep));
+    send_text(&fx, "s-set", "hello").await;
+    assert_eq!(wakes.recv().await.as_deref(), Some("s-set"));
+    assert!(fx.manager.kill("s-set") || fx.manager.remove("s-set").is_some());
+}

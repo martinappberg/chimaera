@@ -331,6 +331,7 @@ impl Driver for CodexDriver {
             spec.mcp_auto_approve.clone(),
             hs.next_id,
         );
+        mapper.grants = spec.session_grants.clone();
         if mapper.mcp_auto_approve.is_some() && (hs.mcp_disabled || hs.mcp_connection_failed) {
             mapper.mcp_unavailable = true;
             initial.push(DriverStep {
@@ -1845,6 +1846,13 @@ struct CodexMapper {
     /// Outstanding server approval requests: our request_id →
     /// (JSON-RPC id, option_id → prebuilt decision payload).
     pending_approvals: HashMap<String, (Value, HashMap<String, Value>)>,
+    /// What an open approval would grant if answered "for this session"
+    /// (the shapes [`Self::session_granted`] matches), by request id.
+    pending_grants: HashMap<String, Value>,
+    /// The session's "for this session" grants (`SpawnSpec.session_grants`):
+    /// the app-server keeps them in memory, so a process started for a
+    /// sleeping session is answered from here when it asks again.
+    grants: crate::driver::SessionGrants,
     pending_elicitations: HashMap<String, (Value, Elicitation)>,
     /// Outstanding item/tool/requestUserInput prompts by request_id.
     /// Answers go back as {answers:{questionId:{answers:[label,…]}}}.
@@ -2015,6 +2023,8 @@ impl CodexMapper {
             last_msg_item: None,
             last_thought_item: None,
             pending_approvals: HashMap::new(),
+            pending_grants: HashMap::new(),
+            grants: Default::default(),
             pending_elicitations: HashMap::new(),
             pending_questions: HashMap::new(),
             noticed_requests: HashSet::new(),
@@ -2724,6 +2734,7 @@ impl CodexMapper {
                         answers: Default::default(),
                     });
                 } else if self.pending_approvals.remove(&request_id).is_some() {
+                    self.pending_grants.remove(&request_id);
                     step.events.push(AgentEvent::PermissionResolved {
                         request_id,
                         option_id: "cancelled".into(),
@@ -5461,6 +5472,7 @@ impl CodexMapper {
                 action: "expired".into(),
             });
         }
+        self.pending_grants.clear();
         for request_id in std::mem::take(&mut self.pending_approvals).into_keys() {
             events.push(AgentEvent::PermissionResolved {
                 request_id,
@@ -5790,6 +5802,15 @@ impl CodexMapper {
                 PermissionOptionKind::RejectOnce,
                 json!({ "permissions": {}, "scope": "turn" }),
             );
+            let grant = json!({ "permissions": granted });
+            if self.grants.any(|g| g == &grant) {
+                if let Some(result) = decisions.get("acceptForSession") {
+                    step.outbound
+                        .push(json!({ "id": rpc_id, "result": result }));
+                    return;
+                }
+            }
+            self.pending_grants.insert(request_id.clone(), grant);
             self.pending_approvals
                 .insert(request_id.clone(), (rpc_id, decisions));
             step.events.push(AgentEvent::PermissionRequest {
@@ -5810,6 +5831,10 @@ impl CodexMapper {
         let network_host = params["networkApprovalContext"]["host"].as_str();
         let title;
         let input_preview;
+        // What "for this session" would grant here, kept as narrow as the
+        // request itself: these files (or its grant root), this host, this
+        // command in this folder.
+        let grant;
         match method {
             "item/fileChange/requestApproval" => {
                 let locations = params["itemId"]
@@ -5822,6 +5847,7 @@ impl CodexMapper {
                     [only] => format!("apply changes to {only}"),
                     many => format!("apply changes to {} files", many.len()),
                 };
+                grant = json!({ "files": locations, "grantRoot": params["grantRoot"] });
                 input_preview = json!({
                     "files": locations,
                     "reason": params["reason"],
@@ -5847,6 +5873,7 @@ impl CodexMapper {
             "item/commandExecution/requestApproval" if network_host.is_some() => {
                 let host = network_host.unwrap_or_default().to_string();
                 title = format!("network access to {host}");
+                grant = json!({ "host": host });
                 input_preview = json!({
                     "host": host,
                     "command": cap_output(params["command"].as_str().unwrap_or_default()).0,
@@ -5898,6 +5925,7 @@ impl CodexMapper {
                     .or(params["command"].as_str())
                     .unwrap_or("codex action");
                 title = truncate_label(raw_title, 120);
+                grant = json!({ "command": params["command"], "cwd": params["cwd"] });
                 input_preview = json!({
                     "command": cap_output(params["command"].as_str().unwrap_or_default()).0,
                     "cwd": params["cwd"],
@@ -5965,6 +5993,16 @@ impl CodexMapper {
             json!({ "decision": "decline" }),
         );
 
+        // Granted for this session to an earlier process of it (the chat
+        // slept since): answered as the user already did.
+        if self.session_granted(&grant) {
+            if let Some(result) = decisions.get("acceptForSession") {
+                step.outbound
+                    .push(json!({ "id": rpc_id, "result": result }));
+                return;
+            }
+        }
+        self.pending_grants.insert(request_id.clone(), grant);
         self.pending_approvals
             .insert(request_id.clone(), (rpc_id, decisions));
         step.events.push(AgentEvent::PermissionRequest {
@@ -5985,6 +6023,41 @@ impl CodexMapper {
     /// request has no other settler, so parking it (claude's policy for its
     /// control requests) would stall the agent instead of failing fast. Like
     /// claude, the user hears once per method, never silently.
+    /// Whether the session already holds `grant` (the shapes built in
+    /// [`Self::on_server_request`]). A command and a host match exactly.
+    /// A file change matches a grant with the same grant root, or one whose
+    /// files include every file it touches.
+    fn session_granted(&self, grant: &Value) -> bool {
+        let files = |g: &Value| -> Vec<String> {
+            g["files"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|f| f.as_str().map(String::from))
+                .collect()
+        };
+        if grant.get("files").is_none() {
+            // A command with no text is not something to match on.
+            if grant
+                .get("command")
+                .is_some_and(|c| c.as_str().is_none_or(str::is_empty))
+            {
+                return false;
+            }
+            return self.grants.any(|held| held == grant);
+        }
+        let asked = files(grant);
+        self.grants.any(|held| {
+            if held.get("files").is_none() {
+                return false;
+            }
+            let same_root =
+                !grant["grantRoot"].is_null() && held["grantRoot"] == grant["grantRoot"];
+            let held_files = files(held);
+            same_root || (!asked.is_empty() && asked.iter().all(|f| held_files.contains(f)))
+        })
+    }
+
     fn reject_server_request(&mut self, rpc_id: Value, method: &str, step: &mut DriverStep) {
         let method = truncate_label(method, UNHANDLED_REQUEST_NAME_MAX);
         step.outbound.push(json!({
@@ -6419,6 +6492,10 @@ impl CodexMapper {
                 feedback,
                 ..
             } => {
+                let grant = self.pending_grants.remove(&request_id);
+                if let (Some(grant), "acceptForSession") = (grant, option_id.as_str()) {
+                    self.grants.add(grant);
+                }
                 let Some((rpc_id, decisions)) = self.pending_approvals.remove(&request_id) else {
                     // The ask predates this driver process (respawn, toggle,
                     // resume) or the server already settled it: the reply
@@ -11013,6 +11090,65 @@ mod tests {
                 text: "auto review: Automatic approval review approvedButNotExecuted".into()
             }]
         );
+    }
+
+    /// A command allowed "for this session" is answered the same way when
+    /// a later process of the session asks again (the app-server kept the
+    /// grant in memory and the chat slept since); anything else still asks.
+    #[test]
+    fn a_session_grant_answers_the_next_process_and_nothing_wider() {
+        let ask = |id: u64, command: &str, cwd: &str| {
+            json!({
+                "id": id,
+                "method": "item/commandExecution/requestApproval",
+                "params": { "itemId": format!("item-{id}"), "command": command, "cwd": cwd },
+            })
+        };
+        let grants = crate::driver::SessionGrants::default();
+        let mut first = mapper();
+        first.grants = grants.clone();
+        let step = first.on_frame(&ask(1, "make test", "/w"));
+        let AgentEvent::PermissionRequest { request_id, .. } = &step.events[0] else {
+            panic!("expected a prompt, got {:?}", step.events);
+        };
+        first.on_command(AgentCommand::Permission {
+            request_id: request_id.clone(),
+            option_id: "acceptForSession".into(),
+            destination: None,
+            feedback: None,
+        });
+        // An "Allow" (once) grants nothing lasting.
+        let step = first.on_frame(&ask(2, "make lint", "/w"));
+        let AgentEvent::PermissionRequest { request_id, .. } = &step.events[0] else {
+            panic!("expected a prompt, got {:?}", step.events);
+        };
+        first.on_command(AgentCommand::Permission {
+            request_id: request_id.clone(),
+            option_id: "accept".into(),
+            destination: None,
+            feedback: None,
+        });
+
+        let mut woken = mapper();
+        woken.grants = grants;
+        let step = woken.on_frame(&ask(7, "make test", "/w"));
+        assert!(step.events.is_empty(), "no prompt: {:?}", step.events);
+        assert_eq!(
+            step.outbound[0],
+            json!({ "id": 7, "result": { "decision": "acceptForSession" } })
+        );
+        for (id, command, cwd) in [
+            (8, "make lint", "/w"),
+            (9, "make test", "/other"),
+            (10, "make test --all", "/w"),
+        ] {
+            let step = woken.on_frame(&ask(id, command, cwd));
+            assert!(
+                matches!(step.events[0], AgentEvent::PermissionRequest { .. }),
+                "{command} in {cwd} still asks"
+            );
+            assert!(step.outbound.is_empty());
+        }
     }
 
     #[test]
