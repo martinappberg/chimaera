@@ -8,7 +8,9 @@ use std::time::Duration;
 use alacritty_terminal::index::Point;
 use bytes::Bytes;
 
-use super::{opts, replay_snapshot, visible_cells, wait_for_event, wait_gone, CellSnap};
+use super::{
+    opts, replay_snapshot, visible_cells, visible_text, wait_for_event, wait_gone, CellSnap,
+};
 use crate::{ExecMode, ExecOptions, SessionEvent, SessionManager, ShellPhase};
 
 /// Windows PowerShell takes 8-16 s to reach its first prompt in the test
@@ -160,26 +162,98 @@ async fn kill_ends_the_process_tree() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
+    let _reap = Reap(vec![pid]);
     assert!(chimaera_core::proc::pid_alive(pid), "ping not running");
 
     mgr.kill(&info.id).expect("kill failed");
     wait_gone(&mgr, &info.id).await;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while chimaera_core::proc::pid_alive(pid) {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "ping {pid} outlived its session"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    assert!(
+        ends_within(pid, HANGUP_END).await,
+        "ping {pid} outlived its session"
+    );
 }
+
+/// A program that prints and exits at once still leaves what it printed in
+/// the session's last words: the console may draw the output after the
+/// program is gone, and the snapshot waits a console's grace for it.
+#[tokio::test]
+async fn fast_death_leaves_readable_last_words() {
+    let mgr = SessionManager::new();
+    let info = mgr
+        .spawn(opts(Some(vec![
+            "cmd.exe".to_string(),
+            "/d".to_string(),
+            "/c".to_string(),
+            "echo doomed& exit 3".to_string(),
+        ])))
+        .expect("spawn failed");
+
+    wait_gone(&mgr, &info.id).await;
+
+    let words = mgr.last_words(&info.id).expect("last words remembered");
+    assert!(!words.info.alive);
+    assert_eq!(words.info.exit_status, Some(3));
+    let term = replay_snapshot(&words.snapshot, words.info.cols, words.info.rows);
+    let text = visible_text(&term).join("\n");
+    assert!(
+        text.contains("doomed"),
+        "final screen missing output: {text:?}"
+    );
+}
+
+/// Set on the copy of this test binary that runs [`ctrl_c_helper`].
+const CTRL_C_HELPER_ENV: &str = "CHIMAERA_TEST_PTY_CTRL_C_HELPER";
+/// What [`ctrl_c_helper`] prints once the interrupted shell took a line.
+const CTRL_C_DONE: &str = "ctrl-c-helper: interrupted";
 
 /// A typed Ctrl+C interrupts the running program even when the daemon
 /// ignores Ctrl+C, as one started in its own process group does: the
 /// attribute is inherited, and a session must not hand it to its shell.
+/// The daemon is a copy of this test binary ([`ctrl_c_helper`]) that
+/// ignores Ctrl+C right before its one spawn. In this process the attribute
+/// would be shared with the other tests' spawns on parallel threads, any of
+/// which takes it back and could let this pass with the fix gone, and it
+/// would stay set for every later spawn.
 #[tokio::test]
 async fn ctrl_c_interrupts_a_program_when_the_daemon_ignores_it() {
+    let exe = std::env::current_exe().expect("test binary");
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "tests::windows::ctrl_c_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CTRL_C_HELPER_ENV, "1")
+            .stdin(std::process::Stdio::null())
+            .output()
+    })
+    .await
+    .expect("run the helper")
+    .expect("start the helper");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.contains(CTRL_C_DONE),
+        "the helper ran nothing: {stdout}"
+    );
+}
+
+/// The daemon [`ctrl_c_interrupts_a_program_when_the_daemon_ignores_it`]
+/// starts; a no-op unless [`CTRL_C_HELPER_ENV`] is set.
+#[tokio::test]
+#[ignore = "a fixture ctrl_c_interrupts_a_program_when_the_daemon_ignores_it starts"]
+async fn ctrl_c_helper() {
     use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+    if std::env::var_os(CTRL_C_HELPER_ENV).is_none() {
+        return;
+    }
     // SAFETY: a null handler registers nothing; TRUE only sets this
     // process's ignore-Ctrl+C attribute, as CREATE_NEW_PROCESS_GROUP does.
     assert_ne!(unsafe { SetConsoleCtrlHandler(None, 1) }, 0);
@@ -214,6 +288,8 @@ async fn ctrl_c_interrupts_a_program_when_the_daemon_ignores_it() {
 
     mgr.kill(&id).expect("kill failed");
     wait_gone(&mgr, &id).await;
+    // libtest may already have written `test … ... ` on this line.
+    println!("\n{CTRL_C_DONE}");
 }
 
 /// The PowerShell integration's marks survive ConPTY: the prompt reads as
@@ -439,6 +515,7 @@ const DAEMON_HELPER_SCRIPT_ENV: &str = "CHIMAERA_TEST_PTY_DAEMON_SCRIPT";
 /// two pids, then either stops as a planned daemon stop does
 /// (`hang_up_all_for_exit`, then exit) or waits to be killed outright.
 #[tokio::test]
+#[ignore = "a fixture daemon_ends starts"]
 async fn daemon_helper() {
     let Some(how) = std::env::var_os(DAEMON_HELPER_ENV) else {
         return;
@@ -464,6 +541,7 @@ async fn daemon_ends(how: &str, script: &std::path::Path) -> (u32, u32) {
         .args([
             "--exact",
             "tests::windows::daemon_helper",
+            "--ignored",
             "--nocapture",
             "--test-threads=1",
         ])

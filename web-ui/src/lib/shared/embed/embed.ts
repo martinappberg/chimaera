@@ -17,7 +17,8 @@
  */
 
 import { api, ApiError } from "../../net/api";
-import { basename, viewKindFor } from "../../previews/files";
+import { viewKindFor } from "../../previews/files";
+import { basename } from "../paths";
 import type { Locator } from "../reveal";
 import type { Region } from "./fragment";
 

@@ -566,7 +566,7 @@ const DEFS = {
     title: "Shell",
     category: "Terminal",
     description:
-      "The shell new terminals start. Automatic is the login shell. The list shows the shells found on the host the workspace runs on.",
+      "The shell new terminals start. Automatic is the host's default shell: your login shell on macOS and Linux, PowerShell on Windows. The list shows the shells found on the host the workspace runs on.",
     type: "string",
     default: "",
     placeholder: "automatic",

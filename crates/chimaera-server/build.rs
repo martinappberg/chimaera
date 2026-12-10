@@ -53,12 +53,19 @@ fn compile(source: &str, output: &Path) {
     if target.ends_with("-msvc") {
         command.args(["-C", "target-feature=+crt-static"]);
     }
-    // A linker named for this target (a cross build's mingw gcc).
+    // A linker named for this target (a cross build's mingw gcc): the one
+    // cargo resolved, from the environment or a `.cargo/config.toml`
+    // (`RUSTC_LINKER`), else the environment variable itself.
     let linker_var = format!(
         "CARGO_TARGET_{}_LINKER",
         target.to_uppercase().replace(['-', '.'], "_")
     );
-    if let Some(linker) = std::env::var_os(&linker_var) {
+    println!("cargo:rerun-if-env-changed={linker_var}");
+    println!("cargo:rerun-if-env-changed=RUSTC_LINKER");
+    let linker = std::env::var_os("RUSTC_LINKER")
+        .filter(|l| !l.is_empty())
+        .or_else(|| std::env::var_os(&linker_var));
+    if let Some(linker) = linker {
         command.arg("-C").arg({
             let mut arg = std::ffi::OsString::from("linker=");
             arg.push(linker);

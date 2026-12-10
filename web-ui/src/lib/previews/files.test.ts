@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { basename, dirLabel, dirname, joinPath, parentName, resolveDocPath } from "./files";
+import { dirLabel, resolveDocPath } from "./files";
+import { basename, dirname, joinPath, parentName } from "../shared/paths";
 
 describe("files path helpers on a Unix host", () => {
   it("keeps today's results", () => {
@@ -11,14 +12,16 @@ describe("files path helpers on a Unix host", () => {
     expect(dirname("/a/b.rs")).toBe("/a");
     expect(dirname("/a")).toBe("/");
     expect(dirname("/")).toBe("/");
-    expect(dirname("rel")).toBe("/");
+    // One `dirname` (shared/paths): a relative name's folder is `.`.
+    expect(dirname("rel")).toBe(".");
     expect(parentName("/a/b.rs")).toBe("a");
     expect(parentName("/b.rs")).toBe("/");
     expect(parentName("src/a.rs")).toBe("src");
+    // Quick open's workspace-relative rows show a top-level file under `/`.
     expect(parentName("a.rs")).toBe("/");
     expect(joinPath("/", "x")).toBe("/x");
     expect(joinPath("/a", "x")).toBe("/a/x");
-    expect(joinPath("", "x")).toBe("/x");
+    expect(joinPath("", "x")).toBe("x");
   });
 
   it("resolves document-relative references", () => {
@@ -45,6 +48,7 @@ describe("files path helpers on a Windows host (wire form)", () => {
     expect(dirname("//srv/share/x")).toBe("//srv/share/");
     expect(parentName("C:/Users/a.rs")).toBe("Users");
     expect(parentName("C:/a.rs")).toBe("C:/");
+    expect(parentName("//srv/share/a.rs")).toBe("//srv/share/");
     expect(joinPath("C:/", "x")).toBe("C:/x");
     expect(joinPath("C:/a", "x")).toBe("C:/a/x");
   });

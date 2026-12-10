@@ -29,7 +29,11 @@
 //! - **Policy** (`policy`): the host setting `plugins.allowUnverified` and a
 //!   machine-wide `/etc/chimaera/policy.json` (`allowUnverified`,
 //!   `allowPrivileged`, `blocked`), which can only tighten. A file that
-//!   doesn't parse fails closed: no unverified and no privileged plugin.
+//!   doesn't parse fails closed: no unverified and no privileged plugin. On
+//!   Windows it is `%ProgramData%\chimaera\policy.json`, counted only when
+//!   it and its folder are owned by SYSTEM, Administrators or
+//!   TrustedInstaller and no one else may change or replace them (any user
+//!   may create that folder); otherwise it is ignored, with a warning.
 //! - **Holds** (`hold`): why a loaded plugin may not run here — blocked
 //!   (the kill switch or the policy's list), refused by policy, or untrusted.
 //!   `active` never returns a held plugin.
@@ -64,8 +68,9 @@ fn policy_file() -> PathBuf {
     PathBuf::from("/etc/chimaera/policy.json")
 }
 
-/// Windows keeps machine-wide configuration under `%ProgramData%`, which
-/// only administrators can write by default.
+/// Windows keeps machine-wide configuration under `%ProgramData%`. Every
+/// user may create a folder there and owns what they create, so the file
+/// counts only when an administrator put it there (`machine::vetted`).
 #[cfg(windows)]
 fn policy_file() -> PathBuf {
     std::env::var_os("ProgramData")
@@ -74,6 +79,196 @@ fn policy_file() -> PathBuf {
         .join("chimaera")
         .join("policy.json")
 }
+/// Whether a machine policy file on Windows is an administrator's.
+#[cfg(windows)]
+mod machine {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::Path;
+
+    use windows_sys::Win32::Foundation::{LocalFree, ERROR_SUCCESS, GENERIC_ALL, GENERIC_WRITE};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, GetSecurityInfo, SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::{
+        GetAce, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, INHERIT_ONLY_ACE,
+        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_APPEND_DATA, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_WRITE_DATA, READ_CONTROL,
+        WRITE_DAC, WRITE_OWNER,
+    };
+
+    /// SYSTEM, Administrators, TrustedInstaller, and OWNER RIGHTS (which
+    /// speaks for an owner already required to be one of those).
+    const TRUSTED: [&str; 4] = [
+        "S-1-5-18",
+        "S-1-5-32-544",
+        "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+        "S-1-3-4",
+    ];
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    const ACCESS_ALLOWED_CALLBACK_ACE_TYPE: u8 = 9;
+    const ACCESS_ALLOWED_OBJECT_ACE_TYPE: u8 = 5;
+    const ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE: u8 = 11;
+    /// Rights that let someone replace or remove the folder or a name in it.
+    /// Adding a new file is not among them: `ProgramData`'s inherited
+    /// default gives every user that, and it can't touch a file already
+    /// there.
+    const FOLDER_RIGHTS: u32 =
+        GENERIC_ALL | GENERIC_WRITE | WRITE_DAC | WRITE_OWNER | DELETE | FILE_DELETE_CHILD;
+    /// Rights that let someone change, replace or remove the file.
+    const FILE_RIGHTS: u32 = GENERIC_ALL
+        | GENERIC_WRITE
+        | WRITE_DAC
+        | WRITE_OWNER
+        | DELETE
+        | FILE_WRITE_DATA
+        | FILE_APPEND_DATA;
+
+    /// `Ok` when the file at `path` and its folder are owned by SYSTEM,
+    /// Administrators or TrustedInstaller, no one else may change or replace
+    /// either, neither is a link, and the file has one name. `NotFound` when
+    /// there is none, whoever owns the folder: the file is opened first, so
+    /// an absent policy is never reported as a refused one. Blocking.
+    pub(super) fn vetted(path: &Path) -> std::io::Result<()> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| std::io::Error::other("no folder"))?;
+        let file = open(path, false)?;
+        let folder = open(parent, true)?;
+        admin_only(&folder, FOLDER_RIGHTS).map_err(|why| denied(format!("its folder {why}")))?;
+        if crate::fs::file_hard_linked(&file)? {
+            return Err(denied("it has other hard links".into()));
+        }
+        admin_only(&file, FILE_RIGHTS).map_err(denied)
+    }
+
+    fn denied(why: String) -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::PermissionDenied, why)
+    }
+
+    /// `path` itself, never a link's target, opened to read its security.
+    fn open(path: &Path, folder: bool) -> std::io::Result<std::fs::File> {
+        let mut flags = FILE_FLAG_OPEN_REPARSE_POINT;
+        if folder {
+            flags |= FILE_FLAG_BACKUP_SEMANTICS;
+        }
+        let file = std::fs::OpenOptions::new()
+            .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
+            .custom_flags(flags)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if meta.file_type().is_symlink() {
+            return Err(denied(format!("{} is a link", path.display())));
+        }
+        if meta.is_dir() != folder {
+            return Err(denied(format!(
+                "{} is not a {}",
+                path.display(),
+                if folder { "folder" } else { "file" }
+            )));
+        }
+        Ok(file)
+    }
+
+    /// Whether `file`'s owner is trusted and its DACL grants `rights` to no
+    /// one else; the reason when not.
+    pub(super) fn admin_only(file: &std::fs::File, rights: u32) -> Result<(), String> {
+        let mut owner: PSID = std::ptr::null_mut();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: the handle is `file`'s for the call; the out pointers point
+        // into `sd`, which is freed once below and never read after.
+        let err = unsafe {
+            GetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner,
+                std::ptr::null_mut(),
+                &mut dacl,
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        if err != ERROR_SUCCESS {
+            return Err(format!(
+                "can't be checked ({})",
+                std::io::Error::from_raw_os_error(err as i32)
+            ));
+        }
+        // SAFETY: `owner` and `dacl` point into `sd`, alive until the free.
+        let verdict = unsafe { judge(owner, dacl, rights) };
+        // SAFETY: `sd` came from GetSecurityInfo and is freed once.
+        unsafe { LocalFree(sd) };
+        verdict
+    }
+
+    /// # Safety
+    /// `owner` and `dacl` are null or valid for the call.
+    unsafe fn judge(owner: PSID, dacl: *const ACL, rights: u32) -> Result<(), String> {
+        let owner = unsafe { sid_string(owner) }.ok_or("has no owner")?;
+        if !TRUSTED.contains(&owner.as_str()) {
+            return Err(format!("is owned by {owner}"));
+        }
+        if dacl.is_null() {
+            return Err("has no access list (everyone may change it)".into());
+        }
+        let count = u32::from(unsafe { (*dacl).AceCount });
+        for i in 0..count {
+            let mut ace: *mut core::ffi::c_void = std::ptr::null_mut();
+            if unsafe { GetAce(dacl, i, &mut ace) } == 0 || ace.is_null() {
+                return Err("has an access list that can't be read".into());
+            }
+            let header = unsafe { &*ace.cast::<ACE_HEADER>() };
+            if u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0 {
+                continue;
+            }
+            match header.AceType {
+                ACCESS_ALLOWED_ACE_TYPE | ACCESS_ALLOWED_CALLBACK_ACE_TYPE => {
+                    // The callback form lays out header, mask and SID alike.
+                    let allowed = ace.cast::<ACCESS_ALLOWED_ACE>();
+                    if unsafe { (*allowed).Mask } & rights == 0 {
+                        continue;
+                    }
+                    let sid = unsafe { std::ptr::addr_of_mut!((*allowed).SidStart) }.cast();
+                    let who = unsafe { sid_string(sid) }.unwrap_or_else(|| "?".into());
+                    if !TRUSTED.contains(&who.as_str()) {
+                        return Err(format!("may be changed by {who}"));
+                    }
+                }
+                ACCESS_ALLOWED_OBJECT_ACE_TYPE | ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE => {
+                    return Err("has a directory-service grant, never set on a file".into());
+                }
+                // Denials only narrow; audit and label entries grant nothing.
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// # Safety
+    /// `sid` is null or a valid SID for the call.
+    unsafe fn sid_string(sid: PSID) -> Option<String> {
+        if sid.is_null() {
+            return None;
+        }
+        let mut text: *mut u16 = std::ptr::null_mut();
+        if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 || text.is_null() {
+            return None;
+        }
+        let mut len = 0;
+        while unsafe { *text.add(len) } != 0 {
+            len += 1;
+        }
+        let out = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) });
+        unsafe { LocalFree(text.cast()) };
+        Some(out)
+    }
+}
+
 const POLICY_MAX: usize = 64 << 10;
 /// How often the policy file is looked at (a stat; it is read again only
 /// when that changed). Not tied to `update.autoCheck`: that setting is the
@@ -194,20 +389,8 @@ fn policy_stamp(path: &Path) -> Option<PolicyStamp> {
 /// mtime, and the creation time for ctime, which Windows doesn't keep.
 #[cfg(windows)]
 fn policy_stamp(path: &Path) -> Option<PolicyStamp> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-    };
     let file = std::fs::File::open(path).ok()?;
-    // SAFETY: the handle is the open file's for the whole call, and `info`
-    // is a plain-data out parameter the call fills.
-    let info = unsafe {
-        let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
-        if GetFileInformationByHandle(file.as_raw_handle(), &mut info) == 0 {
-            return None;
-        }
-        info
-    };
+    let info = crate::fs::handle_info(&file).ok()?;
     let ticks = |t: windows_sys::Win32::Foundation::FILETIME| {
         ((u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)) as i64
     };
@@ -253,6 +436,19 @@ fn load_policy_file(path: &Path) -> FilePolicy {
     struct Top {
         #[serde(default)]
         plugins: Option<PolicyPlugins>,
+    }
+    // Only the machine-wide path is vetted: `CHIMAERA_POLICY_FILE` and a
+    // test's file are the user's own choice for their own daemon.
+    #[cfg(windows)]
+    if path == policy_file() {
+        match machine::vetted(path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return FilePolicy::default(),
+            Err(err) => {
+                tracing::warn!(path = %path.display(), %err, "plugin policy file ignored: not put there by an administrator");
+                return FilePolicy::default();
+            }
+        }
     }
     let bytes = match crate::persist::read_bounded(path, POLICY_MAX) {
         crate::persist::Bounded::Missing => return FilePolicy::default(),
@@ -1146,6 +1342,39 @@ mod tests {
         assert!(load_policy_file(&path).error.is_some(), "a syntax error");
         std::fs::write(&path, r#"{"plugins": {"allowEverything": true}}"#).unwrap();
         assert!(load_policy_file(&path).error.is_some(), "an unknown key");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A policy file in a folder its user owns is not an administrator's,
+    /// whether or not the test runs elevated: the user's own grant on the
+    /// folder (and an unelevated user's ownership) refuses it. The system's
+    /// own files pass, owned by TrustedInstaller and writable by no user.
+    #[cfg(windows)]
+    #[test]
+    fn a_machine_policy_counts_only_when_an_administrator_put_it_there() {
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-policy-owner-{}-{}",
+            std::process::id(),
+            crate::timeline::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("policy.json");
+        let missing = machine::vetted(&path).unwrap_err();
+        assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+        std::fs::write(&path, r#"{"plugins": {"blocked": ["x"]}}"#).unwrap();
+        let refused = machine::vetted(&path).unwrap_err();
+        assert_eq!(
+            refused.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{refused}"
+        );
+
+        // `hosts`: one name (most System32 files are also linked into
+        // WinSxS), owned by SYSTEM in a TrustedInstaller folder.
+        let hosts = std::env::var_os("SystemRoot")
+            .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
+            .join(r"System32\drivers\etc\hosts");
+        machine::vetted(&hosts).expect("a system file is an administrator's");
         let _ = std::fs::remove_dir_all(dir);
     }
 

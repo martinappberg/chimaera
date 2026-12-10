@@ -511,8 +511,8 @@ mod caption {
             PageLoadEvent::Finished => {
                 let load = with_state(window.label(), |state| state.load);
                 let window = window.clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(FRAME_FALLBACK);
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(FRAME_FALLBACK).await;
                     let target = window.clone();
                     let _ = window.run_on_main_thread(move || {
                         let frame = with_state(target.label(), |state| {

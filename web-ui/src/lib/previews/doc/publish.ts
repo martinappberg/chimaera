@@ -18,8 +18,8 @@ import type { SyntaxNode } from "@lezer/common";
 import { inlineOf, destinationText, type DocText } from "../mdTable";
 import { isMath } from "../mdMath";
 import { classifyHref, parseFrontmatter } from "../mdDoc";
-import { basename, dirname, resolveDocPath } from "../files";
-import { isAbsolute, isUnder, rootOf } from "../../shared/paths";
+import { resolveDocPath } from "../files";
+import { basename, dirname, isAbsolute, isUnder, isWindowsHost, rootOf } from "../../shared/paths";
 import { bodyText, docText } from "./model";
 import { docParser } from "./parser";
 import { escapeHref, escapeText, hrefFor, wikilinkHref } from "./render";
@@ -177,7 +177,7 @@ export function commonDir(dirs: readonly string[]): string {
   // A drive or UNC root (Windows host) stays whole; `/` is just the leading
   // empty segment. Directories on another root share nothing below it.
   const root = rootOf(dirs[0]);
-  const drive = root !== "" && root !== "/";
+  const drive = isWindowsHost(dirs[0]);
   const below = (d: string): string[] | null =>
     !drive ? segments(d) : rootOf(d) === root ? segments(d.slice(root.length)) : null;
   let common = below(dirs[0]) ?? [];

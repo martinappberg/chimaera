@@ -179,7 +179,10 @@ where
 }
 
 /// An agent's `path`: absolute (or `~`) as given; otherwise the first of
-/// `cwd/path`, `root/path` that exists.
+/// `cwd/path`, `root/path` that exists. An agent's text can come from a
+/// page or a file it read, so a path that would make this machine look
+/// something up on another computer's share (and sign in to it) is refused
+/// unless the session's folder or workspace stands on that server.
 pub(crate) fn resolve_for_agent(
     raw: &str,
     cwd: Option<&Path>,
@@ -190,6 +193,13 @@ pub(crate) fn resolve_for_agent(
         anyhow::bail!("missing required argument: path");
     }
     let given = chimaera_core::paths::expand_tilde(raw);
+    let near: Vec<PathBuf> = cwd.into_iter().chain(root).map(Path::to_path_buf).collect();
+    if !chimaera_core::paths::may_touch(&given, &near) {
+        anyhow::bail!(
+            "{raw} is on another computer's share (or is a device path); only files on this \
+             machine or on the share this session's workspace is on can be opened"
+        );
+    }
     if given.is_absolute() {
         return Ok(given);
     }
@@ -630,13 +640,13 @@ impl Checker<'_> {
 
     /// Whether a target may be looked at: on Windows a share only on a server
     /// the document's folder or the workspace stands on
-    /// ([`crate::fs::ladder_may_touch`]). The document names its targets, and
-    /// a look at another machine's share signs in to it, as soon as the
+    /// ([`chimaera_core::paths::may_touch`]). The document names its targets,
+    /// and a look at another machine's share signs in to it, as soon as the
     /// document is opened.
     fn may_touch(&self, path: &Path) -> bool {
         let mut near = vec![self.doc_dir.clone()];
         near.extend(self.root.map(Path::to_path_buf));
-        crate::fs::ladder_may_touch(path, &near)
+        chimaera_core::paths::may_touch(path, &near)
     }
 
     fn stat(&mut self, path: &Path) -> Stat {

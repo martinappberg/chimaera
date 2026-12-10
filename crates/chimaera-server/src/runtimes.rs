@@ -148,9 +148,23 @@ pub(crate) fn managed_bin_dir(managed_root: &Path) -> PathBuf {
 /// Prefer the shared install; retain access to an older workspace-only copy
 /// until the user installs/updates the shared one. Never move a running package.
 pub(crate) fn managed_bin_for(state: &AppState, bin: &str) -> PathBuf {
-    let shared = managed_bin_dir(&state.managed_root);
+    managed_bin_in(
+        &state.managed_root,
+        state.legacy_managed_root.as_deref(),
+        bin,
+    )
+}
+
+/// [`managed_bin_for`] from the two roots themselves, for a caller off the
+/// reactor that holds no `AppState`. Blocking: reads the activation.
+pub(crate) fn managed_bin_in(
+    managed_root: &Path,
+    legacy_managed_root: Option<&Path>,
+    bin: &str,
+) -> PathBuf {
+    let shared = managed_bin_dir(managed_root);
     if managed_fallback(bin, &shared).is_none() {
-        if let Some(legacy) = &state.legacy_managed_root {
+        if let Some(legacy) = legacy_managed_root {
             let legacy = managed_bin_dir(legacy);
             if managed_fallback(bin, &legacy).is_some() {
                 return legacy;
@@ -264,30 +278,46 @@ pub(crate) fn managed_tui_args(
 }
 
 /// [`managed_tui_args`] for `program`, asking a managed Cursor first
-/// ([`cursor_no_auto_update`]; a known answer costs nothing).
+/// ([`cursor_no_auto_update_for_open`]: a known answer costs nothing, and an
+/// open waits on the question at most once per package).
 pub(crate) async fn managed_tui_args_for(
     kind: AgentKind,
     managed: bool,
     program: &Path,
 ) -> Vec<String> {
     let no_auto_update = if managed && kind == AgentKind::Cursor {
-        cursor_no_auto_update(program).await
+        cursor_no_auto_update_for_open(program).await
     } else {
         None
     };
     managed_tui_args(kind, managed, no_auto_update)
 }
 
-/// Per Cursor package (its program, canonicalized): whether it takes
-/// [`CURSOR_NO_AUTO_UPDATE`]. Asked once per package and process; callers
-/// that arrive while it is being asked share the answer.
-type CursorAnswers = HashMap<PathBuf, Arc<tokio::sync::OnceCell<bool>>>;
+/// What is known of one Cursor package's answer.
+#[derive(Default)]
+struct CursorAnswer {
+    /// Whether it takes [`CURSOR_NO_AUTO_UPDATE`], once it said.
+    takes: tokio::sync::OnceCell<bool>,
+    /// An open has already waited on the question: later ones don't.
+    waited: std::sync::atomic::AtomicBool,
+    /// When it last gave no answer in time; it is not asked again before
+    /// [`CURSOR_NO_ANSWER_KEPT`] has passed.
+    no_answer: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+/// Per Cursor package (its program, canonicalized). Asked once per package
+/// and process; callers that arrive while it is being asked share the answer.
+type CursorAnswers = HashMap<PathBuf, Arc<CursorAnswer>>;
 static CURSOR_NO_AUTO_UPDATE_ANSWERS: std::sync::LazyLock<std::sync::Mutex<CursorAnswers>> =
     std::sync::LazyLock::new(Default::default);
 
 /// How long the question may take: a first start of Cursor's bundled node
 /// takes seconds on Windows, more on a busy machine.
 const CURSOR_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long a question that went unanswered keeps the package from being
+/// asked again: each try may cost [`CURSOR_PROBE_TIMEOUT`] of a busy host.
+const CURSOR_NO_ANSWER_KEPT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 fn cursor_package_key(program: &Path) -> PathBuf {
     chimaera_core::paths::canonicalize(program).unwrap_or_else(|_| program.to_path_buf())
@@ -299,47 +329,104 @@ pub(crate) fn cursor_no_auto_update_known(program: &Path) -> Option<bool> {
     let key = cursor_package_key(program);
     crate::lock(&CURSOR_NO_AUTO_UPDATE_ANSWERS)
         .get(&key)
-        .and_then(|answer| answer.get().copied())
+        .and_then(|answer| answer.takes.get().copied())
 }
 
 /// Tests: set what is known of the Cursor at `program`.
 #[cfg(test)]
 pub(crate) fn remember_cursor_no_auto_update(program: &Path, takes: bool) {
-    let cell = tokio::sync::OnceCell::new_with(Some(takes));
-    crate::lock(&CURSOR_NO_AUTO_UPDATE_ANSWERS).insert(cursor_package_key(program), Arc::new(cell));
+    let answer = CursorAnswer {
+        takes: tokio::sync::OnceCell::new_with(Some(takes)),
+        ..Default::default()
+    };
+    crate::lock(&CURSOR_NO_AUTO_UPDATE_ANSWERS)
+        .insert(cursor_package_key(program), Arc::new(answer));
+}
+
+/// The record of the Cursor at `program`, made on first use.
+async fn cursor_answer(program: &Path) -> Option<Arc<CursorAnswer>> {
+    let key = {
+        let program = program.to_path_buf();
+        tokio::task::spawn_blocking(move || cursor_package_key(&program))
+            .await
+            .ok()?
+    };
+    Some(Arc::clone(
+        crate::lock(&CURSOR_NO_AUTO_UPDATE_ANSWERS)
+            .entry(key)
+            .or_default(),
+    ))
 }
 
 /// Whether the Cursor at `program` takes [`CURSOR_NO_AUTO_UPDATE`]:
 /// `<program> --disable-auto-update --version` prints the version only when
 /// it does, since Cursor's option parser refuses an unknown root option
 /// before it acts on `--version`. Run with the update-check pin, like every
-/// managed start. `None` when it gave no answer in time: nothing is
-/// remembered, and the next caller asks again.
+/// managed start. `None` when it gave no answer in time, or did so less than
+/// [`CURSOR_NO_ANSWER_KEPT`] ago (then it is not asked).
 pub(crate) async fn cursor_no_auto_update(program: &Path) -> Option<bool> {
-    let program = program.to_path_buf();
-    let key = {
-        let program = program.clone();
-        tokio::task::spawn_blocking(move || cursor_package_key(&program))
-            .await
-            .ok()?
-    };
-    let cell = Arc::clone(
-        crate::lock(&CURSOR_NO_AUTO_UPDATE_ANSWERS)
-            .entry(key)
-            .or_default(),
-    );
+    let answer = cursor_answer(program).await?;
+    ask_cursor(program, &answer, CURSOR_PROBE_TIMEOUT).await
+}
+
+/// [`cursor_no_auto_update`] for a terminal about to open: the first open of
+/// a package waits for the answer; any later one while there is still none
+/// starts without the option at once, and the question goes on in the
+/// background, so no open waits on it twice.
+async fn cursor_no_auto_update_for_open(program: &Path) -> Option<bool> {
+    let answer = cursor_answer(program).await?;
+    if let Some(takes) = answer.takes.get() {
+        return Some(*takes);
+    }
+    if !answer
+        .waited
+        .swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        return ask_cursor(program, &answer, CURSOR_PROBE_TIMEOUT).await;
+    }
+    if !cursor_unanswered_lately(&answer) {
+        let program = program.to_path_buf();
+        tokio::spawn(async move {
+            ask_cursor(&program, &answer, CURSOR_PROBE_TIMEOUT).await;
+        });
+    }
+    None
+}
+
+fn cursor_unanswered_lately(answer: &CursorAnswer) -> bool {
+    crate::lock(&answer.no_answer).is_some_and(|at| at.elapsed() < CURSOR_NO_ANSWER_KEPT)
+}
+
+/// Ask the Cursor at `program` once, sharing a question in flight; a miss is
+/// remembered, and while it is recent every caller (those that were waiting
+/// on the miss included) answers `None` without asking.
+async fn ask_cursor(
+    program: &Path,
+    answer: &CursorAnswer,
+    timeout: std::time::Duration,
+) -> Option<bool> {
     let ask = || async {
-        let mut cmd = tokio::process::Command::from(chimaera_core::proc::command(&program));
+        if cursor_unanswered_lately(answer) {
+            return Err(());
+        }
+        let mut cmd = tokio::process::Command::from(chimaera_core::proc::command(program));
         let (name, value) = CURSOR_NO_SELF_UPDATE;
         cmd.args([CURSOR_NO_AUTO_UPDATE, "--version"])
             .env(name, value)
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
-        let out = tokio::time::timeout(CURSOR_PROBE_TIMEOUT, cmd.output())
-            .await
-            .map_err(|_| ())?
-            .map_err(|_| ())?;
+        let out = match tokio::time::timeout(timeout, cmd.output()).await {
+            Ok(Ok(out)) => out,
+            Ok(Err(_)) | Err(_) => {
+                *crate::lock(&answer.no_answer) = Some(std::time::Instant::now());
+                tracing::info!(
+                    program = %program.display(),
+                    "this Cursor CLI gave no answer about {CURSOR_NO_AUTO_UPDATE} in time; it starts without it"
+                );
+                return Err(());
+            }
+        };
         let takes = out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty();
         if !takes {
             tracing::warn!(
@@ -349,7 +436,7 @@ pub(crate) async fn cursor_no_auto_update(program: &Path) -> Option<bool> {
         }
         Ok::<bool, ()>(takes)
     };
-    cell.get_or_try_init(ask).await.ok().copied()
+    answer.takes.get_or_try_init(ask).await.ok().copied()
 }
 
 // --- install sources, locks and cleanup ----------------------------------------
@@ -549,7 +636,7 @@ pub(crate) async fn uninstall_agent(
             if kind == AgentKind::Antigravity {
                 remove_if_exists(&bin.join("agy-acp"))?;
             }
-            activation::sweep_gone(root);
+            activation::sweep_gone_root(root, Some(kind));
         }
         Ok(Some(removed))
     })
@@ -1111,6 +1198,57 @@ mod updater_tests {
         assert_eq!(cursor_no_auto_update(&refuses).await, Some(false));
         let asked = std::fs::read_to_string(&count).unwrap();
         assert_eq!(asked.lines().count(), 2, "one question per package");
+    }
+
+    /// A Cursor that gives no answer in time is not asked again for a
+    /// while, and a terminal opening meanwhile does not wait on it.
+    #[tokio::test]
+    async fn a_cursor_that_did_not_answer_is_not_waited_on_again() {
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-cursor-slow-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let count = dir.join("count");
+        let log = count.display();
+        #[cfg(unix)]
+        let slow = {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.join("slow");
+            std::fs::write(&path, format!("#!/bin/sh\necho x >> '{log}'\nsleep 5\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        #[cfg(windows)]
+        let slow = {
+            let path = dir.join("slow.cmd");
+            std::fs::write(
+                &path,
+                format!("@echo off\r\necho x>>\"{log}\"\r\nping -n 6 127.0.0.1 >nul\r\n"),
+            )
+            .unwrap();
+            path
+        };
+        let asked = || {
+            std::fs::read_to_string(&count)
+                .map(|s| s.lines().count())
+                .unwrap_or(0)
+        };
+        let answer = cursor_answer(&slow).await.unwrap();
+        let timeout = std::time::Duration::from_millis(300);
+        assert_eq!(ask_cursor(&slow, &answer, timeout).await, None);
+        let after_miss = asked();
+        assert!(after_miss <= 1);
+        let start = std::time::Instant::now();
+        // The first open would wait, but the miss is recent: no question.
+        assert_eq!(cursor_no_auto_update_for_open(&slow).await, None);
+        // A later open neither waits nor asks in the background.
+        assert_eq!(cursor_no_auto_update_for_open(&slow).await, None);
+        assert_eq!(cursor_no_auto_update(&slow).await, None);
+        assert!(start.elapsed() < std::time::Duration::from_secs(3));
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(asked(), after_miss, "a recent miss was asked again");
+        assert_eq!(cursor_no_auto_update_known(&slow), None);
     }
 }
 

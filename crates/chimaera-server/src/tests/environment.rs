@@ -548,8 +548,8 @@ async fn environment_prelude_answers_from_the_cache_while_the_read_is_stalled() 
 }
 
 /// A probe abandoned while its Windows prelude runs (a client gone, a
-/// timeout) leaves nothing behind: no applied values kept in memory, no
-/// `probe-*.ps1` left in the runtime dir.
+/// timeout) leaves nothing behind: no `probe-*.ps1` left in the runtime dir.
+/// (What a prelude set lives in its `ProbePrelude`, so it goes with it.)
 #[cfg(windows)]
 #[tokio::test]
 async fn a_probe_dropped_mid_prelude_leaves_nothing_behind() {
@@ -589,5 +589,4 @@ async fn a_probe_dropped_mid_prelude_leaves_nothing_behind() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     assert_eq!(probe_files(), 0, "the dropped probe's prelude file stayed");
-    assert_eq!(crate::environment::applied_under(&preludes), 0);
 }

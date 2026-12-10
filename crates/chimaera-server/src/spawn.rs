@@ -103,13 +103,14 @@ pub(crate) async fn spawn_session(
         None
     } else {
         let startup = crate::environment::job_startup().await;
-        crate::environment::materialize_prelude(
+        crate::environment::materialize_prelude_off_reactor(
             state,
             &id,
             &workspace.id,
             spec.prelude.as_deref(),
             startup.as_deref(),
         )
+        .await
     };
     let mut env = crate::api::session_env(state, &id, &spec.theme, prelude.as_deref());
     // A plain shell's launch, composed here because it decides how the
@@ -417,7 +418,7 @@ pub(crate) async fn spawn_session(
             }
             state.changes.notify_waiters();
             let agent = crate::lock(&state.agents).get(&info.id).cloned();
-            Ok(crate::session_view::session_json(
+            let row = crate::session_view::session_json(
                 &info,
                 Some(workspace.id),
                 agent.as_ref(),
@@ -425,7 +426,11 @@ pub(crate) async fn spawn_session(
                 None,  // fresh session: cwd_current is the spawn cwd
                 None,  // no exec in flight
                 false, // a fresh PTY spawn is never a bound Mastermind
-            ))
+            );
+            let flavor = shell_program
+                .as_ref()
+                .and_then(|(program, _)| crate::session_view::shell_flavor(program));
+            Ok(crate::session_view::with_shell_flavor(row, flavor))
         }
         Err(err) => {
             crate::lock(&state.agents).remove(&id);

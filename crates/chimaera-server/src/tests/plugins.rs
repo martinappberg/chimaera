@@ -135,7 +135,9 @@ async fn agent_plugin_install_keeps_success_and_failure_until_acknowledged() {
     }
 }
 
-// The install script is bash; agent-plugin installs are not offered on Windows.
+// The install script is bash. On Windows every agent-plugin install runs the
+// agent's commands as steps of a background job instead (`agent_install.rs`),
+// which these tests don't drive.
 #[cfg(unix)]
 /// `update: true` runs the agent's own update in the same visible terminal:
 /// the marketplace refreshed first (claude `update`, codex `upgrade`), then
@@ -215,7 +217,9 @@ async fn agent_plugin_update_runs_the_agents_own_update() {
 
 /// Positional only, like the install: the update's refresh failing is said
 /// and the update still runs, with the scope claude reported.
-// The install script is bash; agent-plugin installs are not offered on Windows.
+// The install script is bash. On Windows every agent-plugin install runs the
+// agent's commands as steps of a background job instead (`agent_install.rs`),
+// which these tests don't drive.
 #[cfg(unix)]
 #[test]
 fn agent_plugin_update_script_continues_past_a_failed_refresh() {
@@ -267,7 +271,9 @@ fn agent_plugin_update_script_continues_past_a_failed_refresh() {
     assert!(!root.join("injected").exists());
 }
 
-// The install script is bash; agent-plugin installs are not offered on Windows.
+// The install script is bash. On Windows every agent-plugin install runs the
+// agent's commands as steps of a background job instead (`agent_install.rs`),
+// which these tests don't drive.
 #[cfg(unix)]
 #[test]
 fn agent_plugin_install_treats_names_as_data() {
@@ -1002,7 +1008,9 @@ async fn job_when(
 /// the report while it runs and after, a second identical click joins, a
 /// different one is refused, completion clears the probe cache and advances
 /// the epoch, and an acknowledgement takes it out of the report.
-// The install script is bash; agent-plugin installs are not offered on Windows.
+// The install script is bash. On Windows every agent-plugin install runs the
+// agent's commands as steps of a background job instead (`agent_install.rs`),
+// which these tests don't drive.
 #[cfg(unix)]
 #[tokio::test]
 async fn agent_plugin_background_install_runs_without_a_terminal() {
@@ -1113,7 +1121,9 @@ async fn agent_plugin_background_install_runs_without_a_terminal() {
 
 /// A failure keeps the script's own words and the CLI's output (controls
 /// stripped) on the job; an update runs the update arguments.
-// The install script is bash; agent-plugin installs are not offered on Windows.
+// The install script is bash. On Windows every agent-plugin install runs the
+// agent's commands as steps of a background job instead (`agent_install.rs`),
+// which these tests don't drive.
 #[cfg(unix)]
 #[tokio::test]
 async fn agent_plugin_background_failure_carries_its_output() {
@@ -1150,7 +1160,9 @@ async fn agent_plugin_background_failure_carries_its_output() {
 
 /// Different agents run at once; a cancel stops only its own job and its
 /// whole process group; the deadline stops a hung one and says so.
-// The install script is bash; agent-plugin installs are not offered on Windows.
+// The install script is bash. On Windows every agent-plugin install runs the
+// agent's commands as steps of a background job instead (`agent_install.rs`),
+// which these tests don't drive.
 #[cfg(unix)]
 #[tokio::test]
 async fn agent_plugin_background_cancel_and_deadline_stop_the_group() {
@@ -1222,7 +1234,9 @@ async fn agent_plugin_background_cancel_and_deadline_stop_the_group() {
 
 /// The terminal path's validation, plus a held plugin's manifest is never
 /// acted on.
-// The install script is bash; agent-plugin installs are not offered on Windows.
+// The install script is bash. On Windows every agent-plugin install runs the
+// agent's commands as steps of a background job instead (`agent_install.rs`),
+// which these tests don't drive.
 #[cfg(unix)]
 #[tokio::test]
 async fn agent_plugin_background_refusals() {

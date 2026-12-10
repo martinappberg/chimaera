@@ -23,14 +23,18 @@ pub enum StreamError {
     Refused(String),
     /// The output passed the caller's limit.
     Limit(String),
+    /// Something on this machine failed (reading the file a `put` copies):
+    /// neither the relay nor the connection is to blame.
+    Local(String),
 }
 
 impl std::fmt::Display for StreamError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            StreamError::Lost(why) | StreamError::Refused(why) | StreamError::Limit(why) => {
-                f.write_str(why)
-            }
+            StreamError::Lost(why)
+            | StreamError::Refused(why)
+            | StreamError::Limit(why)
+            | StreamError::Local(why) => f.write_str(why),
         }
     }
 }
@@ -228,6 +232,32 @@ impl Client {
     /// terminals nothing is sent and the answer is a refusal, as an older
     /// relay's own would be. Dropping the child hangs the shell up.
     pub async fn pty(&self, cols: u16, rows: u16, term: &str) -> Result<PtyChild, StreamError> {
+        self.open_pty(cols, rows, term, None).await
+    }
+
+    /// Run `command` on a terminal of its own, as `ssh -tt host <command>`
+    /// does: the relay's pty is its controlling terminal, so the kernel
+    /// hangs it up when the terminal goes, however the relay goes (killed
+    /// outright included). Refused, as [`Client::pty`] is, on a connection
+    /// without terminals. Dropping the child hangs the command up.
+    pub async fn pty_running(
+        &self,
+        command: &str,
+        cols: u16,
+        rows: u16,
+        term: &str,
+    ) -> Result<PtyChild, StreamError> {
+        self.open_pty(cols, rows, term, Some(command.to_string()))
+            .await
+    }
+
+    async fn open_pty(
+        &self,
+        cols: u16,
+        rows: u16,
+        term: &str,
+        command: Option<String>,
+    ) -> Result<PtyChild, StreamError> {
         if !self.has_terminals() {
             return Err(StreamError::Refused(format!(
                 "the relay on this host speaks relay protocol {}, which has no terminals (they \
@@ -240,6 +270,7 @@ impl Client {
                 cols,
                 rows,
                 term: term.to_string(),
+                command,
             })
             .await?;
         let tx = stream.tx();
@@ -318,8 +349,10 @@ impl Client {
             tokio::select! {
                 sent = &mut send, if sending => {
                     sending = false;
+                    // Dropping the stream on the way out resets it: the
+                    // relay removes what it staged.
                     if let Err(why) = sent {
-                        return Err(StreamError::Refused(why));
+                        return Err(StreamError::Local(why));
                     }
                 }
                 event = stream.recv() => match event {

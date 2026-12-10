@@ -26,11 +26,15 @@ if ($env:CHIMAERA_SHIMS) {
 # (the DONE guard covers a nested shell), dot-sourced after the profiles as
 # a Unix prelude follows the rc files, and before the prompt is wrapped so a
 # prompt it defines keeps the marks. One that throws is reported here and
-# the shell goes on.
+# the shell goes on. Read as text and run as a script block, which the
+# execution policy does not gate, so a Group Policy AllSigned cannot refuse
+# it; the daemon writes it as UTF-8.
 if ($env:CHIMAERA_PRELUDE -and -not $env:CHIMAERA_PRELUDE_DONE -and
     (Test-Path -LiteralPath $env:CHIMAERA_PRELUDE -PathType Leaf)) {
     $env:CHIMAERA_PRELUDE_DONE = '1'
-    try { . $env:CHIMAERA_PRELUDE } catch { Write-Error -ErrorRecord $_ }
+    try {
+        . ([ScriptBlock]::Create([string](Get-Content -LiteralPath $env:CHIMAERA_PRELUDE -Raw -Encoding UTF8)))
+    } catch { Write-Error -ErrorRecord $_ }
 }
 
 $global:__chimaera_in_command = $false

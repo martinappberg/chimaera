@@ -19,13 +19,56 @@ use super::parse::{
 use super::resolve::{resolve_git_binary, GitBinary};
 
 /// How long a git that can't drive the service (missing, or older than
-/// `MIN_GIT`) is trusted before it is looked for again: long enough that the
-/// panel's status polls don't run a login shell each, short enough that Git for
-/// Windows installed while the daemon runs shows up on the next re-check.
+/// `MIN_GIT`) is trusted before it is looked for again by itself. A Windows
+/// look is a PATH scan and two stats, so Git for Windows installed while the
+/// daemon runs shows up on the panel's next poll.
+#[cfg(windows)]
 const MISSING_GIT_RETRY: Duration = Duration::from_secs(30);
+/// Unix asks the user's interactive login shell (`$SHELL -ilc`, sourcing their
+/// dotfiles and `module` setup), which on a shared login node is real load, and
+/// an answer there rarely changes by itself: the first retry comes after this,
+/// each later one twice as late, up to [`MISSING_GIT_RETRY_MAX`]. The panel's
+/// refresh button looks again at once ([`GitService::resolve_git_now`]).
+#[cfg(not(windows))]
+const MISSING_GIT_RETRY: Duration = Duration::from_secs(120);
+#[cfg(not(windows))]
+const MISSING_GIT_RETRY_MAX: Duration = Duration::from_secs(60 * 60);
 
-/// The cached resolution: the `git.path` it answered, the binary, and when.
-type ResolvedGit = (Option<String>, Arc<GitBinary>, Instant);
+/// How long an inadequate answer stands after `misses` resolves in a row came
+/// back inadequate (at least one).
+fn missing_git_retry(misses: u32) -> Duration {
+    #[cfg(windows)]
+    {
+        let _ = misses;
+        MISSING_GIT_RETRY
+    }
+    #[cfg(not(windows))]
+    {
+        let doublings = misses.saturating_sub(1).min(16);
+        MISSING_GIT_RETRY
+            .saturating_mul(1 << doublings)
+            .min(MISSING_GIT_RETRY_MAX)
+    }
+}
+
+/// The cached resolution.
+struct ResolvedGit {
+    /// The `git.path` setting it answered.
+    key: Option<String>,
+    bin: Arc<GitBinary>,
+    /// When the resolve finished.
+    at: Instant,
+    /// Resolves in a row, for this key, that found no usable git (0 when this
+    /// one is adequate).
+    misses: u32,
+}
+
+impl ResolvedGit {
+    fn current_for(&self, key: &Option<String>) -> bool {
+        self.key == *key
+            && (self.bin.adequate || self.at.elapsed() < missing_git_retry(self.misses))
+    }
+}
 
 /// Kill any git child that outlives this. A hung status on a wedged network
 /// filesystem must never pin a daemon task.
@@ -100,9 +143,12 @@ pub(crate) struct GitService {
     /// edit re-resolves. Resolution runs a login shell (to pick up a
     /// module-loaded git in the user's dotfiles), so it must not happen per
     /// invocation — every git call reads the cached path. A git that can't
-    /// drive the service is looked for again after [`MISSING_GIT_RETRY`], so
+    /// drive the service is looked for again after [`missing_git_retry`], so
     /// one installed (or module-loaded) later is found without a restart.
     resolved_git: Mutex<Option<ResolvedGit>>,
+    /// Held across a resolve, so callers arriving together (the backstop poll
+    /// and a burst of panel routes) start one login shell, not one each.
+    resolving: tokio::sync::Mutex<()>,
     /// Bounds concurrent `git` processes across the whole daemon.
     pub(super) procs: Arc<Semaphore>,
     /// Per-repository single-flight + short reuse for status runs, keyed by
@@ -315,6 +361,7 @@ impl GitService {
             watchers: Mutex::new(HashMap::new()),
             hashes: Mutex::new(HashMap::new()),
             resolved_git: Mutex::new(None),
+            resolving: tokio::sync::Mutex::new(()),
             procs: Arc::new(Semaphore::new(MAX_CONCURRENT_GIT)),
             status_share: StatusShare::new(),
             sessions: Default::default(),
@@ -327,18 +374,53 @@ impl GitService {
     /// (`configured`) and otherwise the user's login-shell git, then the daemon
     /// PATH. Cached and keyed by `configured`, so changing the setting (or
     /// clearing it) re-resolves on the next call; a git that can't drive the
-    /// service also re-resolves once it is [`MISSING_GIT_RETRY`] old.
+    /// service also re-resolves once it is [`missing_git_retry`] old. One
+    /// resolve runs at a time; callers that waited for it take its answer.
     pub(super) async fn resolve_git(&self, configured: Option<String>) -> Arc<GitBinary> {
-        {
+        self.resolve(configured, false).await
+    }
+
+    /// [`Self::resolve_git`] for the panel's explicit refresh: a cached git
+    /// that can't drive the service is looked for again at once (a usable one
+    /// is kept). Still single-flight: a resolve that finished while this one
+    /// waited is taken as the fresh answer.
+    pub(super) async fn resolve_git_now(&self, configured: Option<String>) -> Arc<GitBinary> {
+        self.resolve(configured, true).await
+    }
+
+    async fn resolve(&self, configured: Option<String>, now: bool) -> Arc<GitBinary> {
+        let asked = Instant::now();
+        let cached = |asked: Option<Instant>| {
             let cache = crate::lock(&self.resolved_git);
-            if let Some((key, bin, at)) = cache.as_ref() {
-                if *key == configured && (bin.adequate || at.elapsed() < MISSING_GIT_RETRY) {
-                    return bin.clone();
-                }
-            }
+            let hit = cache.as_ref().filter(|c| match asked {
+                // Forced: only an adequate answer, or one that finished after
+                // the caller asked, will do.
+                Some(asked) => c.key == configured && (c.bin.adequate || c.at >= asked),
+                None => c.current_for(&configured),
+            });
+            hit.map(|c| c.bin.clone())
+        };
+        if let Some(bin) = cached(now.then_some(asked)) {
+            return bin;
+        }
+        let _flight = self.resolving.lock().await;
+        // Whoever held the lock may have just answered this very question.
+        if let Some(bin) = cached(Some(asked)) {
+            return bin;
         }
         let bin = Arc::new(resolve_git_binary(configured.clone()).await);
-        *crate::lock(&self.resolved_git) = Some((configured, bin.clone(), Instant::now()));
+        let mut cache = crate::lock(&self.resolved_git);
+        let misses = match cache.as_ref() {
+            _ if bin.adequate => 0,
+            Some(prev) if prev.key == configured => prev.misses.saturating_add(1),
+            _ => 1,
+        };
+        *cache = Some(ResolvedGit {
+            key: configured,
+            bin: bin.clone(),
+            at: Instant::now(),
+            misses,
+        });
         bin
     }
 
@@ -1234,6 +1316,48 @@ pub(crate) async fn git_facts(state: &AppState, ws_id: &str, root: &Path) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A missing git is not looked for again on every call: callers arriving
+    /// together share one resolve, a later call takes the cached answer, and
+    /// only the explicit refresh looks again before the retry interval.
+    #[tokio::test]
+    async fn a_missing_git_is_resolved_once_until_the_retry_or_a_refresh() {
+        let svc = GitService::new();
+        let missing = || Some("chimaera-no-such-git".to_string());
+        let (a, b) = tokio::join!(svc.resolve_git(missing()), svc.resolve_git(missing()));
+        assert!(!a.adequate);
+        assert!(
+            Arc::ptr_eq(&a, &b),
+            "two concurrent callers ran two resolves"
+        );
+        let later = svc.resolve_git(missing()).await;
+        assert!(Arc::ptr_eq(&a, &later), "a cached miss was resolved again");
+        let refreshed = svc.resolve_git_now(missing()).await;
+        assert!(
+            !Arc::ptr_eq(&a, &refreshed),
+            "the refresh kept the cached miss"
+        );
+        let misses = crate::lock(&svc.resolved_git).as_ref().map(|c| c.misses);
+        assert_eq!(misses, Some(2));
+        // Another setting is another question.
+        let other = svc.resolve_git(Some("chimaera-no-such-git-2".into())).await;
+        assert!(!Arc::ptr_eq(&refreshed, &other));
+        let misses = crate::lock(&svc.resolved_git).as_ref().map(|c| c.misses);
+        assert_eq!(misses, Some(1));
+    }
+
+    #[test]
+    fn a_missing_git_is_retried_ever_later_off_windows() {
+        let first = missing_git_retry(1);
+        assert_eq!(missing_git_retry(0), first);
+        if cfg!(windows) {
+            assert_eq!(missing_git_retry(40), first);
+        } else {
+            assert_eq!(missing_git_retry(2), first * 2);
+            assert_eq!(missing_git_retry(u32::MAX), Duration::from_secs(60 * 60));
+            assert!(first >= Duration::from_secs(120));
+        }
+    }
 
     /// A real repo must never silently read as "not a git repository": only
     /// git's own "not a git repository" (and an empty stderr) is the ordinary

@@ -94,8 +94,12 @@ fn lenient_transport<'de, D>(deserializer: D) -> Result<Option<crate::TransportK
 where
     D: serde::Deserializer<'de>,
 {
-    let value = Option::<String>::deserialize(deserializer)?;
-    Ok(value.as_deref().and_then(crate::TransportKind::parse))
+    // Any JSON at all: a newer build may write an object or a list here.
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+        .and_then(crate::TransportKind::parse))
 }
 
 /// In-memory host list backed by a JSON file (save-on-change).

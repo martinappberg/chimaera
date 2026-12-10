@@ -7,7 +7,7 @@
   import { isMac } from "../shared/keys";
   import type ClusterPage from "./ClusterPage.svelte";
   import { keyHint } from "../shared/keybindings";
-  import { isBusy, needsApproval, type Session, type Workspace } from "./sessions";
+  import { fsHome, isBusy, needsApproval, type Session, type Workspace } from "./sessions";
   import {
     addHost,
     beginUpdate,
@@ -45,7 +45,7 @@
   import { getJobContext, isHomeHub, type Health } from "../net/api";
   import { asyncDisposer } from "../shared/asyncDisposer";
   import { relativeAge } from "./launcher";
-  import { isClusterHost, splitHosts, splitWorkspaces } from "./homeGroups";
+  import { isClusterHost, splitHosts, splitWorkspaces, tildify } from "./homeGroups";
   import { checkForUpdates, updateState } from "./update.svelte";
 
   interface Props {
@@ -691,12 +691,15 @@
     return node.split(".")[0] || node;
   }
 
-  /** Shorten an absolute path with ~ for scanability (a Windows daemon's
-   *  profile folder `C:/Users/<name>` too). */
-  function tildify(path: string): string {
-    const m = path.match(/^(?:\/(?:home|Users)|[A-Za-z]:\/Users)\/[^/]+(\/.*)?$/);
-    return m ? `~${m[1] ?? ""}` : path;
-  }
+  /** This window's daemon's home, so its own rows shorten under the real
+   *  profile folder; null until read (or unreadable), when `tildify` guesses. */
+  let ownHome = $state<string | null>(null);
+  onMount(() => {
+    fsHome().then(
+      (h) => (ownHome = h),
+      () => {},
+    );
+  });
 
   function openRow(e: MouseEvent, w: Workspace): void {
     if ((e.metaKey || e.ctrlKey) && !jobScoped) {
@@ -781,7 +784,7 @@
               ? `${live?.live} live session${live?.live === 1 ? "" : "s"}`
               : "no live sessions"}
         ></span>
-        <span class="workspace-label" class:dup={dupNames.has(w.name)}><span class="name">{w.name}</span><span class="path">{tildify(w.root)}</span></span>
+        <span class="workspace-label" class:dup={dupNames.has(w.name)}><span class="name">{w.name}</span><span class="path">{tildify(w.root, ownHome)}</span></span>
       </button>
       <!-- The meta sits beside the row button (not inside it: a button
            cannot nest a button) so the live count can turn into the

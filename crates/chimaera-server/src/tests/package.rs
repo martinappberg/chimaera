@@ -413,10 +413,9 @@ async fn fs_file_stream_writes_chains_and_conflicts() {
 
 /// A hard-linked target is rewritten in place by both routes, so every
 /// name sees the save.
-// Windows saves always rename (`fs::hard_linked`).
-#[cfg(unix)]
 #[tokio::test]
 async fn big_writes_rewrite_hard_links_in_place() {
+    #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
     let state = test_state();
     let root = test_dir("big-hardlink");
@@ -425,6 +424,7 @@ async fn big_writes_rewrite_hard_links_in_place() {
     let original = deck();
     std::fs::write(&path, &original).unwrap();
     std::fs::hard_link(&path, &other).unwrap();
+    #[cfg(unix)]
     let ino = std::fs::metadata(&path).unwrap().ino();
 
     let expect = format!("&expect_hash={}", sha256_hex(&original));
@@ -446,8 +446,9 @@ async fn big_writes_rewrite_hard_links_in_place() {
     let (status, _, _) = put(&state, &stream_uri(&path, &expect), b"short".to_vec()).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert_eq!(std::fs::read(&other).unwrap(), b"short");
-    let meta = std::fs::metadata(&path).unwrap();
-    assert_eq!((meta.ino(), meta.nlink()), (ino, 2));
+    assert!(crate::fs::file_hard_linked(&std::fs::File::open(&path).unwrap()).unwrap());
+    #[cfg(unix)]
+    assert_eq!(std::fs::metadata(&path).unwrap().ino(), ino);
     assert!(strays(&root, &["deck.pptx", "alias.pptx"]).is_empty());
 }
 

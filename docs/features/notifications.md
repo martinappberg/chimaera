@@ -361,3 +361,9 @@ _Captured 2026-12-04 (from the maintainer, in the session that built them)._
   keep the sound.
 - **Do not change (or: open to change):** open to change, like the rest of notifications;
   the standing aim is quiet by default and audible only for what needs him.
+
+### Why notifications on Windows work as they do — _Intent pending_
+
+Shipped with the native Windows daemon (2026-12): toasts under Chimaera's own name and icon,
+the taskbar count and flash. The maintainer's reasons have not been captured yet: run
+**capture-feature-intent** with them before treating any of it as settled.

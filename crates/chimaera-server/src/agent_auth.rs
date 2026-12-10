@@ -26,9 +26,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use crate::{
     agents::AgentKind,
     lock,
-    operation::{
-        self, strip_controls, CancelRefused, Exit, OutputEnd, Phase, Progress as _, Run, Stdin,
-    },
+    operation::{self, strip_controls, CancelRefused, Exit, Phase, Progress as _, Run, Stdin},
     AppState,
 };
 
@@ -288,7 +286,7 @@ async fn run_probe(state: &Arc<AppState>, kind: AgentKind, bin: &Path) -> Option
     let mut command = vec![bin.to_string_lossy().into_owned()];
     command.extend(argv.iter().map(|a| a.to_string()));
     let argv = crate::launcher::wrap_login_shell(&crate::launcher::login_shell(), marked(command));
-    let mut cmd = crate::agent_probe::base_command(&argv, None, prelude.path());
+    let mut cmd = crate::agent_probe::base_command(&argv, None, Some(&prelude));
     crate::agent_probe::own_tree(&mut cmd);
     let mut child = cmd.spawn().ok()?;
     // Dropping it never kills: only the deadline below does, while the
@@ -941,7 +939,7 @@ async fn run_login(
         }
     }
     crate::shell_env::overlay(&mut env).await;
-    crate::environment::overlay_prelude(prelude.path(), &cwd, &mut env).await;
+    prelude.overlay(&mut env);
     let remove = crate::api::spawn_env_remove(&env);
     let argv = crate::launcher::wrap_login_shell(&crate::launcher::login_shell(), marked(argv));
     let mut command = operation::command(&argv, &cwd, env, remove);
@@ -967,7 +965,7 @@ async fn run_login(
             // pipe EOF — a helper the login left behind holding stdout must
             // not turn a success into a ten-minute timeout. Whatever the
             // pipes still hold lands in the output for the failure tail.
-            output: OutputEnd::Grace(Duration::from_millis(300)),
+            output_grace: Duration::from_millis(300),
         })
         .await;
     match exit {

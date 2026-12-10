@@ -245,8 +245,18 @@ pub(crate) fn ensure_agents_dir(runtime: &std::path::Path) -> anyhow::Result<Pat
             )
         })?;
     }
+    #[cfg(windows)]
+    owner_only::protect(&agents).with_context(|| {
+        format!(
+            "refusing to write agent session files under {}: it can't be made private to this user",
+            agents.display()
+        )
+    })?;
     Ok(agents)
 }
+
+#[cfg(windows)]
+mod owner_only;
 
 /// [`chimaera_core::ensure_private_dir`], tightening a folder that is ours
 /// and real but group- or world-accessible (an older daemon made `agents/`
@@ -275,9 +285,12 @@ fn private_dir(path: &std::path::Path) -> std::io::Result<()> {
     chimaera_core::ensure_private_dir(path)
 }
 
-/// Windows: no mode bits or uid to check. The runtime dir sits in the
-/// user's profile, whose inherited ACL grants only that user, so the folder
-/// is made where it is missing (`chimaera_core::ensure_private_dir`).
+/// Windows: no mode bits or uid to check; the folder is made where it is
+/// missing (`chimaera_core::ensure_private_dir`). The `agents/` folder,
+/// which holds the session keys, then gets a DACL of its own that grants
+/// this user and SYSTEM alone ([`ensure_agents_dir`], `owner_only`): the
+/// runtime dir may sit outside the profile (`CHIMAERA_HOME`,
+/// `CHIMAERA_RUNTIME_DIR`), where a folder inherits other users' access.
 #[cfg(windows)]
 fn private_dir(path: &std::path::Path) -> std::io::Result<()> {
     chimaera_core::ensure_private_dir(path)
@@ -298,8 +311,8 @@ fn write_private_file(path: &std::path::Path, bytes: &[u8], mode: u32) -> anyhow
     let written = (|| {
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
-        // Windows has no mode bits: the profile's inherited ACL is the
-        // privacy (see `private_dir`).
+        // Windows has no mode bits: the file inherits the agents folder's
+        // owner-only DACL (see `private_dir`).
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, mode);
         #[cfg(not(unix))]
@@ -329,6 +342,10 @@ pub(crate) fn mcp_config_path(runtime: &std::path::Path, session_id: &str) -> Pa
 }
 
 /// Claude Code documents these system paths for exclusive MCP configuration.
+/// On Windows the literal `C:\Program Files`, never `%ProgramFiles%`: Claude
+/// Code 2.1.337 hard-codes that folder for its managed files (its bundled
+/// code returns `"C:\\Program Files\\ClaudeCode"` for Windows), so a
+/// relocated Program Files moves neither side.
 pub(crate) fn claude_managed_mcp_path() -> Option<PathBuf> {
     let path = match std::env::consts::OS {
         "macos" => "/Library/Application Support/ClaudeCode/managed-mcp.json",
@@ -377,15 +394,14 @@ pub(crate) fn write_fork_context(
 /// file, the user's own status line command ([`user_line_path`]) and the
 /// status line's two stamp files (`agent_hook::stamp_paths`, written by the
 /// `agent-hook` command). A new kind of per-session file
-/// belongs here, or it outlives its session. Also the statusline and
-/// SessionStart scripts earlier versions wrote per session, so a session
-/// that began before an update leaves none behind.
+/// belongs here, or it outlives its session. On Unix also the statusline
+/// and SessionStart scripts released daemons wrote per session (`.sh`), so
+/// a session that began before an update leaves none behind.
 pub(crate) fn session_file_paths(runtime: &std::path::Path, session_id: &str) -> Vec<PathBuf> {
     let header = statusline_header_path(runtime, session_id);
     let (stamp, conv) = crate::agent_hook::stamp_paths(&header);
-    let script_ext = if cfg!(windows) { "ps1" } else { "sh" };
     let dir = agents_runtime_dir(runtime);
-    vec![
+    let mut paths = vec![
         settings_path(runtime, session_id),
         mcp_config_path(runtime, session_id),
         fork_context_path(runtime, session_id),
@@ -393,10 +409,16 @@ pub(crate) fn session_file_paths(runtime: &std::path::Path, session_id: &str) ->
         conv,
         header,
         user_line_path(runtime, session_id),
-        dir.join(format!("{session_id}-statusline.{script_ext}")),
-        dir.join(format!("{session_id}-hook.{script_ext}")),
-    ]
+    ];
+    if cfg!(unix) {
+        paths.extend(OLD_SCRIPT_SUFFIXES.map(|suffix| dir.join(format!("{session_id}{suffix}"))));
+    }
+    paths
 }
+
+/// The per-session scripts released daemons wrote on Unix, before
+/// `agent-hook`.
+const OLD_SCRIPT_SUFFIXES: [&str; 2] = ["-statusline.sh", "-hook.sh"];
 
 /// Remove a session's files ([`session_file_paths`]) once its identity has
 /// ended (`recents::retire`). Blocking: callers on the reactor go through
@@ -491,19 +513,17 @@ pub(crate) fn user_line_path(runtime: &std::path::Path, session_id: &str) -> Pat
 
 /// What follows `{session_id}` in each file name [`session_file_paths`]
 /// lists, on either platform (the stamps are the status line's own throttle
-/// files; the scripts are the ones earlier versions wrote).
-const RUNTIME_FILE_SUFFIXES: [&str; 11] = [
+/// files; the scripts are [`OLD_SCRIPT_SUFFIXES`]).
+const RUNTIME_FILE_SUFFIXES: [&str; 9] = [
     "-settings.json",
     "-mcp.json",
     "-fork-context.txt",
     "-statusline.sh",
-    "-statusline.ps1",
     "-statusline.hdr",
     "-statusline.user",
     "-statusline.stamp",
     "-statusline.conv",
     "-hook.sh",
-    "-hook.ps1",
 ];
 
 /// The session a runtime file name belongs to, if it is one of ours.
@@ -655,7 +675,9 @@ pub(crate) struct Compaction {
 /// the `"shell"` the SessionStart command and the status line carry:
 /// `"powershell"` on a Windows host without Git Bash, where claude runs
 /// them in PowerShell anyway but warns in the session for each one that
-/// does not name its shell. `None` leaves claude's default (bash).
+/// does not name its shell. `None` leaves claude's default (bash). The
+/// user's own statusLine `shell` wins on the status line: their command
+/// runs in the shell that ran the hook, so it must be theirs.
 #[allow(clippy::too_many_arguments)] // one arg per optional key, like the argv builders
 pub(crate) fn write_settings(
     runtime: &std::path::Path,
@@ -722,14 +744,21 @@ pub(crate) fn write_settings(
     if let Some(passthrough) = statusline_passthrough(user_statusline) {
         match statusline_command(runtime, session_id, key, port, passthrough.as_deref())? {
             Some(command) => {
-                settings["statusLine"] = json!({ "type": "command", "command": command });
+                // The user's own keys stay as they set them (`padding`, and
+                // `shell`: `agent-hook` runs their line in the shell that ran
+                // it, so their shell must be the one that does); only the
+                // command is ours. Chimaera's `hook_shell` fills in a shell
+                // only where they named none.
+                let mut statusline = user_statusline
+                    .and_then(|s| s.as_object())
+                    .cloned()
+                    .unwrap_or_default();
+                statusline.insert("type".into(), json!("command"));
+                statusline.insert("command".into(), json!(command));
                 if let Some(shell) = hook_shell {
-                    settings["statusLine"]["shell"] = json!(shell);
+                    statusline.entry("shell").or_insert_with(|| json!(shell));
                 }
-                // Mirror the user's padding so their statusline spacing is unchanged.
-                if let Some(padding) = user_statusline.and_then(|s| s.get("padding")) {
-                    settings["statusLine"]["padding"] = padding.clone();
-                }
+                settings["statusLine"] = serde_json::Value::Object(statusline);
             }
             None => unwritable_command(session_id, "status line"),
         }
@@ -2391,6 +2420,59 @@ mod tests {
         assert!(value["statusLine"].get("shell").is_none());
     }
 
+    /// The user's own statusLine keeps its shell, whichever Chimaera would
+    /// pick: `agent-hook` runs their line in the shell that ran it, so a
+    /// PowerShell line on a host with Git Bash must still run in
+    /// PowerShell. Their other keys stay too; the command is ours.
+    #[test]
+    fn the_users_statusline_shell_wins_over_the_hook_shell() {
+        let rt = run_dir();
+        let write = |user: &serde_json::Value, shell: Option<&str>| {
+            let path = write_settings(
+                &rt,
+                &fresh_session_id(),
+                &fresh_agent_key(),
+                43999,
+                None,
+                Some(user),
+                None,
+                Some(&[]),
+                Compaction::default(),
+                shell,
+            )
+            .unwrap();
+            serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(path).unwrap())
+                .unwrap()
+        };
+        let theirs = json!({
+            "type": "command",
+            "command": "Write-Output hi",
+            "shell": "powershell",
+            "padding": 1,
+            "refreshInterval": 5,
+        });
+        // Git Bash present: Chimaera names no shell, theirs stays.
+        let value = write(&theirs, None);
+        assert_eq!(value["statusLine"]["shell"], "powershell");
+        assert_eq!(value["statusLine"]["padding"], 1);
+        assert_eq!(value["statusLine"]["refreshInterval"], 5);
+        assert_eq!(value["statusLine"]["type"], "command");
+        let command = value["statusLine"]["command"].as_str().unwrap();
+        assert!(command.contains(" agent-hook statusline "), "{command}");
+        // The reverse: a bash line where Chimaera would say PowerShell.
+        let bash = json!({"type": "command", "command": "echo hi", "shell": "bash"});
+        let value = write(&bash, Some("powershell"));
+        assert_eq!(value["statusLine"]["shell"], "bash");
+        assert_eq!(
+            value["hooks"]["SessionStart"][0]["hooks"][0]["shell"],
+            "powershell"
+        );
+        // No shell of theirs: Chimaera's.
+        let plain = json!({"type": "command", "command": "echo hi"});
+        let value = write(&plain, Some("powershell"));
+        assert_eq!(value["statusLine"]["shell"], "powershell");
+    }
+
     /// The statusline heartbeat: the settings point `statusLine` at this
     /// binary's `agent-hook statusline`, which posts stdin to the ingest
     /// route. With no user statusline it prints nothing; a user command
@@ -2519,8 +2601,8 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
-    /// The files a session ends with are the ones it wrote, plus the scripts
-    /// an earlier version wrote for it.
+    /// The files a session ends with are the ones it wrote, plus, on Unix,
+    /// the scripts a released daemon wrote for it there.
     #[test]
     fn session_file_paths_cover_the_stamps_and_the_old_scripts() {
         let rt = std::path::Path::new("/run/u");
@@ -2528,20 +2610,18 @@ mod tests {
             .iter()
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
-        let ext = if cfg!(windows) { "ps1" } else { "sh" };
-        assert_eq!(
-            names,
-            [
-                "s-1-settings.json".to_string(),
-                "s-1-mcp.json".into(),
-                "s-1-fork-context.txt".into(),
-                "s-1-statusline.stamp".into(),
-                "s-1-statusline.conv".into(),
-                "s-1-statusline.hdr".into(),
-                "s-1-statusline.user".into(),
-                format!("s-1-statusline.{ext}"),
-                format!("s-1-hook.{ext}"),
-            ]
-        );
+        let mut expected = vec![
+            "s-1-settings.json".to_string(),
+            "s-1-mcp.json".into(),
+            "s-1-fork-context.txt".into(),
+            "s-1-statusline.stamp".into(),
+            "s-1-statusline.conv".into(),
+            "s-1-statusline.hdr".into(),
+            "s-1-statusline.user".into(),
+        ];
+        if cfg!(unix) {
+            expected.extend(["s-1-statusline.sh".into(), "s-1-hook.sh".into()]);
+        }
+        assert_eq!(names, expected);
     }
 }

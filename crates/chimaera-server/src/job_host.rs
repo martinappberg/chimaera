@@ -449,18 +449,9 @@ async fn auth(State(host): State<Arc<Host>>, req: Request, next: Next) -> Respon
 /// listener is routable on a shared node, and a byte-by-byte early exit
 /// would time out the token a prefix at a time.
 fn bearer_matches(header: &[u8], token: &str) -> bool {
-    let Some(given) = header.strip_prefix(b"Bearer ") else {
-        return false;
-    };
-    let want = token.as_bytes();
-    if given.len() != want.len() {
-        return false;
-    }
-    given
-        .iter()
-        .zip(want)
-        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-        == 0
+    header
+        .strip_prefix(b"Bearer ")
+        .is_some_and(|given| chimaera_core::tokens_equal(given, token.as_bytes()))
 }
 
 async fn health(State(host): State<Arc<Host>>) -> Json<serde_json::Value> {

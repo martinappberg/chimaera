@@ -99,7 +99,8 @@
     type LinkCtrl,
   } from "./lib/workspace/agentLinks";
   import { typeIntoDetachedSession } from "./lib/terminal/ws";
-  import { lineClear, runShellAt, terminalInput } from "./lib/chat/runCommand";
+  import { lineClear, terminalInput } from "./lib/chat/runCommand";
+  import { shellFlavorOf, type ShellFlavor } from "./lib/shared/shell";
   import { reconnectingSockets } from "./lib/net/reconnect";
   import { followToBottom, insertIntoComposer } from "./lib/chat/composerBus";
   import { insertReplyTags, quoteTag } from "./lib/chat/replyTags";
@@ -2078,11 +2079,17 @@
     if (s === undefined || !s.alive) return;
     const root = workspace?.root;
     const rel = root !== undefined ? workspaceRelative(path, root) : path;
-    const text =
-      s.kind === "agent"
-        ? composeAgentPathReference(kind === "dir" ? `${rel}/` : rel)
-        : composeShellPathReference(path, s.cwd_current ?? s.cwd);
-    typeIntoSession(sessionId, text, image);
+    const text = s.kind === "agent" ? composeAgentPathReference(kind === "dir" ? `${rel}/` : rel) : shellPathText(s, path);
+    if (text !== null) typeIntoSession(sessionId, text, image);
+  }
+
+  /** `path` quoted for the shell terminal `s` runs, or null (said in the
+   *  flash) when that shell cannot take it safely. */
+  function shellPathText(s: Session, path: string): string | null {
+    const r = composeShellPathReference(path, s.cwd_current ?? s.cwd, shellFlavorOf(s));
+    if (r.ok) return r.text;
+    showFlash(r.reason);
+    return null;
   }
 
   /** Panes a drag of the agent `tab` is referenced in (`agentRefPanes`):
@@ -2131,8 +2138,8 @@
     const text =
       s.kind === "agent"
         ? composeAgentPathReference(root !== undefined ? workspaceRelative(absPath, root) : absPath)
-        : composeShellPathReference(absPath, s.cwd_current ?? s.cwd);
-    typeIntoSession(sessionId, text, image);
+        : shellPathText(s, absPath);
+    if (text !== null) typeIntoSession(sessionId, text, image);
   }
 
   /** The live session shown by `paneId`, if any — the OS-drop target gate
@@ -2769,13 +2776,32 @@
     if (!reuse) await waitForPrompt(shellId, RUN_PROMPT_WAIT_MS);
     // A reused prompt may hold something half-typed: the line is cleared
     // first (`lineClear`), so the command never runs glued to it.
-    const text = reuse ? `${lineClear(runShellAt(chat.cwd))}${input}` : input;
+    const text = reuse ? `${lineClear(shellFlavorOf(prior))}${input}` : input;
     // No pooled socket yet (the tab is still mounting): the one-shot socket
     // sends once the server is ready.
     if (!pool.sendText(shellId, text)) typeIntoDetachedSession(shellId, text);
   }
 
   const RUN_PROMPT_WAIT_MS = 15_000;
+
+  /**
+   * The shell a Run from `chatId` types into, as `runOnce` picks it: the
+   * shell the chat last ran in while it lives, else what a new terminal in
+   * the chat's workspace starts, read off the newest live terminal there
+   * (both start from `terminal.shell`). Null when no terminal says.
+   */
+  function runShellFor(chatId: string): ShellFlavor | null {
+    const priorId = runShells.get(chatId);
+    const prior = priorId !== undefined ? sessionsById.get(priorId) : undefined;
+    if (prior !== undefined && prior.alive) return shellFlavorOf(prior);
+    const ws = sessionsById.get(chatId)?.workspace_id;
+    let newest: Session | undefined;
+    for (const s of sessions) {
+      if (s.kind !== "shell" || !s.alive || s.workspace_id !== ws || shellFlavorOf(s) === null) continue;
+      if (newest === undefined || s.created_at > newest.created_at) newest = s;
+    }
+    return newest !== undefined ? shellFlavorOf(newest) : null;
+  }
 
   /** Resolves when `id` reports its prompt, has died, or `ms` passed. A
    *  one-shot wait for one click, not a standing poll. A row missing from
@@ -4661,6 +4687,9 @@
     },
     runCommandFrom(paneId, sessionId, command) {
       void runCommandFromPane(paneId, sessionId, command);
+    },
+    runShellFor(sessionId) {
+      return runShellFor(sessionId);
     },
     revealPathInTree(path) {
       revealInTree(path);

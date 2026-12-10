@@ -12,8 +12,6 @@
 
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
 use std::time::Duration;
 
 use anyhow::{bail, Context};
@@ -377,13 +375,13 @@ fn spawn_detached() -> anyhow::Result<()> {
 /// it starts) must not inherit it, or their ssh would prompt through the
 /// app's modal and any agent could raise a native prompt for a real host.
 /// The user's own askpass settings from before the app's (`user`) go back.
+/// Detaching is the spawn's part: a process group here on Unix, and on
+/// Windows `spawn_detached`'s flags.
 fn daemon_command(exe: &std::path::Path, user: &[(String, String)]) -> std::process::Command {
     let mut cmd = chimaera_core::proc::command(exe);
     cmd.arg("--daemon").stdin(std::process::Stdio::null());
     #[cfg(unix)]
     cmd.process_group(0);
-    #[cfg(windows)]
-    cmd.creation_flags(chimaera_core::proc::DETACHED_CREATION_FLAGS);
     for key in crate::askpass::APP_ASKPASS_ENV {
         cmd.env_remove(key);
     }

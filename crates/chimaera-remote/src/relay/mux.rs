@@ -14,7 +14,9 @@
 //!   bulk ones**, one frame at a time. A file copy cannot starve a terminal:
 //!   what a keystroke can find ahead of it on the link is what the copy had
 //!   already sent, at most one window (a second or two on a slow uplink,
-//!   nothing to notice on a fast one), never the rest of the file.
+//!   nothing to notice on a fast one), never the rest of the file. Nor can
+//!   busy interactive streams starve a copy: a waiting bulk frame goes out
+//!   after [`BULK_AFTER`] interactive ones in a row.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -54,6 +56,11 @@ const MAX_CONTROL_QUEUED: usize = 8192;
 /// The reason a connection reports when its peer closed it between frames:
 /// the clean end, as opposed to a failure.
 pub(crate) const CLOSED: &str = "the relay connection closed";
+
+/// Interactive frames the writer sends in a row before a waiting bulk frame
+/// gets its turn: interactive traffic keeps its preference (a keystroke
+/// waits at most one bulk frame more), and a copy is never starved by it.
+const BULK_AFTER: usize = 8;
 
 /// Most send credit a stream may be handed. A peer that keeps granting
 /// without ever being sent data is broken or hostile.
@@ -515,18 +522,41 @@ async fn write_loop<W>(
     W: AsyncWrite + Unpin,
 {
     let mut closed = shared.closed.subscribe();
+    // Interactive frames sent since the last bulk one.
+    let mut run = 0usize;
     loop {
-        // `biased`: the order below IS the scheduling policy.
-        let frame = tokio::select! {
-            biased;
-            _ = closed.wait_for(Option::is_some) => break,
-            Some(frame) = ctrl.recv() => {
-                shared.ctrl_waiting.fetch_sub(1, Ordering::Relaxed);
+        // A bulk frame's guaranteed share: tunnel streams are interactive
+        // and may carry bulk traffic of their own (an upload through the
+        // UI), and a copy that sends nothing for long enough is given up as
+        // a dead link. Only when no control frame is waiting.
+        let owed = if run >= BULK_AFTER && ctrl.is_empty() && closed.borrow().is_none() {
+            bulk.try_recv().ok()
+        } else {
+            None
+        };
+        let frame = match owed {
+            Some(frame) => {
+                run = 0;
                 frame
             }
-            Some(frame) = interactive.recv() => frame,
-            Some(frame) = bulk.recv() => frame,
-            else => break,
+            // `biased`: the order below IS the scheduling policy.
+            None => tokio::select! {
+                biased;
+                _ = closed.wait_for(Option::is_some) => break,
+                Some(frame) = ctrl.recv() => {
+                    shared.ctrl_waiting.fetch_sub(1, Ordering::Relaxed);
+                    frame
+                }
+                Some(frame) = interactive.recv() => {
+                    run += 1;
+                    frame
+                }
+                Some(frame) = bulk.recv() => {
+                    run = 0;
+                    frame
+                }
+                else => break,
+            },
         };
         let written = async {
             writer.write_all(&frame.encode()).await?;

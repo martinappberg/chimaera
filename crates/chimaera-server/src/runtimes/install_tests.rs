@@ -319,6 +319,8 @@ struct Bed {
     stop: CancellationToken,
     platform: Platform,
     artifact_max: u64,
+    /// The chat runtime zips' pins, as the sources carry them.
+    agy_chat_sha256: Mutex<std::collections::BTreeMap<String, String>>,
 }
 
 impl Bed {
@@ -337,6 +339,7 @@ impl Bed {
             stop: CancellationToken::new(),
             platform: Platform::detect().await.unwrap(),
             artifact_max: ARTIFACT_MAX,
+            agy_chat_sha256: Mutex::default(),
         }
     }
 
@@ -350,6 +353,7 @@ impl Bed {
             cursor_installer: format!("{base}/cursor/install"),
             cursor_downloads: format!("{base}/cursor/lab"),
             grok: format!("{base}/grok"),
+            agy_chat_sha256: crate::lock(&self.agy_chat_sha256).clone(),
             insecure: true,
         }
     }
@@ -519,6 +523,18 @@ impl Bed {
         );
         self.server
             .put(&format!("/agy/files/{file}"), Served::Whole(artifact));
+        let (path, name) = self.agy_chat_path();
+        let zip = zip_of(&[
+            ("agy_acp_server.par", b"#!/bin/sh\n", 0o755),
+            ("localharness_external", b"#!/bin/sh\n", 0o755),
+        ]);
+        crate::lock(&self.agy_chat_sha256).insert(name, sha256_hex(&zip));
+        self.server.put(&path, Served::Whole(zip));
+    }
+
+    /// The chat runtime zip this platform fetches: its path on the fixture
+    /// server, and its file name (the pins' key).
+    fn agy_chat_path(&self) -> (String, String) {
         let (acp_os, os) = match self.platform.os {
             Os::Darwin => ("macos", "darwin"),
             _ => ("linux", "linux"),
@@ -527,16 +543,11 @@ impl Bed {
             Arch::Aarch64 => "arm64",
             Arch::X86_64 => "x86_64",
         };
-        self.server.put(
-            &format!(
-                "/agy-chat/{acp_os}/agy-acp-server-{}-{os}-{arch}.zip",
-                chimaera_agent::acp::TESTED_AGY_VERSION
-            ),
-            Served::Whole(zip_of(&[
-                ("agy_acp_server.par", b"#!/bin/sh\n", 0o755),
-                ("localharness_external", b"#!/bin/sh\n", 0o755),
-            ])),
+        let name = format!(
+            "agy-acp-server-{}-{os}-{arch}.zip",
+            chimaera_agent::acp::TESTED_AGY_VERSION
         );
+        (format!("/agy-chat/{acp_os}/{name}"), name)
     }
 
     /// Cursor's package for this platform, `extra` added to it.
@@ -998,12 +1009,78 @@ async fn agy_installs_from_its_manifest() {
         assert!(server.with_file_name("localharness_external").is_file());
         assert!(chimaera_core::paths::is_executable(&server));
         assert!(bed.target("agy-acp").starts_with("../agy/1.5.20/chat/"));
+        // Checked against its pin, so nothing says it was not.
+        assert!(
+            !bed.said().contains("no checksum is published"),
+            "{}",
+            bed.said()
+        );
     }
     bed.assert_nothing_staged(AgentKind::Antigravity);
     // Cleanup keeps what both pointers name.
     prune_locked(&bed.root, AgentKind::Antigravity).unwrap();
     assert_eq!(bed.packages(AgentKind::Antigravity), ["1.5.20"]);
     assert!(bed.resolve("agy").is_some());
+}
+
+/// The chat runtime zip is held to its pinned sha256; one with no pin is
+/// installed with the same notice an unchecked Cursor or Grok gets.
+#[tokio::test]
+async fn the_agy_chat_runtime_is_checked_against_its_pin() {
+    let bed = Bed::new("agy-chat-pin").await;
+    if cfg!(windows) || bed.platform.musl {
+        // No separate chat runtime is installed there.
+        return;
+    }
+    bed.serve_agy("1.5.20", &program("1.5.20"), None);
+    let (path, name) = bed.agy_chat_path();
+    bed.server.put(
+        &path,
+        Served::Whole(zip_of(&[
+            ("agy_acp_server.par", b"#!/bin/sh\necho other\n", 0o755),
+            ("localharness_external", b"#!/bin/sh\n", 0o755),
+        ])),
+    );
+    let err = bed.install(AgentKind::Antigravity).await.unwrap_err();
+    assert!(err.contains("sha256 mismatch"), "{err}");
+    assert_eq!(bed.resolve("agy"), None);
+    assert!(std::fs::symlink_metadata(bed.root.join("bin/agy-acp")).is_err());
+    bed.assert_nothing_staged(AgentKind::Antigravity);
+
+    crate::lock(&bed.agy_chat_sha256).remove(&name);
+    bed.install(AgentKind::Antigravity).await.unwrap();
+    assert!(
+        bed.said().contains("no checksum is published"),
+        "{}",
+        bed.said()
+    );
+    assert!(bed.target("agy-acp").starts_with("../agy/1.5.20/chat/"));
+}
+
+/// The pins name the zips of the chat runtime version Chimaera tested, one
+/// per platform it is installed on, each a sha256: a version bump without
+/// new hashes fails here rather than installing unchecked.
+#[test]
+fn the_agy_chat_pins_name_the_tested_version() {
+    let version = chimaera_agent::acp::TESTED_AGY_VERSION;
+    let names: Vec<String> = [
+        ("darwin", "arm64"),
+        ("darwin", "x86_64"),
+        ("linux", "arm64"),
+        ("linux", "x86_64"),
+    ]
+    .into_iter()
+    .map(|(os, arch)| agy_chat_zip(version, os, arch))
+    .collect();
+    let pinned: Vec<String> = AGY_CHAT_SHA256
+        .iter()
+        .map(|(name, _)| name.to_string())
+        .collect();
+    assert_eq!(pinned, names);
+    for (name, sha) in AGY_CHAT_SHA256 {
+        assert!(hex_of(sha, 64), "{name} has no sha256 pinned");
+    }
+    assert_eq!(Sources::default().agy_chat_sha256.len(), names.len());
 }
 
 #[tokio::test]

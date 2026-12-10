@@ -75,7 +75,7 @@ export interface FileRefOptions {
    *  only a Windows host's terminal turns it on, where a shell prints
    *  `\\server\share\…`; elsewhere `//` opens a comment or a
    *  protocol-relative URL. The daemon still decides which servers it may
-   *  touch (`fs.rs` `ladder_may_touch`). */
+   *  touch (`chimaera_core::paths::may_touch`). */
   unc?: boolean;
 }
 

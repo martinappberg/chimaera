@@ -170,18 +170,24 @@ struct StartupQuery {
 #[cfg(windows)]
 const STARTUP_QUERY_WINDOW: usize = 4096;
 
+/// After the program exits, how long the reader is given to bring its last
+/// output into the grid before the owner snapshots the screen as the
+/// session's last words. A Unix pty holds the output in the kernel buffer
+/// by the time the child exits; a console still has to draw it, as long as
+/// a bare program's console is kept for the same reason.
+#[cfg(windows)]
+const LAST_WORDS_GRACE: Duration = crate::PtyProcess::CLOSE_GRACE;
+#[cfg(not(windows))]
+const LAST_WORDS_GRACE: Duration = Duration::from_millis(60);
+
 /// Answer and strip [`StartupQuery`] when `chunk` holds it: `Some(chunk
 /// without it)`, or `None` to use the chunk as read.
 #[cfg(windows)]
 fn answer_startup_query(pending: &mut Option<StartupQuery>, chunk: &[u8]) -> Option<Vec<u8>> {
-    const QUERY: &[u8] = b"\x1b[6n";
     let query = pending.as_mut()?;
-    match chunk.windows(QUERY.len()).position(|w| w == QUERY) {
-        Some(at) => {
-            let _ = query.input.try_send(Bytes::from_static(b"\x1b[1;1R"));
+    match crate::console::answer_cursor_queries(chunk, &query.input, true) {
+        Some(rest) => {
             *pending = None;
-            let mut rest = chunk[..at].to_vec();
-            rest.extend_from_slice(&chunk[at + QUERY.len()..]);
             Some(rest)
         }
         None => {
@@ -338,13 +344,8 @@ impl Session {
             cmd.env(name, value);
         }
 
-        // The daemon may have been started ignoring Ctrl+C (a new process
-        // group is), and the shell would inherit that. Cheap and idempotent,
-        // so every spawn makes sure.
         #[cfg(windows)]
-        if let Err(e) = chimaera_core::proc::take_ctrl_c() {
-            tracing::warn!(session = %id, error = %e, "Ctrl+C may not reach the session's programs");
-        }
+        crate::console::take_ctrl_c(&id);
         let mut child = pty
             .slave
             .spawn_command(cmd)
@@ -361,27 +362,10 @@ impl Session {
         #[cfg(unix)]
         let killer = child.clone_killer();
         let child_pid = child.process_id();
-        // Adopt at once: a grandchild started before this is outside the job.
-        // Kill-on-close for as long as the session lives, so a daemon that
-        // dies without closing the console (a crash, a forced kill) leaves
-        // nothing of the terminal behind. A session that ends closes its
-        // console instead and lets the job go (`Session::kill`, `Drop`).
+        // Held for as long as the session lives. A session that ends closes
+        // its console instead and lets the job go (`Session::kill`, `Drop`).
         #[cfg(windows)]
-        let tree = child_pid.and_then(|pid| {
-            let tree = chimaera_core::proc::ProcessTree::adopt(pid)
-                .map_err(|e| tracing::warn!(session = %id, error = %e, "no job object for the session's process tree"))
-                .ok()?;
-            if let Err(e) = tree.end_with_owner() {
-                tracing::warn!(session = %id, error = %e, "the session's processes may outlive it");
-            }
-            // An explicit breakaway (`chimaera serve --daemonize` typed
-            // here) may leave, as `setsid` would on Unix; everything else
-            // still ends with the session.
-            if let Err(e) = tree.allow_breakaway() {
-                tracing::warn!(session = %id, error = %e, "a daemon started in the session will die with it");
-            }
-            Some(tree)
-        });
+        let tree = crate::console::adopt_tree(child_pid, &id);
 
         let (output_tx, _) = broadcast::channel::<Bytes>(OUTPUT_CHANNEL_CAPACITY);
         let (events_tx, _) = broadcast::channel::<SessionEvent>(EVENT_CHANNEL_CAPACITY);
@@ -421,6 +405,9 @@ impl Session {
         }));
 
         let marks = Arc::new(Marks::new());
+        // The folder the daemon chose: a shell reporting a folder on the same
+        // share is believed (the server adds the workspace root).
+        marks.trust(cwd.clone());
         // Seeded with the spawn instant so a TUI reads as active while it
         // boots (before its first paint) instead of flickering idle->active.
         let last_output_at = Arc::new(AtomicU64::new(now_ms()));
@@ -533,10 +520,9 @@ impl Session {
                     }
                     let _ = events_tx.send(SessionEvent::Exited { status });
                     tracing::info!(session = %id, exit_status = ?status, "session exited");
-                    // Give the reader thread a beat to drain the PTY's final
-                    // bytes into the grid: the owner snapshots the screen as
-                    // the session's last words before unregistering it.
-                    std::thread::sleep(std::time::Duration::from_millis(60));
+                    // The owner snapshots the screen as the session's last
+                    // words before unregistering it.
+                    std::thread::sleep(LAST_WORDS_GRACE);
                     on_exit();
                 })
                 .context("failed to spawn child wait thread")?;

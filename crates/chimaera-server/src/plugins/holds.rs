@@ -22,6 +22,10 @@
 //!     PowerPoint opens the deck with NO owner file: such a hold cannot be
 //!     seen from the host at all.
 //!
+//!   PowerPoint on Windows is assumed to name its owner file the same way;
+//!   that has not been measured, and neither has whether Windows PowerPoint's
+//!   sharing mode lets a write rename over a deck it has open.
+//!
 //!   The owner file holds the person's name: it is only ever stat'ed, never
 //!   read, and nothing about it reaches a plugin but "office".
 //!

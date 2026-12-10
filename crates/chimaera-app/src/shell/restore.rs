@@ -529,31 +529,24 @@ fn place_on_screen(
     // Read back before maximizing: these getters queue behind the moves
     // above (off the main thread too), so this is the normal frame placed.
     if let Some(shell) = app.try_state::<Shell>() {
-        let scale = window.scale_factor().unwrap_or(1.0);
-        if let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) {
-            let physical = (pos.x, pos.y);
-            let pos = pos.to_logical::<f64>(scale);
-            let size = size.to_logical::<f64>(scale);
-            let on = window.current_monitor().ok().flatten().map(|monitor| {
-                let origin = monitor.work_area().position;
-                (origin.x, origin.y)
-            });
-            let mut registry = lock(&shell.registry);
-            registry.set_geometry(
-                &record.id,
-                pos.x,
-                pos.y,
-                size.width,
-                size.height,
-                Some(physical),
-            );
-            if record.maximized {
-                registry.set_maximized(&record.id, on);
-            }
-        }
+        super::record_frame(
+            &shell,
+            &record.id,
+            &window.as_ref().window(),
+            super::Recorded {
+                frame: true,
+                maximized: record.maximized,
+                full_screen: record.fullscreen,
+            },
+        );
     }
     if record.maximized {
         let _ = window.maximize();
+    }
+    // Last, so leaving full screen returns to the placed (and maximized)
+    // window: tao saves the placement it enters full screen from.
+    if record.fullscreen {
+        let _ = window.set_fullscreen(true);
     }
 }
 

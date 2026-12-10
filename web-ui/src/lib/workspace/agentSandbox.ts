@@ -11,6 +11,7 @@
  */
 import { writable, get } from "svelte/store";
 import { api } from "../net/api";
+import { isNoPromptMode } from "../chat/modeGuard";
 
 export type SandboxState = "on" | "not_set_up" | "unavailable" | "not_offered" | "unknown";
 
@@ -143,66 +144,76 @@ export const SANDBOX_STATE_LABEL: Record<SandboxState, string> = {
 
 /** What a chat's mode picker says about the sandbox, for one agent. */
 export interface ModeSandboxNote {
-  /** Mode ids in which approved or unasked commands run with no sandbox. */
-  unsandboxed: ReadonlySet<string>;
+  /** Whether approved or unasked commands run with no sandbox in mode `id`. */
+  unsandboxed: (id: string) => boolean;
   /** One line under the modes, or null for nothing to say. */
   footer: string | null;
   /** The app can run the agent's setup from here. */
   offerSetup: boolean;
 }
 
-const NOTHING: ModeSandboxNote = { unsandboxed: new Set(), footer: null, offerSetup: false };
+const NOTHING: ModeSandboxNote = { unsandboxed: () => false, footer: null, offerSetup: false };
+
+/**
+ * A note marking `ids`, plus, while `noPrompt`, every mode that runs
+ * commands without asking (`chat/modeGuard.ts` `isNoPromptMode`: Claude's
+ * `bypassPermissions`, Codex's `full-access`, Cursor's and agy's
+ * `bypass-permissions`, Grok's `always-approve`, and the next agent's), so a
+ * new no-prompt mode is marked without an edit here.
+ */
+function note(ids: string[], noPrompt: boolean, footer: string | null, offerSetup = false): ModeSandboxNote {
+  const set = new Set(ids);
+  return { unsandboxed: (id) => set.has(id) || (noPrompt && isNoPromptMode(id)), footer, offerSetup };
+}
 
 /**
  * Which of an agent's modes run commands without a sandbox on this host,
- * and the line the picker shows. Null `row` (macOS, Linux, or not read
- * yet) says nothing: the agents' own sandboxes are built in there. The mode
- * ids are the agents' own (`claude.rs` `claude_modes`, `codex.rs`
- * `codex_modes`).
+ * and the line the picker shows. Only a Windows daemon's report counts
+ * (`windowsHost`): elsewhere the agents' own sandboxes are built in and
+ * nothing is said. There, a mode that runs commands without asking is marked
+ * whenever the agent's row is not `on`; that includes an agent the daemon
+ * has no row for (Grok: its CLI documents no Windows sandbox and the daemon
+ * has nothing to read, so no footer claims either way, but a mode that
+ * runs commands unasked never silently means unsandboxed) and a row that
+ * couldn't be read. An `on` row keeps no-prompt modes unmarked except where
+ * the agent says the mode itself leaves the sandbox (Codex's Full access).
+ * The other mode ids are the agents' own (`claude.rs` `claude_modes`,
+ * `codex.rs` `codex_modes`).
  */
-export function modeSandboxNote(agent: string, row: AgentSandbox | null): ModeSandboxNote {
-  if (row === null || row.state === "unknown") return NOTHING;
+export function modeSandboxNote(agent: string, row: AgentSandbox | null, windowsHost: boolean): ModeSandboxNote {
+  if (!windowsHost) return NOTHING;
+  if (row === null || row.state === "unknown") return note([], true, null);
+  const noPrompt = row.state !== "on";
   switch (agent) {
     case "claude":
       // Auto and Don't ask run what they allow without asking; on native
       // Windows nothing confines it.
-      return {
-        unsandboxed: new Set(["auto", "dontAsk", "bypassPermissions"]),
-        footer: "On Windows, Claude Code runs commands without a sandbox.",
-        offerSetup: false,
-      };
+      return note(["auto", "dontAsk"], noPrompt, "On Windows, Claude Code runs commands without a sandbox.");
     case "cursor":
-      return { unsandboxed: new Set(), footer: "On Windows, Cursor runs commands without a sandbox.", offerSetup: false };
+      return note([], noPrompt, "On Windows, Cursor runs commands without a sandbox.");
     case "agy":
+      // Whether agy still isolates commands under its skip-permissions
+      // flag is unverified, so an `on` row says nothing either way.
       return row.state === "on"
         ? NOTHING
-        : {
-            unsandboxed: new Set(),
-            footer: "No sandbox on this Windows version: commands you allow run unconfined.",
-            offerSetup: false,
-          };
+        : note([], noPrompt, "No sandbox on this Windows version: commands you allow run unconfined.");
     case "codex": {
       // Full access is unsandboxed by design, on every system; here it is
       // said beside the others.
-      if (row.state === "on" && row.warning === null) {
-        return { unsandboxed: new Set(["full-access"]), footer: null, offerSetup: false };
-      }
+      if (row.state === "on" && row.warning === null) return note(["full-access"], noPrompt, null);
       if (row.state === "on") {
-        return {
-          unsandboxed: new Set(["full-access"]),
-          footer: "Codex's non-admin sandbox refuses commands in Auto modes.",
-          offerSetup: row.setup !== null,
-        };
+        return note(["full-access"], noPrompt, "Codex's non-admin sandbox refuses commands in Auto modes.", row.setup !== null);
       }
-      return {
-        // Without a sandbox, what Auto review approves runs unconfined.
-        unsandboxed: new Set(["full-access", "auto-review"]),
-        footer: "Codex's Windows sandbox isn't set up: approved commands run without one.",
-        offerSetup: row.setup !== null,
-      };
+      // Without a sandbox, what Auto review approves runs unconfined.
+      return note(
+        ["full-access", "auto-review"],
+        noPrompt,
+        "Codex's Windows sandbox isn't set up: approved commands run without one.",
+        row.setup !== null,
+      );
     }
     default:
-      return NOTHING;
+      return note([], noPrompt, null);
   }
 }
 

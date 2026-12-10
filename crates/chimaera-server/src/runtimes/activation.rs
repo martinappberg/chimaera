@@ -149,7 +149,23 @@ pub(crate) fn resolve(managed_bin: &Path, name: &str) -> Option<PathBuf> {
     {
         let target = read_target(&managed_bin.join(name)).ok()?;
         let path = beneath_root(managed_bin, &target)?;
-        chimaera_core::paths::is_executable(&path).then_some(path)
+        (chimaera_core::paths::is_executable(&path) && still_beneath(managed_bin, &path))
+            .then_some(path)
+    }
+}
+
+/// Whether `path`, with every link and junction on its way followed, is still
+/// inside the managed root: [`beneath_root`] reads the names alone, and a
+/// junction in a package's place would lead elsewhere (blocking).
+#[cfg(windows)]
+fn still_beneath(managed_bin: &Path, path: &Path) -> bool {
+    let canonical = chimaera_core::paths::canonicalize;
+    match (
+        managed_bin.parent().map(canonical),
+        path.parent().map(canonical),
+    ) {
+        (Some(Ok(root)), Some(Ok(dir))) => dir.starts_with(&root) && dir != root,
+        _ => false,
     }
 }
 
@@ -199,6 +215,12 @@ fn version_of_package(package: &str) -> Option<String> {
 /// `target` (as a pointer holds it) joined onto the managed bin folder and
 /// read lexically: `../<plain names>` only, so the answer is under the
 /// managed root whatever the file says.
+///
+/// A drive prefix is parsed only at the start of a path, so in
+/// `../C:/elsewhere/x.exe` the `C:` arrives as a `Normal` part, and joining
+/// a part that has a prefix replaces the whole path. So every part must,
+/// read as a path of its own, be that one plain name, and none may hold a
+/// `:` (a drive, or an alternate data stream).
 #[cfg_attr(not(windows), allow(dead_code))]
 fn beneath_root(managed_bin: &Path, target: &Path) -> Option<PathBuf> {
     let mut parts = target.components();
@@ -208,13 +230,18 @@ fn beneath_root(managed_bin: &Path, target: &Path) -> Option<PathBuf> {
     let mut path = managed_bin.parent()?.to_path_buf();
     let mut names = 0;
     for part in parts {
-        match part {
-            Component::Normal(name) => {
-                path.push(name);
-                names += 1;
-            }
-            _ => return None,
+        let Component::Normal(name) = part else {
+            return None;
+        };
+        let plain = !name.to_string_lossy().contains(':')
+            && Path::new(name)
+                .components()
+                .eq(std::iter::once(Component::Normal(name)));
+        if !plain {
+            return None;
         }
+        path = path.join(name);
+        names += 1;
     }
     (names >= 3).then_some(path)
 }
@@ -259,7 +286,8 @@ impl Taken {
         #[cfg(windows)]
         {
             // Out of every reader's way already; what can't be removed now
-            // (an indexer or a scanner holding a file) goes with `sweep_gone`.
+            // (an indexer or a scanner holding a file) goes with a later
+            // `sweep_gone` or `sweep_gone_root`.
             let _ = std::fs::remove_dir_all(&self.aside);
             Ok(())
         }
@@ -329,10 +357,10 @@ fn take_if_unused(path: &Path) -> io::Result<Option<Taken>> {
     if has_running_image(path) {
         return Ok(None);
     }
-    let aside = parent.join(format!(
-        "{GONE_PREFIX}{}",
-        &chimaera_core::generate_token()[..12]
-    ));
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return Err(io::Error::other("a folder with no plain name"));
+    };
+    let aside = parent.join(gone_name(name));
     match std::fs::rename(path, &aside) {
         Ok(()) => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Err(err),
@@ -400,27 +428,103 @@ fn has_running_image(tree: &Path) -> bool {
     false
 }
 
-/// What [`remove_unused_tree`] names a folder on its way out.
-#[cfg(windows)]
+/// What [`take_unused_tree`] names a folder on its way out:
+/// `.gone-<its name>-<token>`. The name says whose it was, so a sweep of the
+/// agents root can take that agent's install lock first ([`sweep_gone_root`]).
+#[cfg_attr(not(windows), allow(dead_code))]
 const GONE_PREFIX: &str = ".gone-";
+/// The token's length in a `.gone-` name.
+#[cfg_attr(not(windows), allow(dead_code))]
+const GONE_TOKEN: usize = 12;
+/// The most entries a sweep reads from one folder: far more than an install
+/// leaves in the agents root or an agent's folder.
+#[cfg_attr(not(windows), allow(dead_code))]
+const SWEEP_READ_MAX: usize = 4096;
+/// The most leftovers one sweep removes; the rest go with the next one.
+#[cfg_attr(not(windows), allow(dead_code))]
+const SWEEP_REMOVE_MAX: usize = 16;
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn gone_name(name: &str) -> String {
+    format!(
+        "{GONE_PREFIX}{name}-{}",
+        &chimaera_core::generate_token()[..GONE_TOKEN]
+    )
+}
+
+/// The folder name a `.gone-` name was taken from, if `name` is one.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn gone_of(name: &str) -> Option<&str> {
+    let rest = name.strip_prefix(GONE_PREFIX)?;
+    let (of, token) = rest.rsplit_once('-')?;
+    (!of.is_empty()
+        && token.len() == GONE_TOKEN
+        && token.bytes().all(|c| c.is_ascii_alphanumeric()))
+    .then_some(of)
+}
+
+/// Remove up to [`SWEEP_REMOVE_MAX`] leftovers in `dir` that `keep` picks
+/// from the names they were taken from (blocking, best effort).
+#[cfg(windows)]
+fn sweep_matching(dir: &Path, mut keep: impl FnMut(&str) -> bool) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let gone = entries
+        .take(SWEEP_READ_MAX)
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            name.to_str().and_then(gone_of).is_some_and(&mut keep)
+        })
+        .take(SWEEP_REMOVE_MAX);
+    for entry in gone {
+        // `remove_dir_all` removes a link or junction in its place, never
+        // what it points at.
+        let _ = std::fs::remove_dir_all(entry.path());
+    }
+}
 
 /// Remove what an earlier [`remove_unused_tree`] renamed aside in `dir` but
-/// could not finish removing (blocking, best effort). Nothing to do on Unix.
+/// could not finish removing (blocking, best effort): a package folder in an
+/// agent's folder. The caller holds that agent's install lock. Nothing to do
+/// on Unix, which removes in place.
 pub(crate) fn sweep_gone(dir: &Path) {
     #[cfg(windows)]
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten().take(64) {
-            if entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.starts_with(GONE_PREFIX))
-            {
-                let _ = std::fs::remove_dir_all(entry.path());
-            }
-        }
-    }
+    sweep_matching(dir, |_| true);
     #[cfg(unix)]
     let _ = dir;
+}
+
+/// [`sweep_gone`] for the agents root, where an uninstall puts a whole
+/// agent's folder aside (blocking, best effort). Each leftover is removed only
+/// under its agent's install lock, so a sweep never takes a folder another
+/// daemon's uninstall has set aside and may still put back. `held` is the
+/// agent whose lock the caller holds; any other agent's lock is tried, and its
+/// leftovers wait when it is busy. At daemon start and after an uninstall.
+pub(crate) fn sweep_gone_root(root: &Path, held: Option<AgentKind>) {
+    #[cfg(windows)]
+    for kind in AgentKind::ALL {
+        let _lock = if Some(kind) == held {
+            None
+        } else {
+            let lock = std::fs::OpenOptions::new()
+                .write(true)
+                .open(root.join(format!(".{}.lock", kind.as_str())));
+            match lock {
+                Ok(file) if file.try_lock().is_ok() => {
+                    Some(crate::runtime_retention::LeaseLock(file))
+                }
+                Ok(_) => continue,
+                // Nobody has installed it here, so nobody is removing it.
+                Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+                Err(_) => continue,
+            }
+        };
+        sweep_matching(root, |of| of == kind.as_str());
+    }
+    #[cfg(unix)]
+    let _ = (root, held);
 }
 
 /// `rename`, tried again for a few seconds on Windows when it is refused:
@@ -540,9 +644,63 @@ mod tests {
             "/abs/codex.exe",
             "../codex.exe",
             "",
+            // A drive part past the start: joined, it replaces the path.
+            "../C:/outside/1.0.0/bin/codex.exe",
+            "../codex/C:/1.0.0/codex.exe",
+            "../codex/1.0.0/bin/codex.exe:stream",
         ] {
             assert_eq!(beneath_root(&bin, Path::new(hostile)), None, "{hostile:?}");
         }
+    }
+
+    /// The escape the plain-name check exists for: on Windows, pushing a
+    /// part that carries a drive replaces the whole path, so a pointer whose
+    /// third part is `D:` used to resolve to a drive-relative path anywhere.
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_part_in_a_pointer_cannot_leave_the_root() {
+        let root = dir("drive").join("agents");
+        let bin = root.join("bin");
+        let target = Path::new("../D:/outside/1.0.0/bin/codex.exe");
+        let mut parts = target.components();
+        parts.next();
+        let drive = parts.next().unwrap();
+        assert!(
+            matches!(drive, Component::Normal(name) if name == "D:"),
+            "a drive past the start reads as a plain part: {drive:?}"
+        );
+        // What joining part by part, unchecked, produced.
+        let mut escaped = root.clone();
+        for part in target.components().skip(1) {
+            escaped.push(part);
+        }
+        assert_eq!(escaped, Path::new(r"D:outside\1.0.0\bin\codex.exe"));
+        assert!(!escaped.starts_with(&root));
+        assert_eq!(beneath_root(&bin, target), None);
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("codex"), target.to_str().unwrap()).unwrap();
+        assert_eq!(resolve(&bin, "codex"), None);
+    }
+
+    /// A package folder that is a junction to elsewhere passes the names
+    /// check and is refused once followed.
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_in_a_package_place_is_not_resolved() {
+        let base = dir("junction");
+        let root = base.join("agents");
+        let outside = base.join("outside");
+        let exe = Path::new("bin").join(exe_name("codex"));
+        program(&outside.join(&exe));
+        std::fs::create_dir_all(root.join("codex")).unwrap();
+        junction::create(&outside, root.join("codex").join("1.0.0")).unwrap();
+        point(&root, "codex", &target(AgentKind::Codex, "1.0.0", &exe)).unwrap();
+        assert!(beneath_root(
+            &root.join("bin"),
+            &read_target(&root.join("bin/codex")).unwrap()
+        )
+        .is_some());
+        assert_eq!(resolve(&root.join("bin"), "codex"), None);
     }
 
     #[cfg(windows)]
@@ -570,6 +728,58 @@ mod tests {
         sweep_gone(&root.join("codex"));
         assert_eq!(std::fs::read_dir(root.join("codex")).unwrap().count(), 0);
         assert!(remove_unused_tree(&tree).is_err());
+    }
+
+    #[test]
+    fn a_gone_name_says_which_folder_it_was() {
+        let name = gone_name("codex");
+        assert_eq!(gone_of(&name), Some("codex"));
+        assert_eq!(
+            gone_of(&gone_name("1.0.0-1700000000-abc")),
+            Some("1.0.0-1700000000-abc")
+        );
+        for not in [
+            ".gone-",
+            ".gone-codex",
+            ".gone--abcdefabcdef",
+            "codex",
+            ".gone-codex-short",
+        ] {
+            assert_eq!(gone_of(not), None, "{not:?}");
+        }
+    }
+
+    /// The agents root's leftovers go at a sweep even behind more entries
+    /// than one sweep used to read, but never one whose agent's install lock
+    /// another holder has: that uninstall may still put it back.
+    #[cfg(windows)]
+    #[test]
+    fn the_agents_root_is_swept_under_each_agents_lock() {
+        let root = dir("sweep-root");
+        for n in 0..100 {
+            std::fs::write(root.join(format!(".codex-{n}.use")), "").unwrap();
+        }
+        let codex = root.join(gone_name("codex"));
+        let claude = root.join(gone_name("claude"));
+        let stranger = root.join(".gone-notes");
+        for folder in [&codex, &claude, &stranger] {
+            program(&folder.join("bin").join(exe_name("x")));
+        }
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(root.join(".claude.lock"))
+            .unwrap();
+        lock.try_lock().unwrap();
+        sweep_gone_root(&root, None);
+        assert!(!codex.exists(), "a free agent's leftover stayed");
+        assert!(claude.exists(), "a locked agent's leftover was taken");
+        assert!(stranger.exists());
+        // The holder of the lock sweeps its own.
+        sweep_gone_root(&root, Some(AgentKind::Claude));
+        assert!(!claude.exists());
+        drop(lock);
     }
 
     /// Windows refuses to rename a folder while a file in it is open, which

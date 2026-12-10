@@ -51,20 +51,25 @@
 //! view's own page: trusted to the page, no real pointer or keyboard, no
 //! focus taken from the user. The take-over ledger and the quiet window are
 //! `mac.rs`'s.
+//!
+//! What each bridge message means, and the navigation and popup policy, are
+//! `bridge.rs`'s; this file answers its hooks. The rect math is
+//! `geometry.rs`, the DevTools client `devtools.rs`; this file hosts the
+//! views and runs their lifecycle.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 mod agent;
+mod devtools;
+mod geometry;
 pub(super) use agent::drive as agent_drive;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager, Webview};
-use tokio::sync::oneshot;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2, ICoreWebView2Controller, ICoreWebView2Controller3, ICoreWebView2Controller4,
     ICoreWebView2Environment, ICoreWebView2NavigationStartingEventArgs,
@@ -76,8 +81,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
 };
 use webview2_com::{
-    take_pwstr, BasicAuthenticationRequestedEventHandler,
-    CallDevToolsProtocolMethodCompletedHandler, ClientCertificateRequestedEventHandler,
+    take_pwstr, BasicAuthenticationRequestedEventHandler, ClientCertificateRequestedEventHandler,
     CreateCoreWebView2ControllerCompletedHandler, DevToolsProtocolEventReceivedEventHandler,
     DownloadStartingEventHandler, FocusChangedEventHandler, LaunchingExternalUriSchemeEventHandler,
     NavigationStartingEventHandler, NewWindowRequestedEventHandler,
@@ -97,8 +101,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
 };
 
-use super::drive::{Injections, InputKind};
-use super::{NavAction, Policy, ShowAs, ViewRect};
+// `JsFail`, `Realm` and `cdp` are `agent.rs`'s, through this module.
+use super::bridge::{
+    call, forward, notify, on_main, popup, BridgeMut, JsFail, Realm, ViewState, APP,
+};
+use super::drive::Injections;
+use super::{NavAction, ShowAs, ViewRect};
+use devtools::{capture, cdp, cdp_send};
+// A hook of `bridge.rs`'s.
+pub(super) use devtools::js;
+use geometry::layout;
 
 /// The isolated world the bridge lives in (with its binding).
 const WORLD: &str = "chimaera";
@@ -111,26 +123,11 @@ const BINDING: &str = "__chimaeraPanePost";
 /// The name the bridge looks its handler up by (`webkit.messageHandlers`,
 /// a plain object the injected preamble makes in the bridge's own world).
 const HANDLER: &str = "chimaeraPaneView";
-/// A message larger than this is dropped.
-const MESSAGE_MAX: usize = 256 * 1024;
-
-static APP: OnceLock<AppHandle> = OnceLock::new();
 
 /// A view whose renderer dies this many times within `CRASH_WINDOW` is left
 /// down (and the page told) instead of reloaded again.
 const CRASH_LIMIT: usize = 2;
 const CRASH_WINDOW: Duration = Duration::from_secs(60);
-
-/// Where a script call runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Realm {
-    /// The bridge's world: only the shell's own fixed scripts, never an
-    /// agent's.
-    Bridge,
-    /// The agent's world (`AGENT_WORLD`).
-    Agent,
-    Page,
-}
 
 /// A view's controller and page, once WebView2 has made them.
 #[derive(Clone)]
@@ -196,10 +193,6 @@ struct Pane {
 }
 
 impl Pane {
-    fn agent_active(&self, now: Instant) -> bool {
-        self.agent || self.quiet_until.is_some_and(|t| now < t)
-    }
-
     /// An agent's own view, or one an agent drove a moment ago.
     fn awake(&self, now: Instant) -> bool {
         self.agent || self.awake_until.is_some_and(|t| now < t)
@@ -232,67 +225,7 @@ fn live(label: &str) -> Option<Live> {
     with_pane(label, |pane| pane.live.clone()).flatten()
 }
 
-// --- geometry -----------------------------------------------------------------------
-
-/// A CSS px edge in physical px.
-fn px(v: f64, scale: f64) -> i32 {
-    (v * scale).round() as i32
-}
-
-/// `rect` in physical px of a parent whose own page starts at `origin`.
-/// Edges are rounded one by one, so neighbours stay flush at any scale.
-fn px_rect(rect: ViewRect, scale: f64, origin: (i32, i32)) -> RECT {
-    let (x, y, w, h) = rect.parts();
-    RECT {
-        left: origin.0 + px(x, scale),
-        top: origin.1 + px(y, scale),
-        right: origin.0 + px(x + w, scale),
-        bottom: origin.1 + px(y + h, scale),
-    }
-}
-
-/// `shown` without the part in the page's title row, the top `row` CSS px:
-/// the row draws the tabs and the window buttons, and a view is a window
-/// above the page that would hide them (the caption buttons' window draws
-/// nothing of its own). Whatever rect the page asks for.
-fn below_row(shown: ViewRect, row: f64) -> Option<ViewRect> {
-    let (x, y, width, height) = shown.parts();
-    super::clip_box(
-        shown,
-        Some(ViewRect {
-            x,
-            y: row,
-            width,
-            height: (y + height - row).max(0.0),
-        }),
-    )
-}
-
-/// The clip box in its parent, and the page inside the box: `rect` cut to
-/// `clip` and to below the title row (`row` CSS px; 0 while the page's bar
-/// is hidden), the page at `rect`'s own place. `None` when nothing is
-/// visible.
-fn layout(
-    rect: ViewRect,
-    clip: Option<ViewRect>,
-    row: f64,
-    scale: f64,
-    origin: (i32, i32),
-) -> Option<(RECT, RECT)> {
-    let shown = below_row(super::clip_box(rect, clip)?, row)?;
-    let outer = px_rect(shown, scale, origin);
-    let page = px_rect(rect, scale, origin);
-    if outer.right - outer.left < 1 || outer.bottom - outer.top < 1 {
-        return None;
-    }
-    let inner = RECT {
-        left: page.left - outer.left,
-        top: page.top - outer.top,
-        right: (page.right - outer.left).max(page.left - outer.left + 1),
-        bottom: (page.bottom - outer.top).max(page.top - outer.top + 1),
-    };
-    Some((outer, inner))
-}
+// --- placement ----------------------------------------------------------------------
 
 /// CSS px → physical px in the owner's page, and where that page starts in
 /// its top-level window's client area.
@@ -562,258 +495,7 @@ fn make_host(window: HWND) -> Result<HWND, String> {
     }
 }
 
-// --- DevTools protocol --------------------------------------------------------------
-
-/// Call a DevTools method on `webview`; `done` gets its result object, or
-/// the error as text. Main thread, for the shell's own small calls: the
-/// answer is parsed here. A call WebView2 refuses outright drops `done`
-/// unrun.
-fn cdp_send(
-    webview: &ICoreWebView2,
-    method: &str,
-    params: &Value,
-    done: impl FnOnce(Result<Value, String>) + 'static,
-) {
-    cdp_send_raw(webview, method, params, move |answer| {
-        done(answer.map(|text| serde_json::from_str(&text).unwrap_or(Value::Null)))
-    });
-}
-
-/// `cdp_send`, with the answer as the text it came in: a screenshot is tens
-/// of MB of it, which the UI thread hands on unparsed.
-fn cdp_send_raw(
-    webview: &ICoreWebView2,
-    method: &str,
-    params: &Value,
-    done: impl FnOnce(Result<String, String>) + 'static,
-) {
-    let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
-        move |status: windows::core::Result<()>, answer: String| {
-            let result = match status {
-                Ok(()) => Ok(answer),
-                Err(e) if answer.trim().is_empty() => Err(e.message()),
-                Err(_) => Err(protocol_error(&answer)),
-            };
-            // A panic must not unwind into WebView2.
-            let _ = catch_unwind(AssertUnwindSafe(|| done(result)));
-            Ok(())
-        },
-    ));
-    // SAFETY: a live web view on the main thread; the strings outlive the
-    // call, which copies them.
-    let sent = unsafe {
-        webview.CallDevToolsProtocolMethod(
-            &HSTRING::from(method),
-            &HSTRING::from(params.to_string()),
-            &handler,
-        )
-    };
-    if let Err(e) = sent {
-        tracing::debug!(method, error = %e, "pane view: DevTools call refused");
-    }
-}
-
-/// The message of a DevTools error object, or the text as it came.
-fn protocol_error(answer: &str) -> String {
-    serde_json::from_str::<Value>(answer)
-        .ok()
-        .and_then(|v| v.get("message").and_then(Value::as_str).map(str::to_string))
-        .unwrap_or_else(|| answer.to_string())
-}
-
-/// Why a script or protocol call failed: the view is gone, or the page (or
-/// the protocol) refused it.
-#[derive(Debug)]
-pub(super) enum JsFail {
-    Gone(String),
-    Script(String),
-}
-
-impl JsFail {
-    pub(super) fn text(self) -> String {
-        match self {
-            JsFail::Gone(s) | JsFail::Script(s) => s,
-        }
-    }
-}
-
-/// Call a DevTools method on view `label` and wait for its answer, parsed
-/// off the UI thread.
-pub(super) async fn cdp(
-    app: &AppHandle,
-    label: &str,
-    method: &'static str,
-    params: Value,
-) -> Result<Value, JsFail> {
-    let text = cdp_text(app, label, method, params).await?;
-    Ok(serde_json::from_str(&text).unwrap_or(Value::Null))
-}
-
-/// `cdp`, with the answer as its text.
-async fn cdp_text(
-    app: &AppHandle,
-    label: &str,
-    method: &'static str,
-    params: Value,
-) -> Result<String, JsFail> {
-    let (tx, rx) = oneshot::channel::<Result<String, JsFail>>();
-    let label = label.to_string();
-    app.run_on_main_thread(move || {
-        let Some(live) = live(&label) else {
-            let _ = tx.send(Err(JsFail::Gone("no such view".into())));
-            return;
-        };
-        cdp_send_raw(&live.webview, method, &params, move |result| {
-            let _ = tx.send(result.map_err(JsFail::Script));
-        });
-    })
-    .map_err(|e| JsFail::Gone(e.to_string()))?;
-    rx.await
-        .map_err(|_| JsFail::Gone("the view closed".into()))?
-}
-
-/// The execution context of isolated world `world` in the view's main
-/// frame, made if the document has none yet.
-async fn world_context(app: &AppHandle, label: &str, world: &str) -> Result<i64, JsFail> {
-    for fresh in [false, true] {
-        let known = if fresh {
-            None
-        } else {
-            with_pane(label, |pane| pane.frame.clone()).flatten()
-        };
-        let frame = match known {
-            Some(frame) => frame,
-            None => {
-                let tree = cdp(app, label, "Page.getFrameTree", json!({})).await?;
-                let Some(id) = tree["frameTree"]["frame"]["id"].as_str() else {
-                    return Err(JsFail::Script("the page has no frame yet".into()));
-                };
-                let id = id.to_string();
-                let keep = id.clone();
-                let label = label.to_string();
-                let _ = on_main(app, move || {
-                    with_pane_mut(&label, |pane| pane.frame = Some(keep));
-                    Ok(())
-                })
-                .await;
-                id
-            }
-        };
-        let made = cdp(
-            app,
-            label,
-            "Page.createIsolatedWorld",
-            json!({"frameId": frame, "worldName": world}),
-        )
-        .await;
-        match made {
-            Ok(answer) => {
-                if let Some(id) = answer["executionContextId"].as_i64() {
-                    return Ok(id);
-                }
-            }
-            Err(JsFail::Gone(why)) => return Err(JsFail::Gone(why)),
-            // A frame id from before the page was swapped: ask again once.
-            Err(JsFail::Script(why)) if fresh => return Err(JsFail::Script(why)),
-            Err(JsFail::Script(_)) => {}
-        }
-    }
-    Err(JsFail::Script("the page has no script world yet".into()))
-}
-
-/// What a DevTools exception says: the error's own description (its message
-/// and stack), or the protocol's text.
-fn exception_text(details: &Value) -> String {
-    details["exception"]["description"]
-        .as_str()
-        .or_else(|| details["exception"]["value"].as_str())
-        .or_else(|| details["text"].as_str())
-        .unwrap_or("the script failed")
-        .to_string()
-}
-
-/// The expression that runs `source` (an async function body) with string
-/// arguments. Each argument is a JSON string literal, which is a JavaScript
-/// one: nothing of it is read as code.
-fn call_expression(source: &str, args: &[(&'static str, String)]) -> String {
-    let names: Vec<&str> = args.iter().map(|(k, _)| *k).collect();
-    let values: Vec<String> = args
-        .iter()
-        .map(|(_, v)| Value::String(v.clone()).to_string())
-        .collect();
-    format!(
-        "(async function ({}) {{\n{source}\n}})({})",
-        names.join(", "),
-        values.join(", ")
-    )
-}
-
-/// Run `source` (an async function body) in view `label` and wait for its
-/// answer (`Ok(None)` = it returned nothing, or something other than a
-/// string).
-pub(super) async fn js(
-    app: &AppHandle,
-    label: String,
-    realm: Realm,
-    source: String,
-    args: Vec<(&'static str, String)>,
-) -> Result<Option<String>, JsFail> {
-    let mut params = json!({
-        "expression": call_expression(&source, &args),
-        "awaitPromise": true,
-        "returnByValue": true,
-    });
-    match realm {
-        Realm::Page => {}
-        Realm::Bridge => params["contextId"] = world_context(app, &label, WORLD).await?.into(),
-        Realm::Agent => params["contextId"] = world_context(app, &label, AGENT_WORLD).await?.into(),
-    }
-    let answer = cdp(app, &label, "Runtime.evaluate", params).await?;
-    if let Some(details) = answer.get("exceptionDetails") {
-        return Err(JsFail::Script(exception_text(details)));
-    }
-    Ok(answer["result"]["value"].as_str().map(str::to_string))
-}
-
-/// The source that calls `__chimaeraPaneView.<method>(JSON.parse(arg))`
-/// and answers its JSON.
-fn bridge_call(method: &str) -> String {
-    format!(
-        "const b = globalThis.__chimaeraPaneView;\
-         if (b === undefined || typeof b.{method} !== 'function') return 'null';\
-         return JSON.stringify(b.{method}(JSON.parse(arg)) ?? null);"
-    )
-}
-
-/// A bridge call (rings, region, the pill) answers within this.
-const CALL_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Call `__chimaeraPaneView.<method>(arg)` in the bridge's world and answer
-/// its JSON result (`null` when the bridge isn't there yet).
-pub(super) async fn call(
-    app: &AppHandle,
-    label: String,
-    method: &'static str,
-    arg: Value,
-) -> Result<Value, String> {
-    let answer = tokio::time::timeout(
-        CALL_TIMEOUT,
-        js(
-            app,
-            label,
-            Realm::Bridge,
-            bridge_call(method),
-            vec![("arg", arg.to_string())],
-        ),
-    )
-    .await
-    .map_err(|_| "the page didn't answer in time (busy, or still loading)".to_string())?
-    .map_err(JsFail::text)?;
-    match answer {
-        Some(text) => Ok(serde_json::from_str(&text).unwrap_or(Value::Null)),
-        None => Ok(Value::Null),
-    }
-}
+// --- an agent's view drawing while hidden -------------------------------------------
 
 /// Call a bridge method without waiting for it (the agent cursor, the
 /// passive flag).
@@ -824,9 +506,6 @@ pub(super) fn fire(app: &AppHandle, label: &str, method: &'static str, arg: Valu
         let _ = call(&app, label, method, arg).await;
     });
 }
-
-/// A capture answers within this (a full page is the slow case).
-const CAPTURE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// An agent acts on view `label`: it draws while hidden too, until
 /// `AWAKE_FOR` after this (`Pane::awake`). Main thread.
@@ -899,94 +578,6 @@ fn released(label: &str) {
         // SAFETY: a live controller on the main thread, no registry borrow.
         let _ = unsafe { live.controller.SetIsVisible(false) };
     }
-}
-
-/// A capture of view `label` starts (`on`) or ends. A sleeping view
-/// (hidden, not an agent's) draws while any capture of it is under way; the
-/// answer to a start is whether this capture counts as one of those, and so
-/// must be ended.
-async fn capturing(app: &AppHandle, label: &str, on: bool) -> Result<bool, String> {
-    let key = label.to_string();
-    on_main(app, move || {
-        let turn = with_pane_mut(&key, |pane| {
-            let sleeping = !pane.shown && !pane.awake(Instant::now());
-            if on {
-                if !sleeping {
-                    return (false, None);
-                }
-                pane.capturing += 1;
-                (true, pane.live.clone())
-            } else {
-                pane.capturing = pane.capturing.saturating_sub(1);
-                let rest = sleeping && pane.capturing == 0;
-                (true, pane.live.clone().filter(|_| rest))
-            }
-        });
-        let Some((counted, live)) = turn else {
-            return Err("no such view".to_string());
-        };
-        if let Some(live) = live {
-            // SAFETY: a live controller on the main thread, no registry
-            // borrow.
-            let _ = unsafe { live.controller.SetIsVisible(on) };
-        }
-        Ok(counted)
-    })
-    .await
-}
-
-/// `Page.captureScreenshot` on view `label`: the image, base64. A view
-/// asleep with its hidden pane (a background tab, a menu over it) does not
-/// draw, and a capture would wait for a frame that never comes: it draws for
-/// the length of the capture, behind its hidden box.
-pub(super) async fn capture(app: &AppHandle, label: &str, params: Value) -> Result<String, String> {
-    const NOTHING: &str = "the view drew nothing";
-    let counted = capturing(app, label, true).await?;
-    let shot = tokio::time::timeout(
-        CAPTURE_TIMEOUT,
-        cdp_text(app, label, "Page.captureScreenshot", params),
-    )
-    .await;
-    if counted {
-        // Shown or woken meanwhile: it keeps drawing.
-        let _ = capturing(app, label, false).await;
-    }
-    let text = shot
-        .map_err(|_| NOTHING.to_string())?
-        .map_err(JsFail::text)?;
-    // Tens of MB for a full page: read off the async workers too, and the
-    // image is moved out, never copied again.
-    tauri::async_runtime::spawn_blocking(move || shot_data(&text))
-        .await
-        .ok()
-        .flatten()
-        .ok_or_else(|| NOTHING.to_string())
-}
-
-/// The image of a `Page.captureScreenshot` answer.
-fn shot_data(answer: &str) -> Option<String> {
-    #[derive(Deserialize)]
-    struct Shot {
-        data: String,
-    }
-    serde_json::from_str::<Shot>(answer)
-        .ok()
-        .map(|shot| shot.data)
-}
-
-/// Run `f` on the main thread and wait for its answer.
-pub(super) async fn on_main<T: Send + 'static>(
-    app: &AppHandle,
-    f: impl FnOnce() -> Result<T, String> + Send + 'static,
-) -> Result<T, String> {
-    let (tx, rx) = oneshot::channel::<Result<T, String>>();
-    app.run_on_main_thread(move || {
-        let result = catch_unwind(AssertUnwindSafe(f))
-            .unwrap_or_else(|_| Err("the shell failed on that action".into()));
-        let _ = tx.send(result);
-    })
-    .map_err(|e| e.to_string())?;
-    rx.await.map_err(|_| "the view closed".to_string())?
 }
 
 /// Run `f` on the main thread after the callback under way has returned
@@ -1124,81 +715,56 @@ pub(super) fn uninstrument(label: &str) {
     released(label);
 }
 
+// --- the hooks `bridge.rs` calls ----------------------------------------------------
+
+/// What the bridge reads of view `label`.
+pub(super) fn view_state(label: &str) -> Option<ViewState> {
+    with_pane(label, |pane| ViewState {
+        agent: pane.agent,
+        quiet_until: pane.quiet_until,
+    })
+}
+
+/// `f` over what the bridge changes of view `label` (keep it free of window
+/// and WebView2 calls, as `with_pane_mut`).
+pub(super) fn with_bridge<T>(label: &str, f: impl FnOnce(BridgeMut<'_>) -> T) -> Option<T> {
+    with_pane_mut(label, |pane| {
+        f(BridgeMut {
+            link: &mut pane.link,
+            injections: &mut pane.injections,
+        })
+    })
+}
+
+/// The reports that are WebView2's own business: a passive view's wheel is
+/// the owner page's (consumed; see `wheel_to_owner`), and a new document
+/// knows nothing of its view's placement, so it is told again that its
+/// wheel is the owner's (then the report goes on).
+pub(super) fn intercept(label: &str, kind: &str, event: &serde_json::Map<String, Value>) -> bool {
+    match kind {
+        "wheel" => {
+            wheel_to_owner(label, event);
+            true
+        }
+        "page" => {
+            if with_pane(label, |pane| pane.passive).unwrap_or(false) {
+                tell_passive(label, true);
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Load `url` in view `label` once the event under way has returned (see
+/// `later`): a `Navigate` from inside `NavigationStarting` would start
+/// before the event's own navigation is cancelled.
+pub(super) fn load_later(label: &str, url: tauri::Url) {
+    let label = label.to_string();
+    later(Duration::ZERO, move || load(&label, &url));
+}
+
 // --- what the view tells the shell --------------------------------------------------
-
-/// A `native-view` event for view `label`'s owner, tagged with its id.
-fn notify(label: &str, event: Value) {
-    let Some(app) = APP.get() else { return };
-    let Value::Object(mut event) = event else {
-        return;
-    };
-    let Some((owner, id)) = super::owner_of(app, label) else {
-        return;
-    };
-    event.insert("id".into(), id.into());
-    let _ = super::super::deliver_to(app, &owner, "native-view", &event);
-}
-
-/// One bridge message → a `native-view` event on the view's owner.
-fn forward(label: &str, text: &str) {
-    if text.len() > MESSAGE_MAX {
-        return;
-    }
-    let Ok(Value::Object(event)) = serde_json::from_str::<Value>(text) else {
-        return;
-    };
-    let kind = event.get("kind").and_then(|k| k.as_str()).unwrap_or("");
-    let now = Instant::now();
-    // Trusted input, for take-over: matched against what the shell
-    // injected; only the user's (unmatched) becomes an event.
-    if kind == "input" {
-        let reported = event
-            .get("type")
-            .and_then(|t| t.as_str())
-            .and_then(InputKind::of_report);
-        let user = reported.is_some_and(|input| {
-            with_pane_mut(label, |pane| pane.injections.report(input, now)).unwrap_or(false)
-        });
-        if user {
-            notify(label, json!({"kind": "user_input"}));
-        }
-        return;
-    }
-    // A passive view's wheel is the owner page's (see `wheel_to_owner`).
-    if kind == "wheel" {
-        wheel_to_owner(label, &event);
-        return;
-    }
-    if matches!(
-        kind,
-        "focus"
-            | "link"
-            | "key"
-            | "selection"
-            | "reference"
-            | "page_send"
-            | "page_draft"
-            | "web_act"
-            | "web_reference"
-    ) && with_pane(label, |pane| pane.agent_active(now)).unwrap_or(false)
-    {
-        return;
-    }
-    // A trusted link click is the shell's own business (see `clicked`).
-    if kind == "link" {
-        if let Some(href) = event.get("href").and_then(|h| h.as_str()) {
-            let href = href.to_string();
-            with_pane_mut(label, |pane| pane.link = Some((href, Instant::now())));
-        }
-        return;
-    }
-    // A new document knows nothing of its view's placement: say again that
-    // its wheel is the owner's.
-    if kind == "page" && with_pane(label, |pane| pane.passive).unwrap_or(false) {
-        tell_passive(label, true);
-    }
-    notify(label, Value::Object(event));
-}
 
 /// A passive view (an embed card nobody has clicked into) scrolls the
 /// document around it: Chromium never chains a wheel out of one window into
@@ -1255,14 +821,6 @@ fn wheel_to_owner(label: &str, event: &serde_json::Map<String, Value>) {
     }
 }
 
-/// Whether `url` is the link the user just clicked in view `label`.
-/// Consumed: one click lets one URL out.
-fn clicked(label: &str, url: &tauri::Url) -> bool {
-    with_pane_mut(label, |pane| pane.link.take())
-        .flatten()
-        .is_some_and(|(href, at)| super::link_lets_out(&href, at, Instant::now(), url))
-}
-
 /// The URL a navigation asks for, parsed.
 fn uri_of(read: impl FnOnce(*mut PWSTR) -> windows::core::Result<()>) -> Option<tauri::Url> {
     let mut raw = PWSTR::null();
@@ -1276,66 +834,24 @@ fn load(label: &str, url: &tauri::Url) {
     let _ = unsafe { live.webview.Navigate(&HSTRING::from(url.as_str())) };
 }
 
-/// Load `url` in view `label` once the event under way has returned (see
-/// `later`): a `Navigate` from inside `NavigationStarting` would start
-/// before the event's own navigation is cancelled.
-fn load_later(label: &str, url: tauri::Url) {
-    let label = label.to_string();
-    later(Duration::ZERO, move || load(&label, &url));
-}
-
-/// A main-frame navigation: true = cancel it.
+/// A main-frame navigation, through `super::bridge::main_frame`: true =
+/// cancel it.
 fn main_frame(label: &str, args: &ICoreWebView2NavigationStartingEventArgs) -> bool {
-    let Some(app) = APP.get() else { return true };
     // SAFETY: the event's own arguments, during the event.
     let Some(url) = uri_of(|out| unsafe { args.Uri(out) }) else {
         return true;
     };
-    match super::main_frame_policy(app, label, &url) {
-        Policy::Allow => false,
-        Policy::Rescue(rescued) => {
-            load_later(label, rescued);
-            true
-        }
-        Policy::HandOff(out) => {
-            if clicked(label, &out) {
-                super::hand_off(&out);
-            }
-            true
-        }
-    }
+    !super::bridge::main_frame(label, &url)
 }
 
-/// A frame inside the page loads as it would in an iframe: the page is
-/// already sandboxed, and its own frames are its business — except in an
-/// agent's own view, which frames only inline documents and its daemon.
-/// True = cancel it.
+/// A frame inside the page, through `super::bridge::sub_frame`: true =
+/// cancel it.
 fn sub_frame(label: &str, args: &ICoreWebView2NavigationStartingEventArgs) -> bool {
-    let Some(app) = APP.get() else { return true };
     // SAFETY: as above.
     let Some(url) = uri_of(|out| unsafe { args.Uri(out) }) else {
         return true;
     };
-    if url.scheme() == "file" {
-        return true;
-    }
-    let agent = with_pane(label, |pane| pane.agent).unwrap_or(true);
-    agent && !super::agent_subframe_allowed(app, label, &url)
-}
-
-/// `target="_blank"` and `window.open`: never a new view. A click on a web
-/// link goes to the user's browser; a same-app page opens in this view.
-fn popup(label: &str, url: tauri::Url) {
-    let Some(app) = APP.get() else { return };
-    match super::main_frame_policy(app, label, &url) {
-        Policy::Allow => load_later(label, url),
-        Policy::Rescue(rescued) => load_later(label, rescued),
-        Policy::HandOff(out) => {
-            if clicked(label, &out) {
-                super::hand_off(&out);
-            }
-        }
-    }
+    !super::bridge::sub_frame(label, &url)
 }
 
 /// The page's own renderer died (Chromium's memory limit on a giant page, a
@@ -2013,88 +1529,7 @@ pub(super) fn nav(app: &AppHandle, label: String, action: NavAction) -> Result<(
 
 #[cfg(test)]
 mod tests {
-    use super::super::ViewRect;
-    use super::{bridge_source, call_expression, layout, protocol_error, px_rect, shot_data};
-
-    fn r(x: f64, y: f64, width: f64, height: f64) -> ViewRect {
-        ViewRect {
-            x,
-            y,
-            width,
-            height,
-        }
-    }
-
-    fn sides(r: windows::Win32::Foundation::RECT) -> (i32, i32, i32, i32) {
-        (r.left, r.top, r.right, r.bottom)
-    }
-
-    #[test]
-    fn rects_scale_edge_by_edge() {
-        // At 150 % two panes side by side stay flush: 100.5 CSS px is one
-        // physical edge for both.
-        let left = px_rect(r(0.0, 0.0, 67.0, 10.0), 1.5, (0, 0));
-        let right = px_rect(r(67.0, 0.0, 67.0, 10.0), 1.5, (0, 0));
-        assert_eq!(left.right, right.left);
-        assert_eq!(
-            sides(px_rect(r(10.0, 20.0, 100.0, 50.0), 2.0, (3, 4))),
-            (23, 44, 223, 144)
-        );
-    }
-
-    #[test]
-    fn a_view_sits_in_its_clip_box() {
-        // No clip: the box is the rect, the page fills it.
-        let (outer, inner) = layout(r(10.0, 80.0, 400.0, 360.0), None, 34.0, 1.0, (0, 0)).unwrap();
-        assert_eq!(sides(outer), (10, 80, 410, 440));
-        assert_eq!(sides(inner), (0, 0, 400, 360));
-        // Half scrolled out of the top: the box is what is left, and the
-        // page starts above it, so its content keeps its place.
-        let (outer, inner) = layout(
-            r(10.0, 80.0, 400.0, 360.0),
-            Some(r(0.0, 200.0, 800.0, 600.0)),
-            34.0,
-            2.0,
-            (0, 0),
-        )
-        .unwrap();
-        assert_eq!(sides(outer), (20, 400, 820, 880));
-        assert_eq!(sides(inner), (0, -240, 800, 480));
-        // Scrolled out: nothing to show.
-        assert!(layout(
-            r(10.0, 80.0, 400.0, 360.0),
-            Some(r(0.0, 440.0, 800.0, 300.0)),
-            34.0,
-            1.0,
-            (0, 0)
-        )
-        .is_none());
-    }
-
-    #[test]
-    fn a_view_never_covers_the_title_row() {
-        // A rect from the window's top (whatever the page asked for): the
-        // box starts under the 34 px row, the page keeps its place.
-        let (outer, inner) = layout(r(500.0, 0.0, 300.0, 200.0), None, 34.0, 1.5, (0, 0)).unwrap();
-        assert_eq!(sides(outer), (750, 51, 1200, 300));
-        assert_eq!(sides(inner), (0, -51, 450, 249));
-        // Wholly in the row: nothing to show.
-        assert!(layout(r(500.0, 0.0, 300.0, 30.0), None, 34.0, 1.0, (0, 0)).is_none());
-        // The bar hidden (an HTML fullscreen element): the whole rect.
-        let (outer, _) = layout(r(500.0, 0.0, 300.0, 200.0), None, 0.0, 1.0, (0, 0)).unwrap();
-        assert_eq!(sides(outer), (500, 0, 800, 200));
-    }
-
-    #[test]
-    fn arguments_are_string_literals_never_code() {
-        let source = call_expression(
-            "return arg;",
-            &[("arg", "\"); alert(1); (\"\u{2028}</script>".to_string())],
-        );
-        assert!(source.starts_with("(async function (arg) {\nreturn arg;\n})("));
-        // The argument is one JSON string: its quote is escaped.
-        assert!(source.ends_with("(\"\\\"); alert(1); (\\\"\u{2028}</script>\")"));
-    }
+    use super::bridge_source;
 
     #[test]
     fn the_bridge_runs_in_the_main_frame_with_its_binding() {
@@ -2103,24 +1538,5 @@ mod tests {
         assert!(source.contains("globalThis.__chimaeraPanePost"));
         assert!(source.contains("messageHandlers: { chimaeraPaneView:"));
         assert!(source.contains(chimaera_core::PANE_BRIDGE_JS));
-    }
-
-    #[test]
-    fn a_capture_answer_gives_up_its_image() {
-        assert_eq!(
-            shot_data(r#"{"data":"iVBORw0KGgo="}"#).as_deref(),
-            Some("iVBORw0KGgo=")
-        );
-        assert_eq!(shot_data("{}"), None);
-        assert_eq!(shot_data(""), None);
-    }
-
-    #[test]
-    fn a_protocol_error_reads_as_its_message() {
-        assert_eq!(
-            protocol_error(r#"{"code":-32000,"message":"Cannot find context"}"#),
-            "Cannot find context"
-        );
-        assert_eq!(protocol_error("not json"), "not json");
     }
 }

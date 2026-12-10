@@ -69,7 +69,7 @@
     {
       "from": "web-ui/src/lib/shared/embed/embed.ts",
       "to": "web-ui/src/lib/previews/files.ts",
-      "why": "The embed resolver picks a body by the previews view kind and path basename; move viewKindFor and basename into shared."
+      "why": "The embed resolver picks a body by the previews view kind; move viewKindFor into shared."
     },
     {
       "from": "web-ui/src/lib/shared/embed/EmbedCard.svelte",
@@ -120,11 +120,6 @@
       "from": "web-ui/src/lib/shared/embed/NotebookBody.svelte",
       "to": "web-ui/src/lib/previews/NotebookHtml.svelte",
       "why": "The notebook embed renders HTML outputs with the notebook viewer's sandboxed frame; move NotebookHtml.svelte into shared."
-    },
-    {
-      "from": "web-ui/src/lib/shared/embed/SlideBody.svelte",
-      "to": "web-ui/src/lib/previews/files.ts",
-      "why": "The slide embed resolves image paths with the previews dirname helper; move dirname into shared."
     },
     {
       "from": "web-ui/src/lib/shared/embed/SlideBody.svelte",

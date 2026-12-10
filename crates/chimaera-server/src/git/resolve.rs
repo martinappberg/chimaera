@@ -41,7 +41,8 @@ impl GitSource {
 
 /// The resolved git the whole service runs on: which binary, how it was found,
 /// and whether it clears [`MIN_GIT`]. Daemon-global (one git for every
-/// workspace), recomputed only when the `git.path` setting changes.
+/// workspace), recomputed when the `git.path` setting changes and, while it
+/// can't drive the service, on the service's retry schedule.
 pub(super) struct GitBinary {
     /// The binary to spawn (absolute when resolved, bare `git` as a last resort).
     pub(super) path: PathBuf,
@@ -98,7 +99,7 @@ pub(super) async fn resolve_git_binary(configured: Option<String>) -> GitBinary 
     // can open Apple's install dialog on the user's screen, so it is asked
     // about first and never run unless they are known to be there. Not
     // knowing (a busy Mac) is not reported as missing; the service asks
-    // again after `MISSING_GIT_RETRY`.
+    // again after its retry interval, or at once on the panel's refresh.
     use super::install::StubTools;
     let stub = macos_stub_tools(&path).await;
     let clt_missing = stub == Some(StubTools::Missing);

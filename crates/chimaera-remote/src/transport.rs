@@ -10,8 +10,9 @@
 //! - **Relay**: one long-lived `ssh` per host runs `chimaera relay`, and
 //!   every call is a stream on it ([`crate::relay`]). The default on Windows,
 //!   whose OpenSSH has no ControlMaster.
-//! - **Direct**: every call is its own `ssh` login. What Windows did before
-//!   the relay; kept as a way out when the relay cannot be used.
+//! - **Direct**: every call is its own `ssh` login. The fallback when the
+//!   relay cannot be used, and what asking for a ControlMaster gets on
+//!   Windows, whose OpenSSH has none.
 //!
 //! A relay connection that cannot be raised, or that drops under a command,
 //! is reported the way a failed `ssh` is: exit status 255 with ssh's own
@@ -34,15 +35,15 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 use crate::relay::bootstrap::{self, Step};
-use crate::relay::client::{Client, ExecChild, StreamError};
+use crate::relay::client::{Client, ExecChild, PtyChild, StreamError};
 use crate::relay::frame::Close;
 use crate::ssh_stdin::SshStdin;
 use crate::{
-    collect_child_bounded, ephemeral_port, fatal_ssh_failure, host_key_opts, mac_opts,
-    mux_prologue, node_ssh_base, output_bounded, route_of, scp_cmd, sh_wrap, spawn_forward,
-    ssh_base_via, ssh_opts, transport_command, Forward, Phase, RemoteHome, Route, StderrTail,
-    TunnelPhaseError, ASKPASS_ALIAS_ENV, ASKPASS_CANCELLED, CHILD_STDERR_MAX_BYTES,
-    CHILD_STDOUT_MAX_BYTES, SSH_ONESHOT_SECS,
+    collect_child_bounded, ephemeral_port, fatal_ssh_failure, mux_prologue, node_leg,
+    node_ssh_base, output_bounded, route_of, scp_cmd, sh_wrap, spawn_forward, ssh_base_via,
+    ssh_opts, transport_command, Forward, Phase, RemoteHome, Route, StderrTail, TunnelPhaseError,
+    ASKPASS_ALIAS_ENV, ASKPASS_CANCELLED, CHILD_STDERR_MAX_BYTES, CHILD_STDOUT_MAX_BYTES,
+    SSH_ONESHOT_SECS,
 };
 
 /// How chimaera's ssh traffic to a host is carried.
@@ -113,13 +114,34 @@ static SAVED_KINDS: std::sync::OnceLock<HashMap<String, TransportKind>> =
 
 #[cfg(not(test))]
 fn saved_kinds() -> &'static HashMap<String, TransportKind> {
-    SAVED_KINDS.get_or_init(|| {
-        crate::hosts::HostsStore::load_default()
-            .list()
-            .into_iter()
-            .filter_map(|entry| Some((entry.alias, entry.transport?)))
-            .collect()
+    if let Some(kinds) = SAVED_KINDS.get() {
+        return kinds;
+    }
+    // Cold, and maybe on an async worker (a caller that did not go through
+    // `learn_ssh_config` first): read the file where the runtime allows it.
+    blocking(|| {
+        SAVED_KINDS.get_or_init(|| {
+            crate::hosts::HostsStore::load_default()
+                .list()
+                .into_iter()
+                .filter_map(|entry| Some((entry.alias, entry.transport?)))
+                .collect()
+        })
     })
+}
+
+/// Run `f`, which blocks on the disk or the OS, from synchronous code that
+/// an async task may be running: on a multi-threaded runtime's worker the
+/// worker hands its other tasks off first (`block_in_place`), so the
+/// reactor is not held up. Anywhere else (a blocking thread, a
+/// current-thread runtime, no runtime) it simply runs.
+pub(crate) fn blocking<T>(f: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(f)
+        }
+        _ => f(),
+    }
 }
 
 /// Read the saved transports on a blocking thread, so the synchronous
@@ -245,8 +267,6 @@ pub(crate) struct ExecSpec<'a> {
     pub stdin: Option<&'a [u8]>,
     /// Never prompt: fail instead of asking for a password or code.
     pub batch: bool,
-    /// The route to take; `None` = the host's current one.
-    pub route: Option<Route>,
     /// Wall-clock bound on the command.
     pub secs: u64,
     /// What to call it in an error.
@@ -260,7 +280,6 @@ impl<'a> ExecSpec<'a> {
             command,
             stdin: None,
             batch: false,
-            route: None,
             secs: SSH_ONESHOT_SECS,
             what: "ssh",
         }
@@ -293,7 +312,7 @@ impl<'a> ExecSpec<'a> {
 /// failed, and an ssh that could not connect, are an `Output` with a
 /// non-zero status.
 pub(crate) async fn exec(host: &str, spec: ExecSpec<'_>) -> anyhow::Result<Output> {
-    let route = spec.route.clone().unwrap_or_else(|| route_of(host));
+    let route = route_of(host);
     if transport_kind(host) == TransportKind::Relay {
         return relay_exec(host, &route, spec).await;
     }
@@ -370,7 +389,7 @@ async fn relay_exec(host: &str, route: &Route, spec: ExecSpec<'_>) -> anyhow::Re
             stdout: out.stdout,
             stderr: out.stderr,
         }),
-        Ok(Err(StreamError::Limit(why))) => {
+        Ok(Err(StreamError::Limit(why) | StreamError::Local(why))) => {
             Err(anyhow!(why)).with_context(|| format!("failed to collect {}", spec.what))
         }
         // The connection is fine and the relay said no to this one command
@@ -428,6 +447,10 @@ pub(crate) async fn upload(
             stderr: Vec::new(),
         }),
         Some(Err(StreamError::Lost(why))) => Ok(ssh_failed(conn.lost(&why))),
+        // This machine's disk, not the host: reported as the open above is.
+        Some(Err(StreamError::Local(why))) => {
+            Err(anyhow!(why)).with_context(|| format!("failed to read {}", local.display()))
+        }
         Some(Err(e)) => Ok(Output {
             status: exit_status(1),
             stdout: Vec::new(),
@@ -454,9 +477,16 @@ pub enum RemoteChild {
 
 /// A relay stream standing in for a child process.
 pub struct RelayChild {
-    child: ExecChild,
+    child: RelayStream,
     /// Keeps the connection from being closed as idle while this runs.
     _conn: Arc<Conn>,
+}
+
+/// How a relay runs a long-lived command: on pipes, or on a terminal of its
+/// own (stdout and stderr merged, as `ssh -tt` gives them).
+enum RelayStream {
+    Pipes(ExecChild),
+    Terminal(PtyChild),
 }
 
 /// One of a [`RemoteChild`]'s output pipes.
@@ -472,22 +502,35 @@ impl RemoteChild {
         }
     }
 
+    /// Whether the command is a stream on the host's relay connection, so
+    /// closing that connection ([`disconnect`]) ends it, where an ssh child
+    /// ends with its own process. `false` for a command the relay refused:
+    /// nothing is running.
+    pub fn rides_relay_connection(&self) -> bool {
+        matches!(self, RemoteChild::Relay(_))
+    }
+
     pub fn take_stdout(&mut self) -> Option<RemotePipe> {
         match self {
             RemoteChild::Ssh(child) => child.stdout.take().map(|p| Box::new(p) as RemotePipe),
-            RemoteChild::Relay(relay) => {
-                relay.child.stdout.take().map(|p| Box::new(p) as RemotePipe)
-            }
+            RemoteChild::Relay(relay) => match &mut relay.child {
+                RelayStream::Pipes(child) => child.stdout.take().map(|p| Box::new(p) as RemotePipe),
+                RelayStream::Terminal(child) => {
+                    child.output.take().map(|p| Box::new(p) as RemotePipe)
+                }
+            },
             RemoteChild::Refused(_) => None,
         }
     }
 
+    /// `None` for a command on a terminal: its errors are in its stdout.
     pub fn take_stderr(&mut self) -> Option<RemotePipe> {
         match self {
             RemoteChild::Ssh(child) => child.stderr.take().map(|p| Box::new(p) as RemotePipe),
-            RemoteChild::Relay(relay) => {
-                relay.child.stderr.take().map(|p| Box::new(p) as RemotePipe)
-            }
+            RemoteChild::Relay(relay) => match &mut relay.child {
+                RelayStream::Pipes(child) => child.stderr.take().map(|p| Box::new(p) as RemotePipe),
+                RelayStream::Terminal(_) => None,
+            },
             RemoteChild::Refused(why) => why
                 .take()
                 .map(|why| Box::new(std::io::Cursor::new(why)) as RemotePipe),
@@ -499,10 +542,16 @@ impl RemoteChild {
     pub async fn wait(&mut self) -> std::io::Result<ExitStatus> {
         match self {
             RemoteChild::Ssh(child) => child.wait().await,
-            RemoteChild::Relay(relay) => match relay.child.wait().await {
-                Ok(close) => Ok(close_status(&close)),
-                Err(why) => Err(std::io::Error::other(why)),
-            },
+            RemoteChild::Relay(relay) => {
+                let ended = match &mut relay.child {
+                    RelayStream::Pipes(child) => child.wait().await,
+                    RelayStream::Terminal(child) => child.wait().await,
+                };
+                match ended {
+                    Ok(close) => Ok(close_status(&close)),
+                    Err(why) => Err(std::io::Error::other(why)),
+                }
+            }
             RemoteChild::Refused(_) => Ok(exit_status(REFUSED_STATUS)),
         }
     }
@@ -512,7 +561,10 @@ impl RemoteChild {
         match self {
             RemoteChild::Ssh(child) => child.start_kill(),
             RemoteChild::Relay(relay) => {
-                relay.child.kill();
+                match &mut relay.child {
+                    RelayStream::Pipes(child) => child.kill(),
+                    RelayStream::Terminal(child) => child.kill(),
+                }
                 Ok(())
             }
             RemoteChild::Refused(_) => Ok(()),
@@ -539,12 +591,25 @@ async fn relay_for(host: &str) -> anyhow::Result<Arc<Conn>> {
 }
 
 /// Start `command` on `host` and keep it attached to this process. `tty`
-/// asks ssh for a terminal (`-tt`), whose hangup is what ends the command
-/// when ssh goes; the relay hangs the command's process group up itself.
+/// gives it a terminal, whose hangup is what ends the command when the
+/// connection goes however it goes: ssh's (`-tt`), or over the relay a pty
+/// stream's, which the kernel hangs up even when the relay is killed
+/// outright. Without one, the relay hangs the command's process group up
+/// itself, which a relay that dies without its cleanup never does. A relay
+/// whose protocol predates terminals runs it on pipes.
 pub(crate) async fn spawn(host: &str, command: &str, tty: bool) -> anyhow::Result<RemoteChild> {
     if transport_kind(host) == TransportKind::Relay {
         let conn = relay_for(host).await?;
-        let child = match conn.client.spawn(command).await {
+        let started = if tty && conn.client.has_terminals() {
+            let (cols, rows) = SPAWN_TERMINAL;
+            conn.client
+                .pty_running(command, cols, rows, TERMINAL_TERM)
+                .await
+                .map(RelayStream::Terminal)
+        } else {
+            conn.client.spawn(command).await.map(RelayStream::Pipes)
+        };
+        let child = match started {
             Ok(child) => child,
             Err(StreamError::Refused(why)) => {
                 let why = format!("the relay on {host} refused the command: {why}\n");
@@ -888,9 +953,8 @@ pub(crate) async fn node_forward(
 }
 
 /// The relay rung's node ssh: `-L spec` to `node_target`, its first leg the
-/// hop listener on `hop_port`. It skips `ssh_opts` (no ControlMaster on this
-/// leg), so it carries what `node_ssh_base` does by hand: the host-key policy
-/// and, on Windows, the MAC option.
+/// hop listener on `hop_port`. The node leg's options are the ControlMaster
+/// rung's ([`node_leg`]); only the first leg differs.
 pub(crate) fn relay_node_ssh(
     host: &str,
     hop_port: u16,
@@ -898,28 +962,11 @@ pub(crate) fn relay_node_ssh(
     spec: &str,
     node_target: &str,
 ) -> tokio::process::Command {
-    let mut cmd = transport_command("ssh");
-    cmd.env(ASKPASS_ALIAS_ENV, host);
-    // As the ControlMaster rung: its own connection, and it fails rather
-    // than prompts (a rung probe must never hang on interactive auth).
-    cmd.args(["-o", "ControlPath=none", "-o", "BatchMode=yes"]);
+    let mut cmd = node_leg(host);
     cmd.args(hop_opts(hop_port, node));
-    cmd.args(host_key_opts(host));
-    cmd.args(mac_opts(host));
-    cmd.args([
-        "-o",
-        "ConnectTimeout=15",
-        "-o",
-        "ServerAliveInterval=15",
-        "-o",
-        "ServerAliveCountMax=3",
-        "-o",
-        "ExitOnForwardFailure=yes",
-        "-N",
-        "-L",
-    ])
-    .arg(spec)
-    .arg(node_target);
+    cmd.args(["-o", "ExitOnForwardFailure=yes", "-N", "-L"])
+        .arg(spec)
+        .arg(node_target);
     cmd
 }
 
@@ -968,6 +1015,10 @@ impl Owned {
 /// `TERM` for a terminal over the relay: what the local daemon's terminals
 /// set, and what the window's terminal emulates.
 const TERMINAL_TERM: &str = "xterm-256color";
+
+/// The size of the terminal a [`spawn`] with `tty` runs on. Nothing draws
+/// it: wide, so the command's lines are not wrapped into the output.
+const SPAWN_TERMINAL: (u16, u16) = (500, 50);
 
 /// Whether `host`'s relay connection carries terminals (both ends speak a
 /// protocol with the `pty` stream). Raises the connection when there is
@@ -1059,13 +1110,13 @@ impl Sent {
 
     /// Whether `local` is still that file and `remote` that place.
     fn is(&self, local: &Path, remote: &str) -> bool {
-        let Ok(meta) = std::fs::metadata(local) else {
+        if self.remote != remote || self.local != local {
+            return false;
+        }
+        let Ok(meta) = blocking(|| std::fs::metadata(local)) else {
             return false;
         };
-        self.remote == remote
-            && self.local == local
-            && self.len == meta.len()
-            && self.modified == meta.modified().ok()
+        self.len == meta.len() && self.modified == meta.modified().ok()
     }
 }
 
@@ -1122,11 +1173,21 @@ impl Conn {
         reason_then_ssh(why, &self.stderr.since(self.greeted))
     }
 
-    /// End the connection now: every stream fails and the ssh is killed.
+    /// End the connection now: every stream fails, and the ssh is killed and
+    /// collected (no zombie, no open process handle, however long the
+    /// connection itself stays referenced).
     fn close(&self, why: &str) {
         self.client.shutdown(why);
-        if let Some(child) = lock(&self.child).as_mut() {
-            let _ = child.start_kill();
+        let Some(mut child) = lock(&self.child).take() else {
+            return;
+        };
+        let _ = child.start_kill();
+        // Off a runtime (an app quitting) the ssh is only killed: the
+        // process is ending, and `kill_on_drop` covers what is left.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let _ = child.wait().await;
+            });
         }
     }
 }
@@ -1309,7 +1370,11 @@ async fn raise_in(
     match dialed {
         Ok(conn) => {
             let conn = Arc::new(conn);
-            tokio::spawn(close_when_idle(Arc::downgrade(&conn), host.to_string()));
+            tokio::spawn(close_when_idle(
+                Arc::downgrade(&conn),
+                host.to_string(),
+                route.clone(),
+            ));
             slot.conn = Some(Arc::clone(&conn));
             Ok(conn)
         }
@@ -1326,7 +1391,7 @@ async fn raise_in(
 /// forward, an attached job), and the clock starts at the last use, not at
 /// the last tick that happened to see one: a host polled with a one-second
 /// command every few minutes is in use, as it is to ControlPersist.
-async fn close_when_idle(conn: Weak<Conn>, host: String) {
+async fn close_when_idle(conn: Weak<Conn>, host: String, route: Route) {
     const TICK: Duration = Duration::from_secs(30);
     loop {
         tokio::time::sleep(TICK).await;
@@ -1336,13 +1401,9 @@ async fn close_when_idle(conn: Weak<Conn>, host: String) {
         if conn.client.closed_reason().is_some() {
             // The link is gone and nothing will use this connection again:
             // end its ssh (it may be the half that is still up) and collect
-            // it now, not whenever the host is next called.
-            if let Some(mut child) = lock(&conn.child).take() {
-                let _ = child.start_kill();
-                tokio::spawn(async move {
-                    let _ = child.wait().await;
-                });
-            }
+            // it now, not whenever the host is next called. It stays in its
+            // slot: the next caller logs why it ended and dials again.
+            conn.close("the relay connection ended");
             return;
         }
         // The registry's handle and this one.
@@ -1353,8 +1414,31 @@ async fn close_when_idle(conn: Weak<Conn>, host: String) {
         if conn.idle() >= IDLE_CLOSE {
             tracing::info!("closing the idle relay connection to {host}");
             conn.close("the relay connection was idle");
+            forget(&host, &route, &conn);
             return;
         }
+    }
+}
+
+/// Take `conn` out of its slot, if it is still the one there and no dial
+/// holds the slot: what is left of it goes with the last handle, not when
+/// the host is next called.
+fn forget(host: &str, route: &Route, conn: &Arc<Conn>) {
+    let Some(entry) = lock(&CONNS)
+        .get(&(host.to_string(), route.clone()))
+        .cloned()
+    else {
+        return;
+    };
+    let Ok(mut slot) = entry.try_lock() else {
+        return;
+    };
+    if slot
+        .conn
+        .as_ref()
+        .is_some_and(|held| Arc::ptr_eq(held, conn))
+    {
+        slot.conn = None;
     }
 }
 
@@ -1882,6 +1966,18 @@ mod tests {
             serde_json::from_str(r#"{"alias":"cluster","added_at":1,"transport":"relay"}"#)
                 .unwrap();
         assert_eq!(entry.transport, Some(TransportKind::Relay));
+        // Nor does a value that is no string at all.
+        for later in [
+            r#"{"kind":"relay","via":"x"}"#,
+            "[1,2]",
+            "7",
+            "true",
+            "null",
+        ] {
+            let text = format!(r#"{{"alias":"cluster","added_at":1,"transport":{later}}}"#);
+            let entry: crate::hosts::HostEntry = serde_json::from_str(&text).unwrap();
+            assert_eq!(entry.transport, None, "{later}");
+        }
         // Unset stays off the wire: an older build reads the entry as before.
         let entry: crate::hosts::HostEntry =
             serde_json::from_str(r#"{"alias":"cluster","added_at":1}"#).unwrap();
@@ -2143,20 +2239,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_idle_closed_connection_leaves_its_slot() {
+        relay_on();
+        let host = "idle-host";
+        let conn = relay_conn(host, &Route::Alias, false).await.ok().unwrap();
+        // What `close_when_idle` does once nothing has used it.
+        conn.close("the relay connection was idle");
+        forget(host, &Route::Alias, &conn);
+        assert!(slot(host, &Route::Alias).try_lock().unwrap().conn.is_none());
+        // Another connection in the slot is not this one's to take.
+        let next = relay_conn(host, &Route::Alias, false).await.ok().unwrap();
+        forget(host, &Route::Alias, &conn);
+        let held = slot(host, &Route::Alias).try_lock().unwrap().conn.clone();
+        assert!(held.is_some_and(|held| Arc::ptr_eq(&held, &next)));
+    }
+
+    #[tokio::test]
     async fn a_spawned_command_hands_back_its_output_and_status_and_has_no_pid() {
         relay_on();
         let command = line("echo started; exit 4", "echo started& exit /b 4");
-        let mut child = spawn("spawn-host", &command, true).await.unwrap();
-        assert_eq!(child.id(), None);
-        let mut out = String::new();
-        child
-            .take_stdout()
-            .unwrap()
-            .read_to_string(&mut out)
-            .await
-            .unwrap();
-        assert_eq!(out.trim(), "started");
-        assert_eq!(child.wait().await.unwrap().code(), Some(4));
+        // On pipes, and on a terminal of its own (`tty`) where the relay has
+        // them: a relay on Windows has none.
+        for tty in [false, cfg!(unix)] {
+            let mut child = spawn("spawn-host", &command, tty).await.unwrap();
+            assert_eq!(child.id(), None);
+            assert!(child.rides_relay_connection());
+            if tty {
+                // A terminal merges the command's errors into its output.
+                assert!(child.take_stderr().is_none());
+            }
+            let mut out = String::new();
+            child
+                .take_stdout()
+                .unwrap()
+                .read_to_string(&mut out)
+                .await
+                .unwrap();
+            assert_eq!(out.trim(), "started", "tty {tty}");
+            assert_eq!(child.wait().await.unwrap().code(), Some(4), "tty {tty}");
+        }
     }
 
     /// The whole local path of a login-node terminal: the app's endpoint,
@@ -2607,6 +2728,7 @@ mod tests {
 
         // A long-lived command the relay refuses ends the same way.
         let mut child = spawn(host, "exit\0", true).await.unwrap();
+        assert!(!child.rides_relay_connection());
         assert!(child.take_stdout().is_none());
         let mut stderr = String::new();
         tokio::io::AsyncReadExt::read_to_string(&mut child.take_stderr().unwrap(), &mut stderr)

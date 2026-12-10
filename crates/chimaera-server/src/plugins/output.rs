@@ -778,11 +778,12 @@ impl Usage {
                 if total <= quota {
                     break;
                 }
-                let removed = if path.is_dir() && !path.is_symlink() {
-                    std::fs::remove_dir_all(&path)
-                } else {
-                    std::fs::remove_file(&path)
-                };
+                // Beneath the plugin's folder, never through a link, and a
+                // link (a Windows junction too) removed as itself.
+                let removed = path
+                    .strip_prefix(&dir)
+                    .map_err(|e| e.to_string())
+                    .and_then(|rel| remove(&dir, rel));
                 match removed {
                     Ok(()) => {
                         total = total.saturating_sub(bytes);
@@ -1100,7 +1101,6 @@ mod tests {
         assert!(write(&dir, Path::new("big"), &vec![0; WRITE_MAX + 1]).is_err());
     }
 
-    #[cfg(unix)]
     #[test]
     fn the_quota_evicts_the_oldest_first() {
         let root = temp("quota");
@@ -1114,13 +1114,62 @@ mod tests {
             .unwrap();
         old.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1))
             .unwrap();
-        std::fs::File::open(ws.join("old"))
-            .unwrap()
+        drop(old);
+        // A folder's own handle: Windows opens one only with backup
+        // semantics, and needs write-attributes access to set its time.
+        #[cfg(unix)]
+        let folder_handle = std::fs::File::open(ws.join("old")).unwrap();
+        #[cfg(windows)]
+        let folder_handle = {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
+            };
+            std::fs::OpenOptions::new()
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(ws.join("old"))
+                .unwrap()
+        };
+        folder_handle
             .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1))
             .unwrap();
+        drop(folder_handle);
         assert_eq!(Usage::enforce(&root, "p", 1000), 600);
         assert!(!ws.join("old").exists());
         assert!(ws.join("new").exists());
+    }
+
+    /// Windows: a junction among the oldest entries is evicted as itself;
+    /// what it points at stays.
+    #[cfg(windows)]
+    #[test]
+    fn eviction_removes_a_junction_itself() {
+        let root = temp("quota-junction");
+        let outside = temp("quota-junction-outside");
+        std::fs::write(outside.join("keep.txt"), b"keep").unwrap();
+        let ws = folder(&root, "p", "w-1");
+        write(&ws, Path::new("big"), &[0; 600]).unwrap();
+        junction::create(&outside, ws.join("link")).unwrap();
+        // The junction's own time, older than everything else.
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_WRITE_ATTRIBUTES,
+            };
+            std::fs::OpenOptions::new()
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(ws.join("link"))
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1))
+                .unwrap();
+        }
+        // Over a quota of 100 bytes: the junction goes first, then `big`.
+        assert_eq!(Usage::enforce(&root, "p", 100), 0);
+        assert!(std::fs::symlink_metadata(ws.join("link")).is_err());
+        assert!(!ws.join("big").exists());
+        assert_eq!(std::fs::read(outside.join("keep.txt")).unwrap(), b"keep");
     }
 
     /// Windows: a junction someone left in the folder is never read,

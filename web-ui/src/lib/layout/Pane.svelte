@@ -494,6 +494,7 @@
           onOpenSubagent={(agentId: string, title: string, newSplit: boolean) =>
             ctrl.openSubagentFrom(node.id, s.id, agentId, title, newSplit)}
           onRunCommand={(command: string) => ctrl.runCommandFrom(node.id, s.id, command)}
+          runShell={() => ctrl.runShellFor(s.id)}
           onStartThread={(first: Parameters<LayoutCtrl["startThreadFrom"]>[1]) => ctrl.startThreadFrom(s.id, first)}
           onOpenThread={(origin: string) => ctrl.openByOrigin(origin)}
           headerContext={active && (linkChips.length > 0 || changed > 0) ? chatContext : undefined}
@@ -596,6 +597,7 @@
           onOpenFile={(p: string) => ctrl.openFileFrom(node.id, p, false)}
           onOpenPath={(p: string, k: "file" | "dir") => ctrl.openPathFrom(node.id, p, k, false)}
           onRunCommand={(command: string) => ctrl.runCommandFrom(node.id, parent.id, command)}
+          runShell={() => ctrl.runShellFor(parent.id)}
         />
       {:else if viewErrors.chat}
         {@render loadFailure("chat", "chat view")}

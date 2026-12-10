@@ -20,16 +20,18 @@ use tokio::sync::mpsc;
 
 use super::frame::{agree, Close, Hello, Kind, Open, PTY_VERSION};
 use super::mux::{Event, Mux, Role, Stream, CLOSED, UNSUPPORTED};
-use super::{bridge, drain, handshake, pump};
+use super::{bridge, drain, handshake, pump_watched, Output, Pumps};
 
 /// How long an outgoing connection may take (ssh's `ConnectTimeout`, which
 /// bounded the same connect when sshd made it for `-L`).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// After a command exits, how long its output pipes may stay open before the
-/// stream is closed anyway. A background process that inherited them (an
-/// agent started by a login profile) would otherwise hold the stream until
-/// the client's deadline, though the command itself is long done.
+/// After a command exits, how long its output pipes may stay open with
+/// nothing coming out of them before the stream is closed anyway. A
+/// background process that inherited them (an agent started by a login
+/// profile) would otherwise hold the stream until the client's deadline,
+/// though the command itself is long done. Time spent sending output (on a
+/// slow link, waiting for credit) does not count: that is never cut off.
 pub(crate) const EXIT_DRAIN: Duration = Duration::from_secs(2);
 
 /// After the connection ends, how long the copies it cut off get to remove
@@ -282,11 +284,12 @@ where
                     // Answered as a relay of the agreed version would: one
                     // that predates terminals does not know the kind.
                     Open::Pty { .. } if version < PTY_VERSION => stream.tx().reset(UNSUPPORTED),
-                    Open::Pty { cols, rows, term } => {
+                    Open::Pty { cols, rows, term, command } => {
                         tokio::spawn(super::pty::serve(
                             stream,
                             super::frame::Resize { cols, rows },
                             term,
+                            command,
                             Arc::clone(&trees),
                             next_tree,
                         ));
@@ -384,12 +387,19 @@ async fn exec(mut stream: Stream, command: String, stdin: bool, trees: Trees, ke
     }
     tx.opened();
 
-    let mut pumps = Vec::new();
+    let output = Output::default();
+    let mut pumps = Pumps::default();
     if let Some(out) = child.stdout.take() {
-        pumps.push(tokio::spawn(pump(out, tx.clone(), Kind::Data)));
+        let (tx, output) = (tx.clone(), output.clone());
+        pumps.push(tokio::spawn(async move {
+            pump_watched(out, tx, Kind::Data, &output).await
+        }));
     }
     if let Some(err) = child.stderr.take() {
-        pumps.push(tokio::spawn(pump(err, tx.clone(), Kind::DataErr)));
+        let (tx, output) = (tx.clone(), output.clone());
+        pumps.push(tokio::spawn(async move {
+            pump_watched(err, tx, Kind::DataErr, &output).await
+        }));
     }
     // Stdin is fed by its own task, so a command that never reads it cannot
     // keep this loop from seeing a RESET.
@@ -414,9 +424,7 @@ async fn exec(mut stream: Stream, command: String, stdin: bool, trees: Trees, ke
                         tree.hangup();
                     }
                     lock(&trees).remove(&key);
-                    for pump in &pumps {
-                        pump.abort();
-                    }
+                    pumps.stop();
                     if let Some((_, task)) = feed {
                         task.abort();
                     }
@@ -434,18 +442,36 @@ async fn exec(mut stream: Stream, command: String, stdin: bool, trees: Trees, ke
     if let Some((_, task)) = feed.take() {
         task.abort();
     }
-    let aborts: Vec<_> = pumps.iter().map(|p| p.abort_handle()).collect();
-    let drained = async {
-        for pump in pumps {
-            let _ = pump.await;
-        }
-    };
-    if tokio::time::timeout(EXIT_DRAIN, drained).await.is_err() {
-        for abort in aborts {
-            abort.abort();
-        }
+    if !drain_after_exit(&mut stream, &output, &mut pumps).await {
+        return;
     }
     tx.close(&close_of(status)).await;
+}
+
+/// After the command (or a terminal's shell) has exited: let its output
+/// pumps finish, see [`Output::drained`], while the client may still reset
+/// the stream. `false` when the stream or the connection ended first: the
+/// pumps are stopped and there is nobody to close the stream for.
+pub(crate) async fn drain_after_exit(
+    stream: &mut Stream,
+    output: &Output,
+    pumps: &mut Pumps,
+) -> bool {
+    let tx = stream.tx();
+    let drained = output.drained(pumps, EXIT_DRAIN);
+    tokio::pin!(drained);
+    loop {
+        tokio::select! {
+            _ = &mut drained => return true,
+            event = stream.recv() => match event {
+                // Nothing reads stdin any more: taken and credited, so the
+                // client's sender is never left waiting.
+                Some(Event::Data(bytes)) => tx.grant(bytes.len()),
+                Some(Event::Reset(_) | Event::Close(_)) | None => return false,
+                Some(_) => {}
+            },
+        }
+    }
 }
 
 async fn tcp(stream: Stream, host: String, port: u16, targets: Arc<Targets>) {

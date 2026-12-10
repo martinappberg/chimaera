@@ -8,6 +8,7 @@
  * Escape cancels an active drag.
  */
 
+import type { ShellFlavor } from "../shared/shell";
 import type { DiffMode } from "../workspace/git";
 import type { DiffTab, GitDetailTab, Side, SplitDir, Tab, Zone } from "./layout";
 import type { TitleBarRole } from "./windowChrome";
@@ -175,6 +176,9 @@ export interface LayoutCtrl {
    * new shell in the chat's folder, beside the chat.
    */
   runCommandFrom(paneId: string, sessionId: string, command: string): void;
+  /** The shell a Run from the chat `sessionId` would type into, null when
+   *  not known (which fences get a Run button follow from it). */
+  runShellFor(sessionId: string): ShellFlavor | null;
   /** Persist a Finder instance's current directory (its navigation state). */
   navigateFinder(id: string, path: string): void;
   /** Persist a browser instance's current in-app path (navigation state). */

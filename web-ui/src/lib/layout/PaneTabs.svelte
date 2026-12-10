@@ -21,7 +21,8 @@
   import SessionGlyph from "../shared/SessionGlyph.svelte";
   import type { DropSpot, LayoutCtrl } from "./dnd";
   import { agentHue, type LinkCtrl } from "../workspace/agentLinks";
-  import { basename, fsDownload, midTruncate, viewKindFor } from "../previews/files";
+  import { fsDownload, midTruncate, viewKindFor } from "../previews/files";
+  import { basename } from "../shared/paths";
   import { dirname, joinPath } from "../shared/paths";
   import { isRemoteHost } from "../net/api";
   import { fsRenameOp } from "../workspace/fsEvents";

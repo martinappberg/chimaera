@@ -249,6 +249,13 @@ fn detect() -> Vec<PathBuf> {
     );
     let cmd = env_path("COMSPEC").unwrap_or_else(|| windir.join(r"System32\cmd.exe"));
     push_unique(&mut found, cmd);
+    // Claude Code's own lookup first (`git_bash`), so the Git Bash Settings
+    // lists is the one the Claude row's notice speaks of; then installs that
+    // lookup misses ([`git_roots`]), which a terminal runs all the same but
+    // Claude Code would not use.
+    if let Some(bash) = crate::git_bash::claude_finds() {
+        push_unique(&mut found, bash);
+    }
     for root in git_roots() {
         push_unique(&mut found, root.join(r"bin\bash.exe"));
     }
@@ -258,9 +265,13 @@ fn detect() -> Vec<PathBuf> {
     found
 }
 
-/// Where Git for Windows may be installed: beside the `git.exe` on `PATH`
-/// (`<root>\cmd`, `<root>\bin` or `<root>\mingw64\bin`), then the usual
-/// install folders.
+/// Where Git for Windows may be installed, more widely than Claude Code
+/// looks (`git_bash::find_with`: two levels above `git.exe`, the two Program
+/// Files folders): beside the `git.exe` on `PATH` (`<root>\cmd`,
+/// `<root>\bin` or `<root>\mingw64\bin`), then the usual install folders,
+/// a per-user install's under `%LOCALAPPDATA%` too. A terminal can run any
+/// of them; only Claude Code's own answer decides its notice and the
+/// hooks' `"shell"`.
 #[cfg(windows)]
 fn git_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
@@ -486,6 +497,31 @@ mod tests {
     fn every_detected_shell_resolves() {
         for shell in report(None, None).shells {
             assert!(resolve(&shell.path, None).is_some(), "{shell:?}");
+        }
+    }
+
+    /// Windows: every host has Windows PowerShell and the Command Prompt;
+    /// a Git Bash Claude Code would use is listed, ahead of any other bash,
+    /// so Settings and the Claude row speak of the same one.
+    #[cfg(windows)]
+    #[test]
+    fn windows_lists_its_shells_and_claudes_git_bash_first() {
+        let found = detect();
+        let names: Vec<String> = found
+            .iter()
+            .map(|p| display_name(&p.to_string_lossy()))
+            .collect();
+        assert!(names.iter().any(|n| n == "Windows PowerShell"), "{names:?}");
+        assert!(names.iter().any(|n| n == "Command Prompt"), "{names:?}");
+        if let Some(claudes) = crate::git_bash::claude_finds() {
+            let first_bash = found
+                .iter()
+                .find(|p| {
+                    p.file_stem()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("bash"))
+                })
+                .expect("Claude Code's Git Bash is listed");
+            assert!(same_program(first_bash, &claudes), "{found:?}");
         }
     }
 }

@@ -15,7 +15,8 @@
    * columns; explicit opens hand off to the full workbench viewer.
    */
   import { tick, untrack } from "svelte";
-  import { basename, dirname, fsDownload, fsList, type FsEntry, humanSize } from "./files";
+  import { fsDownload, fsList, type FsEntry, humanSize } from "./files";
+  import { basename, dirname } from "../shared/paths";
   import { fsHome } from "../workspace/sessions";
   import { getSetting } from "../settings/store.svelte";
   import { ApiError, isRemoteHost } from "../net/api";

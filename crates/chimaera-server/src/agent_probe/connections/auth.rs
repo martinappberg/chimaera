@@ -331,7 +331,7 @@ async fn run(
         let mut command = base_command(
             &wrapped(&bin, &["mcp", "login", "--no-browser", "--", &name]),
             Some(&root),
-            prelude.path(),
+            Some(&prelude),
         );
         // Claude's callback prompt needs a terminal on both ends; Codex reads
         // the callback from a pipe.

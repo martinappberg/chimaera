@@ -67,33 +67,31 @@ has no shell to source it in.
   makes no sense outside a terminal (`if ($env:CHIMAERA_PROFILE_CAPTURE) { return }` at its
   top skips it entirely). There is no setting to turn the profile off, as Unix has none for
   the rc files; that variable is the way out. Unit-tested with fake profiles (a variable, a
-  PATH entry, a function the prelude calls, output, a throw, a prompt, `exit`), and checked
-  live on Windows PowerShell 5.1 with a real `$PROFILE` (2026-12-06): a terminal and a chat
-  agent got the same variables, the prelude called the profile's function and its value won
-  over the profile's, a profile alone still reached the agent, an edit was picked up by the
-  next spawn, and a profile that threw kept what it set before and was logged by path.
+  PATH entry, a function the prelude calls, output, a throw, a prompt, `exit`). A terminal and a
+  chat agent get the same variables; the prelude can call the profile's function and its value
+  wins over the profile's; a profile alone still reaches the agent; an edit is picked up by the
+  next spawn; and a profile that throws keeps what it set before and is logged by path.
 - **Conda and other tools.** Nothing tool-specific: a user who ran `conda init powershell` has
   `conda` from the profile, in terminals and in the capture. Without `conda init`, run it once,
   or put the hook in the prelude itself:
   `(& "$env:USERPROFILE\miniconda3\Scripts\conda.exe" shell.powershell hook) | Out-String | Invoke-Expression`
-  then `conda activate env`. (Until this change the daemon pre-defined a lazy `conda`
-  function for any conda it found; that special case is gone.)
+  then `conda activate env`. The daemon defines no `conda` function of its own.
 - **Variables set in Windows settings while the daemon runs.** A process gets its environment
   once, from whoever started it (Explorer for the app's daemon), so a daemon running for days
   missed a PATH entry or variable the user added in Settings, with `setx`, or by an installer.
-  The daemon now follows the registry (`environment/registry.rs`): a thread waits on change
+  The daemon follows the registry (`environment/registry.rs`): a thread waits on change
   notifications for `HKCU\Environment` and the machine's
   `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`, composes them as
   Explorer does (the user's values win; PATH is the machine's then the user's, `REG_EXPAND_SZ`
-  expanded) and lays what changed **since the daemon started** over its own environment. A
+  expanded against the registry's own new values first, then the daemon's, in any order they are stored, so an installer that adds `JAVA_HOME` and a `%JAVA_HOME%\bin` PATH entry in one change gets the entry resolved) and lays what changed **since the daemon started** over its own environment. A
   value the daemon's launcher set its own way stays unless that same variable changes in the
   registry; PATH entries added there join the end of the daemon's PATH, removed ones leave it,
   and what the launcher put in front stays in front. Every spawn after it sees the change, and
   so do the daemon's own PATH lookups (which PowerShell a terminal gets, where an agent is
   installed). Values are never logged, only how many changed. Unit-tested (`merge`,
-  `compose`) and checked live (2026-12-06): a user variable and a user PATH entry set with
-  `[Environment]::SetEnvironmentVariable(…, 'User')` under a running daemon reached the next
-  terminal and agent within a second, and their removal did too.
+  `compose`). A user variable or user PATH entry set with
+  `[Environment]::SetEnvironmentVariable(…, 'User')` under a running daemon reaches the next
+  terminal and agent within a second, and so does its removal.
 - **Which PowerShell.** The one a terminal starts (`chimaera_core::login_shell`): `pwsh.exe` on
   PATH, else Windows PowerShell 5.1, with `-NoProfile -NonInteractive -ExecutionPolicy Bypass`
   (process scope only, and it covers the profiles; a policy pinned by Group Policy still wins
@@ -117,7 +115,7 @@ has no shell to source it in.
   dump is base64 between nonce lines). An ordinary error (a missing command, a failed cmdlet)
   prints to a stderr nobody reads and the next line runs, though a mistyped command costs Windows
   PowerShell a module search of several seconds; a `throw` never reaches the second dump, so the
-  prelude applies nothing; `exit` leaves only the dot-sourced prelude, so what ran before it
+  prelude applies nothing of its own while what the profiles set still applies (a terminal has it too); `exit` leaves only the dot-sourced prelude, so what ran before it
   applies. A failed prelude is logged with its reason and exit code only, never its output, and
   the spawn starts without it; spawns go on without it for a minute after a quick failure, five
   minutes after a hang (which costs its 30 seconds each try). A plugin job whose prelude failed

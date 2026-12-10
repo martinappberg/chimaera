@@ -226,3 +226,95 @@ fn end_session(hwnd: HWND, flags: u32) {
     // SAFETY: as above.
     unsafe { ShutdownBlockReasonDestroy(hwnd) };
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetClassNameW, GetWindowThreadProcessId, SendMessageW,
+    };
+
+    /// This process's own session-end window, never another daemon's: the
+    /// installed one on the same desktop has a window of the same class.
+    fn own_window() -> Option<HWND> {
+        unsafe extern "system" fn each(hwnd: HWND, found: LPARAM) -> i32 {
+            let mut pid = 0u32;
+            // SAFETY: a window handle EnumWindows passed; `pid` outlives it.
+            unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+            let mut class = [0u16; 64];
+            // SAFETY: the buffer holds as many units as said.
+            let len = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
+            let ours = pid == std::process::id()
+                && String::from_utf16_lossy(&class[..len.max(0) as usize]) == WINDOW_CLASS;
+            if ours {
+                // SAFETY: `found` is the `*mut HWND` the caller passed.
+                unsafe { *(found as *mut HWND) = hwnd };
+                return 0;
+            }
+            1
+        }
+        let mut found: HWND = std::ptr::null_mut();
+        // SAFETY: the callback writes only through the pointer given, which
+        // outlives the call.
+        unsafe { EnumWindows(Some(each), &mut found as *mut HWND as LPARAM) };
+        (!found.is_null()).then_some(found)
+    }
+
+    /// The hidden window takes `WM_ENDSESSION`: a cancelled end (another
+    /// program refused) starts nothing; a real one starts the graceful stop
+    /// and holds its answer until the daemon's `Watch` is dropped.
+    #[tokio::test]
+    async fn the_end_of_the_session_stops_the_daemon_and_waits_for_it() {
+        let data = chimaera_core::test_support::temp_path("chimaera-session-end");
+        let state = Arc::new(AppState::new(
+            "test-token".into(),
+            "testhost".into(),
+            std::process::id(),
+            0,
+            data.clone(),
+            data.join("config"),
+        ));
+        let watch = watch(&state);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let hwnd = loop {
+            if let Some(hwnd) = own_window() {
+                break hwnd as usize;
+            }
+            assert!(Instant::now() < deadline, "no session-end window");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let send = move |wparam: WPARAM| {
+            // SAFETY: this process's own window; SendMessageW blocks until
+            // its thread answered.
+            unsafe {
+                SendMessageW(
+                    hwnd as HWND,
+                    WM_ENDSESSION,
+                    wparam,
+                    ENDSESSION_LOGOFF as LPARAM,
+                )
+            }
+        };
+
+        send(0);
+        let stopped = tokio::time::timeout(Duration::from_millis(300), state.shutdown.notified());
+        assert!(stopped.await.is_err(), "a cancelled end started the stop");
+
+        let answered = std::thread::spawn(move || send(1));
+        tokio::time::timeout(Duration::from_secs(10), state.shutdown.notified())
+            .await
+            .expect("the end of the session started the stop");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!answered.is_finished(), "answered before the stop finished");
+        drop(watch);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !answered.is_finished() {
+            assert!(
+                Instant::now() < deadline,
+                "still held after the stop finished"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        answered.join().unwrap();
+    }
+}

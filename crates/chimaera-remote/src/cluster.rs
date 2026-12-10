@@ -1876,10 +1876,12 @@ fn start_script(p: &StartScript) -> String {
 /// Hold an attached job in the foreground: `ssh -tt host srun … job.sh`. The
 /// pty makes the login node hang the job up when this connection ends —
 /// app quit, laptop sleep, a dropped link — so nothing outlives the user's
-/// session there. Over the relay there is no pty: the relay hangs up the
-/// command's process group itself when the stream or its connection ends,
-/// and `srun` passes that on to the job. Dropping the returned child ends
-/// the job.
+/// session there. Over the relay it runs on a pty stream of the host's relay
+/// connection, whose hangup the kernel delivers even when the relay itself
+/// is killed outright; `srun` passes it on to the job. (A relay whose
+/// protocol predates terminals runs it on pipes and hangs its process group
+/// up itself, which a relay killed outright cannot do.) Dropping the
+/// returned child ends the job.
 pub async fn spawn_attached(
     host: &str,
     home: RemoteHome,
@@ -1902,9 +1904,9 @@ pub async fn spawn_attached(
         args.join(" "),
         job_dir(home, jid)
     );
-    // The pty merges srun's errors into stdout (over the relay they arrive
-    // on stderr); the caller keeps the last lines of both to say why a job
-    // never started.
+    // The pty merges srun's errors into stdout (on pipes, over a relay that
+    // has no terminals, they arrive on stderr); the caller keeps the last
+    // lines of both to say why a job never started.
     transport::spawn(host, &super::sh_wrap(&script), true)
         .await
         .context("failed to start the attached job")

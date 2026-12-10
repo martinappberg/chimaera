@@ -534,7 +534,7 @@ async fn exercise_controls(
         // over ACP (probed 2026-10-15: "Edit File" wrote at once); a shell
         // command outside its allowlist asks ("Not in allowlist: printf").
         // `agy acp` (1.5.25) writes a new workspace file in `default` mode
-        // without asking; a shell command asks (Pass 77). Its shell may be
+        // without asking; a shell command asks (Pass 78). Its shell may be
         // Windows PowerShell, so the command is left to the agent.
         let agy_cli = adapter.kind == ANTIGRAVITY_CLI.kind && adapter.steers;
         let prompt = if adapter.kind == CURSOR.kind {

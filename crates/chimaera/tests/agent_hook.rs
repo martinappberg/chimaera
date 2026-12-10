@@ -43,7 +43,9 @@ fn the_status_line_never_waits_for_a_stalled_daemon() {
                 break;
             }
         }
-        posted.send(String::from_utf8_lossy(&got).into_owned()).ok();
+        posted
+            .send((String::from_utf8_lossy(&got).into_owned(), Instant::now()))
+            .ok();
         // Never answers; the copy gives up at its own budget.
         std::thread::sleep(Duration::from_secs(5));
     });
@@ -62,8 +64,11 @@ fn the_status_line_never_waits_for_a_stalled_daemon() {
         .args(["--session", "s-int1", "--header"])
         .arg(&header);
     #[cfg(unix)]
-    command.args(["--passthrough", "printf 'line:'; cat"]);
-    let started = Instant::now();
+    {
+        let user = dir.join("s-int1-statusline.user");
+        std::fs::write(&user, "printf 'line:'; cat").unwrap();
+        command.arg("--passthrough-file").arg(&user);
+    }
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -73,12 +78,21 @@ fn the_status_line_never_waits_for_a_stalled_daemon() {
     child.stdin.take().unwrap().write_all(input).unwrap();
     // Reads stdout and stderr to their end, as an agent does.
     let output = child.wait_with_output().unwrap();
-    let took = started.elapsed();
+    let ended = Instant::now();
 
     assert!(output.status.success(), "{output:?}");
-    // Waiting for the daemon would cost the post's whole 2 s budget.
-    assert!(took < Duration::from_millis(1900), "{took:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
+    let (request, arrived) = request.recv_timeout(Duration::from_secs(10)).unwrap();
+    // Timed from the post's arrival, not the start, so no process start
+    // (the hook's, the detached copy's, a virus scan of either) counts. A
+    // hook that waited for the post would end the post's whole 2 s budget
+    // after it arrived; one that doesn't ends at most a shell start after
+    // it, or before it. A second either side of the line.
+    let after = ended.saturating_duration_since(arrived);
+    assert!(
+        after < Duration::from_secs(1),
+        "ended {after:?} after the post"
+    );
     let stdout = String::from_utf8(output.stdout).unwrap();
     if cfg!(unix) {
         assert_eq!(stdout, "line:{\"model\":{\"id\":\"opus\"}}\n");
@@ -86,7 +100,6 @@ fn the_status_line_never_waits_for_a_stalled_daemon() {
         assert_eq!(stdout, "");
     }
 
-    let request = request.recv_timeout(Duration::from_secs(10)).unwrap();
     assert!(
         request.starts_with("POST /api/v1/agent-events/s-int1?event=statusline HTTP/1.1\r\n"),
         "{request}"
@@ -208,6 +221,37 @@ fn the_binary_says_its_build() {
         String::from_utf8(output.stdout).unwrap().trim(),
         chimaera_core::BUILD_ID
     );
+}
+
+/// The daemon's own check on a pinned copy, run for real: a copy of this
+/// build under a build-named folder passes; a program that runs but says
+/// something else, and a file that is no program, do not.
+#[test]
+fn only_a_copy_of_this_build_passes_the_pin_check() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = chimaera_core::test_support::temp_path("chimaera-hook-pin-check");
+    let builds = dir.join("builds").join(chimaera_core::BUILD_ID);
+    std::fs::create_dir_all(&builds).unwrap();
+    let name = std::path::Path::new(EXE).file_name().unwrap();
+    let copy = builds.join(name);
+    std::fs::copy(EXE, &copy).unwrap();
+    assert!(chimaera_server::agent_hook_runs_as_this_build(&copy));
+
+    // This test binary: it runs `agent-hook build-id` as test filters,
+    // matches none, exits 0 and prints its harness's summary.
+    let other = std::env::current_exe().unwrap();
+    assert!(!chimaera_server::agent_hook_runs_as_this_build(&other));
+
+    let not_a_program = builds.join(if cfg!(windows) { "text.exe" } else { "text" });
+    std::fs::write(&not_a_program, "not a program").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&not_a_program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    assert!(!chimaera_server::agent_hook_runs_as_this_build(
+        &not_a_program
+    ));
 }
 
 /// Windows: the status line command naming a pinned copy (under a home with

@@ -493,6 +493,14 @@ pub(crate) fn cap_dir(dir: &File) -> std::io::Result<cap_std::fs::Dir> {
 
 /// The last check of a Windows no-follow open: a handle opened on a link
 /// itself is refused, and `Dir` must be a directory.
+///
+/// `FILE_FLAG_OPEN_REPARSE_POINT` opens every reparse point as itself, not
+/// only links, and a read through such a handle skips the filter that owns
+/// the tag: a OneDrive online-only file (Cloud Files), a deduplicated file
+/// or an App Execution Alias reads as its empty stub. Only a name surrogate
+/// (symlink, junction: what `is_symlink` means on Windows) is a link, so any
+/// other reparse point is opened again through its filter, relative to this
+/// handle (`ReOpenFile`, no path lookup to race).
 #[cfg(windows)]
 fn refuse_links(file: File, kind: Beneath) -> std::io::Result<File> {
     let meta = file.metadata()?;
@@ -501,6 +509,11 @@ fn refuse_links(file: File, kind: Beneath) -> std::io::Result<File> {
             "a symbolic link or junction (links are never followed here)",
         ));
     }
+    let file = if is_reparse_point(&meta) {
+        reopen_through_filter(&file)?
+    } else {
+        file
+    };
     if kind == Beneath::Dir && !meta.is_dir() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::NotADirectory,
@@ -508,6 +521,41 @@ fn refuse_links(file: File, kind: Beneath) -> std::io::Result<File> {
         ));
     }
     Ok(file)
+}
+
+#[cfg(windows)]
+fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+/// `file` opened again, read-only, with reparse processing: the tag's
+/// filter (Cloud Files, dedup) serves the data, and a tag nothing on this
+/// machine handles fails as a plain open of the path would.
+#[cfg(windows)]
+fn reopen_through_filter(file: &File) -> std::io::Result<File> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        ReOpenFile, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
+    };
+    // SAFETY: the handle is a live file handle `file` owns for this call;
+    // ReOpenFile returns a new handle (or INVALID_HANDLE_VALUE) we take.
+    let handle = unsafe {
+        ReOpenFile(
+            file.as_raw_handle(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_FLAG_BACKUP_SEMANTICS,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: a fresh, valid handle owned by nothing else.
+    Ok(File::from(unsafe { OwnedHandle::from_raw_handle(handle) }))
 }
 
 /// Open `relative` by walking from an already-open root descriptor. Every
@@ -1011,6 +1059,63 @@ mod tests {
         // Windows won't remove a folder something still holds open.
         drop((ok, sub, root_fd));
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A reparse point that is not a link is opened through its filter, not
+    /// as its stub. An App Execution Alias (`IO_REPARSE_TAG_APPEXECLINK`,
+    /// the one such tag an unelevated test finds on a stock install) reads
+    /// as zero bytes when opened as the reparse point itself; through
+    /// reparse processing it fails as a plain open does. The same reopen is
+    /// what gives a OneDrive online-only or deduplicated file its content.
+    #[cfg(windows)]
+    #[test]
+    fn a_reparse_point_that_is_not_a_link_is_never_read_as_its_stub() {
+        use std::os::windows::fs::MetadataExt;
+        let Some(apps) = std::env::var_os("LOCALAPPDATA")
+            .map(|d| PathBuf::from(d).join(r"Microsoft\WindowsApps"))
+        else {
+            eprintln!("no LOCALAPPDATA: no App Execution Alias to try");
+            return;
+        };
+        let alias = std::fs::read_dir(&apps).ok().and_then(|entries| {
+            entries.flatten().map(|e| e.path()).find(|p| {
+                std::fs::symlink_metadata(p).is_ok_and(|m| {
+                    m.is_file() && m.file_attributes() & 0x400 != 0 && !m.is_symlink()
+                })
+            })
+        });
+        let Some(alias) = alias else {
+            eprintln!(
+                "no App Execution Alias under {}: nothing to try",
+                apps.display()
+            );
+            return;
+        };
+        let plain = std::fs::File::open(&alias);
+        match open_nofollow(&alias, Beneath::Any) {
+            // Only a filter that serves the alias's data may let it open.
+            Ok(_) => assert!(plain.is_ok(), "{}", alias.display()),
+            Err(err) => assert_eq!(
+                Some(err.raw_os_error()),
+                plain.err().map(|e| e.raw_os_error()),
+                "{}",
+                alias.display()
+            ),
+        }
+        // A plain file is not touched by the reopen.
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-reparse-stub-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "real bytes").unwrap();
+        let mut text = String::new();
+        std::io::Read::read_to_string(
+            &mut open_nofollow(&dir.join("a.txt"), Beneath::Any).unwrap(),
+            &mut text,
+        )
+        .unwrap();
+        assert_eq!(text, "real bytes");
     }
 
     #[test]

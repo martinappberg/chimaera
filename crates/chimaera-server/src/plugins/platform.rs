@@ -242,21 +242,37 @@ pub(crate) struct ProgramDecl {
     pub(crate) also: Vec<String>,
 }
 
-/// An `also` folder as an absolute path (`~/` is the daemon user's home);
-/// None when there is no home to expand.
+/// An `also` folder as an absolute path on this host (`~/` is the daemon
+/// user's home), read with this host's own path rules. None when there is
+/// no home to expand, when it is not absolute here (a `/opt/…` folder has
+/// no drive on Windows, so only `~/` folders apply there), when a part is
+/// `.` or `..`, or when looking at it could reach another machine
+/// (`paths::may_touch`: a share is allowed only on the server the home
+/// itself is on).
 pub(crate) fn also_dir(dir: &str) -> Option<std::path::PathBuf> {
-    match dir.strip_prefix("~/") {
-        Some(rest) => chimaera_core::paths::home_dir().map(|h| h.join(rest)),
-        None => Some(std::path::PathBuf::from(dir)),
-    }
+    use std::path::Component;
+    let (path, bases) = match dir.strip_prefix("~/") {
+        Some(rest) => {
+            let home = chimaera_core::paths::home_dir()?;
+            (home.join(rest), vec![home])
+        }
+        None => (std::path::PathBuf::from(dir), Vec::new()),
+    };
+    let plain = path.is_absolute()
+        && path
+            .components()
+            .all(|c| !matches!(c, Component::CurDir | Component::ParentDir));
+    (plain && chimaera_core::paths::may_touch(&path, &bases)).then_some(path)
 }
 
-/// `also` folders: a few, each absolute or under `~/`, plain components.
+/// `also` folders: a few, each absolute or under `~/`, plain components
+/// separated by `/` (a manifest means the same folder on every host, so a
+/// `\`, which Windows reads as a separator, is refused everywhere).
 fn valid_also(dir: &str) -> bool {
     let rest = dir.strip_prefix("~/").or_else(|| dir.strip_prefix('/'));
     rest.is_some_and(|rest| {
         dir.len() <= 200
-            && !dir.chars().any(|c| c.is_control() || c == ':')
+            && !dir.chars().any(|c| c.is_control() || c == ':' || c == '\\')
             && rest
                 .split('/')
                 .all(|part| !part.is_empty() && part != "." && part != "..")
@@ -268,33 +284,23 @@ fn valid_also(dir: &str) -> bool {
 /// names its programs the same way wherever it runs — matched by
 /// [`is_shell`] without regard to case or a Windows extension.
 pub(crate) const SHELLS: &[&str] = &[
-    "sh",
-    "bash",
-    "zsh",
-    "fish",
-    "dash",
-    "ksh",
-    "csh",
-    "tcsh",
-    "python",
-    "python3",
-    "perl",
-    "ruby",
-    "node",
-    "env",
-    "xargs",
-    "powershell",
-    "pwsh",
-    "cmd",
-    "wscript",
-    "cscript",
-    "wsl",
+    "sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh", "python", "python3", "perl", "ruby",
+    "node", "env", "xargs",
+    // Windows programs that run a script, a command line or a library
+    // they are handed.
+    "wscript", "cscript", "mshta", "rundll32", "regsvr32", "msiexec", "forfiles",
 ];
 
+/// Windows shells and launchers (the Python launcher `py` among them): each
+/// runs whatever command it is given, and started bare or with flags alone
+/// (`pwsh -NoLogo`) it is an interactive session, which is how
+/// `episodes.rs` reads a terminal command. Part of [`is_shell`]'s list too.
+pub(crate) const WINDOWS_SHELLS: [&str; 5] = ["pwsh", "powershell", "cmd", "wsl", "py"];
+
 /// Whether `program` (a bare name or a path, either separator) is one of
-/// [`SHELLS`]: compared case-insensitively, with a trailing `.exe`, `.cmd`,
-/// `.bat` or `.com` ignored, because Windows resolves `PowerShell.EXE` and
-/// `powershell` to the same program.
+/// [`SHELLS`] or [`WINDOWS_SHELLS`]: compared case-insensitively, with a
+/// trailing `.exe`, `.cmd`, `.bat` or `.com` ignored, because Windows
+/// resolves `PowerShell.EXE` and `powershell` to the same program.
 pub(crate) fn is_shell(program: &str) -> bool {
     let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
     let lower = name.to_ascii_lowercase();
@@ -302,7 +308,7 @@ pub(crate) fn is_shell(program: &str) -> bool {
         .iter()
         .find_map(|ext| lower.strip_suffix(ext))
         .unwrap_or(&lower);
-    SHELLS.contains(&stem)
+    SHELLS.contains(&stem) || WINDOWS_SHELLS.contains(&stem)
 }
 
 /// What a `[[tools]]` entry downloads: programs (the default), or data
@@ -1147,11 +1153,31 @@ mod tests {
             r"C:\Windows\System32\cmd.exe",
             "/bin/sh",
             "Python3",
+            "py.exe",
+            "mshta",
+            "RunDll32.exe",
+            "wsl",
         ] {
             assert!(is_shell(program), "{program}");
         }
-        for program in ["latexmk", "typst", "shell", "cmdline.exe", "git"] {
+        for program in ["latexmk", "typst", "shell", "cmdline.exe", "git", "pyright"] {
             assert!(!is_shell(program), "{program}");
+        }
+    }
+
+    #[test]
+    fn an_also_folder_is_written_with_slashes_only() {
+        assert!(valid_also("/Applications/LibreOffice.app/Contents/MacOS"));
+        assert!(valid_also("~/Applications/X.app"));
+        for bad in [
+            r"/\host\share\bin",
+            r"~/a\..\b",
+            "//host/share",
+            "/a/../b",
+            "C:/x",
+            "relative/x",
+        ] {
+            assert!(!valid_also(bad), "{bad}");
         }
     }
 

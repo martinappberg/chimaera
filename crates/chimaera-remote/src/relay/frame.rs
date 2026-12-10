@@ -293,11 +293,19 @@ pub enum Open {
     /// `TERM` set to `term`. Its bytes go both ways as `DATA` (the pty
     /// merges stdout and stderr), `RESIZE` changes its size, and it is hung
     /// up when the stream or the connection ends. Version 2 and later only.
+    ///
+    /// With `command`, that command line instead of the login shell, as
+    /// `ssh -tt host <command>` runs it (`$SHELL -c`): what a long-lived
+    /// command that must end with the terminal rides (an attached job's
+    /// `srun`). The pty's hangup reaches it even when the relay is killed
+    /// outright and none of its own cleanup runs.
     Pty {
         cols: u16,
         rows: u16,
         #[serde(default)]
         term: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command: Option<String>,
     },
 }
 
@@ -481,9 +489,23 @@ mod tests {
             Open::Pty {
                 cols: 80,
                 rows: 24,
-                term: String::new()
+                term: String::new(),
+                command: None,
             }
         );
+        let run: Open =
+            serde_json::from_str(r#"{"kind":"pty","cols":80,"rows":24,"command":"srun x"}"#)
+                .unwrap();
+        assert!(matches!(run, Open::Pty { command: Some(c), .. } if c == "srun x"));
+        // A login shell's open says nothing of a command.
+        let shell = serde_json::to_string(&Open::Pty {
+            cols: 80,
+            rows: 24,
+            term: String::new(),
+            command: None,
+        })
+        .unwrap();
+        assert!(!shell.contains("command"), "{shell}");
         // Nothing that listens exists, so asking for it is not a stream.
         for kind in ["listen", "bind", "accept", "forward-remote", "shell"] {
             let text = format!(r#"{{"kind":"{kind}","host":"0.0.0.0","port":22}}"#);

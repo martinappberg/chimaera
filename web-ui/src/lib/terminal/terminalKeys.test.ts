@@ -1,10 +1,35 @@
 import { describe, expect, it } from "vitest";
-import { pasteChord, wordNavigationInput } from "./terminalKeys";
+import { copyChord, pasteChord, wordNavigationInput } from "./terminalKeys";
 
 const ctrlV = {
   type: "keydown", key: "v", code: "KeyV", altKey: false,
   ctrlKey: true, metaKey: false, shiftKey: false, isComposing: false,
 };
+
+describe("terminal copy chords", () => {
+  const ctrlC = { ...ctrlV, key: "c", code: "KeyC" };
+  it("copies on bare Ctrl+C and Ctrl+Shift+C on Windows", () => {
+    expect(copyChord(ctrlC, "windows")).toBe(true);
+    expect(copyChord({ ...ctrlC, shiftKey: true, key: "C" }, "windows")).toBe(true);
+  });
+  it("keeps bare Ctrl+C as ^C elsewhere off macOS", () => {
+    expect(copyChord(ctrlC, "other")).toBe(false);
+    expect(copyChord({ ...ctrlC, shiftKey: true, key: "C" }, "other")).toBe(true);
+  });
+  it("copies on Cmd+C on macOS, never on Ctrl+C", () => {
+    expect(copyChord(ctrlC, "mac")).toBe(false);
+    expect(copyChord({ ...ctrlC, ctrlKey: false, metaKey: true }, "mac")).toBe(true);
+  });
+  it("ignores AltGr, composition, key-up and other letters", () => {
+    expect(copyChord({ ...ctrlC, altKey: true }, "windows")).toBe(false);
+    expect(copyChord({ ...ctrlC, isComposing: true }, "windows")).toBe(false);
+    expect(copyChord({ ...ctrlC, type: "keyup" }, "windows")).toBe(false);
+    expect(copyChord(ctrlV, "windows")).toBe(false);
+  });
+  it("reads a non-Latin layout's C key by place", () => {
+    expect(copyChord({ ...ctrlC, key: "с" }, "windows")).toBe(true);
+  });
+});
 
 describe("terminal paste chords", () => {
   it("pastes on Ctrl+V and Ctrl+Shift+V on Windows, like Windows Terminal", () => {

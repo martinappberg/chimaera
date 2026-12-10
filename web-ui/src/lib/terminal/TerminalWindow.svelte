@@ -12,8 +12,9 @@
   import Terminal from "./Terminal.svelte";
   import { listSessions } from "../workspace/sessions";
   import { loadSettings } from "../settings/store.svelte";
-  import { closeThisWindow, isNativeShell } from "../net/native";
-  import { isMac } from "../shared/keys";
+  import { closeThisWindow, isNativeShell, nativeMenuAction } from "../net/native";
+  import { isFullScreenKey, isMac, isReloadWindowKey } from "../shared/keys";
+  import { reloadWindow } from "../layout/windowReload";
   import { focusOnMount } from "../shared/focusOnMount";
   import ContextMenuHost from "../shared/ContextMenuHost.svelte";
   import type WindowTitleBar from "../layout/WindowTitleBar.svelte";
@@ -72,11 +73,30 @@
     document.title = name !== "" ? name : "chimaera";
   });
 
+  /** Reload Window's F5 and Toggle Full Screen's F11, as App runs them: the
+   *  Windows shell's menu leaves both to the page, and in capture so the
+   *  terminal never receives them. No App gate here, so the reload is plain:
+   *  this window holds no edits or drafts to lose. */
+  function onWindowKey(e: KeyboardEvent): void {
+    if (!isNativeShell()) return;
+    if (isReloadWindowKey(e)) {
+      e.preventDefault();
+      e.stopPropagation();
+      reloadWindow();
+    } else if (isFullScreenKey(e)) {
+      e.preventDefault();
+      e.stopPropagation();
+      void nativeMenuAction("fullscreen");
+    }
+  }
+
   function close(): void {
     if (isNativeShell()) closeThisWindow();
     else window.close();
   }
 </script>
+
+<svelte:window onkeydowncapture={onWindowKey} />
 
 <div class="term-window" class:overlay-chrome={overlayChrome} class:windows-chrome={windowsShell}>
   {#if windowsShell}

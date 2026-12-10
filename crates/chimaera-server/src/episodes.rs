@@ -740,9 +740,10 @@ pub(crate) fn command_is_notable(meta: &chimaera_pty::CommandMeta) -> bool {
     }
 }
 
-/// Windows shells and launchers: interactive when started bare or with
-/// flags alone (`pwsh -NoLogo`), never with a command (`cmd /c build.bat`).
-const WINDOWS_SHELLS: [&str; 5] = ["pwsh", "powershell", "cmd", "wsl", "py"];
+// Windows shells and launchers: interactive when started bare or with
+// flags alone (`pwsh -NoLogo`), never with a command (`cmd /c build.bat`).
+// One list with the plugin card's run-anything programs.
+use crate::plugins::platform::WINDOWS_SHELLS;
 /// The flags that hand a Windows shell a command to run.
 const WINDOWS_RUN_FLAGS: [&str; 9] = [
     "-c",
@@ -1539,8 +1540,8 @@ fn place_output(path: &Path, root: &Path, cwd: Option<&Path>) -> Option<String> 
 /// `node_modules` folders ([`place_output`]). Blocking (stats and
 /// canonicalizes): run it on the blocking pool. The error is the agent's.
 pub(crate) fn place_highlight(written: &str, root: &Path, cwd: &Path) -> Result<String, String> {
-    let real_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let real_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let real_root = canonical(root);
+    let real_cwd = canonical(cwd);
     let Some(abs) = candidate_path(written.trim(), &real_cwd, &real_root) else {
         return Err(format!(
             "{written}: give the path relative to your working directory, or absolute"
@@ -1557,8 +1558,9 @@ pub(crate) fn place_highlight(written: &str, root: &Path, cwd: &Path) -> Result<
         Ok(meta) if meta.is_file() => {}
         _ => return Err(format!("no file at {written}")),
     }
-    let real = std::fs::canonicalize(&abs).map_err(|_| format!("no file at {written}"))?;
-    let real_home = home_dir().map(|h| std::fs::canonicalize(&h).unwrap_or(h));
+    let real =
+        chimaera_core::paths::canonicalize(&abs).map_err(|_| format!("no file at {written}"))?;
+    let real_home = home_dir().map(|h| canonical(&h));
     let base = cwd_base(&real_root, &real_cwd, real_home.as_deref());
     match place_output(&real, &real_root, base) {
         Some(named) if viewable(&real) => Ok(named),
@@ -1628,7 +1630,7 @@ fn home_dir() -> Option<PathBuf> {
 /// `cwd`; `None` for `~` paths, `..` past the top, and (on Windows) a share
 /// on a server neither `cwd` nor the workspace `root` stands on, or a device
 /// path: an agent wrote the name, and a stat of another machine's share
-/// signs in to it ([`crate::fs::ladder_may_touch`]). Nothing outside the
+/// signs in to it ([`chimaera_core::paths::may_touch`]). Nothing outside the
 /// root and the session's folder is an output anyway.
 fn candidate_path(written: &str, cwd: &Path, root: &Path) -> Option<PathBuf> {
     if written.starts_with('~') {
@@ -1639,7 +1641,7 @@ fn candidate_path(written: &str, cwd: &Path, root: &Path) -> Option<PathBuf> {
     } else {
         cwd.join(written)
     };
-    if !crate::fs::ladder_may_touch(&joined, &[cwd.to_path_buf(), root.to_path_buf()]) {
+    if !chimaera_core::paths::may_touch(&joined, &[cwd.to_path_buf(), root.to_path_buf()]) {
         return None;
     }
     normalized(&joined)
@@ -1757,6 +1759,14 @@ fn lexical_outputs(job: &OutputJob) -> Confirmed {
     }
 }
 
+/// `path`'s real spelling (`paths::canonicalize`, so it compares with what
+/// the rest of the daemon wrote and is never `\\?\`-prefixed), or `path` as
+/// given when it can't be resolved: either way the same form as the other
+/// side of each comparison.
+fn canonical(path: &Path) -> PathBuf {
+    chimaera_core::paths::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 /// The blocking batch: the root and the session folder resolved to their
 /// real paths once (a `/var` vs `/private/var` or automount spelling, a
 /// worktree cwd under or outside the root), each candidate stat'ed and kept
@@ -1767,9 +1777,9 @@ fn lexical_outputs(job: &OutputJob) -> Confirmed {
 /// embed reached only through the session's folder — `~/dev`, say, which
 /// holds other projects — keeps the check).
 fn stat_outputs(job: &OutputJob, start: u64, end: u64) -> Confirmed {
-    let real_root = std::fs::canonicalize(&job.root).unwrap_or_else(|_| job.root.clone());
-    let real_cwd = std::fs::canonicalize(&job.cwd).unwrap_or_else(|_| job.cwd.clone());
-    let real_home = home_dir().map(|h| std::fs::canonicalize(&h).unwrap_or(h));
+    let real_root = canonical(&job.root);
+    let real_cwd = canonical(&job.cwd);
+    let real_home = home_dir().map(|h| canonical(&h));
     let cwd_base = cwd_base(&real_root, &real_cwd, real_home.as_deref());
     let mut kept: Vec<(PathBuf, String)> = Vec::new();
     for (written, source) in &embeds_first(job, &real_cwd) {
@@ -1785,7 +1795,7 @@ fn stat_outputs(job: &OutputJob, start: u64, end: u64) -> Confirmed {
         if !meta.is_file() {
             continue;
         }
-        let Ok(real) = std::fs::canonicalize(&abs) else {
+        let Ok(real) = chimaera_core::paths::canonicalize(&abs) else {
             continue;
         };
         let Some(rel) = place_output(&real, &real_root, cwd_base) else {
@@ -1816,7 +1826,9 @@ fn stat_outputs(job: &OutputJob, start: u64, end: u64) -> Confirmed {
     // An embed names an output when its target, resolved as a mention is,
     // is one of the files just confirmed (the same real path).
     let shown = shown_of(&job.embeds, |target| {
-        let real = std::fs::canonicalize(candidate_path(target, &real_cwd, &real_root)?).ok()?;
+        let real =
+            chimaera_core::paths::canonicalize(&candidate_path(target, &real_cwd, &real_root)?)
+                .ok()?;
         kept.iter()
             .find(|(r, _)| *r == real)
             .map(|(_, rel)| rel.clone())

@@ -619,6 +619,81 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// A blocking JSON request to the daemon on loopback `port` (the local one,
+/// or a remote one through its tunnel), bounded by `timeout`. A non-2xx
+/// answer is an error carrying the daemon's own `error` text. `body` is
+/// sent only with `POST`.
+pub(super) fn daemon_api(
+    port: u16,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: serde_json::Value,
+    timeout: Duration,
+) -> Result<serde_json::Value, String> {
+    let url = format!("http://127.0.0.1:{port}{path}");
+    let agent = crate::http::agent();
+    let auth = format!("Bearer {token}");
+    let timeout = Some(timeout);
+    let sent = match method {
+        "POST" => agent
+            .post(&url)
+            .header("Authorization", &auth)
+            .config()
+            .timeout_global(timeout)
+            .http_status_as_error(false)
+            .build()
+            .send_json(body),
+        "GET" | "DELETE" => {
+            let request = if method == "GET" {
+                agent.get(&url)
+            } else {
+                agent.delete(&url)
+            };
+            request
+                .header("Authorization", &auth)
+                .config()
+                .timeout_global(timeout)
+                .http_status_as_error(false)
+                .build()
+                .call()
+        }
+        _ => return Err(format!("unsupported method {method}")),
+    };
+    let mut response = sent.map_err(|e| format!("the daemon didn't answer: {e}"))?;
+    let status = response.status();
+    let text = response
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("the daemon's answer was unreadable: {e}"))?;
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::json!({}));
+    if !status.is_success() {
+        return Err(v
+            .get("error")
+            .and_then(|e| e.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("the daemon answered HTTP {}", status.as_u16())));
+    }
+    Ok(v)
+}
+
+/// The daemon's registered workspaces (`GET /api/v1/workspaces`), as
+/// [`daemon_api`].
+pub(super) fn daemon_workspaces(
+    port: u16,
+    token: &str,
+    timeout: Duration,
+) -> Result<serde_json::Value, String> {
+    daemon_api(
+        port,
+        token,
+        "GET",
+        "/api/v1/workspaces",
+        serde_json::Value::Null,
+        timeout,
+    )
+}
+
 /// Grant one daemon window the shell bridge on one exact loopback origin and
 /// make that origin its sole navigation target. The capability identifier is
 /// always fresh because Tauri's runtime authority is additive and rejects an
@@ -1226,8 +1301,11 @@ pub(crate) fn finish_startup(handle: &tauri::AppHandle, local: LocalDaemon) -> t
 /// flag with the monitor it is on (Win+Shift+Arrow moves a maximized window
 /// to another monitor and leaves the normal frame where it was). Windows
 /// also records the physical position: a logical one names no monitor where
-/// their scales differ. macOS and Linux keep recording every frame: there
-/// the state cannot be read reliably at the moment the event fires.
+/// their scales differ. Full screen (F11) is the same case as maximized: its
+/// frame is the monitor's, so it is kept as a flag beside the frame and the
+/// maximized state it left, which is what leaving full screen goes back to.
+/// macOS and Linux keep recording every frame: there the state cannot be
+/// read reliably at the moment the event fires.
 fn track_geometry(shell: &Shell, window: &tauri::Window) {
     let Some(stable_id) = lock(&shell.windows)
         .get(window.label())
@@ -1237,6 +1315,13 @@ fn track_geometry(shell: &Shell, window: &tauri::Window) {
     };
     #[cfg(windows)]
     {
+        // tao sets its full-screen state before it moves the window onto the
+        // monitor and clears it before it puts the window back, so every
+        // Moved/Resized in between reads it set.
+        if window.is_fullscreen().unwrap_or(false) {
+            record_frame(shell, &stable_id, window, Recorded::FULL_SCREEN);
+            return;
+        }
         // The window's style, not tao's flag: Windows sets WS_MAXIMIZE before
         // the move that maximizes it, while tao's flag only changes in the
         // WM_SIZE after it, so a Moved event in between would read stale.
@@ -1248,28 +1333,80 @@ fn track_geometry(shell: &Shell, window: &tauri::Window) {
                 return;
             }
             if unsafe { IsZoomed(hwnd) } != 0 {
-                let on = window.current_monitor().ok().flatten().map(|monitor| {
-                    let origin = monitor.work_area().position;
-                    (origin.x, origin.y)
-                });
-                lock(&shell.registry).set_maximized(&stable_id, on);
+                record_frame(shell, &stable_id, window, Recorded::MAXIMIZED);
                 return;
             }
         }
     }
-    let scale = window.scale_factor().unwrap_or(1.0);
-    if let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) {
+    record_frame(shell, &stable_id, window, Recorded::FRAME);
+}
+
+/// What `record_frame` writes of a window.
+#[derive(Debug, Clone, Copy)]
+struct Recorded {
+    /// The window's current frame, as its normal one.
+    frame: bool,
+    /// Maximized, on the monitor it is on now.
+    maximized: bool,
+    /// Full screen, the frame and maximized state from before kept.
+    full_screen: bool,
+}
+
+impl Recorded {
+    const FRAME: Recorded = Recorded {
+        frame: true,
+        maximized: false,
+        full_screen: false,
+    };
+    #[cfg(windows)]
+    const MAXIMIZED: Recorded = Recorded {
+        frame: false,
+        maximized: true,
+        full_screen: false,
+    };
+    #[cfg(windows)]
+    const FULL_SCREEN: Recorded = Recorded {
+        frame: false,
+        maximized: false,
+        full_screen: true,
+    };
+}
+
+/// Write `window`'s frame (logical, plus the physical position on Windows)
+/// and state into record `id`, in that order: a frame clears both flags, a
+/// maximize clears full screen. The window is read before the registry is
+/// locked. Nothing is written when a frame was asked for and could not be
+/// read.
+fn record_frame(shell: &Shell, id: &str, window: &tauri::Window, what: Recorded) {
+    let frame = if what.frame {
+        let scale = window.scale_factor().unwrap_or(1.0);
+        let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) else {
+            return;
+        };
         let physical = cfg!(windows).then_some((pos.x, pos.y));
         let pos = pos.to_logical::<f64>(scale);
         let size = size.to_logical::<f64>(scale);
-        lock(&shell.registry).set_geometry(
-            &stable_id,
-            pos.x,
-            pos.y,
-            size.width,
-            size.height,
-            physical,
-        );
+        Some((pos, size, physical))
+    } else {
+        None
+    };
+    let on = if what.maximized {
+        window.current_monitor().ok().flatten().map(|monitor| {
+            let origin = monitor.work_area().position;
+            (origin.x, origin.y)
+        })
+    } else {
+        None
+    };
+    let mut registry = lock(&shell.registry);
+    if let Some((pos, size, physical)) = frame {
+        registry.set_geometry(id, pos.x, pos.y, size.width, size.height, physical);
+    }
+    if what.maximized {
+        registry.set_maximized(id, on);
+    }
+    if what.full_screen {
+        registry.set_fullscreen(id);
     }
 }
 

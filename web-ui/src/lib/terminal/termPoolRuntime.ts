@@ -43,7 +43,7 @@ import { activeTheme, getSetting, onSettingsChange } from "../settings/store.sve
 import { isMac, isWindows } from "../shared/keys";
 import { copyText } from "../shared/clipboard";
 import { ownInputAgoMs } from "../shared/ownInput";
-import { pasteChord, wordNavigationInput, type TerminalPlatform } from "./terminalKeys";
+import { copyChord, pasteChord, wordNavigationInput, type TerminalPlatform } from "./terminalKeys";
 
 // The client's platform, not the session host's, on purpose: a Windows client
 // pastes on Ctrl+V in a remote Linux shell too, like Windows Terminal and VS
@@ -468,14 +468,12 @@ function registerTerminalClipboard(term: Terminal): void {
       e.stopPropagation();
       return false;
     }
-    if (e.type !== "keydown" || (e.key !== "c" && e.key !== "C")) return true;
-    const copyChord = isMac
-      ? e.metaKey && !e.ctrlKey && !e.altKey
-      : e.ctrlKey && e.shiftKey && !e.metaKey && !e.altKey;
-    if (!copyChord) return true;
+    if (!copyChord(e, PASTE_PLATFORM)) return true;
     const selection = term.getSelection();
     if (selection === "") return true; // nothing selected: let the chord fall through
     void copyText(selection);
+    // Windows' bare Ctrl+C copies once: the next press interrupts.
+    if (!e.shiftKey && PASTE_PLATFORM === "windows") term.clearSelection();
     e.preventDefault();
     e.stopPropagation();
     return false;

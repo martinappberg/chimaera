@@ -362,8 +362,8 @@ fn resolve_login_shell(
 }
 
 /// CREATE_NO_WINDOW for child-process spawns: a windowless GUI parent
-/// otherwise flashes a console per spawned console-subsystem child (wsl.exe,
-/// ssh.exe, curl.exe). One shared constant so the spawn-flag discipline
+/// otherwise flashes a console per spawned console-subsystem child (ssh.exe,
+/// git.exe, curl.exe). One shared constant so the spawn-flag discipline
 /// can't drift between crates; `proc::command` sets it on every spawn.
 #[cfg(windows)]
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -374,6 +374,20 @@ pub fn generate_token() -> String {
     let mut bytes = [0u8; 32];
     rand::rng().fill_bytes(&mut bytes);
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Whether a presented secret equals the expected one, in time that depends
+/// only on the lengths: an early exit at the first differing byte would let
+/// a caller find a token a prefix at a time. Every token check goes through
+/// this one (the daemon's bearer, job-host's, the terminal bridge, the app's
+/// askpass relay).
+pub fn tokens_equal(given: &[u8], want: &[u8]) -> bool {
+    given.len() == want.len()
+        && given
+            .iter()
+            .zip(want)
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0
 }
 
 /// Atomically replace a small token-bearing JSON file without ever exposing
@@ -805,6 +819,15 @@ mod tests {
         assert_eq!(token.len(), 64);
         assert!(token.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
         assert_ne!(generate_token(), token, "tokens should be random");
+    }
+
+    #[test]
+    fn tokens_are_equal_only_whole() {
+        assert!(tokens_equal(b"abc", b"abc"));
+        assert!(tokens_equal(b"", b""));
+        for given in [&b"abd"[..], b"ab", b"abcd", b"", b"ABC"] {
+            assert!(!tokens_equal(given, b"abc"), "{given:?}");
+        }
     }
 
     #[test]

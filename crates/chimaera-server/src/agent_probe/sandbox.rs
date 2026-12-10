@@ -99,9 +99,22 @@ pub(crate) enum CodexReading {
 /// The one Codex setup this daemon runs at a time, and its last outcome.
 #[derive(Clone, Debug, Default)]
 struct SetupRun {
+    /// Until Codex reports the setup's end (`setupCompleted`), or it fails
+    /// to start.
     running: bool,
+    /// After that end, while Codex's aftercare still runs in the
+    /// app-server's tree ([`AFTERCARE_LIMIT`]): not shown as running, but a
+    /// second setup is not started over it.
+    aftercare: bool,
     error: Option<String>,
     finished_at_ms: Option<u64>,
+}
+
+impl SetupRun {
+    /// Whether a new setup would run over one still under way.
+    fn busy(&self) -> bool {
+        self.running || self.aftercare
+    }
 }
 
 /// Held in [`super::ProbeState`]: the cached Codex reading (one read in
@@ -145,7 +158,11 @@ pub(crate) async fn get(
 /// "elevated"}`) in the background and answer at once with the report.
 /// A setup already running is joined, not started again. Windows asks the
 /// person at this machine for administrator permission; the report's
-/// `setup.running` turns false when Codex says it ended.
+/// `setup.running` turns false, with `error` and `finished_at_ms`, as soon
+/// as Codex reports the setup's end (`setupCompleted`). Codex's aftercare
+/// goes on after that in the app-server's tree, for up to
+/// [`AFTERCARE_LIMIT`]: until it ends, a new request joins it as well
+/// rather than start a second setup.
 pub(crate) async fn setup(
     State(state): State<Arc<AppState>>,
     UrlPath(id): UrlPath<String>,
@@ -166,7 +183,7 @@ pub(crate) async fn setup(
     }
     let start = {
         let mut run = crate::lock(&state.probes.sandbox.setup);
-        if run.running {
+        if run.busy() {
             false
         } else {
             *run = SetupRun {
@@ -178,19 +195,7 @@ pub(crate) async fn setup(
     };
     if start {
         let state = Arc::clone(&state);
-        tokio::spawn(async move {
-            let outcome = run_codex_setup(&state).await;
-            if let Err(error) = &outcome {
-                tracing::warn!(%error, "codex sandbox setup failed");
-            }
-            // The next read asks Codex again.
-            *state.probes.sandbox.reading.lock().await = None;
-            *crate::lock(&state.probes.sandbox.setup) = SetupRun {
-                running: false,
-                error: outcome.err(),
-                finished_at_ms: Some(crate::timeline::now_ms()),
-            };
-        });
+        tokio::spawn(async move { run_codex_setup(&state).await });
     }
     let version = tokio::task::spawn_blocking(windows_version)
         .await
@@ -206,6 +211,14 @@ pub(crate) async fn setup(
 }
 
 /// The report for a Windows host, from what was read.
+///
+/// Grok has no row, on purpose. No pass has found or probed a Grok Build
+/// sandbox on native Windows (PROTOCOL.md Pass 82 covers Claude Code,
+/// Codex, agy and Cursor), so there is nothing true to say beyond "none
+/// known", and no state the app could act on. The UI treats an agent with
+/// no row as one with no sandbox: its no-prompt mode (Grok's Always
+/// approve) is marked "no sandbox", which is the safe reading. A row joins
+/// here once a pass says what Grok does on Windows.
 fn report(version: Option<&WinVersion>, codex: &CodexReading, setup: &SetupRun) -> Value {
     let mut out = json!({
         "os": "windows",
@@ -260,7 +273,7 @@ fn agy_row(version: Option<&WinVersion>) -> Value {
     };
     json!({
         "id": "agy", "state": "unavailable",
-        "text": format!("{why} agy asks before each command, and doesn't offer Auto mode."),
+        "text": format!("{why} agy doesn't offer Auto mode here and asks before each command; Full access runs every command without asking and without a sandbox."),
     })
 }
 
@@ -359,7 +372,7 @@ async fn read_codex(state: &Arc<AppState>) -> CodexReading {
     };
     let _permit = super::gate(state).await;
     let prelude = ProbePrelude::write(state, None).await;
-    match ask_codex(&bin, &home, prelude.path()).await {
+    match ask_codex(&bin, &home, &prelude).await {
         Ok((readiness, backend)) => CodexReading::Answered { readiness, backend },
         Err(why) => CodexReading::Failed(why),
     }
@@ -368,8 +381,9 @@ async fn read_codex(state: &Arc<AppState>) -> CodexReading {
 async fn ask_codex(
     bin: &Path,
     home: &Path,
-    prelude: Option<&Path>,
+    prelude: &ProbePrelude,
 ) -> Result<(String, Option<String>), String> {
+    let prelude = Some(prelude);
     let mut rpc = CodexRpc::open(bin, home, prelude).await?;
     let readiness = rpc.request("windowsSandbox/readiness", Value::Null).await;
     // The backend is only a label: a config read that fails leaves it out.
@@ -390,20 +404,51 @@ async fn ask_codex(
     Ok((word, backend))
 }
 
-/// Codex's administrator setup, start to end, as Codex runs it.
-async fn run_codex_setup(state: &Arc<AppState>) -> Result<(), String> {
-    let (bin, _version, _retained) = bin_of(state, AgentKind::Codex)
-        .await
-        .map_err(|_| "Codex isn't installed".to_string())?;
-    let home = chimaera_core::paths::home_dir()
-        .filter(|h| !h.as_os_str().is_empty())
-        .ok_or("HOME is not set")?;
-    // Not under the probe gate: this waits on a person, for minutes.
-    let prelude = ProbePrelude::write(state, None).await;
-    let mut rpc = CodexRpc::open(&bin, &home, prelude.path()).await?;
+/// Codex's administrator setup, start to end, as Codex runs it: its outcome
+/// is published the moment Codex reports it ([`setup_ended`]), then the
+/// aftercare is waited out.
+async fn run_codex_setup(state: &Arc<AppState>) {
+    let opened = async {
+        let (bin, _version, _retained) = bin_of(state, AgentKind::Codex)
+            .await
+            .map_err(|_| "Codex isn't installed".to_string())?;
+        let home = chimaera_core::paths::home_dir()
+            .filter(|h| !h.as_os_str().is_empty())
+            .ok_or("HOME is not set")?;
+        // Not under the probe gate: this waits on a person, for minutes.
+        let prelude = ProbePrelude::write(state, None).await;
+        let rpc = CodexRpc::open(&bin, &home, Some(&prelude)).await?;
+        Ok::<_, String>((rpc, prelude))
+    };
+    let (mut rpc, _prelude) = match opened.await {
+        Ok(opened) => opened,
+        Err(error) => {
+            setup_ended(state, Err(error), false).await;
+            return;
+        }
+    };
     let outcome = setup_exchange(&mut rpc).await;
+    setup_ended(state, outcome, true).await;
     rpc.close_after_aftercare(AFTERCARE_LIMIT).await;
-    outcome
+    crate::lock(&state.probes.sandbox.setup).aftercare = false;
+    // What the aftercare finished may change Codex's answer.
+    *state.probes.sandbox.reading.lock().await = None;
+}
+
+/// The setup ended with `outcome`: shown at once, with `aftercare` still
+/// holding off a second setup while Codex finishes in the background.
+async fn setup_ended(state: &Arc<AppState>, outcome: Result<(), String>, aftercare: bool) {
+    if let Err(error) = &outcome {
+        tracing::warn!(%error, "codex sandbox setup failed");
+    }
+    // The next read asks Codex again.
+    *state.probes.sandbox.reading.lock().await = None;
+    *crate::lock(&state.probes.sandbox.setup) = SetupRun {
+        running: false,
+        aftercare,
+        error: outcome.err(),
+        finished_at_ms: Some(crate::timeline::now_ms()),
+    };
 }
 
 async fn setup_exchange(rpc: &mut CodexRpc) -> Result<(), String> {
@@ -544,55 +589,10 @@ impl super::GroupKill {
 /// This Windows, from `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion`.
 #[cfg(windows)]
 fn windows_version() -> Option<WinVersion> {
-    use windows_sys::Win32::System::Registry::{
-        RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
-    };
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-    let key = wide(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
-    let text = |name: &str| -> Option<String> {
-        let name = wide(name);
-        let mut buf = [0u16; 256];
-        let mut bytes = (buf.len() * 2) as u32;
-        // SAFETY: the key and value names are NUL-terminated; `bytes` is
-        // the buffer's size, which RegGetValueW never writes past.
-        let status = unsafe {
-            RegGetValueW(
-                HKEY_LOCAL_MACHINE,
-                key.as_ptr(),
-                name.as_ptr(),
-                RRF_RT_REG_SZ,
-                std::ptr::null_mut(),
-                buf.as_mut_ptr().cast(),
-                &mut bytes,
-            )
-        };
-        if status != 0 {
-            return None;
-        }
-        let len = (bytes as usize / 2).min(buf.len());
-        let s = String::from_utf16_lossy(&buf[..len]);
-        Some(s.trim_end_matches('\0').to_string())
-    };
-    let dword = |name: &str| -> Option<u32> {
-        let name = wide(name);
-        let mut value = 0u32;
-        let mut bytes = 4u32;
-        // SAFETY: as above, into one DWORD.
-        let status = unsafe {
-            RegGetValueW(
-                HKEY_LOCAL_MACHINE,
-                key.as_ptr(),
-                name.as_ptr(),
-                RRF_RT_REG_DWORD,
-                std::ptr::null_mut(),
-                (&mut value as *mut u32).cast(),
-                &mut bytes,
-            )
-        };
-        (status == 0).then_some(value)
-    };
+    use crate::environment::registry::{machine_dword, machine_string};
+    const KEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+    let text = |name: &str| machine_string(KEY, name);
+    let dword = |name: &str| machine_dword(KEY, name);
     let build = text("CurrentBuildNumber")?.trim().parse().ok()?;
     Some(WinVersion {
         build,
@@ -709,6 +709,7 @@ mod tests {
         assert_eq!(row(&r, "codex")["setup"]["running"], true);
         let failed = SetupRun {
             running: false,
+            aftercare: false,
             error: Some("The operation was canceled by the user.".into()),
             finished_at_ms: Some(1),
         };
@@ -717,6 +718,31 @@ mod tests {
             row(&r, "codex")["setup"]["error"],
             "The operation was canceled by the user."
         );
+    }
+
+    /// Once Codex reports the setup's end, the report says it finished
+    /// (and how), though its aftercare still runs; that aftercare alone
+    /// keeps a second setup from starting.
+    #[test]
+    fn a_finished_setup_shows_done_while_its_aftercare_holds_off_another() {
+        let done = SetupRun {
+            running: false,
+            aftercare: true,
+            error: None,
+            finished_at_ms: Some(1),
+        };
+        let r = report(None, &answered("ready", Some("elevated")), &done);
+        assert!(row(&r, "codex").get("setup").is_none(), "nothing to offer");
+        let r = report(None, &answered("notConfigured", None), &done);
+        assert_eq!(row(&r, "codex")["setup"]["running"], false);
+        assert_eq!(row(&r, "codex")["setup"]["finished_at_ms"], 1);
+        assert!(row(&r, "codex")["setup"].get("aftercare").is_none());
+        assert!(done.busy());
+        assert!(!SetupRun {
+            aftercare: false,
+            ..done
+        }
+        .busy());
     }
 
     #[test]
@@ -750,6 +776,11 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("Windows Server 2025 Datacenter"));
+        // Full access asks nothing: the text never says agy always asks.
+        assert!(row(&server, "agy")["text"]
+            .as_str()
+            .unwrap()
+            .contains("Full access runs every command without asking"));
         assert_eq!(server["os_name"], "Windows Server 2025 Datacenter");
         assert_eq!(server["os_build"], "26100.7462");
         let old = report(

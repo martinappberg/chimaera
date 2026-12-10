@@ -5,18 +5,11 @@
  * rename never does.
  */
 
-import { rootOf } from "./paths";
+import { isWindowsHost } from "./paths";
 
 const WINDOWS_RESERVED_CHAR_RE = /[\\:*?"<>|]/;
 // Device names are reserved with any extension (`nul.txt` is still NUL).
 const WINDOWS_DEVICE_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
-
-/** Whether `dir` (a daemon wire path) lives on a Windows host: its root is a
- *  drive (`C:/`) or a UNC share (`//srv/share/`), never `/`. */
-function onWindowsHost(dir: string): boolean {
-  const root = rootOf(dir);
-  return root !== "" && root !== "/";
-}
 
 /** Windows' extra rules for one path segment, or null when it is allowed. */
 function windowsSegmentError(segment: string): string | null {
@@ -48,7 +41,7 @@ export function validateEntryName(
       return "name cannot contain . or .. segments";
     }
   }
-  if (opts.dir !== undefined && onWindowsHost(opts.dir)) {
+  if (opts.dir !== undefined && isWindowsHost(opts.dir)) {
     for (const segment of name.split("/")) {
       const invalid = windowsSegmentError(segment);
       if (invalid !== null) return invalid;

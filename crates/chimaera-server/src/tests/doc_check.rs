@@ -73,6 +73,77 @@ fn a_share_the_document_does_not_stand_on_is_never_looked_at() {
     assert_eq!(note.line, 3);
 }
 
+/// An agent's absolute path on another machine's share is refused before
+/// any look, for `check_document` and for `browser_navigate`'s file pages
+/// (`path`, or a `file:` URL), which share `resolve_for_agent`. A share the
+/// session's workspace stands on still resolves.
+#[cfg(windows)]
+#[test]
+fn an_agents_path_on_another_machines_share_is_never_looked_at() {
+    use crate::doc_check::resolve_for_agent;
+    let dir = fixture("doc-check-agent-unc");
+    let started = std::time::Instant::now();
+    for raw in [
+        r"\\192.0.2.1\s\x.md",
+        "//192.0.2.1/s/x.md",
+        r"\\192.0.2.1@80\s\x.md",
+        r"\\?\UNC\192.0.2.1\s\x.md",
+        r"\\.\pipe\x",
+    ] {
+        let err = resolve_for_agent(raw, Some(&dir), Some(&dir)).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("another computer's share"),
+            "{raw}: {err:#}"
+        );
+    }
+    // The browser tool's file URL spellings reach the same refusal.
+    for url in [
+        "file:////192.0.2.1/s/r.html",
+        "file://localhost//192.0.2.1/s/r.html",
+    ] {
+        if let Some(raw) = crate::agent_browser::file_page::requested(None, url) {
+            assert!(resolve_for_agent(&raw, Some(&dir), None).is_err(), "{url}");
+        }
+    }
+    let page = crate::agent_browser::file_page::requested(Some(r"\\192.0.2.1\s\r.html"), "");
+    assert!(resolve_for_agent(&page.unwrap(), Some(&dir), None).is_err());
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "a share was dialed: {:?}",
+        started.elapsed()
+    );
+    // Lexical only: a share the workspace is on, and a local path, pass.
+    let ws = std::path::PathBuf::from(r"\\192.0.2.1\proj");
+    assert_eq!(
+        resolve_for_agent(r"\\192.0.2.1\proj\x.md", None, Some(&ws)).unwrap(),
+        std::path::PathBuf::from(r"\\192.0.2.1\proj\x.md")
+    );
+    let local = dir.join("methods.md");
+    assert_eq!(
+        resolve_for_agent(&local.to_string_lossy(), None, None).unwrap(),
+        local
+    );
+    assert_eq!(
+        resolve_for_agent("methods.md", Some(&dir), None).unwrap(),
+        dir.join("methods.md")
+    );
+}
+
+/// The MCP tool says why in words a model can act on.
+#[cfg(windows)]
+#[tokio::test]
+async fn check_document_refuses_a_share_with_a_reason() {
+    let dir = fixture("doc-check-agent-unc-report");
+    let err = crate::doc_check::agent_report(
+        r"\\192.0.2.1\s\x.md".to_string(),
+        Some(dir.clone()),
+        Some(dir),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("another computer's share"), "{err}");
+}
+
 fn find<'a>(issues: &'a [Issue], code: &str) -> &'a Issue {
     issues
         .iter()

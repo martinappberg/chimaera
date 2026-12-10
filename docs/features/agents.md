@@ -304,10 +304,10 @@ which the free plans still have. Once available, the host's account-specific cat
   `chat_executable`): an explicit `agents.agy.chatPath` wins (the standalone `agy_acp_server.par`
   or an `agy` CLI — told apart by file name, so a wrapper must keep the name); otherwise the
   CLI's own `agy acp` once the installed agy reports 1.5.15 or newer (verified on 1.5.26; it brings plan, auto,
-  accept-edits and launch-gated Full access modes (auto only where agy's terminal sandbox runs, so not on Windows Server or
-  Windows before 11 24H2), built-in `update_steps` task progress, native question forms and mid-turn messages); otherwise the standalone
+  accept-edits and launch-gated Full access modes (auto only where agy's terminal sandbox runs, so not on Windows Server or on Windows
+  11 without the August 2026 update, see [Windows sandboxes](#command-sandboxes-on-windows)), built-in `update_steps` task progress, native question forms and mid-turn messages); otherwise the standalone
   server. Windows has no standalone server (Google publishes it for macOS and Linux only), so the
-  Windows install skips it and a Windows chat runs `agy acp` also when agy's version is unknown.
+  Windows install skips it; the zip the other platforms download is checked against a sha256 pinned per file name and version (`runtimes/install.rs` `AGY_CHAT_SHA256`); a file without a pin installs with a note in the install log that it was not checked and a Windows chat runs `agy acp` also when agy's version is unknown.
   A version is read with `--version` (run with `GOMAXPROCS=1`: agy is a Go program whose start
   took minutes with the default on a busy machine, PROTOCOL.md Pass 76); a managed agent whose
   `--version` gives no answer in time reports the version its package was installed as, and an
@@ -535,7 +535,7 @@ which the free plans still have. Once available, the host's account-specific cat
   - its terminal view, and the typed `cursor-agent` (the shim), starts with Cursor's own
     `--disable-auto-update`, which skips the background run, the Grok switch included. The
     option is hidden from Cursor's help, so each package is asked once per daemon process
-    (`--disable-auto-update --version`) and gets it only once it answers; a release that dropped
+    (`--disable-auto-update --version`) and gets it only once it answers (only the first terminal open of a package waits, up to 30 s; one that gave no answer is not asked again for 10 minutes and later opens start without the option); a release that dropped
     it still starts, with the update-check pin below as its guard;
   - every spawn, and the shim, sets `AGENT_CLI_UPDATE_CHECK_URL` to a non-Cursor host.
     The CLI refuses that before any network call or write, so `cursor-agent update` and the TUI's
@@ -648,7 +648,7 @@ which the free plans still have. Once available, the host's account-specific cat
   needs Windows 11 24H2/25H2 with the August 2026 update (build 26100/26200 at UBR 9278 or
   later), never Server; the daemon reads the build from the registry, since agy has no
   readiness read. **Claude Code** and **Cursor CLI** have no sandbox on native Windows
-  (documented: WSL2 only), so Auto, Don't ask and Bypass are marked.
+  (documented: WSL2 only), so the modes that run commands without asking (Auto, Don't ask, Full access) are marked. The tag follows `chat/modeGuard.ts` `isNoPromptMode`, not a list per agent: on a Windows daemon every no-prompt mode of an agent whose row is not **On** is marked, an agent with no row (Grok Build: its CLI documents no Windows sandbox and the daemon has nothing to read, so no footer) and a row that could not be read included; an **On** row leaves them unmarked except Codex's Full access. Antigravity's row says it does not offer Auto mode here, asks before each command, and that Full access runs every command without asking and without a sandbox.
 - **Documented vs observed.** Codex's readiness states and setup are observed against
   codex 0.174.0's app-server; the elevated setup itself was not run by the tests (it needs a
   person to answer Windows' prompt). agy's version gate is observed on Windows Server 2025 and
@@ -658,8 +658,8 @@ which the free plans still have. Once available, the host's account-specific cat
   being `{mode, admin, running, error, finished_at_ms}`; `POST /api/v1/agents/codex/sandbox/setup`
   answers 202 with the report (404 for an agent without a setup, 409 off Windows). Daemon:
   `crates/chimaera-server/src/agent_probe/sandbox.rs` (Codex's answer cached for a minute, the
-  setup a single background job that outlives the request and waits up to 15 minutes for
-  Codex's follow-on permission pass before stopping the app-server). UI:
+  setup a single background job that outlives the request; it reports `running: false` as soon as Codex says the setup ended, then waits up to 15 minutes for
+  Codex's follow-on permission pass before stopping the app-server, which only holds off a second setup). UI:
   `web-ui/src/lib/workspace/agentSandbox.ts` (the store, `modeSandboxNote`,
   `codexChatNotice`), read by `settings/AgentsSettings.svelte`, `chat/ChatHeader.svelte` and
   `chat/ChatView.svelte`; both poll every 2 s only while a setup runs and the window is visible.
@@ -965,8 +965,9 @@ which the free plans still have. Once available, the host's account-specific cat
   a file someone else owns), checks that the copy runs and says this build (`agent-hook build-id`),
   and only then names it; otherwise the command names the daemon's own path, as before. Each live
   daemon touches its build's `used` stamp hourly and puts the copy back if it went; a build no
-  daemon touched for 14 days is swept (at start and daily), never one Windows won't let go of
-  because it runs. SessionStart sets
+  daemon touched for 2 days is swept (at start and daily), never one Windows won't let go of
+  because it runs. A debug build, or one run from a cargo `target/` folder, is not pinned: its
+  commands name its own path. SessionStart sets
   no attention state: it fires for idle sessions. Nor does `SubagentStop`: a compaction fires
   one (Claude runs it as a subagent of its own), and a background subagent's can come after the
   session's `Stop`, so an idle terminal stays idle through `/compact` (Pass 70). Measured on a Claude terminal: the hook took
@@ -1126,7 +1127,7 @@ which the free plans still have. Once available, the host's account-specific cat
   so a link to a device such as `/dev/zero` or to a FIFO is never read. On Windows a target on
   another computer's network share that neither the document's folder nor the workspace root
   stands on is never looked at, since looking would sign in to that computer: it is counted in
-  one "unchecked" note instead (`crate::fs::ladder_may_touch`). The chip checks
+  one "unchecked" note instead (`chimaera_core::paths::may_touch`). The chip checks
   only while it can be seen (window visible, its tab's layer active), debounced after a disk
   change, and stays hidden when a check fails. Installs are atomic (temp, fsync, rename), refuse
   an existing file over 1 MiB or with an unmatched marker, and are idempotent (`changed: false`).
@@ -1262,3 +1263,10 @@ _Captured 2026-10-01 from the maintainer's requests in this session._
 - **Google choice (verbatim):** “Only agy if that is the new one, I think we can even retire Gemini CLI if that is not supported”. This is a product choice for new integrations, not a claim that upstream Gemini CLI is unsupported.
 - **Open direction (verbatim):** “how you can extend this to Pi harness etc as well (or any other harness you want) with plugins” and “whether or not we should keep only the main providers active right now and have other harnesses as plugins”.
 - **How settled / core versus addition (verbatim):** “Four built-ins; others through Extensions, set can evolve.” The chosen set is an evolving addition, not a permanent list.
+
+### Why each build keeps a pinned copy of its binary, and why Windows gets managed agent shims — _Intent pending_
+
+Shipped with the native Windows daemon (2026-12): the per-build pinned executable under
+`~/.chimaera/builds` that a running agent's hooks and status line call, and the Windows shims
+for managed agents. The maintainer's reasons have not been captured yet: run
+**capture-feature-intent** with them before treating any of it as settled.

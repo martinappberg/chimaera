@@ -26,8 +26,11 @@ pub async fn run() -> anyhow::Result<()> {
         );
         return Ok(());
     }
+    // Every removal below is of this record only: a daemon started on the
+    // same home meanwhile (the app restarting its own, a second `serve`) has
+    // written its own, which must stay.
     if !manifest.is_alive() {
-        Manifest::remove()?;
+        manifest.remove_if_owned()?;
         println!("stale manifest (pid {} dead), removed", manifest.pid);
         return Ok(());
     }
@@ -57,7 +60,7 @@ pub async fn run() -> anyhow::Result<()> {
     // manifest is the single source of truth for "is a local daemon running";
     // never remove it out from under a live daemon.
     if died {
-        Manifest::remove()?;
+        manifest.remove_if_owned()?;
         println!("stopped: pid {}", manifest.pid);
     } else {
         #[cfg(unix)]
@@ -252,7 +255,7 @@ mod tests {
             .expect("spawn sh");
 
         let here = chimaera_core::this_node().expect("the test host has a name");
-        let manifest = manifest_for(child.id(), here);
+        let manifest = manifest_for(child.id(), here.clone());
         manifest.write().expect("write manifest");
         assert!(Manifest::load().unwrap().is_some());
 
@@ -266,6 +269,50 @@ mod tests {
 
         let _ = child.kill();
         let _ = child.wait();
+
+        // A daemon that stops on SIGTERM, and a newer daemon's record
+        // written on the same home before kill sees it gone (the app
+        // restarting its own): that record stays.
+        manifest_for(std::process::id(), here.clone())
+            .write()
+            .expect("write the newer manifest");
+        let newer = home.join("newer-manifest.json");
+        std::fs::copy(Manifest::path(), &newer).unwrap();
+        let ready = home.join("stopping-ready");
+        let stopping = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "trap 'cp \"$1\" \"$2\"; kill $! 2>/dev/null; exit 0' TERM; \
+                 : > \"$3\"; sleep 60 & wait",
+                "sh",
+            ])
+            .arg(&newer)
+            .arg(Manifest::path())
+            .arg(&ready)
+            .spawn()
+            .expect("spawn sh");
+        manifest_for(stopping.id(), here)
+            .write()
+            .expect("write manifest");
+        // SIGTERM only once the trap is set, or it ends sh before it copies.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ready.exists() {
+            assert!(std::time::Instant::now() < deadline, "sh never got ready");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        // Reaped as it exits: a zombie's pid still answers `kill -0`, and
+        // kill would wait out its grace instead of seeing the stop.
+        let reaper = std::thread::spawn(move || {
+            let mut stopping = stopping;
+            let _ = stopping.wait();
+        });
+        run().await.expect("kill run");
+        reaper.join().expect("reap sh");
+        assert_eq!(
+            Manifest::load().unwrap().map(|m| m.pid),
+            Some(std::process::id()),
+            "kill removed a newer daemon's manifest"
+        );
         Manifest::remove().ok();
     }
 
@@ -441,6 +488,29 @@ mod tests {
         assert!(
             Manifest::load().unwrap().is_none(),
             "a dead daemon's manifest stays"
+        );
+        drop(daemon);
+
+        // Takes the request and exits, and a newer daemon's record lands on
+        // the same home before kill sees it gone (the app restarting its
+        // own): that record stays.
+        let mut daemon = sleeper();
+        let (port, served) = stub("200 OK").await;
+        manifest_for(daemon.0.id(), port, here.clone(), now())
+            .write()
+            .unwrap();
+        let newer = manifest_for(std::process::id(), 1, here.clone(), now());
+        let (stopped, ()) = tokio::join!(run(), async {
+            assert!(served.await.unwrap().starts_with("POST /api/v1/stop "));
+            newer.write().unwrap();
+            let _ = daemon.0.kill();
+            let _ = daemon.0.wait();
+        });
+        stopped.expect("kill run");
+        assert_eq!(
+            Manifest::load().unwrap().map(|m| m.pid),
+            Some(std::process::id()),
+            "kill removed a newer daemon's manifest"
         );
         drop(daemon);
 

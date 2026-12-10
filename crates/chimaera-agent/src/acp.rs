@@ -19,7 +19,8 @@ pub const TESTED_GROK_VERSION: &str = "1.0.70";
 /// CLI's built-in `agy acp`, a different server.
 pub const TESTED_AGY_VERSION: &str = "1.4.5";
 /// The agy CLI whose own `agy acp` server was probed (PROTOCOL.md Pass 62
-/// on 1.5.12, Pass 64 on 1.5.18, Pass 78 on 1.5.25, Pass 73 on 1.5.26). Chat
+/// on 1.5.12, Pass 64 on 1.5.18, Pass 73 on 1.5.26, and Pass 78 on the
+/// earlier 1.5.25 on native Windows). Chat
 /// prefers it from [`AGY_CLI_CHAT_MIN`] (the daemon's launcher).
 pub const TESTED_AGY_CLI_VERSION: &str = "1.5.26";
 /// The first agy CLI whose `agy acp` keeps a turn open while a subagent it
@@ -28,7 +29,8 @@ pub const TESTED_AGY_CLI_VERSION: &str = "1.5.26";
 /// the child reported); 1.5.15–1.5.17 were not run.
 pub const AGY_CLI_CHAT_MIN: (u64, u64, u64) = (1, 5, 15);
 /// `cursor-agent --version` of the build whose `acp` server was probed
-/// (PROTOCOL.md, ACP › Cursor; Pass 59).
+/// (PROTOCOL.md, ACP › Cursor; pinned in Pass 77, and Passes 79, 82 and 83
+/// ran on it).
 pub const TESTED_CURSOR_VERSION: &str = "2026.12.04-3564be9";
 const MAX_PENDING: usize = 64;
 /// The option Chimaera adds to an MCP tool ask that offers no lasting

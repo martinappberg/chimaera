@@ -25,8 +25,8 @@ struct Daemon {
 }
 
 impl Daemon {
-    /// `chimaera serve` on a home of its own, once it answers HTTP: by then
-    /// its shutdown signals are being listened for.
+    /// `chimaera serve` on a home of its own, once it answers HTTP and its
+    /// shutdown signals are being listened for.
     fn start(test: &str, ignore_sighup: bool) -> Daemon {
         let home = chimaera_core::test_support::temp_path(format!(
             "chimaera-serve-hangup-{test}-{}",
@@ -77,8 +77,32 @@ impl Daemon {
             );
             std::thread::sleep(Duration::from_millis(100));
         }
-        // The signal future is spawned as serving starts; give it its first poll.
-        std::thread::sleep(Duration::from_millis(500));
+        // The signal futures install their handlers on their first poll, as
+        // serving starts; a SIGHUP before that takes the default action and
+        // kills the daemon. SIGTERM's is installed in every case, SIGHUP's
+        // only where it isn't ignored.
+        let mut wanted = vec![Signal::SIGTERM];
+        if !ignore_sighup {
+            wanted.push(Signal::SIGHUP);
+        }
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match caught(child.id(), &wanted) {
+                Some(true) => break,
+                Some(false) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "the daemon never installed its signal handlers"
+                    );
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                // No procfs (macOS): give the futures their first poll.
+                None => {
+                    std::thread::sleep(Duration::from_millis(500));
+                    break;
+                }
+            }
+        }
         Daemon { child, home }
     }
 
@@ -121,6 +145,22 @@ fn answers(port: u16) -> bool {
     }
     let mut first = [0u8; 4];
     conn.read_exact(&mut first).is_ok() && &first == b"HTTP"
+}
+
+/// Whether `pid` has a handler installed for every one of `signals`, read
+/// from the caught-signal mask in `/proc/<pid>/status`. `None` where there
+/// is no procfs to read it from.
+fn caught(pid: u32, signals: &[Signal]) -> Option<bool> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let mask = status
+        .lines()
+        .find_map(|line| line.strip_prefix("SigCgt:"))
+        .and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok())?;
+    Some(
+        signals
+            .iter()
+            .all(|&sig| mask & (1u64 << (sig as i32 - 1)) != 0),
+    )
 }
 
 fn exists(path: &Path) -> bool {

@@ -121,7 +121,13 @@ pub(crate) async fn repos(
         )
             .into_response();
     };
-    let git = state.git.resolve_git(configured_git(&state)).await;
+    // The refresh button is the one prompt to look for a missing git at once;
+    // every other caller waits out the retry interval.
+    let git = if q.refresh {
+        state.git.resolve_git_now(configured_git(&state)).await
+    } else {
+        state.git.resolve_git(configured_git(&state)).await
+    };
     if !git.adequate {
         return Json(json!({
             "workspace_id": q.workspace_id,

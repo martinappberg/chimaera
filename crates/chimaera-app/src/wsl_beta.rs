@@ -20,6 +20,13 @@
 //! The notice shows until dismissed; the dismissal is `wsl-beta.json` next
 //! to the trace, which itself is never modified (a downgrade to the beta
 //! still finds its distro).
+//!
+//! **Removal.** This is a one-time landing, not a feature. Delete it (this
+//! module, the three `wsl_beta_*` commands in `shell/commands.rs`,
+//! `command_manifest.rs` and `permissions/`, the `native.ts` wrappers and
+//! the Home notice) in the release after the one that retires the WSL2
+//! client. An update from the beta after that lands on the native app with
+//! no notice, which loses nothing: the distro is untouched.
 
 use std::path::Path;
 use std::sync::Mutex;

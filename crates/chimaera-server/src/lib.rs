@@ -111,6 +111,13 @@ pub fn agent_hook_statusline_command(
         passthrough,
     )
 }
+/// Whether `exe` runs and says it is this build (`agent-hook build-id`): the
+/// check a pinned copy passes before a session's command names it. For the
+/// binary's own tests, which have a real executable to check.
+#[doc(hidden)]
+pub fn agent_hook_runs_as_this_build(exe: &std::path::Path) -> bool {
+    agent_hook::pin::runs_as_this_build(exe)
+}
 pub use job_host::run as run_job_host;
 pub use lifecycle::run;
 /// `chimaera plugin caps <release.toml> --against <pinned.toml>`: everything

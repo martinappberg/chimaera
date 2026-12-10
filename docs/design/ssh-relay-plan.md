@@ -28,7 +28,7 @@ system `ssh`, so `~/.ssh/config` (ProxyJump, keys, agents, 2FA) applies unchange
 | Compute node, ssh-adopt rung (`ProxyCommand ssh -W`) | a byte pipe to `node:22` for a second ssh | local listener + `tcp` to `node:22`; the node ssh dials the listener with `HostKeyAlias=<node>`, so no `ProxyCommand` (and no cmd.exe quoting) |
 | Login-node pool, `Route::NodeViaAlias` | the same `-W` first leg | same listener; the node's relay ssh dials it |
 | Login-node pool, `Route::Node` | a connection to one node | its own relay connection (`-o HostName=<node>`) |
-| Attached job (`ssh -tt … srun`) | long-lived exec that is hung up when the client goes | `exec`; the relay hangs up its process group on reset and on exit |
+| Attached job (`ssh -tt … srun`) | long-lived command that is hung up when the client goes | `pty` with a `command`; the pty's master closing hangs it up, on reset, on exit and when the relay is killed |
 | `-O check` + `ssh host true` + `-O exit` (wedge recovery) | "is the link alive", "drop it" | `ping` with the same bound; drop the connection |
 | `-O cancel -L` | release a forward | drop the listener (it lives in the client process) |
 | `ssh -G` (`learn_ssh_config`, `node_target`) | local config only | unchanged, no connection |
@@ -95,7 +95,7 @@ payload. Data payloads are at most 16 KiB; control payloads (JSON) at most 64 Ki
 | Type | Direction | Payload |
 |---|---|---|
 | `HELLO` | both, first frame | `{"min","max","window","frame","version","build"}` |
-| `OPEN` | client → relay | `{"kind":"exec"\|"tcp"\|"put"\|"pty", …}` (`pty`: protocol 2) |
+| `OPEN` | client → relay | `{"kind":"exec"\|"tcp"\|"put"\|"pty", …}` (`pty`: protocol 2, with an optional `command`: the user's shell runs `-c <command>` on the pty instead of a login shell) |
 | `OPENED` | relay → client | empty |
 | `DATA`, `DATA_ERR` | both | raw bytes (`DATA_ERR` is an exec's stderr) |
 | `EOF` | both | the sender's half is finished |
@@ -126,7 +126,7 @@ same pipe are what every other stream, and the check that the link is alive, wai
 
 **A copy ahead of a keystroke.** The writer takes control frames first, then frames of
 interactive streams (`exec`, `tcp`, `pty`), then frames of bulk streams (`put`), and the bulk
-queue holds one 16 KiB frame at a time. A copy can have at most one window
+queue holds one 16 KiB frame at a time; a waiting bulk frame goes out after 8 interactive ones in a row (`BULK_AFTER`), so busy interactive streams cannot starve a copy. A copy can have at most one window
 unacknowledged, so a keystroke waits behind at most 256 KiB of copy data already inside
 ssh, not behind the whole file. That is not nothing on a slow uplink: about two seconds
 at 130 KB/s, a quarter second at 1 MiB/s. Interactive streams are not given a way past
@@ -186,7 +186,7 @@ connection instead, so opening it asks for nothing:
   `xterm-256color` otherwise). `DATA` is typed into it; `RESIZE` sets its size (the
   kernel sends `SIGWINCH`); its output comes back as `DATA` (a pty has one output
   stream: no `DATA_ERR`). When the shell exits, the output still in the pty is sent
-  (within the exec drain bound) and `CLOSE` carries its status. A `RESET` from the
+  (the same drain as an exec: output after the exit is cut only when nothing has come for two seconds, and time spent waiting for credit on a slow link never counts) and `CLOSE` carries its status. With a `command` the shell runs it as `sshd` runs `ssh -tt host <command>`, and the hangup below ends it. A `RESET` from the
   client, or the connection ending, hangs the session up (`SIGHUP` to its process
   group, then the pty's master closes, which hangs up anything left on it). The stream
   is interactive and has its two windows like any other; no buffer grows past them. A
@@ -301,10 +301,8 @@ comes. An idle connection (no streams, no forwards) closes after 10 minutes, the
 - **Login-node terminals against an older relay.** A host whose chimaera speaks only
   protocol 1 gets `ssh -t` in the PTY, with its own sign-in (see *Login-node
   terminals*). The CLI has no login-node terminal; `ssh <host>` is the user's own.
-- **An attached job has no pty.** Over `ssh -tt` the kernel hangs the job up when the
-  session ends. Over the relay, the relay sends the hangup to the command's process
-  group when the stream or the connection ends; a relay that is killed outright
-  (`SIGKILL`) delivers none, and the job then runs to its time limit.
+- **An attached job rides a `pty` stream with a `command`.** Over `ssh -tt` the kernel hangs the job up when the
+  session ends. Over the relay the command runs on a pty of the relay's own (500 columns by 50 rows), so a relay that is killed outright (`SIGKILL`) still hangs the job up: its pty master closes with the process.
 - **Download** has no call site and no stream kind.
 
 ## Tests

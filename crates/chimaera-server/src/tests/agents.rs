@@ -3132,7 +3132,7 @@ fn runtime_file(dir: &std::path::Path, name: &str, days: u64) -> PathBuf {
 }
 
 /// The sweep's name table covers every file a session has
-/// (`session_file_paths`), with the other platform's script names too.
+/// (`session_file_paths`), with the Unix script names on every platform.
 #[test]
 fn every_runtime_file_names_its_session() {
     let runtime = test_dir("runtime-names");
@@ -3145,9 +3145,14 @@ fn every_runtime_file_names_its_session() {
             "{name}"
         );
     }
-    for suffix in ["statusline.sh", "statusline.ps1", "hook.sh", "hook.ps1"] {
+    for suffix in ["statusline.sh", "hook.sh"] {
         let name = format!("{sid}-{suffix}");
         assert_eq!(agents::runtime_file_session(&name), Some(sid.as_str()));
+    }
+    // No released daemon wrote a PowerShell script per session.
+    for suffix in ["statusline.ps1", "hook.ps1"] {
+        let name = format!("{sid}-{suffix}");
+        assert_eq!(agents::runtime_file_session(&name), None);
     }
     assert_eq!(agents::runtime_file_session("notes.txt"), None);
     assert_eq!(agents::runtime_file_session("-settings.json"), None);
@@ -3162,7 +3167,7 @@ fn stale_runtime_files_go_by_session() {
     let stale = [
         "s-old-settings.json",
         "s-old-mcp.json",
-        "s-old-statusline.ps1",
+        "s-old-statusline.user",
         "s-old-statusline.hdr",
         "s-old-statusline.stamp",
     ]
@@ -3228,7 +3233,7 @@ fn a_held_runtime_file_waits_for_the_next_sweep() {
     let dir = test_dir("runtime-sweep-held");
     let max_age = agents::STALE_RUNTIME_FILE_AGE;
     let settings = runtime_file(&dir, "s-held-settings.json", 4);
-    let script = runtime_file(&dir, "s-held-statusline.ps1", 4);
+    let script = runtime_file(&dir, "s-held-statusline.hdr", 4);
     let held = std::fs::OpenOptions::new()
         .read(true)
         .share_mode(0)
@@ -3252,8 +3257,8 @@ async fn a_test_state_has_a_runtime_dir_of_its_own() {
     let state = test_state_with_data_dir(0, data.clone());
     let runtime = state.runtime_dir();
     assert_eq!(runtime, data.join("run"));
-    // Mode bits are Unix's; on Windows the profile's inherited ACL is the
-    // privacy.
+    // Mode bits are Unix's; on Windows the agents folder's own DACL is the
+    // privacy (`agents::owner_only`).
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

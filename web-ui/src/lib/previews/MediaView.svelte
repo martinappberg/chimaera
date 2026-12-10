@@ -14,7 +14,8 @@
    * with a download on a remote host so it can play locally.
    */
   import { untrack } from "svelte";
-  import { basename, fsDownload, fsRawUrl, humanSize } from "./files";
+  import { fsDownload, fsRawUrl, humanSize } from "./files";
+  import { basename } from "../shared/paths";
   import { retain, release, type FileEntry } from "./fileStore.svelte";
   import { isRemoteHost } from "../net/api";
   import { activeSelection, clearSelection, setSelection, type FileSelection } from "../shared/reference";

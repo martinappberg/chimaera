@@ -19,7 +19,8 @@
    */
   import FileIcon from "../FileIcon.svelte";
   import FolderIcon from "../FolderIcon.svelte";
-  import { basename, formatMtime, fsDownload, humanSize, tableHeaderRow } from "../../previews/files";
+  import { formatMtime, fsDownload, humanSize, tableHeaderRow } from "../../previews/files";
+  import { basename } from "../paths";
   import { isRemoteHost } from "../../net/api";
   import { fileHandle } from "../fileHandle";
   import { openPath } from "../openPath";

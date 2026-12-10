@@ -3452,9 +3452,10 @@ async fn driver_initial_ultracode_applies_without_a_pick() {
 /// runs its background Bash DETACHED, so only claude itself can end it. The
 /// harness's stop (SIGTERM first, then stdin, grace, SIGKILL) must leave no
 /// background process behind — a bare stdin close left it running (and a
-/// SIGKILL orphans it on the host). Windows has no SIGTERM: claude outlives
-/// the closed stdin and the grace, and ending its Job Object ends the Git
-/// Bash shell and the command with it (Pass 75).
+/// SIGKILL orphans it on the host). Windows has no SIGTERM: the stop sends
+/// Ctrl+Break into claude's own console (`Driver::stops_on_ctrl_break`), and
+/// claude takes it as SIGTERM, ending its background work and exiting 0
+/// before the grace (Pass 80); the Job Object is only the backstop.
 #[tokio::test]
 #[ignore = "live: spawns real claude, needs auth, bills one tiny turn"]
 async fn driver_stop_ends_claudes_detached_background_work() {

@@ -258,16 +258,74 @@ mod tests {
 
     /// Install and uninstall stop a running daemon the way `daemon.rs`
     /// does before a hard close: the in-band stop, with the token read from
-    /// the manifest inside the script, never passed on a command line.
+    /// the manifest inside the script, never passed on a command line. The
+    /// script runs from `-EncodedCommand` text, which no execution policy
+    /// governs, never as a `-File` a Group Policy one can refuse.
     #[test]
     fn the_installer_fork_stops_the_daemon_in_band() {
         assert!(INSTALLER.contains("/api/v1/stop"));
         assert!(INSTALLER.contains("$$m.token"));
+        assert!(INSTALLER.contains("\"$PLUGINSDIR\\chimaera-daemon.ps1\""));
         let run = INSTALLER
             .lines()
-            .find(|l| l.contains("nsExec::Exec") && l.contains("chimaera-daemon.ps1"))
+            .find(|l| l.contains("nsExec::Exec") && l.contains("-EncodedCommand"))
             .expect("the stop script's run");
-        assert!(!run.to_lowercase().contains("token"), "{run}");
+        assert!(run.contains("${CHIMAERA_STOP_COMMAND}"), "{run}");
+        assert!(
+            !run.contains("-File") && !run.to_lowercase().contains("token"),
+            "{run}"
+        );
+        const BOOT: &str = "& ([scriptblock]::Create([IO.File]::ReadAllText(\
+                            $env:CHIMAERA_STOP_SCRIPT))) $env:CHIMAERA_STOP_DIR";
+        assert!(
+            INSTALLER.contains(&format!(";   {BOOT}\n")),
+            "the readable copy"
+        );
+        let utf16: Vec<u8> = BOOT.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let define = format!("!define CHIMAERA_STOP_COMMAND \"{}\"", base64(&utf16));
+        assert!(
+            INSTALLER.contains(&define),
+            "the encoded command is not {BOOT}"
+        );
+        for var in ["CHIMAERA_STOP_SCRIPT", "CHIMAERA_STOP_DIR"] {
+            assert!(
+                INSTALLER.contains(&format!("SetEnvironmentVariableW(w \"{var}\", w ")),
+                "{var} is never set"
+            );
+        }
+    }
+
+    /// Standard base64 with padding (the `base64` crate is not a
+    /// dependency on every platform this test runs on).
+    fn base64(bytes: &[u8]) -> String {
+        const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let n =
+                chunk.iter().fold(0u32, |n, &b| n << 8 | u32::from(b)) << (8 * (3 - chunk.len()));
+            for i in 0..4 {
+                out.push(if i <= chunk.len() {
+                    char::from(ABC[(n >> (18 - 6 * i)) as usize & 63])
+                } else {
+                    '='
+                });
+            }
+        }
+        out
+    }
+
+    /// `File` writes over an existing file in place, which would rewrite a
+    /// daemon's hard-linked pin of the old build; the old exe is renamed
+    /// aside first.
+    #[test]
+    fn the_installer_fork_moves_the_old_exe_aside_before_writing_it() {
+        let rename = INSTALLER
+            .find("Rename \"$INSTDIR\\${MAINBINARYNAME}.exe\"")
+            .expect("the rename aside");
+        let file = INSTALLER
+            .find("File \"${MAINBINARYSRCPATH}\"")
+            .expect("the main binary's File");
+        assert!(rename < file);
     }
 
     #[test]

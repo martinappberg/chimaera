@@ -178,7 +178,7 @@ app-build` (never the root `cargo`).
   keeps its size across scales and only ever shrinks to fit; a window maximized on a monitor that is
   still there goes back to it, a frame from a monitor that is gone lands on the primary one, one from
   a larger monitor shrinks, a window stretched across two monitors comes back on the one it overlaps
-  most, and the first window fits a small screen. macOS and Linux save every frame as before: their
+  most, and the first window fits a small screen. F11 full screen is saved too (`fullscreen` in `windows.json`) and keeps the frame and `maximized` from before, so leaving it returns to them; a restore places and maximizes the window first and enters full screen last, so that return still works. macOS and Linux save every frame as before: their
   window managers keep a new window on screen, and Linux still reopens a maximized window as a
   screen-sized normal one. A `windows.json` that repeats an id loads the
   first record only. Removing a host forgets its saved windows; launch restore skips hosts no
@@ -354,9 +354,8 @@ app-build` (never the root `cargo`).
 - **What & when.** Windows runs the same `chimaera` daemon natively — there is no WSL2 anywhere.
   The app spawns its own exe with `--daemon` exactly like macOS/Linux (`DETACHED_PROCESS |
   CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`, breaking away from the parent's job when allowed),
-  so sessions outlive the window. The WSL2 engine (`wsl.rs`, the setup wizard, the `wsl_*` commands,
-  `WslTransport`, the `wsl-smoke` workflow) is deleted; the July design record
-  [windows-wsl-plan.md](../design/windows-wsl-plan.md) is superseded (issue #282).
+  so sessions outlive the window. The July WSL2 design
+  record [windows-wsl-plan.md](../design/windows-wsl-plan.md) is superseded (issue #282).
 - **Updating from the WSL2 beta** (`wsl_beta.rs`, `workspace/WslBetaNotice.svelte`). The beta
   (v0.80.1 and earlier) shares the bundle id and updater key, so its users land on the native
   build through the in-app updater. The beta's daemon, its state (`~/.chimaera`) and its agents'
@@ -455,7 +454,7 @@ app-build` (never the root `cargo`).
   - **Uninstall** (Apps & features) asks one question in the same window, "Remove chimaera from
     this PC?", with an "Also delete its web view data" box (`%LOCALAPPDATA%\dev.chimaera.app`, the
     WebView2 profile; `~/.chimaera` always stays) and Uninstall / Cancel. It then shows
-    "Removing…", says it is done, and closes. `/P` skips the question.
+    "Removing…", says it is done, and closes. `/P` skips the question. Uninstall also removes `~\.chimaera\builds`, the daemon's pinned copies of its own executable, which are program files (not on an update); the rest of `~/.chimaera` stays.
   - **A running daemon.** The daemon is the same `chimaera.exe` (`--daemon`), so before install or
     uninstall touches the folder, the installer finds chimaera running from it: any process Restart
     Manager sees using the exe, or a daemon its manifest names (`~/.chimaera/manifest.json`,
@@ -466,7 +465,7 @@ app-build` (never the root `cargo`).
     over to the next start), from a hidden PowerShell that reads the manifest itself, so the token
     is never on a command line or in output. A daemon still alive 10 s later is terminated, and
     upstream's Restart Manager close ends whatever is left (an app window). Daemons from other
-    folders, dev checkouts among them, are never touched. With nothing running, no PowerShell starts.
+    folders, dev checkouts among them, are never touched. With nothing running, no PowerShell starts. The stop runs as an encoded command (`-EncodedCommand`), so a process-scope `Restricted` or `AllSigned` policy does not refuse it. Because a daemon's pinned build is a hard link to `chimaera.exe`, the installer renames the old exe aside (`chimaera.exe.old-<tick>`) before writing the new one instead of overwriting it, which would hand the pin the new bytes or fail while the image runs; leftovers are swept on the next install or uninstall.
   - **The fork's upkeep.** `update.rs`'s tests fail when `package-lock.json` moves to another
     `@tauri-apps/cli` than the one the fork's header names, and when the fork stops reading an
     updater flag. To merge a new upstream, `node scripts/nsis-upstream.mjs` prints the template
@@ -517,9 +516,10 @@ app-build` (never the root `cargo`).
   Settings → Agents says under Claude Code that commands run in PowerShell, with
   `winget install --id Git.Git -e` and a link to Git for Windows; the Git panel gives the same
   advice when it finds no git ([git](git.md#git-binary--repo-remediation)). Details: [agents](agents.md#agent-detection--catalog).
-- **Codex's sandbox.** Codex on Windows needs a one-time sandbox setup that Chimaera does not
-  run yet, so a Codex chat's commands run unsandboxed, each one approved first (by Auto review's
-  reviewer, checked live). Details: [chat mode](chat-mode.md).
+- **Codex's sandbox.** Codex on Windows needs a one-time sandbox setup, which Settings → Agents
+  runs; until it has run, a Codex chat's commands run unsandboxed, each one approved first (by
+  Auto review's reviewer). Details: [agents](agents.md#command-sandboxes-on-windows),
+  [chat mode](chat-mode.md).
 - **Runtime dir.** `%LOCALAPPDATA%\chimaera\run` has no OS scrub like Unix's `/tmp`, so each
   daemon start removes the per-session agent files (settings, MCP config, statusline) that sat
   untouched for 3 days, and the environment prelude files (`preludes\*.ps1`) a crash left,
@@ -544,8 +544,8 @@ app-build` (never the root `cargo`).
 - **Not on Windows yet.** `module load` in an environment
   prelude (preludes are PowerShell there, run once with their variables carried over:
   [Windows preludes](environment.md#windows-powershell-preludes)) and a per-file size limit for
-  plugin jobs. Releases are code-signed through Azure Artifact Signing, which its repository
-  variables switch on
+  plugin jobs. Release builds are code-signed through Azure Artifact Signing; CI and test builds
+  stay unsigned
   ([Windows signing](../agent-guides/releases.md#windows-signing-azure-artifact-signing)). The site's
   Windows download stays labeled beta until a real-hardware pass.
 - **Where it lives.** `daemon.rs` (spawn/adopt, shared with the other platforms), `update.rs`,
@@ -681,8 +681,7 @@ app-build` (never the root `cargo`).
     the focused field, and a remote page must not read the local clipboard that way), and whether
     the window is maximized. Undo, Redo, Cut, Copy, Paste and Select All type their key into the
     window only while it is the foreground window. About shows the version and build. Toggle Full
-    Screen stays disabled, as the native item is on Windows; Minimize has no hint (Ctrl+M does
-    nothing on Windows).
+    Screen (F11) works; Minimize has no hint (Ctrl+M does nothing on Windows).
   - *Layout.* A top-row pane's card meets the window's top edge without a top border, its tab bar
     is row-high, and the one in the top-right corner leaves the buttons' room (at the window's
     minimum width a narrow corner pane's right-hand controls give way from the start, keeping its
@@ -803,29 +802,39 @@ _Captured 2026-09-25 (from the maintainer)._
   keep notifying), the maintainer chose to keep exiting ("I think exit on last close"). Consequence
   accepted: notifications stop once no window is open. Open to revisiting; not a core bet.
 
-### Linux + Windows apps — why they exist
+### Linux + Windows(WSL2) apps — why they exist
 _Captured 2026-07-11 (from the maintainer, confirming a draft read from the #44 commit body + code)._
 
 - **Problem it solves.** chimaera should be a first-class *native* app wherever developers are —
   Linux workstations and Windows laptops, not macOS-only — built from **one codebase**. The
   maintainer's framing is deliberately plain: *"just want it to work cross-platform."*
 - **How settled it is (intended vs provisional).** The **purpose** (works natively on all three
-  desktops, one codebase) is the settled part. The **mechanism is not frozen**. *Superseded
-  (2026-10): the WSL2 model described here — Linux musl daemon in a distro, first-run wizard,
-  interop askpass chain — was replaced by a native Windows daemon (issue #282); the "not a core bet"
-  stance carried over, and the WSL-specific parts of this note no longer apply.*
+  desktops, one codebase) is the settled part. The **mechanism is not frozen** — the Windows model
+  where the *daemon is never the app exe but the same Linux musl binary provisioned into WSL2*
+  (reached over NAT localhost) is *"today's best approach,"* explicitly **not** a core bet. Nothing
+  about the first-run wizard or the askpass interop chain is a promise either — it's how it works for
+  now.
 - **Deliberate / non-obvious.** **Linux is advertised & shipped** (AppImage/deb/rpm, auto-updating);
-  **Windows is beta and deliberately unadvertised** until a real-hardware pass (originally of the WSL wizard + interop/Duo askpass chain; now of the native build) — a quality gate, not a permanent stance. Release jobs are **serialized**
-  because parallel bundle jobs race on `latest.json` and a platform silently loses auto-update. 
-  (The WSL-era gotcha about ssh resolving against the distro's `~/.ssh` is superseded: ssh now runs natively on Windows.)
+  **Windows is beta and deliberately unadvertised** until a real-hardware pass of the wizard + the
+  interop/Duo askpass chain — a quality gate, not a permanent stance. Release jobs are **serialized**
+  because parallel bundle jobs race on `latest.json` and a platform silently loses auto-update. A
+  standing gotcha: on Windows ssh runs *inside the distro*, so aliases/keys resolve against the
+  **distro's** `~/.ssh`, not the Windows-side config the user's terminal uses.
 - **Do not change (or: open to change):** **open to change** — the whole cross-platform mechanism is
   today's best approach, not a contract. A future agent should preserve the **purpose** (a native app
-  that works across macOS/Linux/Windows from one codebase) but is free to rework the Windows daemon model if there's a better cross-platform path. The one thing to
+  that works across macOS/Linux/Windows from one codebase) but is free to rework the WSL2 engine, the
+  wizard, or the daemon-provisioning model if there's a better cross-platform path. The one thing to
   respect is **beta honesty**: a not-yet-hand-verified platform must be **clearly labeled beta**
   wherever it's offered. (Update 2026-07-11: the maintainer chose to *surface* the Windows download
   on the site as an explicitly-labeled beta — OS-detected primary button included — rather than
   withhold it. Honesty via labeling, not hiding; don't re-hide the Windows download thinking you're
   honoring the gate.)
+
+- _**Pending note** (added 2026-12 by an agent, not the maintainer's words): the Windows app is
+  now a native daemon (issue #282), not the WSL2 model the captured text above describes. What
+  the maintainer thinks of that change, and which parts of this entry still hold, has not been
+  captured: run **capture-feature-intent** before treating any of it as settled. Derived, not
+  intent: ssh runs natively on Windows, so the "distro's `~/.ssh`" gotcha no longer applies._
 
 ### Why the Windows app draws its own single-row title bar — _Intent pending_
 
@@ -834,3 +843,9 @@ modern on Windows and said to build the single-row version. Their reasons, and w
 deliberate (the menu behind the mark, Alt and F10 staying with a terminal, the native-frame
 fallback), have not been captured yet: run **capture-feature-intent** with them before treating
 any of it as settled.
+
+### Why Windows has a one-click installer — _Intent pending_
+
+Shipped 2026-12 (the one-click NSIS installer: per user, no admin prompt). The
+maintainer's reasons, and what about it is deliberate, have not been captured yet: run
+**capture-feature-intent** with them before treating any of it as settled.

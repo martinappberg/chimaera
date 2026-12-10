@@ -8,6 +8,7 @@
  */
 
 import { api, ApiError } from "../net/api";
+import { isWindowsHost } from "../shared/paths";
 
 export interface ShellChoice {
   /** The program in wire form; the value `terminal.shell` saves. */
@@ -79,6 +80,9 @@ export const CUSTOM = "<custom>";
 export function selectedEntry(value: string, shells: readonly ShellChoice[]): string {
   const v = value.trim();
   if (v === "") return "";
-  const key = (p: string) => (/^[A-Za-z]:[\\/]/.test(p) ? p.replace(/\\/g, "/").toLowerCase() : p);
+  const key = (p: string) => {
+    const wire = p.replace(/\\/g, "/");
+    return isWindowsHost(wire) ? wire.toLowerCase() : p;
+  };
   return shells.find((s) => key(s.path) === key(v))?.path ?? CUSTOM;
 }

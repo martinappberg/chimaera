@@ -1,6 +1,6 @@
 # web-ui/src/lib/previews — file views and the editor
 
-Orientation for coding agents. This area owns every file surface: the extension dispatcher, the editor and its buffers, the markdown reading and live views, tables, notebooks, PDF, Office, media, boards, and the Finder. It also owns the file service client (`files.ts`) and the file-content cache. It does not own the files tree or git (`workspace/`), embed cards (`shared/embed/`), or the math policy (`shared/math.ts`). Parent map: repo-root [AGENTS.md](../../../../AGENTS.md). Rules: [.claude/rules/web-ui.md](../../../../.claude/rules/web-ui.md). Feature page: [files-and-previews](../../../../docs/features/files-and-previews.md). All detail, by topic: [REFERENCE.md](REFERENCE.md).
+Orientation for coding agents. This area owns every file surface: the extension dispatcher, the editor and its buffers, the markdown reading and live views, tables, notebooks, PDF, Office, media, boards, and the Finder. It also owns the file service client (`files.ts`) and the file-content cache. Path syntax (`basename`, `dirname`, `joinPath`, `parentName`) is `shared/paths.ts`'s, not `files.ts`'s. It does not own the files tree or git (`workspace/`), embed cards (`shared/embed/`), or the math policy (`shared/math.ts`). Parent map: repo-root [AGENTS.md](../../../../AGENTS.md). Rules: [.claude/rules/web-ui.md](../../../../.claude/rules/web-ui.md). Feature page: [files-and-previews](../../../../docs/features/files-and-previews.md). All detail, by topic: [REFERENCE.md](REFERENCE.md).
 
 ## File map
 
@@ -10,7 +10,7 @@ One line per family; the full ownership per file is in the [reference](REFERENCE
 
 | Family | Files |
 |---|---|
-| Data and cache | `files.ts` (the `/fs/*` client; extension → view kind), `fileStore.svelte.ts` (one `FileEntry` per open path, LRU), `rawBytes.ts` (whole and ranged `/raw` reads), `rangeZip.ts` (a zip read by range), `paneVisible.ts` (is this pane layer on screen) |
+| Data and cache | `files.ts` (the `/fs/*` client; extension → view kind; no path helpers: those are `shared/paths.ts`), `fileStore.svelte.ts` (one `FileEntry` per open path, LRU), `rawBytes.ts` (whole and ranged `/raw` reads), `rangeZip.ts` (a zip read by range), `paneVisible.ts` (is this pane layer on screen) |
 | View lifecycle | `viewLifecycle.svelte.ts`: the store claim, one abort signal per load, the on-disk version loop, pane visibility, reveal queues, owned object URLs |
 | Editor | `CodeView.svelte`, `buffers.svelte.ts` (one `Buffer` per path), `drafts.ts`, `merge.ts`, `textCodec.ts`, `CompareView.svelte`, `SplitEditPreview.svelte`, `cm.ts`, `wrap.ts`, `languages.ts`, `pathMemory.ts`, `highlight.ts` |
 | Markdown | `MarkdownView.svelte` (reading / live / source), `mdLive.ts` + `mdBlocks.ts`, the `md*.ts` helpers, `docLinks.ts`, `readingWindow.ts`, and `doc/` (the shared parser, model, renderers, hover and publish) |

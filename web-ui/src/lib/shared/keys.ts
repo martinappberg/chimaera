@@ -520,6 +520,9 @@ export const PINNED = {
 export const PRIMARY = {
   enter: isMac ? "⌘↵" : "Ctrl+↵",
   click: isMac ? "⌘-click" : "Ctrl-click",
+  save: isMac ? "⌘S" : "Ctrl+S",
+  undo: isMac ? "⌘Z" : "Ctrl+Z",
+  redo: isMac ? "⇧⌘Z" : "Ctrl+Y",
 } as const;
 
 /**

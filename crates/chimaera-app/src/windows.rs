@@ -78,6 +78,11 @@ pub struct WindowRecord {
     /// the old one.
     #[serde(default)]
     pub maximized_on: Option<(i32, i32)>,
+    /// Windows: the window was in full screen (F11). Like `maximized`, the
+    /// frame fields and `maximized` stay what it had before, which is what
+    /// leaving full screen returns to.
+    #[serde(default)]
+    pub fullscreen: bool,
 }
 
 impl WindowRecord {
@@ -97,6 +102,7 @@ impl WindowRecord {
             physical_y: None,
             maximized: false,
             maximized_on: None,
+            fullscreen: false,
         }
     }
 }
@@ -195,9 +201,9 @@ impl WindowRegistry {
 
     /// Update where a window sits (logical pixels; `physical` is the outer
     /// position in physical pixels, Windows only) — a frame the window has
-    /// when it is neither maximized nor minimized, so this clears
-    /// `maximized`. Deferred persistence: call `save_if_dirty` on a slow
-    /// cadence.
+    /// when it is neither maximized, minimized nor full screen, so this
+    /// clears `maximized` and `fullscreen`. Deferred persistence: call
+    /// `save_if_dirty` on a slow cadence.
     pub fn set_geometry(
         &mut self,
         id: &str,
@@ -216,19 +222,35 @@ impl WindowRegistry {
             record.physical_y = physical.map(|(_, y)| y);
             record.maximized = false;
             record.maximized_on = None;
+            record.fullscreen = false;
             self.dirty = true;
         }
     }
 
     /// Mark a window maximized on the monitor whose work area starts at
     /// `on`, keeping its last normal frame (what it returns to when
-    /// restored). Deferred persistence, as `set_geometry`.
+    /// restored); a maximized window is not full screen. Deferred
+    /// persistence, as `set_geometry`.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn set_maximized(&mut self, id: &str, on: Option<(i32, i32)>) {
         if let Some(record) = self.items.iter_mut().find(|r| r.id == id) {
-            if !record.maximized || record.maximized_on != on {
+            if !record.maximized || record.maximized_on != on || record.fullscreen {
                 record.maximized = true;
                 record.maximized_on = on;
+                record.fullscreen = false;
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// Mark a window full screen, keeping its frame and `maximized` (what
+    /// leaving full screen returns to). Deferred persistence, as
+    /// `set_geometry`.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn set_fullscreen(&mut self, id: &str) {
+        if let Some(record) = self.items.iter_mut().find(|r| r.id == id) {
+            if !record.fullscreen {
+                record.fullscreen = true;
                 self.dirty = true;
             }
         }
@@ -488,10 +510,36 @@ mod tests {
     }
 
     #[test]
+    fn full_screen_keeps_the_frame_and_maximized_from_before() {
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-windows-fullscreen-{}",
+            std::process::id()
+        ));
+        let mut reg = WindowRegistry::load(dir.join("windows.json"));
+        let record = WindowRecord::new(None, None);
+        let id = record.id.clone();
+        reg.upsert(record);
+        reg.set_geometry(&id, 10.0, 20.0, 1280.0, 840.0, Some((15, 30)));
+        reg.set_maximized(&id, Some((0, 0)));
+        reg.set_fullscreen(&id);
+        let row = &reg.list()[0];
+        assert!(row.fullscreen && row.maximized);
+        assert_eq!((row.width, row.physical_x), (Some(1280.0), Some(15)));
+        // Leaving full screen for the maximized window it was.
+        reg.set_maximized(&id, Some((0, 0)));
+        assert!(!reg.list()[0].fullscreen);
+        // Or for a normal frame.
+        reg.set_fullscreen(&id);
+        reg.set_geometry(&id, 30.0, 40.0, 900.0, 700.0, Some((45, 60)));
+        let row = &reg.list()[0];
+        assert!(!row.fullscreen && !row.maximized);
+    }
+
+    #[test]
     fn a_record_from_an_older_build_loads_without_the_new_fields() {
         let row: WindowRecord =
             serde_json::from_str(r#"{"id":"w-1","alias":null,"ws":null,"width":800.0}"#).unwrap();
-        assert!(!row.maximized);
+        assert!(!row.maximized && !row.fullscreen);
         assert_eq!((row.physical_x, row.maximized_on), (None, None));
     }
 

@@ -38,7 +38,7 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
   into a new or resumed Claude session's `--settings` `env` as `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`
   and a Codex thread's `model_post_turn_compact_threshold_percent`), `chat.remoteControlAtStart`,
   `chat.toolSummaries`, `chat.codexSteering`, `chat.resumeAfterRestart`, `update.autoCheck`,
-  `quickOpen.ignoreDirs`, `terminal.shell` (the shell new terminals start; empty is the login shell;
+  `quickOpen.ignoreDirs`, `terminal.shell` (the shell new terminals start; empty is Automatic, the host's default shell: the login shell on macOS and Linux, PowerShell on Windows;
   its row lists the host's shells from `GET /api/v1/terminal/shells`, [terminals](terminals.md#choosing-the-shell))
   and `browser.path` (the Chrome or Chromium the
   [agent browser](agent-browser.md)'s Chromium engine launches; empty finds one on the host, else the browser of a plugin switched on in the workspace, such as the Chromium plugin's download); unknown keys are opaque and preserved verbatim (forward-compat — a newer

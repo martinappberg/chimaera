@@ -412,15 +412,45 @@ where
 /// pointer to a new package and the hit goes stale, though its file may still
 /// be there for a running session. Without this a managed agent was resolved
 /// and its 300 MB program started for `--version` on every spawn and every
-/// catalog read. Blocking, like the stat beside it: one small file read.
-fn managed_hit_is_current(state: &AppState, kind: AgentKind, path: &Path) -> bool {
-    let managed_bin = crate::runtimes::managed_bin_for(state, kind.as_str());
+/// catalog read. Blocking, like the stat beside it: the activation's reads.
+fn managed_hit_is_current(roots: &ManagedRoots, kind: AgentKind, path: &Path) -> bool {
+    let managed_bin = crate::runtimes::managed_bin_in(&roots.0, roots.1.as_deref(), kind.as_str());
     if path.parent() == Some(managed_bin.as_path()) {
         return true;
     }
-    cfg!(windows)
-        && crate::runtimes::owns_binary(state, path)
-        && managed_fallback(kind.as_str(), &managed_bin).as_deref() == Some(path)
+    let owned = crate::runtimes::is_managed(path, &roots.0)
+        || roots
+            .1
+            .as_deref()
+            .is_some_and(|legacy| crate::runtimes::is_managed(path, legacy));
+    cfg!(windows) && owned && managed_fallback(kind.as_str(), &managed_bin).as_deref() == Some(path)
+}
+
+/// The managed root in use and the legacy one, if any (`AppState`'s), owned
+/// so the cache check can run off the reactor.
+struct ManagedRoots(PathBuf, Option<PathBuf>);
+
+impl ManagedRoots {
+    fn of(state: &AppState) -> Self {
+        Self(
+            state.managed_root.clone(),
+            state.legacy_managed_root.clone(),
+        )
+    }
+}
+
+/// What a cached detection is worth now: `None` when it names another
+/// install than the one in use (a managed update moved the activation),
+/// else its stat check. Blocking: one stat and, for a managed hit, the
+/// activation's reads; [`look`] runs it off the reactor.
+fn check_cached(hit: &AgentDetection, roots: &ManagedRoots, kind: AgentKind) -> Option<CacheHit> {
+    let same_install = hit.explicit
+        || !hit.managed
+        || hit
+            .path
+            .as_ref()
+            .is_ok_and(|p| managed_hit_is_current(roots, kind, p));
+    same_install.then(|| validate_cache_hit(hit))
 }
 
 /// The detection, and whether it was looked for now (false only for a
@@ -441,39 +471,49 @@ where
     // miss is recorded over it.
     let mut validating_hit = None;
     if refresh {
-        if let Some(hit) = crate::lock(&state.agent_bins).get(&kind).cloned() {
-            if !matches!(validate_cache_hit(&hit), CacheHit::Gone) {
-                validating_hit = Some(hit);
+        // Its own statement: a guard in the `if let` would live across the
+        // await below.
+        let hit = crate::lock(&state.agent_bins).get(&kind).cloned();
+        if let Some(hit) = hit {
+            let checked =
+                tokio::task::spawn_blocking(move || (validate_cache_hit(&hit), hit)).await;
+            if let Ok((check, hit)) = checked {
+                if !matches!(check, CacheHit::Gone) {
+                    validating_hit = Some(hit);
+                }
             }
         }
     } else {
         let hit = crate::lock(&state.agent_bins).get(&kind).cloned();
-        if let Some(hit) = hit {
-            let same_install = hit.explicit
-                || !hit.managed
-                || hit
-                    .path
-                    .as_ref()
-                    .is_ok_and(|p| managed_hit_is_current(state, kind, p));
-            if same_install {
-                match validate_cache_hit(&hit) {
-                    CacheHit::Fresh => return (hit, true),
-                    CacheHit::Changed(mtime) => {
-                        // In-place update: the path still serves, but the cached
-                        // version is stale news — is_outdated/chat_capable and the
-                        // chat drift notice must see the new binary. 2s budget,
-                        // paid only on an actual mtime change.
-                        let mut fresh = hit;
-                        if let Ok(bin) = &fresh.path {
-                            fresh.version = version_of(state, kind, bin, fresh.managed).await;
-                        }
-                        fresh.mtime = Some(mtime);
-                        crate::lock(&state.agent_bins).insert(kind, fresh.clone());
-                        return (fresh, true);
+        // The stat and, on Windows, a managed hit's activation read, off the
+        // reactor: this runs on every spawn and every catalog read.
+        let checked = match hit {
+            Some(hit) => {
+                let roots = ManagedRoots::of(state);
+                tokio::task::spawn_blocking(move || (check_cached(&hit, &roots, kind), hit))
+                    .await
+                    .ok()
+            }
+            None => None,
+        };
+        if let Some((Some(check), hit)) = checked {
+            match check {
+                CacheHit::Fresh => return (hit, true),
+                CacheHit::Changed(mtime) => {
+                    // In-place update: the path still serves, but the cached
+                    // version is stale news — is_outdated/chat_capable and the
+                    // chat drift notice must see the new binary. 2s budget,
+                    // paid only on an actual mtime change.
+                    let mut fresh = hit;
+                    if let Ok(bin) = &fresh.path {
+                        fresh.version = version_of(state, kind, bin, fresh.managed).await;
                     }
-                    CacheHit::Gone => {
-                        crate::lock(&state.agent_bins).remove(&kind);
-                    }
+                    fresh.mtime = Some(mtime);
+                    crate::lock(&state.agent_bins).insert(kind, fresh.clone());
+                    return (fresh, true);
+                }
+                CacheHit::Gone => {
+                    crate::lock(&state.agent_bins).remove(&kind);
                 }
             }
         }
@@ -3733,11 +3773,7 @@ mod tests {
     /// and a shim whose target is missing stays as it was.
     #[test]
     fn npm_shims_unwrap_to_their_program() {
-        let dir = std::env::temp_dir().join(format!(
-            "chimaera-npm-shim-{}-{}",
-            std::process::id(),
-            &chimaera_core::generate_token()[..8]
-        ));
+        let dir = chimaera_core::test_support::temp_path("chimaera-npm-shim");
         let pkg = dir.join("node_modules").join("pkg");
         std::fs::create_dir_all(&pkg).unwrap();
         std::fs::write(dir.join("node.exe"), "").unwrap();
@@ -3774,7 +3810,6 @@ mod tests {
             vec![s(&pkg.join("tool.exe")), "--version".into()]
         );
         assert_eq!(unwrap_npm_shim(vec![s(&broken)]), vec![s(&broken)]);
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Windows detection: an `agent.exe` and an npm `agent.cmd` on a custom
@@ -3784,10 +3819,7 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn windows_detection_resolves_pathext_programs() {
-        let root = std::env::temp_dir().join(format!(
-            "chimaera-win-detect-{}",
-            &chimaera_core::generate_token()[..8]
-        ));
+        let root = chimaera_core::test_support::temp_path("chimaera-win-detect");
         let exe_dir = root.join("exe");
         let cmd_dir = root.join("npm");
         let known = root.join("known");
@@ -3851,7 +3883,6 @@ mod tests {
         // The PATH lookup that stands in for the login shell.
         assert!(!is_executable(&cmd_dir.join("codex")));
         assert!(is_executable(&cmd_dir.join("codex.cmd")));
-        std::fs::remove_dir_all(&root).ok();
     }
 
     /// The probe that stands in for the login shell on Windows answers every

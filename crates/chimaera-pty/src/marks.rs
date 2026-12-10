@@ -13,6 +13,7 @@
 //! reads never need the term lock.
 
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -30,6 +31,8 @@ const TAIL_CAP: usize = 16 * 1024;
 const MAX_RECORDS: usize = 500;
 /// Total captured-output budget across a session's journal.
 const TOTAL_OUTPUT_BUDGET: usize = 8 * 1024 * 1024;
+/// Trusted folders kept per session (the spawn cwd, the workspace root).
+const MAX_TRUSTED: usize = 4;
 
 /// What the shell is doing, derived from OSC 133 marks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -265,6 +268,8 @@ struct Inner {
     next_seq: u64,
     next_token: u64,
     cwd: Option<String>,
+    /// The folders an OSC 7 report is vetted against ([`Marks::trust`]).
+    trusted: Vec<PathBuf>,
     /// Command line reported by the shell (OSC 633;E) for the next command.
     reported_command: Option<String>,
     /// Agent stamp for the next command (takes precedence over 633;E).
@@ -299,6 +304,7 @@ impl Marks {
                 next_seq: 1,
                 next_token: 1,
                 cwd: None,
+                trusted: Vec::new(),
                 reported_command: None,
                 agent_expect: None,
                 integration_c_broken: false,
@@ -427,9 +433,24 @@ impl Marks {
 
     /// The shell's working directory from its last OSC 7 report, when it
     /// sends them (shell integration). Windows naming uses it, having no
-    /// cheap way to read another process's cwd.
+    /// cheap way to read another process's cwd. Any program's output can
+    /// carry an OSC 7, so a report is kept only when
+    /// `chimaera_core::paths::may_touch` lets it be looked up with the
+    /// [trusted](Marks::trust) folders as bases; a refused one leaves the
+    /// previous value. Otherwise a printed `file://x//evil/s` would make the
+    /// daemon stat and run git on another machine's share, signing in to it.
     pub fn cwd(&self) -> Option<String> {
         lock_unpoisoned(&self.inner).cwd.clone()
+    }
+
+    /// Add a folder this session stands on (its spawn cwd, its workspace
+    /// root): an OSC 7 report on a share one of them is on is believed.
+    /// Bounded; a folder already trusted is not added twice.
+    pub fn trust(&self, folder: PathBuf) {
+        let mut inner = lock_unpoisoned(&self.inner);
+        if inner.trusted.len() < MAX_TRUSTED && !inner.trusted.contains(&folder) {
+            inner.trusted.push(folder);
+        }
     }
 
     pub fn phase(&self) -> ShellPhase {
@@ -638,7 +659,9 @@ impl Inner {
                 false
             }
             MarkEvent::Cwd(cwd) => {
-                self.cwd = Some(cwd);
+                if chimaera_core::paths::may_touch(Path::new(&cwd), &self.trusted) {
+                    self.cwd = Some(cwd);
+                }
                 false
             }
         }
@@ -740,12 +763,17 @@ fn unescape_633(s: &str) -> String {
 
 /// Extract the percent-decoded path from a `file://host/path` URL. On
 /// Windows a drive path (`file:///C:/x`, `file://host/c:/x`) comes back in
-/// the daemon's wire form (`C:/x`).
+/// the daemon's wire form (`C:/x`), and so does cmd.exe's share report
+/// (`file://localhost/\\srv\s` → `//srv/s`). The result is not vetted here:
+/// [`Inner::dispatch_osc`] decides whether it may be looked up.
 fn parse_file_url(url: &str) -> Option<String> {
     let path = decode_file_url(url)?;
     if cfg!(windows) {
         if let Some(drive) = drive_path(&path) {
             return Some(drive);
+        }
+        if let Some(share) = path.strip_prefix('/').filter(|p| p.starts_with(r"\\")) {
+            return Some(share.replace('\\', "/"));
         }
     }
     Some(path)
@@ -993,6 +1021,73 @@ mod tests {
             marks.journal(10)[0].cwd.as_deref(),
             Some("/home/user/my dir")
         );
+    }
+
+    /// Any program's output can print an OSC 7: one naming another machine's
+    /// share, in any spelling, never becomes the cwd (the daemon would stat
+    /// it and run git there, signing in to that server). The previous value
+    /// stays, and a command started afterwards records it.
+    #[cfg(windows)]
+    #[test]
+    fn a_printed_cwd_on_another_machines_share_is_ignored() {
+        let marks = Marks::new();
+        marks.trust(PathBuf::from(r"C:\work\proj"));
+        feed_str(&marks, "\x1b]7;file://box/C:/work/proj/src\x07");
+        assert_eq!(marks.cwd().as_deref(), Some("C:/work/proj/src"));
+        for report in [
+            "file://x//evil/s",
+            r"file://x/\\evil\s",
+            "file://x/%5C%5Cevil%5Cs",
+            "file://x/%2F%2Fevil/s",
+            r"file://localhost/\\evil\s",
+            "file://x//evil@80/s",
+            r"file://x/\\?\UNC\evil\s",
+            r"file://x/\\.\pipe\evil",
+        ] {
+            feed_str(&marks, &format!("\x1b]7;{report}\x07"));
+            assert_eq!(marks.cwd().as_deref(), Some("C:/work/proj/src"), "{report}");
+            feed_str(&marks, &format!("\x1b]7;{report}\x1b\\"));
+            assert_eq!(marks.cwd().as_deref(), Some("C:/work/proj/src"), "{report}");
+        }
+        feed_str(&marks, "\x1b]133;C\x07\x1b]133;D;0\x07");
+        assert_eq!(
+            marks.journal(10)[0].cwd.as_deref(),
+            Some("C:/work/proj/src")
+        );
+    }
+
+    /// A `cd` on a drive, or on a share the session's own folder stands on
+    /// (as PowerShell and cmd.exe report it), still moves the cwd.
+    #[cfg(windows)]
+    #[test]
+    fn a_cd_on_a_drive_or_the_sessions_own_share_moves_the_cwd() {
+        let marks = Marks::new();
+        marks.trust(PathBuf::from(r"C:\work"));
+        feed_str(&marks, "\x1b]7;file://BOX/D:/data/run%201\x07");
+        assert_eq!(marks.cwd().as_deref(), Some("D:/data/run 1"));
+        feed_str(&marks, "\x1b]7;file://localhost/c:\\Users\\me\x1b\\");
+        assert_eq!(marks.cwd().as_deref(), Some("C:/Users/me"));
+        // Not trusted yet: the workspace on the share is added later.
+        feed_str(&marks, "\x1b]7;file://BOX//fs.example/proj/sub\x07");
+        assert_eq!(marks.cwd().as_deref(), Some("C:/Users/me"));
+        marks.trust(PathBuf::from(r"\\fs.example\proj"));
+        feed_str(&marks, "\x1b]7;file://BOX//fs.example/proj/sub\x07");
+        assert_eq!(marks.cwd().as_deref(), Some("//fs.example/proj/sub"));
+        feed_str(
+            &marks,
+            "\x1b]7;file://localhost/\\\\fs.example\\other\x1b\\",
+        );
+        assert_eq!(marks.cwd().as_deref(), Some("//fs.example/other"));
+    }
+
+    #[test]
+    fn trusted_folders_are_bounded() {
+        let marks = Marks::new();
+        for i in 0..10 {
+            marks.trust(PathBuf::from(format!("/w{i}")));
+            marks.trust(PathBuf::from(format!("/w{i}")));
+        }
+        assert_eq!(lock_unpoisoned(&marks.inner).trusted.len(), MAX_TRUSTED);
     }
 
     #[test]

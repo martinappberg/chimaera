@@ -1507,3 +1507,282 @@ async fn a_large_copy_does_not_hold_up_a_terminal() {
         "a keystroke's echo took {worst:?} behind a copy of {copy_took:?}"
     );
 }
+
+// --- Output after exit, bulk share, local failures --------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn output_still_on_a_slow_link_when_the_command_exits_arrives_whole() {
+    // The relay's downlink carries 96 KiB/s. The command prints two windows
+    // and exits once its pipe has taken the last of it, with more than a
+    // window still to cross the link: seconds of output that is still
+    // moving, which must arrive before the stream closes.
+    const RATE: usize = 96 * 1024;
+    const PRINTED: usize = 512 * 1024;
+    let (client_out, relay_in) = tokio::io::duplex(16 * 1024);
+    let (relay_out, throttle_in) = tokio::io::duplex(16 * 1024);
+    let (throttle_out, client_in) = tokio::io::duplex(16 * 1024);
+    tokio::spawn(throttle(throttle_in, throttle_out, RATE));
+    let _served = tokio::spawn(serve(relay_in, relay_out));
+    let client = Client::connect(client_in, client_out).await.unwrap();
+    let started = Instant::now();
+    let out = client
+        .exec(
+            &command(
+                // 16 bytes a line.
+                "yes 0123456789abcde | head -n 32768",
+                r#"powershell -NoProfile -Command "[Console]::Out.Write('x' * 524288)""#,
+            ),
+            None,
+            CAP,
+            CAP,
+        )
+        .await
+        .unwrap();
+    assert!(
+        started.elapsed() > Duration::from_secs(3),
+        "the link was not throttled; the test proved nothing"
+    );
+    assert_eq!(out.close.code, Some(0), "{}", text(&out.stderr));
+    assert_eq!(out.stdout.len(), PRINTED);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_background_process_holding_the_pipes_does_not_hold_the_command() {
+    let (client, _served) = connected().await;
+    // The background `sleep` keeps the command's stdout open long after
+    // the command has exited, with nothing more to say.
+    let started = Instant::now();
+    let out = tokio::time::timeout(
+        Duration::from_secs(20),
+        client.exec(&command("sleep 30 & echo $!; exit 5", ""), None, CAP, CAP),
+    )
+    .await
+    .expect("the stream waited for the background process")
+    .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(20));
+    assert_eq!(out.close.code, Some(5));
+    let pid: i32 = text(&out.stdout).trim().parse().unwrap();
+    let _ = nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(pid),
+        nix::sys::signal::Signal::SIGKILL,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn busy_interactive_streams_do_not_starve_a_copy() {
+    // A tunnel stream keeps the client's 1 MiB/s uplink full of interactive
+    // frames for four seconds (an upload through the UI). A copy started
+    // meanwhile still gets its turns: it ends long before the flood does.
+    const RATE: usize = 1024 * 1024;
+    const FLOOD: usize = 4 * 1024 * 1024;
+    const COPY: usize = 64 * 1024;
+    let (client_out, throttle_in) = tokio::io::duplex(16 * 1024);
+    let (throttle_out, relay_in) = tokio::io::duplex(16 * 1024);
+    let (relay_out, client_in) = tokio::io::duplex(16 * 1024);
+    tokio::spawn(throttle(throttle_in, throttle_out, RATE));
+    let _served = tokio::spawn(serve(relay_in, relay_out));
+    let client = std::sync::Arc::new(Client::connect(client_in, client_out).await.unwrap());
+
+    // Where the flood lands, counting what has arrived.
+    let sink = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = sink.local_addr().unwrap().port();
+    let landed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    tokio::spawn({
+        let landed = std::sync::Arc::clone(&landed);
+        async move {
+            while let Ok((mut sock, _)) = sink.accept().await {
+                let landed = std::sync::Arc::clone(&landed);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 64 * 1024];
+                    while let Ok(n) = sock.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        landed.fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+                    }
+                });
+            }
+        }
+    });
+    let (mut app, accepted) = socket_pair().await;
+    tokio::spawn({
+        let client = std::sync::Arc::clone(&client);
+        async move { client.tunnel(accepted, "127.0.0.1", port).await }
+    });
+    tokio::spawn(async move {
+        let _ = app.write_all(&vec![0x33u8; FLOOD]).await;
+        // Held open until the flood has landed.
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        drop(app);
+    });
+    // The flood has the uplink before the copy starts.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let dir = chimaera_core::test_support::temp_path("chimaera-relay-bulk-share");
+    std::fs::create_dir_all(&dir).unwrap();
+    let dest = dir.join("small.bin");
+    let copied = tokio::time::timeout(
+        Duration::from_secs(30),
+        client.put(&vec![0x5Au8; COPY][..], dest.to_str().unwrap()),
+    )
+    .await
+    .expect("the copy never finished")
+    .unwrap();
+    assert_eq!(copied, COPY as u64);
+    let at_copy = landed.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        at_copy < FLOOD / 2,
+        "the copy waited for the flood: {at_copy} of {FLOOD} bytes had landed"
+    );
+    // And the flood was really on the link (it ends, all of it).
+    let started = Instant::now();
+    while landed.load(std::sync::atomic::Ordering::SeqCst) < FLOOD {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the flood never landed"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_local_read_failure_in_a_copy_is_not_the_relays_refusal() {
+    struct Failing;
+    impl tokio::io::AsyncRead for Failing {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Err(std::io::Error::other("the disk went away")))
+        }
+    }
+    let (client, _served) = connected().await;
+    let dir = chimaera_core::test_support::temp_path("chimaera-relay-put-local");
+    std::fs::create_dir_all(&dir).unwrap();
+    let dest = dir.join("never.bin");
+    let err = client
+        .put(Failing, dest.to_str().unwrap())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, StreamError::Local(why) if why.contains("the disk went away")),
+        "{err:?}"
+    );
+    // The relay took the reset: nothing was put in place.
+    assert!(client.ping().await.is_ok());
+    assert!(!dest.exists());
+}
+
+// --- A command on a terminal -------------------------------------------------------
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_command_on_a_terminal_reports_its_output_and_exit() {
+    let (client, _served) = connected().await;
+    let line = crate::sh_wrap("[ -t 1 ] && echo on-a-tty; echo err >&2; exit 6");
+    let mut child = client.pty_running(&line, 200, 40, "xterm").await.unwrap();
+    let screen = Screen::of(&mut child);
+    let close = tokio::time::timeout(Duration::from_secs(20), child.wait())
+        .await
+        .expect("the command did not end")
+        .unwrap();
+    assert_eq!(close.code, Some(6));
+    // Its stderr too, as `ssh -tt` merges it.
+    screen.shows("on-a-tty").await;
+    screen.shows("err").await;
+    assert_eq!(client.mux().stream_count(), 0);
+}
+
+/// The relay process that
+/// `a_command_on_a_terminal_is_hung_up_when_the_relay_is_killed` starts and
+/// kills: this test binary, serving one client over the socket the test
+/// names (its stdout is the test harness's). Without one it does nothing.
+#[cfg(unix)]
+const RELAY_SOCKET_ENV: &str = "CHIMAERA_TEST_RELAY_SOCKET";
+
+#[cfg(unix)]
+#[test]
+#[ignore = "a fixture: another test runs it as a process of its own"]
+fn relay_process_fixture() {
+    let Some(socket) = std::env::var_os(RELAY_SOCKET_ENV) else {
+        return;
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async move {
+        let sock = tokio::net::UnixStream::connect(&socket).await.unwrap();
+        let (read, write) = sock.into_split();
+        let _ = serve(read, write).await;
+    });
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_command_on_a_terminal_is_hung_up_when_the_relay_is_killed() {
+    let dir = chimaera_core::test_support::temp_path("chimaera-relay-killed");
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("r.sock");
+    let marker = dir.join("hung-up");
+    let job = dir.join("job.sh");
+    // What `srun` does with a hangup: takes it as the end of the job.
+    std::fs::write(
+        &job,
+        "trap 'echo hup > \"$1\"; exit 0' HUP\necho ready\nwhile :; do sleep 1; done\n",
+    )
+    .unwrap();
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let mut relay = chimaera_core::proc::command(std::env::current_exe().unwrap());
+    relay
+        .args([
+            "relay::tests::relay_process_fixture",
+            "--exact",
+            "--ignored",
+            "--test-threads=1",
+        ])
+        .env(RELAY_SOCKET_ENV, &socket)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut relay = relay.spawn().unwrap();
+    let (sock, _) = tokio::time::timeout(Duration::from_secs(60), listener.accept())
+        .await
+        .expect("the relay process never connected")
+        .unwrap();
+    let (read, write) = sock.into_split();
+    let client = Client::connect(read, write).await.unwrap();
+    // Run as an attached job is: wrapped, through the account's shell, on a
+    // terminal of its own.
+    let line = crate::sh_wrap(&format!("sh '{}' '{}'", job.display(), marker.display()));
+    let mut child = client.pty_running(&line, 80, 24, "xterm").await.unwrap();
+    let screen = Screen::of(&mut child);
+    screen.shows("ready").await;
+    // Killed outright: none of the relay's own cleanup runs. What hangs the
+    // job up is the kernel, closing the dead relay's side of the terminal.
+    relay.kill().unwrap();
+    let _ = relay.wait();
+    let started = Instant::now();
+    while !marker.exists() {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the job was not hung up when its relay was killed"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let said = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let said = std::fs::read_to_string(&marker).unwrap_or_default();
+            if !said.trim().is_empty() {
+                return said;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(said.trim(), "hup");
+    assert!(child.wait().await.is_err());
+}

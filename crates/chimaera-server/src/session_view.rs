@@ -205,7 +205,8 @@ pub(crate) fn rank_json(agent: Option<&crate::agents::AgentRecord>) -> serde_jso
 /// /ws/events snapshots): PTY rows plus synthetic rows for structured chat
 /// sessions, sorted by creation time so the rail interleaves them honestly.
 /// Lock order: workspaces (taken and dropped first, for the mastermind
-/// bindings) -> session_workspaces -> agents -> display_names ->
+/// bindings), session_shells (taken and dropped, for the shell flavors)
+/// -> session_workspaces -> agents -> display_names ->
 /// current_cwds -> exec_status.
 pub(crate) fn sessions_json(state: &AppState) -> Vec<serde_json::Value> {
     // The git session tracker's facts, taken (and its lock dropped) before
@@ -217,6 +218,13 @@ pub(crate) fn sessions_json(state: &AppState) -> Vec<serde_json::Value> {
     // BEFORE the row locks below so the workspace store never nests inside
     // them. Computed per snapshot, so the flag can't disagree with the store.
     let masterminds = crate::lock(&state.workspaces).mastermind_bindings();
+    // Each terminal's shell flavor, also taken and dropped before the row
+    // locks.
+    let flavors: std::collections::HashMap<String, Option<&'static str>> =
+        crate::lock(&state.session_shells)
+            .iter()
+            .map(|(id, program)| (id.clone(), shell_flavor(program)))
+            .collect();
     let workspaces = crate::lock(&state.session_workspaces);
     let agents = crate::lock(&state.agents);
     let names = crate::lock(&state.display_names);
@@ -232,14 +240,17 @@ pub(crate) fn sessions_json(state: &AppState) -> Vec<serde_json::Value> {
         .map(|info| {
             (
                 info.created_at,
-                pty_row(
-                    info,
-                    workspaces.get(&info.id).cloned(),
-                    agents.get(&info.id),
-                    names.get(&info.id).map(String::as_str),
-                    cwds.get(&info.id).map(PathBuf::as_path),
-                    execs.get(&info.id).copied(),
-                    is_mastermind(&info.id),
+                with_shell_flavor(
+                    pty_row(
+                        info,
+                        workspaces.get(&info.id).cloned(),
+                        agents.get(&info.id),
+                        names.get(&info.id).map(String::as_str),
+                        cwds.get(&info.id).map(PathBuf::as_path),
+                        execs.get(&info.id).copied(),
+                        is_mastermind(&info.id),
+                    ),
+                    flavors.get(&info.id).copied().flatten(),
                 ),
             )
         })
@@ -328,6 +339,49 @@ pub(crate) fn pty_row(
         map.insert(
             "view_switchable".to_string(),
             json!(agent.is_some_and(|a| a.view_switchable(false))),
+        );
+    }
+    row
+}
+
+/// The wire name of the shell a terminal runs, from the program the daemon
+/// started: `powershell`, `cmd`, `bash` (Git Bash included: a Windows-rooted
+/// cwd tells the UI to write forward slashes), `zsh`, `fish` or `sh` (a POSIX
+/// `sh` of another name). `None` for any other shell (WSL's `bash.exe`,
+/// tcsh, nu): the UI then quotes for no shell at all, since guessing wrong
+/// lets a crafted file name run commands on Enter.
+pub(crate) fn shell_flavor(program: &str) -> Option<&'static str> {
+    use chimaera_core::shellint::Flavor;
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let name = name.to_ascii_lowercase();
+    let name = name.strip_suffix(".exe").unwrap_or(&name);
+    Some(match Flavor::of(program) {
+        Flavor::PowerShell => "powershell",
+        Flavor::MsysBash | Flavor::Bash => "bash",
+        Flavor::Zsh => "zsh",
+        Flavor::Fish => "fish",
+        Flavor::Plain if cfg!(windows) => match name {
+            "cmd" => "cmd",
+            _ => return None,
+        },
+        Flavor::Plain => match name {
+            "sh" | "dash" | "ash" | "ksh" | "mksh" | "yash" => "sh",
+            _ => return None,
+        },
+    })
+}
+
+/// A terminal row's additive `shell_flavor` ([`shell_flavor`]): null when the
+/// daemon started no shell it knows (an agent TUI, a program run in place of
+/// the shell, an unknown shell).
+pub(crate) fn with_shell_flavor(
+    mut row: serde_json::Value,
+    flavor: Option<&str>,
+) -> serde_json::Value {
+    if let serde_json::Value::Object(map) = &mut row {
+        map.insert(
+            "shell_flavor".to_string(),
+            flavor.map_or(serde_json::Value::Null, |f| json!(f)),
         );
     }
     row
@@ -825,6 +879,57 @@ mod tests {
         );
     }
 
+    /// `shell_flavor` decides how the UI quotes a dropped path and clears a
+    /// prompt, so a shell it can't name must stay null rather than guessed.
+    #[cfg(windows)]
+    #[test]
+    fn shell_flavor_names_windows_shells() {
+        let cases = [
+            (r"C:\Windows\System32\cmd.exe", Some("cmd")),
+            (r"C:\WINDOWS\system32\CMD.EXE", Some("cmd")),
+            (
+                r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                Some("powershell"),
+            ),
+            (
+                r"C:\Program Files\PowerShell\7\pwsh.exe",
+                Some("powershell"),
+            ),
+            (r"C:\Program Files\Git\bin\bash.exe", Some("bash")),
+            (r"C:\Windows\System32\bash.exe", None),
+            (r"C:\Windows\System32\wsl.exe", None),
+        ];
+        for (program, want) in cases {
+            assert_eq!(shell_flavor(program), want, "{program}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_flavor_names_unix_shells() {
+        let cases = [
+            ("/bin/zsh", Some("zsh")),
+            ("/bin/bash", Some("bash")),
+            ("/opt/homebrew/bin/fish", Some("fish")),
+            ("/bin/sh", Some("sh")),
+            ("/bin/dash", Some("sh")),
+            ("/bin/tcsh", None),
+            ("/usr/bin/nu", None),
+        ];
+        for (program, want) in cases {
+            assert_eq!(shell_flavor(program), want, "{program}");
+        }
+    }
+
+    #[test]
+    fn shell_flavor_rides_terminal_rows_as_null_when_unknown() {
+        let row = |flavor: Option<&'static str>| {
+            with_shell_flavor(json!({"id": "s1"}), flavor)["shell_flavor"].clone()
+        };
+        assert_eq!(row(Some("cmd")), json!("cmd"));
+        assert_eq!(row(None), json!(null));
+    }
+
     /// Every session-row shape the rail can receive, written to
     /// `web-ui/src/lib/net/fixtures/wire/session-rows.json` for the web UI's
     /// consumer tests: PTY rows (shells, claude/codex TUIs with every
@@ -889,14 +994,17 @@ mod tests {
                    polled: Option<&str>,
                    exec: Option<chimaera_pty::ExecStage>,
                    mastermind: bool| {
-            pty_row(
-                info,
-                Some("w1".into()),
-                agent,
-                polled,
-                Some(std::path::Path::new("/home/u/proj/src")),
-                exec,
-                mastermind,
+            with_shell_flavor(
+                pty_row(
+                    info,
+                    Some("w1".into()),
+                    agent,
+                    polled,
+                    Some(std::path::Path::new("/home/u/proj/src")),
+                    exec,
+                    mastermind,
+                ),
+                None,
             )
         };
         let chat =
@@ -911,23 +1019,29 @@ mod tests {
             vec![
                 case(
                     "shell_at_prompt",
-                    "a live shell at its prompt in a repository, polled name + cwd, no agent",
+                    "a live zsh at its prompt in a repository, polled name + cwd, no agent",
                     finish_row(
-                        pty(&shell("s-shell1", true, fresh), None, Some("zsh"), None, false),
+                        with_shell_flavor(
+                            pty(&shell("s-shell1", true, fresh), None, Some("zsh"), None, false),
+                            Some("zsh"),
+                        ),
                         Some(&git_facts(None)),
                         None,
                     ),
                 ),
                 case(
                     "shell_exec_queued",
-                    "a shell with an agent exec waiting for its prompt, outside any repository",
+                    "a bash with an agent exec waiting for its prompt, outside any repository",
                     finish_row(
-                        pty(
-                            &shell("s-shell2", true, fresh),
-                            None,
-                            None,
-                            Some(chimaera_pty::ExecStage::Queued),
-                            false,
+                        with_shell_flavor(
+                            pty(
+                                &shell("s-shell2", true, fresh),
+                                None,
+                                None,
+                                Some(chimaera_pty::ExecStage::Queued),
+                                false,
+                            ),
+                            Some("bash"),
                         ),
                         Some(&no_repo),
                         None,

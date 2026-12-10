@@ -6,11 +6,49 @@ import {
   isAbsolute,
   isRoot,
   isUnder,
+  isWindowsHost,
   joinPath,
+  parentName,
   relativeTo,
   rootOf,
   trimSlash,
 } from "./paths";
+
+describe("isWindowsHost", () => {
+  it("reads a drive or UNC root as a Windows host, nothing else", () => {
+    for (const p of ["C:/Users/me", "c:/", "C:", "//srv/share", "//srv/share/x"]) expect(isWindowsHost(p), p).toBe(true);
+    for (const p of ["/home/u", "/", "", "rel/x", "//srv", "/c:/x"]) expect(isWindowsHost(p), p).toBe(false);
+  });
+});
+
+describe("a root with and without its trailing slash", () => {
+  it("is one folder to isUnder and relativeTo", () => {
+    expect(isUnder("//srv/share", "//srv/share/")).toBe(true);
+    expect(isUnder("//srv/share/", "//srv/share")).toBe(true);
+    expect(isUnder("//srv/share/x/a.txt", "//srv/share")).toBe(true);
+    expect(relativeTo("//srv/share/", "//srv/share")).toBe(".");
+    expect(relativeTo("//srv/share", "//srv/share/")).toBe(".");
+    expect(relativeTo("//srv/share/x/a.txt", "//srv/share")).toBe("x/a.txt");
+    expect(isUnder("C:", "C:/")).toBe(true);
+    expect(isUnder("C:/", "C:")).toBe(true);
+    expect(relativeTo("C:/", "C:")).toBe(".");
+    expect(relativeTo("C:/x/a.rs", "C:")).toBe("x/a.rs");
+    expect(relativeTo("c:", "C:/")).toBe(".");
+    // A share's root is not a sibling share.
+    expect(isUnder("//srv/shared", "//srv/share")).toBe(false);
+  });
+});
+
+describe("parentName", () => {
+  it("names the containing folder, or the root itself", () => {
+    expect(parentName("/a/b.rs")).toBe("a");
+    expect(parentName("/b.rs")).toBe("/");
+    expect(parentName("C:/a.rs")).toBe("C:/");
+    expect(parentName("//srv/share/a.rs")).toBe("//srv/share/");
+    expect(parentName("src/a.rs")).toBe("src");
+    expect(parentName("a.rs")).toBe("/");
+  });
+});
 
 describe("daemon wire paths", () => {
   it("finds the root of every host form", () => {

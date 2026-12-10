@@ -75,6 +75,14 @@ pub(crate) fn catalog_notice(settings: &[PathBuf]) -> Option<serde_json::Value> 
     })
 }
 
+/// The Git Bash claude would use as the daemon's environment stands (no
+/// settings file's `env`), for the terminal's shell list
+/// (`terminal_shell`), which names it first. Blocking.
+#[cfg(windows)]
+pub(crate) fn claude_finds() -> Option<PathBuf> {
+    find(&[])
+}
+
 /// The Git Bash claude would use, or `None`.
 fn find(settings: &[PathBuf]) -> Option<PathBuf> {
     let configured = settings

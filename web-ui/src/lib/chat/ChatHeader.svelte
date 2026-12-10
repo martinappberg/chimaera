@@ -129,7 +129,7 @@
   // the CLI says so; a codex row appears only once its daemon reports a
   // live state (its bridge is not switchable from here).
   /** The current mode runs commands with no sandbox (Windows only says). */
-  const modeUnsandboxed = $derived(sandboxNote?.unsandboxed.has(store.currentMode ?? "") ?? false);
+  const modeUnsandboxed = $derived(sandboxNote?.unsandboxed(store.currentMode ?? "") ?? false);
   const modeTitle = $derived(`Permission mode: ${modeLabel ?? "mode"}${modeUnsandboxed ? " · commands run without a sandbox" : ""}`);
   const modeChoices = $derived(
     hideNoPromptMode ? store.modes.filter((m) => !isNoPromptMode(m.id)) : store.modes,
@@ -257,7 +257,7 @@
               aria-checked={m.id === store.currentMode}
               onclick={() => onPickMode(m.id)}
             >
-              {m.label}{#if sandboxNote?.unsandboxed.has(m.id)}<span class="no-sandbox">no sandbox</span>{/if}
+              {m.label}{#if sandboxNote?.unsandboxed(m.id)}<span class="no-sandbox">no sandbox</span>{/if}
             </button>
           {/each}
           {#if sandboxNote?.footer}

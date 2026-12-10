@@ -21,7 +21,8 @@ import { pageVisible } from "../../shared/visibility";
 import { retryDelayMs } from "../../net/reconnect";
 import { inlineOf, type DocText, type InlineOptions } from "../mdTable";
 import { isMath } from "../mdMath";
-import { dirname, fsValidate, safeDecodeUri } from "../files";
+import { fsValidate, safeDecodeUri } from "../files";
+import { dirname } from "../../shared/paths";
 import {
   isMissing,
   pathTarget,
