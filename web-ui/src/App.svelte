@@ -86,8 +86,8 @@
     setAssistantOpen,
     summonAssistant,
     type AssistantSnapshot,
+    AGENT_KEY as ASSISTANT_AGENT_KEY,
   } from "./lib/assistant/assistantState.svelte";
-  import { setMastermindChrome } from "./lib/dashboard/mastermindPanelState.svelte";
   import type { AssistantShow } from "./lib/net/browserWire";
   import { foldUnread, isUnread, markSeen } from "./lib/workspace/unread.svelte";
   import {
@@ -1155,45 +1155,47 @@
     layout.zoomedPaneId !== null ? findPane(layout.root, layout.zoomedPaneId) : null,
   );
 
-  // --- the window's Mastermind panel ------------------------------------------
-  // One right-hand panel per window, on every view; its only entry points are
-  // the corner icon (in the pane touching the window's top-right), ⌘J and
-  // Quick Open. A workspace without a Mastermind shows no icon at all.
-  // `mastermind.enabled` (default off) gates every one of those ways in, and
-  // the panel itself; the remembered open state is left alone, so turning the
-  // setting back on restores the window as it was.
+  // --- kai, the workspace assistant (the workspace's Mastermind session) -----
+  // One per window: a floating card or a docked side pane, entered from the
+  // rail's χ, ⌘J, Quick Open and the χ beside a selection.
+  // `mastermind.enabled` (default on) gates every one of those ways in; the
+  // remembered open state is left alone, so turning the setting back on
+  // restores the window as it was.
   // The assistant's tools are agent communication's coordinator tier, so
   // with that off there is nothing for it to be: both switches gate it.
   /** The agents kai can run on, of those this host has: only Claude Code
-   *  and Codex (the daemon refuses the others for it), installed (or not yet
-   *  answered for) and new enough to chat. None: there is no kai to show. */
+   *  and Codex (the daemon refuses the others for it), installed and new
+   *  enough to chat, or one the login shell could not be asked about yet
+   *  (`unchecked`: the daemon marks it neither). */
   const kaiAgents = $derived(
     (launcher.agents ?? [])
-      .filter((a) => (a.id === "claude" || a.id === "codex") && (a.installed || a.unchecked !== null) && a.chatCapable)
+      .filter((a) => (a.id === "claude" || a.id === "codex") && ((a.installed && a.chatCapable) || a.unchecked !== null))
       .map((a) => a.id as "claude" | "codex"),
   );
+  /** kai is hidden only once the host is known to have neither agent: while
+   *  the catalog is still loading (or its read failed) and wherever the
+   *  workspace already has a kai, it stays. */
   const mastermindOn = $derived(
-    getSetting("mastermind.enabled") && getSetting("agents.communication.enabled") && kaiAgents.length > 0,
+    getSetting("mastermind.enabled") &&
+      getSetting("agents.communication.enabled") &&
+      (launcher.agents === null || kaiAgents.length > 0 || (workspace?.mastermind ?? null) !== null),
   );
   /** kai answered by another agent: a new conversation on that one. */
   async function useKaiAgent(agent: "claude" | "codex"): Promise<void> {
     if (activeWsId === null) return;
+    // A failure is the caller's to show; the pick is remembered once it held.
+    await putMastermind(activeWsId, {
+      agent,
+      mode: "auto",
+      theme: resolvedTheme(),
+      ...(agent === "claude" ? { model: "sonnet" } : {}),
+    });
     try {
-      localStorage.setItem("chimaera.assistant.agent", agent);
+      localStorage.setItem(ASSISTANT_AGENT_KEY, agent);
     } catch {
       // unpersisted
     }
-    try {
-      await putMastermind(activeWsId, {
-        agent,
-        mode: "auto",
-        theme: resolvedTheme(),
-        ...(agent === "claude" ? { model: "sonnet" } : {}),
-      });
-      await refreshWorkspaces();
-    } catch (err) {
-      console.error("kai could not switch agent", err);
-    }
+    await refreshWorkspaces();
   }
   const mmCfg = $derived(workspace?.mastermind ?? null);
   const mmSession = $derived(
@@ -1332,10 +1334,6 @@
   const chiAttention = $derived(
     mmSession !== null && mmSession.alive && (needsAttention(mmSession) || isUnread(mmSession.id)),
   );
-  // The old corner icon and side panel stay unmounted (their code is kept).
-  $effect(() => {
-    setMastermindChrome({ available: false, cornerPaneId: null, attention: false });
-  });
   // A reply read in the open card was seen.
   $effect(() => {
     const id = mmSession?.id;
@@ -1454,7 +1452,7 @@
   /** The assistant's `show` tool: open a file (at a line) or bring a session
    *  forward, in the window that is on this workspace and visible. */
   function onAssistantShow(show: AssistantShow): void {
-    // One window acts: the workspace's main one, never a torn-off pane.
+    // Every visible main window on the workspace acts, never a torn-off pane.
     if (!layoutReady || activeWsId !== show.workspaceId || !mastermindOn || detachedWindow) return;
     if (document.visibilityState !== "visible") return;
     if (show.path !== null) {
@@ -2123,9 +2121,6 @@
     }
   }
 
-  /** The χ beside a reference affordance: the selection goes to chi. A
-   *  floating chi opens with it quoted above its field; an attached one
-   *  gets it in its composer, as any agent would. */
   /** chi continued in a new session: a new agent of the user's usual kind,
    *  started on chi's brief at once (as a thread starts on its context).
    *  Where it cannot be sent (a terminal agent, a chat that never
@@ -2155,6 +2150,9 @@
     }, 150);
   }
 
+  /** The χ beside a reference affordance: the selection goes to chi. A
+   *  floating chi opens with it quoted above its field; an attached one
+   *  gets it in its composer, as any agent would. */
   function referenceInChi(at?: { x: number; y: number }, held = false): void {
     if (!assistantUi.available) return;
     if (assistantUi.attached && mmSession !== null && mmSession.alive && mmSession.ui === "chat") {
@@ -6464,7 +6462,7 @@
         onOpenPath={(path, kind, opts) => void openPath(path, kind, opts)}
         onSpinOff={(brief, how) => void spinOffChi(brief, how)}
         agents={kaiAgents}
-        onUseAgent={(agent) => void useKaiAgent(agent)}
+        onUseAgent={useKaiAgent}
       />
     {/if}
   </div>

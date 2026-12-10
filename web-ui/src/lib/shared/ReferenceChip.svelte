@@ -66,6 +66,7 @@
       class="ref-chip chi"
       title="ask kai about this"
       aria-label="ask kai about this"
+      data-chi-ask
       onpointerdown={(e) => {
         e.preventDefault();
         e.stopPropagation();

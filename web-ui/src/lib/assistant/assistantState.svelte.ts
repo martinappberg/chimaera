@@ -4,8 +4,8 @@
  * the one way in for a question asked from elsewhere (the reply box's side
  * question, the shortcut).
  *
- * Closed, chi is one glyph in the tab bar's corner (`layout/PaneTabs.svelte`)
- * and nothing else. Per window, like the rail's state: open lives for the
+ * Closed, chi is one glyph in the rail's footer (`App.svelte`,
+ * `[data-chi-home]`) and nothing else. Per window, like the rail's state: open lives for the
  * tab's life (`sessionStorage`); attached and the dragged place across
  * restarts (`localStorage`). A question snapshots what the window shows at
  * the moment it is asked — the selection is gone a tick later — through the
@@ -145,7 +145,9 @@ let markedAs: AssistantSnapshot | null = null;
  *  one that goes, taken by the other if it shows up at once (the two swap
  *  within a frame or two; the order they see `attached` change in is not
  *  ours to rely on). */
-type Carried = { range: Range | null; snapshot: AssistantSnapshot; at: number };
+type Carried = { range: Range | null; snapshot: AssistantSnapshot; at: number; ws: string };
+/** Where the user's pick of kai's agent is remembered. */
+export const AGENT_KEY = "chimaera.assistant.agent";
 const carry = $state<{ c: Carried | null }>({ c: null });
 const CARRY_MS = 1500;
 /** Read in an effect: true while a passage waits to be taken. */
@@ -194,24 +196,26 @@ export function holdAssistantMark(as?: AssistantSnapshot, range?: Range): void {
 }
 /** The card or the pane goes while holding a passage: it is left for the
  *  other to take. */
-export function leaveAssistantPassage(range: Range | null, snapshot: AssistantSnapshot | null): void {
+export function leaveAssistantPassage(range: Range | null, snapshot: AssistantSnapshot | null, ws: string): void {
   if (snapshot === null || snapshot.ctx.selection === null) return;
-  carry.c = { range, snapshot, at: Date.now() };
+  carry.c = { range, snapshot, at: Date.now(), ws };
 }
 /** The pane goes: its mark is let go, and left for the card. */
-export function releaseAssistantMark(): void {
-  leaveAssistantPassage(marked, markedAs);
+export function releaseAssistantMark(ws: string): void {
+  leaveAssistantPassage(marked, markedAs, ws);
   dropAssistantMark();
 }
-export function takeCarriedPassage(): Carried | null {
+/** Only within the workspace it was held in: a question must never carry
+ *  another workspace's passage. */
+export function takeCarriedPassage(ws: string): Carried | null {
   const c = carry.c;
   carry.c = null;
-  return c !== null && Date.now() - c.at < CARRY_MS ? c : null;
+  return c !== null && c.ws === ws && Date.now() - c.at < CARRY_MS ? c : null;
 }
 /** The pane arrives where the card just held a passage: it is marked and
  *  quoted into the composer, as a passage handed over docked is. */
-export function adoptCarriedPassage(): void {
-  const c = takeCarriedPassage();
+export function adoptCarriedPassage(ws: string): void {
+  const c = takeCarriedPassage(ws);
   if (c === null) return;
   if (c.range !== null) holdAssistantMark(c.snapshot, c.range);
   assistantUi.ask = { n: ++asks, words: "", snapshot: c.snapshot };

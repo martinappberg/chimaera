@@ -595,6 +595,11 @@ fn worktree_top(dir: &std::path::Path, managed: &std::path::Path) -> Option<Path
         .map(std::path::Path::to_path_buf)
 }
 
+/// How a question from the assistant's card opens (`web-ui`
+/// `assistant/context.ts` `HEAD`): the first prompt of most of its
+/// conversations (one asked with nothing open carries no block).
+const ASSISTANT_CONTEXT_HEAD: &str = "[workspace context";
+
 /// GET /api/v1/recents?workspace_id= — the workspace's ended agent
 /// conversations, newest first, minus any whose conversation is live again.
 ///
@@ -602,10 +607,6 @@ fn worktree_top(dir: &std::path::Path, managed: &std::path::Path) -> Option<Path
 /// under its watch) and the claude transcript store (conversations from
 /// before chimaera, or from claude run outside it). The rail's Recents is
 /// the ONE resume surface — the launcher popover has no list of its own.
-/// How a question from the assistant's card opens (`web-ui`
-/// `assistant/context.ts` `HEAD`): the first prompt of its conversations.
-const ASSISTANT_CONTEXT_HEAD: &str = "[workspace context";
-
 pub(crate) async fn list_recents(
     State(state): State<Arc<AppState>>,
     Query(query): Query<RecentsQuery>,

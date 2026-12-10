@@ -49,6 +49,7 @@
     class="ref-btn icon chi {cls}"
     aria-label="ask kai about {label}"
     title="ask kai about {label}"
+    data-chi-ask
     onpointerdown={(e) => e.stopPropagation()}
     onclick={(e) => {
       e.stopPropagation();

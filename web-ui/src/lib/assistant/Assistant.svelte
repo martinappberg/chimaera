@@ -48,7 +48,7 @@
     setAssistantPlace,
     takeAssistantAsk,
     type AssistantPlace,
-    type AssistantSnapshot, assistantPassageWaiting, leaveAssistantPassage, takeCarriedPassage, } from "./assistantState.svelte";
+    type AssistantSnapshot, AGENT_KEY, assistantPassageWaiting, leaveAssistantPassage, takeCarriedPassage, } from "./assistantState.svelte";
   import { composeAssistantMessage, latestExchange, SPIN_OFF_ASK } from "./context";
 
   interface Props {
@@ -67,7 +67,6 @@
   let { wsId, cfg, session, refresh, onOpenPath, onSpinOff, agents }: Props = $props();
 
   type Agent = "claude" | "codex";
-  const AGENT_KEY = "chimaera.assistant.agent";
   /** Speech stops here: an answer is short, and a long one is read, not heard. */
   const SPEAK_MAX = 700;
   const DRAG_SLOP = 4;
@@ -224,8 +223,9 @@
   $effect(() => {
     if (!assistantPassageWaiting()) return;
     untrack(() => {
-      const carriedIn = takeCarriedPassage();
-      if (carriedIn === null) return;
+      const carriedIn = takeCarriedPassage(wsId);
+      // A selection made since wins: the card opened on it.
+      if (carriedIn === null || (!unreferenced && mark !== null)) return;
       snap = carriedIn.snapshot;
       mark = carriedIn.range;
       unreferenced = false;
@@ -235,7 +235,8 @@
   // Docked with a passage held: the pane takes it.
   $effect(() => () => {
     // `context()`: the held passage, or one still selected in the page.
-    if (!unreferenced) leaveAssistantPassage(mark, context());
+    // Only for the pane: a card that was closed hands nothing on.
+    if (!unreferenced && !closed) leaveAssistantPassage(mark, context(), wsId);
   });
   let field = $state<HTMLTextAreaElement | null>(null);
   /** What had the keyboard before the card took it. */
@@ -539,6 +540,8 @@
   /** Going back: it shrinks away where it stands, then closes. */
   let leaving = $state(false);
   let leaveTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Closed by the user (not docked): its passage is let go with it. */
+  let closed = false;
   function stay(): void {
     if (leaveTimer !== null) clearTimeout(leaveTimer);
     leaveTimer = null;
@@ -550,6 +553,7 @@
     if (leaving || root === null) return;
     const end = () => {
       leaveTimer = null;
+      closed = true;
       if (!handBack) opener = null;
       close();
     };
@@ -574,7 +578,9 @@
       const t = e.target;
       if (root === null || !(t instanceof Element) || root.contains(t)) return;
       // Its own menu and hand-off card are part of it; so is talking to it.
-      if (t.closest(".ctx, [data-thread-host]") !== null || dictation.active) return;
+      // The rail's χ toggles it and a χ beside a selection hands it one:
+      // their click decides, and a close here would only reopen it.
+      if (t.closest(".ctx, [data-thread-host], [data-chi-home], [data-chi-ask]") !== null || dictation.active) return;
       leave();
     };
     document.addEventListener("pointerdown", onPress, true);

@@ -309,6 +309,7 @@
       class:hidden={pos === null}
       aria-label="Ask kai about this"
       title="Ask kai about this"
+      data-chi-ask
       style:left={pos !== null ? `${pos.x + ICON + 4}px` : undefined}
       style:top={pos !== null ? `${pos.y}px` : undefined}
       onpointerdown={(e) => e.preventDefault()}
@@ -358,6 +359,7 @@
         <button
           type="button"
           class="to-chi"
+          data-chi-ask
           title={`Ask kai instead (${sideChord})`}
           aria-label="Ask kai instead"
           onpointerdown={(e) => e.preventDefault()}

@@ -2502,9 +2502,39 @@ fn resolve_workspace_session(
 /// How long `show` waits for the file system to say a path exists.
 const SHOW_STAT_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// What the assistant may show in any minute: it reads untrusted text and
+/// acts without asking, so a loop must not keep taking the user's window.
+const SHOWS_PER_MINUTE: usize = 12;
+/// When each assistant last showed something (only Mastermind sessions call
+/// this, one per workspace; entries a minute stale are dropped on each call).
+static SHOWS: std::sync::LazyLock<
+    std::sync::Mutex<
+        std::collections::HashMap<String, std::collections::VecDeque<std::time::Instant>>,
+    >,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Record a show if `agent_id` is within its minute's budget.
+fn admit_show(agent_id: &str) -> Result<(), String> {
+    const MINUTE: std::time::Duration = std::time::Duration::from_secs(60);
+    let mut shows = crate::lock(&SHOWS);
+    shows.retain(|_, s| s.back().is_some_and(|at| at.elapsed() < MINUTE));
+    let times = shows.entry(agent_id.to_string()).or_default();
+    while times.front().is_some_and(|at| at.elapsed() >= MINUTE) {
+        times.pop_front();
+    }
+    if times.len() >= SHOWS_PER_MINUTE {
+        return Err(format!(
+            "Not shown: {SHOWS_PER_MINUTE} things were already shown in the last minute. Name the rest in your answer instead."
+        ));
+    }
+    times.push_back(std::time::Instant::now());
+    Ok(())
+}
+
 /// show — the assistant opens a file, or brings a session's pane into view,
-/// in the user's window (an `assistant_show` frame to every window; one on
-/// the workspace acts). It changes nothing in the workspace.
+/// in the user's window (an `assistant_show` frame to every window; each
+/// visible main window on the workspace acts). It changes nothing in the
+/// workspace.
 async fn show(
     state: &Arc<AppState>,
     agent_id: &str,
@@ -2563,6 +2593,9 @@ async fn show(
         };
         crate::ws::frames::assistant_show(agent_id, &workspace.id, None, None, Some(&sid))
     };
+    if let Err(err) = admit_show(agent_id) {
+        return tool_error(err);
+    }
     state
         .browsers
         .channel

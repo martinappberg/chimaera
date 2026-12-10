@@ -46,7 +46,7 @@
     /** The agents kai can run on here, and the switch to another of them
      *  (a new conversation on that agent). */
     agents: ("claude" | "codex")[];
-    onUseAgent: (agent: "claude" | "codex") => void;
+    onUseAgent: (agent: "claude" | "codex") => Promise<void>;
   }
   let { session, hostWidth, onOpenFile, onOpenPath, onSpinOff, agents, onUseAgent }: Props = $props();
 
@@ -118,11 +118,12 @@
   $effect(() => {
     if (running || ($activeSelection !== null && assistantMarkStale())) dropAssistantMark();
   });
-  $effect(() => () => releaseAssistantMark());
+  const wsId = untrack(() => session.workspace_id);
+  $effect(() => () => releaseAssistantMark(wsId));
   // Docked from the card with a passage held: it comes along (whichever
   // of the two, this mounting or the card going, happens first).
   $effect(() => {
-    if (assistantPassageWaiting()) untrack(adoptCarriedPassage);
+    if (assistantPassageWaiting()) untrack(() => adoptCarriedPassage(wsId));
   });
   /** The hand-off's options card (the one a thread starts from), open. */
   let handing = $state(false);
@@ -159,7 +160,11 @@
               checked: session.agent_kind === a,
               disabled: running,
               onSelect: () => {
-                if (session.agent_kind !== a) onUseAgent(a);
+                if (session.agent_kind === a) return;
+                sendError = null;
+                onUseAgent(a).catch((err: unknown) => {
+                  sendError = `Could not switch: ${err instanceof Error ? err.message : String(err)}`;
+                });
               },
             }))
           : []),

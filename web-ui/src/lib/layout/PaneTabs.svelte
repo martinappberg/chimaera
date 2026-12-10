@@ -1008,6 +1008,7 @@
         <!-- The same selection, taken to chi (the workspace assistant). -->
         <button
           class="ref-btn chi"
+          data-chi-ask
           title="ask kai about the selection"
           aria-label="ask kai about the selection"
           onclick={(e) => {
