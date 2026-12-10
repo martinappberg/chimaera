@@ -1483,3 +1483,24 @@ questions on promises and what must not change were not asked._
   claude and codex agent plugins install as a background job instead of a terminal (by analogy
   with his earlier choice for MCP sign-in); the Browse segment was removed.
 - **How settled it is / do not change:** _pending capture._
+
+### A program that asks you to sign in, the card head, and the HPC plugin — why it exists
+_Captured 2026-12-09 from the maintainer's instructions while the
+[HPC plugin](../design/hpc-plugin-plan.md) was built; no questionnaire was run._
+
+- **Problem it solves:** a project's agents need to know which clusters and servers they may
+  use for compute and how, and reaching one should not mean signing in again per agent. The
+  connection is an ordinary ssh master set up through the UI: "it would go through the UI so
+  it is easy (especially if you need to confirm like passwords and such)".
+- **Why a plugin:** "Let's try to do as much as possible of this as a plugin so it doesn't
+  affect the rest of the app".
+- **Where the sign-in shows:** not in the chat transcript ("that could be weird when they
+  want to reconnect it") and not a popup: "the login could be on the HPC side plugin (which
+  should have its own icon and thing in the left bar side right)".
+- **The new view parts:** "scoped out, smart and generic, similar to how chimaera works today
+  and the UI elements that exist and work there", extended, and "not too much of it though
+  because I dont want it bloated".
+- **Decisions:** it is called HPC; cluster to cluster is allowed ("you should be allowed to do
+  cluster to cluster if you want"); notes start collapsed and expand ("to not make this so
+  messy"); the left-bar icon is the server rack.
+- **How settled it is / do not change:** _pending capture._
