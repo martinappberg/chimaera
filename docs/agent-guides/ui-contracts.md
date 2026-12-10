@@ -79,6 +79,9 @@ font-size: var(--text-sm);
 | On/off | `lib/shared/Switch.svelte` | `<Switch on label onToggle />` (`role="switch"`) |
 | Tab strip | `lib/shared/tabNavigation.ts` | `use:tabNavigation` on the `role="tablist"` element |
 | Toned note | `lib/shared/ui/Callout.svelte`, `ui/tone.ts` | `<Callout tone title text />`; a tone always carries its word |
+| "…" menu button | `lib/shared/MoreButton.svelte` | `<MoreButton entries={() => items} label="More for <name>" size? />`: hangs the context menu under itself (`alignRight`), focus comes back to it |
+| A state as a dot | `lib/shared/ui/Dot.svelte`, `ui/tone.ts` (`DotState`) | `<Dot state="on" />` — `on` accent (live, connected), `warn`, `bad`, `off` a hollow ring, `idle`/`dim` muted, `rate`; with its word beside it, or a `label` when it stands alone. Never a made-up green |
+| A section's label | `lib/shared/ui/SectionLabel.svelte` | `<SectionLabel text sub? link? glyph? id? />`: the dashboard's and `ui/1`'s small muted label row |
 | Inline rename or create | `lib/shared/inlineRename.svelte.ts` | `new InlineRename<T>({ check, submit, errorText, onClose })`; the input takes `bind:value={r.draft}`, `use:renameFocus={selectStem}`, `onkeydown={(e) => r.keydown(e)}`, `onblur={() => r.blur()}` |
 | Resize a split or panel | `lib/shared/resizeDrag.ts` | `startResizeDrag(e, { axis, initial, compute, apply, onEnd })` from the handle's pointerdown; `resizeKeydown(e, …)` on a focusable `role="separator"` |
 

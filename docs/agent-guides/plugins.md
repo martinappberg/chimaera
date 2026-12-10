@@ -338,7 +338,7 @@ What each part does, and what exists today:
 | `provides.events` | declared events only (none by default): `hook`, `session-ended`, `switched-on`, `switched-off`; API 0.2 also supports file, settings and job events, and 0.5 `hold-ended` ([events](#events)) | `runtime`, workspace switch handler, `files.rs`, `pdata.rs`, `jobs.rs` |
 | `provides.views` | legacy string list; does not declare a platform screen. Use top-level `[[views]]` for screens | `manifest_json`; `platform::validate` for `[[views]]` |
 | `[[views]]`, `[[files]]`, `[[actions]]`, `[[settings]]` | API 0.2 screens, file kinds, file actions and declared settings; see the [platform reference](#the-platform-api-02) | `platform.rs`, `screens.rs`, `files.rs`, `pdata.rs` |
-| `[[programs]]`, `[[tools]]` | API 0.2 native jobs and optional downloaded tools; either makes the plugin privileged. From 0.6 a tool with `kind = "data"` carries `[[tools.packs]]` instead of programs: archives the plugin only reads ([data packs](#data-packs-files-your-plugin-only-reads-api-06)); also privileged | `platform.rs`, `jobs.rs`, `toolchain.rs`, `packs.rs` |
+| `[[programs]]`, `[[tools]]` | API 0.2 native jobs and optional downloaded tools; either makes the plugin privileged. From 0.6 a tool with `kind = "data"` carries `[[tools.packs]]` instead of programs: archives the plugin only reads ([data packs](#data-packs-files-your-plugin-only-reads-api-06)); also privileged. A program may say `asks = true` (it may ask the user to sign in, in the plugin's view) and `keeps = "…"` (what it may leave running after its job ends): [below](#a-program-that-asks-and-a-connection-that-stays). A daemon older than these keys refuses a manifest that has them, so a plugin that sets one also sets `[requires] chimaera` | `platform.rs`, `jobs.rs`, `asks.rs`, `toolchain.rs`, `packs.rs` |
 | `[adds]` | the card's "For you: …" (`ui`) and "For agents: …" (`agents`) sentences | the UI |
 | `[release] github` | where the checker and Update look for newer versions; required for release installs and must match the repository being fetched; the verified mark additionally requires a recorded official source or pinned bytes | `plugins/releases.rs`, `plugins/installed.rs`, `plugins/mod.rs` |
 
@@ -914,44 +914,59 @@ window sees it (≤ 256 KiB, ≤ 5,000 nodes, ≤ 200 rows a list or table); a b
 is not drawn, and the view says so with each problem's JSON path (also in the
 daemon log).
 
+What a node holds on screen (a card or section opened or closed, a form's typed
+text) stays with its place among its siblings, so a node added or moved above
+would take it over. Give a node that can come and go or move (one card a host,
+one form an item) an `id` string and its state follows the `id` instead; a
+repeated `id` among siblings, or none, goes by place. A node whose `id`
+changes is a new node (a `web` page loads again).
+
 | Node | Props (required in bold) |
 |---|---|
 | `stack`, `row`, `grid`, `card` | `children`; `gap`; row `align` (`center`, `end`, `between`); grid `columns` (1–6); card `title` |
+| `card` with a head | any of `subtitle` (quiet, after the title), `badges` `[{text, tone?}]`, `status` `{text, state?}` (its words, after the app's state dot when it has a `state`: `ok`/`busy` the accent dot, `warn`, `bad`, `idle` a hollow ring), `actions` (buttons in the head, small unless they say a `size`), `menu` `[{label, action, payload?, tone?}]` (a "…" button with the app's menu; `tone: "bad"` marks a destructive row), `collapsible` (a chevron and the title open and close it), `collapsed` (start closed, only with `collapsible`; the user's toggle holds while you keep sending the same value, a different one wins), `id` (keeps it open or closed through a reorder, above) — a badge without `text` is refused, and a long `status` is cut short with an ellipsis — one thing you manage: a host, a connection, a dataset. The head stays one line while the title, cut short, keeps room for about seven characters (its kind and badges drop first); past that its state and buttons take a line of their own. Without them a card stays the plain titled box |
 | `split` | **`children`** (two); `ratio` (0.1–0.9) — stacked in a narrow window |
 | `tabs` | **`tabs`**: `[{title, children}]` |
-| `section` | **`title`**, `children`, `collapsed` |
+| `section` | **`title`**, `children`, `collapsed`, `id` (keeps it open or closed through a reorder, above); `level: 2` draws it as a quiet line with a chevron after it ("and 31 more ›") |
 | `divider` | — |
 | `text` | **`text`**, `tone`, `size`, `emphasis`, `mono` |
 | `heading` | **`text`**, `level` (1–3) |
-| `markdown` | **`text`** (chat's renderer and its sanitizing) |
+| `markdown` | **`text`** (chat's renderer and its sanitizing); `label` makes it a note: the app's section label over the text in a tinted block |
 | `code` | **`text`**, `language`; syntax colors through the shared extension/Mod code renderer, bounded to 100,000 characters or 2,000 lines with a truncation notice |
 | `keyvalue` | **`items`**: `[{key, value, tone?}]` |
 | `badge` | **`text`**, `tone` |
 | `status` | **`text`**, `state` (`idle busy ok warn bad`: a spinner for busy, a check for ok), `detail` (muted, beside it) — one pill for a process's state, a build's |
-| `icon` | **`name`** (`check x alert info clock file folder play stop refresh download external grid list book bolt settings search slides`), `label`, `tone` |
+| `icon` | **`name`** (`check x alert info clock file folder play stop refresh download external grid list book bolt settings search plus cpu server slides`), `label`, `tone` |
 | `progress` | `value` (0–1; absent: indeterminate), `label` |
 | `empty` | **`title`**, `text`, `action` `{label, action, payload}` |
 | `callout` | **`text`**, `title`, `tone`, `actions` (buttons beside it: a notice with its fix) |
-| `list` | **`items`**: `[{title, subtitle?, badges?, actions?: [nodes], action?, payload?, file?, line?}]`; `more` `{query, args}` pages through `query` (it answers `{items, more?}`). A row's title runs its `action`, or without one opens its `file`; with both, the title runs the action and the subtitle opens the file |
+| `list` | **`items`**: `[{title, subtitle?, meta?, mono?, state?, badges?, actions?: [nodes], action?, payload?, file?, line?}]` (`meta`: quiet words after the title, an id; `mono`: title and meta in the code face; `state` leads the row with a mark: `busy` the accent dot (running), `idle` a ring (waiting), `warn` its dot (needs attention), `ok` a check (finished), `bad` an x (failed); a screen reader hears the word); `label` (the app's section label above the rows, which are then ruled, their buttons going under the text in a narrow pane); `more` `{query, args}` pages through `query` (it answers `{items, more?}`). A row's title runs its `action`, or without one opens its `file`; with both, the title runs the action and the subtitle opens the file |
 | `table` | **`columns`** `[{key, title, align?}]`, **`rows`** `[{<key>: text}]`; `more` as for a list (`{rows, more?}`) |
 | `file` | **`path`** (a workspace path or `output:<path>`), `label`, `line` — a card that opens it |
 | `link` | **`text`**; `href` (http/https, opens outside) or `file` + `line` |
 | `image` | **`src`**, **`alt`** |
 | `slides` | **`slides`**: `[{title, builds: [{src, notes?, clip?}], hidden?, notes?, file?, line?, tag?}]` (a build is a picture: a workspace path or `output:<path>`; ≤ 600 slides, 40 builds each; a build's `clip` `{src, loop?, auto?, rate?}` is the video that ends on that picture: the show plays it when a click moves on to the build and holds its last frame, `loop` plays it round until the next click, `auto` moves on when it ends); `id` (names the deck: two windows on it keep step in a show), `start` (the title of the slide to open on, the first of that title when titles repeat; a new `startKey` opens on it again, for a "show this slide" action), `width` + `height` (the slides' shape, 16:9 without), `label` — a deck of pictures you rendered, in the app's slide viewer: the picture in the image viewer (zoom, the area tool that points an agent at part of a slide), a thumbnail strip, keys that walk a slide's builds and then the slides, **@** (the slide's `file` and `line` to an agent), **present** (full screen, a click a build, `hidden` slides skipped; each picture swaps in once decoded and a clip shows from its first frame, so a click never flashes) and **presenter** (this slide, the next click, the notes, a timer, a strip of every slide, hidden ones too, that jumps the show; **show in window** opens the show in a new window that follows it, for the projector). Paging is the viewer's own: no action comes back to you. It keeps its place by `title` when you draw again |
-| `button` | **`label`**, **`action`**, `payload`, `tone`, `icon`, `disabled`, `title` (its tooltip) |
+| `button` | **`label`**, **`action`**, `payload`, `tone`, `icon`, `disabled`, `title` (its tooltip), `size: "small"` |
 | `toggle` | **`label`**, **`name`**, `value`, `action` (sends `{value}` beside the payload) |
 | `select` | **`label`**, **`name`**, **`options`** (`[{value, label}]` or strings), `value`, `action` |
 | `segmented` | **`name`**, **`options`** (`[{value, label, icon?, title?}]` or strings), `value`, `action` (sends `{value}` beside the payload), `label` — the app's own switch (Split · Source · PDF) |
-| `textfield` | **`label`**, **`name`**, `value`, `placeholder`, `multiline` |
-| `form` | **`action`**, `children` (its fields), `submit`; sends `{form: {name: value}}` beside the payload |
+| `textfield` | **`label`**, **`name`**, `value`, `placeholder`, `multiline` (takes the full width and grows with its text up to a cap, then scrolls) |
+| `form` | **`action`**, `children` (its fields), `submit`, `cancel` `{label, action, payload?}` (a quiet button beside the submit that runs its own action and sends no field values: Cancel, Discard); sends `{form: {name: value}}` beside the payload; `id` (keeps its typed text through a reorder, above). A field the user changed keeps their text when the view draws again (by `name`) while the tree's `value` for it stays the same; a different `value` (a Reset or Fill button, a pushed update) wins, as does any of your actions run from inside the form (a built-in such as `copy` or `open-url` leaves the text), and a kept `select` choice you no longer offer is dropped |
 | `editor` | **`path`** — the file in the app's own editor (saves, merges) |
 | `pdf` | **`src`** — the app's PDF viewer |
 | `log` | **`src`** — the app's viewer for that file (a `.log` streams from its tail) |
 | `diagnostics` | `file`; `key` (one of your surface keys only: a document's problems); `mine` (only yours); `quiet` (draws nothing while there is nothing to say); `compact` (a shorter list); `title` — the problems list from every active plugin's `diagnostics/1`: counts in its head, each row opens its place (**Go to**) with **Ask agent**, `info`/`hint` items (a LaTeX box) behind a "Show N layout notes" toggle |
 | `diff` | `before` + `after`, or `path` + `base` (`head`, `index`, `rev:<ref>`, `output:<path>`); `mode` `prose` (default: words within a changed line) or `code` |
+| `signin` | **`job`** (one of your jobs started with `ask`), `label` (≤ 200 characters shown beside the heading, never in its place: the heading always reads "ssh, run by this plugin, asks you to sign in"), `fallback` — draws nothing until that job's program asks, then its question: the text, a masked field with **Submit** and **Cancel**, **Yes** / **No** for a yes/no question, or **OK** for a notice. The host hands the answer to the program, not to you; [programs that ask](#a-program-that-asks-and-a-connection-that-stays). Give it a `fallback` (the terminal command to run): a chimaera before this node draws that instead |
 
 A node this chimaera doesn't know draws its `fallback` (a node, or `"drop"`),
-else a quiet "needs a newer chimaera" with its children. Actions a plugin names
+else a quiet "needs a newer chimaera" with its children. A prop it doesn't
+know is ignored, by the daemon's check and by the window alike: an older
+chimaera draws a `card` with a head as the plain titled box with all its
+children (no head buttons, no menu, never folded), a labelled `markdown`
+as plain text, a `list` without its marks, meta and label, a minor
+`section` as a plain one, a `form` without its `cancel`. Set `[requires] chimaera` to the release that
+added a prop your view can't do without. Actions a plugin names
 but never handles (the app carries them out): `open-file {file, line?}`,
 `open-view {view}`, `open-url {url}`, `copy {text}`, `save-to-workspace {from,
 to}` (the user's click copies an output file into the workspace; asks before
@@ -1025,6 +1040,11 @@ network = "CTAN mirrors (TeX Live packages)"   # what it reaches: said on the ca
 name = "soffice"
 also = ["/Applications/LibreOffice.app/Contents/MacOS"]   # ≤ 4 folders (absolute or ~/…) looked in after the PATH, before your tools; on the card
 
+[[programs]]
+name = "ssh"
+asks = true                # it may ask the user (password, code, host key) in your view; on the card
+keeps = "a connection open after it ends"   # what it may leave running (one short line); on the card
+
 [[tools]]                  # a side program the host downloads on the user's click
 id = "tinytex"
 name = "TeX Live (TinyTeX)"
@@ -1056,25 +1076,109 @@ validate: the manifest's sha256 must stay true.
 the output folder), `env` (added variables, portable names in either case; never `PATH`,
 `HOME`, `SHELL`, `USER`, `LD_*`, `DYLD_*`, `CHIMAERA_*`), `stdin` (≤ 4 MiB,
 else closed), `wall_s` (60 by default, ≤ 600), `label` (the UI's words),
-`priority` (`user`, `agent`, `background`) and `prefer` (`"tool:<id>"`: this
+`priority` (`user`, `agent`, `background`), `prefer` (`"tool:<id>"`: this
 plugin's own copy even when the user has one; otherwise the user's copy on the
-PATH their terminals get, host and workspace prelude included, wins). It answers
+PATH their terminals get, host and workspace prelude included, wins), `ask`
+(`true`: the program may ask the user, only for a program that declares `asks`)
+and `keep` (`true`: it may leave something running, only for a program that
+declares `keeps`; [below](#a-program-that-asks-and-a-connection-that-stays)). It answers
 the job's id at once; the host runs it:
 
 | Limit | What |
 |---|---|
 | Queue | 2 jobs running daemon-wide, 1 per plugin, 8 waiting per plugin (a 9th is refused), by priority then age |
 | Time | `wall_s`, then SIGTERM to the whole process group and SIGKILL 5 s later |
-| Memory, CPU, files | `ulimit -v` 4 GiB, `-t` the wall time plus slack, `-f` 256 MiB per written file; `nice -n 10`, idle I/O where there is `ionice` |
-| Output | `output:.jobs/<id>/stdout.log` and `stderr.log`, 16 MiB each |
+| Memory, CPU, files | `ulimit -v` 4 GiB, `-t` the wall time plus slack, `-f` 256 MiB per written file; `nice -n 10`, idle I/O where there is `ionice` (a `keep` job: no `-t`, no `nice`/`ionice`) |
+| Output | `output:.jobs/<id>/stdout.log` and `stderr.log`, 16 MiB each (a `keep` job writes them directly, up to the 256 MiB file limit) |
 | Switched off, blocked | its jobs are cancelled |
 
 `job_status(cx, id)` answers `{id, state (queued running done), program,
 from (`path`: the user's copy; `tool:<id>`: one of yours), label, exit, timed_out, cancelled, error, queued_ms, started_ms, finished_ms,
-duration_ms, stdout, stderr}` for this plugin's jobs in this workspace. When
+duration_ms, stdout, stderr, asking}` for this plugin's jobs in this workspace
+(`asking`: its program waits on the user's answer now; never the question or the answer). When
 one ends the plugin hears `job-finished {id, exit, timed_out, duration_ms}`
 (with the 30 s budget, so it can digest a large output), and windows get a
 `job` frame.
+
+#### A program that asks, and a connection that stays
+
+A job has no terminal, so a program can't ask the user anything there. Two
+manifest keys on a `[[programs]]` entry, each a capability with its own line on
+the card and its own atom (`program-asks`, `program-keeps`), so a release that
+adds one asks for trust again:
+
+- **`asks = true`**: "ssh, run with options this plugin chooses, may ask you
+  to sign in (a password, a code or a host key) in this plugin's view; a plugin
+  that runs ssh can run any command, so it can see what you answer". A job spec
+  with `ask: true` (refused for a program that doesn't declare it, and for one
+  that would run from your plugin's own tools: only the user's copy on the PATH
+  or a declared usual folder may ask) runs with `SSH_ASKPASS` pointing at
+  chimaera's helper and `SSH_ASKPASS_REQUIRE=force` (and, when the environment
+  has no `DISPLAY`, the never-resolving placeholder `chimaera-askpass.invalid:0`
+  for OpenSSH before 8.4), set on that child only; `CHIMAERA_*` variables tell
+  the helper where its daemon is and carry the job's own key, which no plugin can
+  set in a spec. When the program asks, the question waits on the job and shows
+  in your view where you put a `signin` node for that job ([the node](#screens-ui1)),
+  under a heading that always names the program and says your plugin runs it.
+  One question at a time: a second asked while one waits is refused (409) and
+  its helper ends the program, as a cancel does. The host hands the answer to
+  the program and keeps it out of your plugin's reach (`job_status` says only
+  `asking`), the job's logs, the Activity log and every frame. That is not a
+  wall around the answer: you choose ssh's arguments, and its options run
+  commands (`ProxyCommand`, `LocalCommand`, `KnownHostsCommand`) that inherit the
+  job's environment, the helper's key included, so a plugin that runs ssh is
+  trusted like one that runs a shell, which is what the card says. **Cancel**
+  ends the program that asked (OpenSSH would otherwise ask again). OpenSSH's
+  `SSH_ASKPASS_PROMPT` is honoured: `confirm` is a yes/no question answered by the
+  helper's exit status, `none` a notice with an OK (it goes when ssh stops
+  waiting for it); a prompt that asks "(yes/no…)" itself (an unknown host key) is
+  drawn with **Yes** / **No** and answered with the word. The question lasts as
+  long as the job: its wall time, a cancel or a switch-off ends both, and the
+  daemon stopping cancels it at once. Start such a job from the user's click (a
+  **Connect** button), never on your own, and keep `wall_s` long enough for a
+  person to answer (a second factor on a phone takes a minute).
+- **`keeps = "<what>"`**: "ssh may leave <what>, outside chimaera's time and CPU
+  limits; it stays when the plugin is switched off or chimaera stops" (one short
+  line, ≤ 120 bytes). A job spec with `keep: true` (refused otherwise, and while
+  your plugin already keeps 4 things running) runs without `ulimit -t` and
+  `nice`/`ionice`, writes its output straight to its two log files, and when the
+  program exits by itself with status 0 within `wall_s` the host does not kill
+  its process group, so the `ProxyJump` hop of an ssh master stays. A timeout, a
+  nonzero exit, a cancel, a switch-off, a block or the daemon stopping while the
+  job runs still end the job's group as for any job.
+  - **What happens to it later.** It has no wall time and no CPU limit. The
+    host remembers its process group (at most 4 a plugin) and ends it
+    (SIGTERM, then SIGKILL 5 s later) when your plugin is blocked, untrusted or
+    removed. Switching your plugin off in a workspace leaves it: one connection
+    serves your views in every project on the host, and turning a view off must
+    not sign the user out. The daemon stopping leaves it too (an update or a
+    restart must not sign the user out), and a daemon started later doesn't
+    know it, so a block after a restart doesn't reach it. In a Slurm job, the
+    job's end reaches all of it.
+  - **Its logs.** What it leaves may keep writing to the job's two log files,
+    up to 256 MiB each (the `ulimit -f` it inherits), and holds them open: on
+    NFS a removed old log stays as `.nfs*` until it exits, and what it wrote
+    counts against your output quota at your next job.
+  - **What leaves the group can't be reached.** `ssh -f` daemonizes the master
+    into a session of its own after signing in, with or without `keep`: the
+    host's group kill never reaches it, and with `ProxyJump` only ending the
+    hop (which stays in the group) ends its connection. So the absence of a
+    `keeps` line is no guarantee that nothing runs after a job ends; it is a
+    promise about the job's own process group. Ending a master is yours to
+    offer (`ssh -O exit`, as another job).
+
+```rust
+// On the user's Connect click: a master that may ask, and stays.
+let id = platform::job_start(&cx, &json!({
+    "program": "ssh", "ask": true, "keep": true, "wall_s": 300,
+    "label": "Connect to hpc-a",
+    "args": ["-o", "ControlMaster=yes", "-o", "ControlPersist=yes",
+             "-o", format!("ControlPath={control}"), "-fN", "hpc-a"],
+}))?;
+// In the view: the question while it asks; an older chimaera draws the fallback.
+ui::signin(&id, Some("Sign in to hpc-a"),
+    ui::text("Run `ssh hpc-a` in a terminal to sign in."))
+```
 
 **Pictures in a tool's answer.** A line of the answer's text that is exactly
 `![alt](output:<path>)`, naming a PNG, JPEG, WebP or GIF the plugin wrote into its

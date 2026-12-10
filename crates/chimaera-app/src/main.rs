@@ -25,6 +25,15 @@ fn main() {
     // runs to prompt for a password / 2FA: it relays to the running app over
     // a socket and prints the answer, no Tauri init. Checked first — it must
     // stay lightweight and never spawn a daemon or a window.
+    // A plugin job's askpass helper is this binary under another name (a
+    // link the daemon makes when this app is the daemon): ssh runs it with
+    // the prompt as its only argument. Checked before everything, so it
+    // never starts a window or a second daemon.
+    #[cfg(unix)]
+    if chimaera_server::invoked_as_plugin_askpass() {
+        chimaera_server::plugin_askpass_helper();
+    }
+
     if std::env::args().any(|a| a == "--askpass") {
         askpass::run_helper();
         return;

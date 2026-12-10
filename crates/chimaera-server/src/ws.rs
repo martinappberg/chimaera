@@ -2254,8 +2254,8 @@ mod tests {
     }
 
     /// The `/ws/events` bus frames → `events-bus.json`. The plugin `job`
-    /// frame (`frames::plugin_job` over a running `plugins::jobs::Job`) is not
-    /// pinned: it needs a live job; its envelope is `plugin_emit`'s.
+    /// frame is pinned over `plugins::jobs::sample_job`: a running job, and
+    /// one whose program asks the user (its `question`, never an answer).
     #[test]
     fn events_bus_fixture() {
         use crate::agent_state::{AgentKind, AgentRecord, AgentState};
@@ -2432,6 +2432,16 @@ mod tests {
                 case("plugin_view", "a plugin screen should re-render", frames::plugin_view("latex", "w1", "preview")),
                 case("plugin_surface", "a plugin published a data surface key", frames::plugin_surface(&"latex", &"w1", &"figures", &"fig-1")),
                 case("plugin_emit", "a plugin's own event, host keys last", frames::plugin_emit(emitted, "latex", "w1")),
+                case(
+                    "plugin_job",
+                    "a plugin's job, running",
+                    frames::plugin_job(crate::plugins::jobs::sample_job(false).json_for_windows(), "hpc", "w1"),
+                ),
+                case(
+                    "plugin_job_asking",
+                    "a plugin's job whose program asks the user: the question, never an answer",
+                    frames::plugin_job(crate::plugins::jobs::sample_job(true).json_for_windows(), "hpc", "w1"),
+                ),
                 case("error_unauthorized", "bad first frame: the socket closes", frames::error("unauthorized")),
             ],
         );

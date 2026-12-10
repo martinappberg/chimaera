@@ -288,7 +288,15 @@ impl Tier {
 /// on their click, and the pack's bytes parsed by the plugin inside its
 /// sandbox. Until that case is made and reviewed, a download of any kind
 /// keeps a plugin privileged.
-const PRIVILEGED_KINDS: &[&str] = &["program", "program-also", "network", "download", "data"];
+const PRIVILEGED_KINDS: &[&str] = &[
+    "program",
+    "program-also",
+    "program-asks",
+    "program-keeps",
+    "network",
+    "download",
+    "data",
+];
 
 /// A plugin's capabilities: a set of atoms.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -360,6 +368,14 @@ impl Caps {
             }
             if let Some(net) = &program.network {
                 atoms.insert(atom(&["network", &program.name, net.trim()]));
+            }
+            // Asking the user and outliving its job: each its own atom, so
+            // a release that adds one asks for trust again.
+            if program.asks {
+                atoms.insert(atom(&["program-asks", &program.name]));
+            }
+            if let Some(keeps) = &program.keeps {
+                atoms.insert(atom(&["program-keeps", &program.name, keeps.trim()]));
             }
         }
         for tool in &m.tools {
@@ -625,6 +641,29 @@ impl Caps {
                 });
             }
         }
+        for p in of_kind("program-asks") {
+            if let [_, program] = p.as_slice() {
+                lines.push(Line {
+                    text: format!(
+                        "{program}, run with options this plugin chooses, may ask you to sign in \
+                         (a password, a code or a host key) in this plugin's view; a plugin that \
+                         runs {program} can run any command, so it can see what you answer"
+                    ),
+                    privileged: true,
+                });
+            }
+        }
+        for p in of_kind("program-keeps") {
+            if let [_, program, what] = p.as_slice() {
+                lines.push(Line {
+                    text: format!(
+                        "{program} may leave {what}, outside chimaera's time and CPU limits; \
+                         it stays when the plugin is switched off or chimaera stops"
+                    ),
+                    privileged: true,
+                });
+            }
+        }
         // One line per tool (its platforms' atoms name the same download).
         let mut tools_seen: Vec<&str> = Vec::new();
         for p in of_kind("download") {
@@ -698,6 +737,8 @@ impl Caps {
             "file-kind",
             "program",
             "program-also",
+            "program-asks",
+            "program-keeps",
             "network",
             "download",
             "data",
@@ -989,6 +1030,45 @@ mod tests {
         // Another place to run a program from is asking for more.
         assert_ne!(plain.caps.digest(), also.caps.digest());
         assert!(!also.caps.beyond(&plain.caps).is_empty());
+    }
+
+    #[test]
+    fn a_program_that_asks_or_keeps_says_so_and_asks_again() {
+        let plain = manifest("api = \"0.2\"\n[[programs]]\nname = \"ssh\"\n");
+        let asks = manifest("api = \"0.2\"\n[[programs]]\nname = \"ssh\"\nasks = true\n");
+        let keeps = manifest(
+            "api = \"0.2\"\n[[programs]]\nname = \"ssh\"\nkeeps = \"a connection open after it ends\"\n",
+        );
+        let text =
+            |m: &Manifest| -> Vec<String> { m.caps.lines().into_iter().map(|l| l.text).collect() };
+        assert!(
+            text(&asks).iter().any(|t| t
+                .starts_with("ssh, run with options this plugin chooses, may ask you to sign in")),
+            "{:?}",
+            text(&asks)
+        );
+        assert!(
+            text(&keeps).contains(
+                &"ssh may leave a connection open after it ends, outside chimaera's time and \
+                  CPU limits; it stays when the plugin is switched off or chimaera stops"
+                    .to_string()
+            ),
+            "{:?}",
+            text(&keeps)
+        );
+        for more in [&asks, &keeps] {
+            assert!(!text(more).iter().any(|t| t.contains("can't describe")));
+            assert_ne!(plain.caps.digest(), more.caps.digest());
+            assert!(!more.caps.beyond(&plain.caps).is_empty());
+        }
+        for bad in ["\"\"", "\"   \"", "\"a\\u202eb\"", "\"line\\nbreak\""] {
+            let err = super::super::parse_manifest(&format!(
+                "id = \"demo\"\nname = \"Demo\"\nversion = \"0.1.0\"\nsummary = \"x\"\n\
+                 api = \"0.2\"\n[[programs]]\nname = \"ssh\"\nkeeps = {bad}\n"
+            ))
+            .unwrap_err();
+            assert!(err.contains("`keeps`"), "{bad}: {err}");
+        }
     }
 
     fn with_writes(api: &str, patterns: &str) -> Result<Manifest, String> {

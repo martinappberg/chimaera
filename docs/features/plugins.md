@@ -840,6 +840,12 @@ login node up to three agents are asked side by side
   - A screen is data: semantic props only (tone, size, icon names), so light, dark and the
     brand hold; markdown goes through chat's sanitizer; links open outside; images and files
     come from the workspace or the plugin's output folder only.
+  - A screen draws with the app's own pieces, not a look of its own: a `card` with a head (a
+    thing the plugin manages: name, kind, tags, its state as the app's state dot and word, small
+    buttons, a "…" menu, folding) uses `shared/ui/Dot`, `shared/ui/Badge`, `shared/MoreButton`
+    and `shared/Chevron`; a labelled `markdown` is the dashboard's section label over a
+    `Callout`; a list's rows lead with the same dot, a check or an x. A prop an older chimaera
+    doesn't know is ignored, so the same tree draws plainer there.
   - A deck a plugin rendered (the `slides` node: pictures, one or more builds a slide) draws in
     the slide viewers' chrome (`ui/DeckNode.svelte`): the picture in the image viewer with its
     area tool, a thumbnail strip, keys that walk a slide's builds and then the slides, **@** for
@@ -880,6 +886,9 @@ login node up to three agents are asked side by side
     the **Can** list.
   - Nothing polls: a screen renders on open, on an action and on the plugin's `invalidate`; the
     watch sweep runs only while one of its views was open in the last 10 minutes.
+  - Drawing a screen again never takes text you are typing: a form's field you changed and
+    have not sent keeps your text (by its `name`) when the view redraws, until the form is
+    sent.
   - `watch` needs `[access] files = "read"`: when a path changes is what reading it would tell.
   - A guest call that began before an update, a removal or a block can't write its output
     folder, keep state, publish or post a note once its build is no longer current; a tool
@@ -1051,6 +1060,39 @@ A 0.3 plugin may ship its own HTML/JS page for a drawing area (a `web` node), an
   the PATH alone, such as an app bundle ("Looks for soffice in
   /Applications/LibreOffice.app/Contents/MacOS too"); those are looked in after the PATH and
   before the plugin's own tools.
+- **A program that asks you to sign in.** A program whose manifest entry says `asks = true`
+  (ssh) may ask you a question while it runs as a job: a password, a second-factor code, a
+  passphrase, or whether to trust a host key. A job has no terminal, so the question shows
+  in the plugin's own view, where the plugin placed a `signin` node for that job, under a
+  heading that always names the program and says the plugin runs it ("ssh, run by this
+  plugin, asks you to sign in"; the plugin's own label sits beside it, never in its place):
+  the question's text, a masked field and **Submit** / **Cancel** (for a host key or another
+  yes/no question, the text unmasked and **Yes** / **No**; a notice, **OK**). Focus moves to
+  the field when the question appears, unless you are typing elsewhere (a terminal, an
+  editor); Enter submits. Chimaera hands your answer to the program and keeps it off every
+  log, the job's output, the Activity log and every WebSocket frame, and the plugin's own
+  `job_status` says only `asking`. That doesn't wall the answer off from the plugin: it
+  chooses ssh's options, and ssh's options can run any command, so the card says so under
+  **Can**: "ssh, run with options this plugin chooses, may ask you to sign in (a password, a
+  code or a host key) in this plugin's view; a plugin that runs ssh can run any command, so
+  it can see what you answer". Only your own ssh (on the PATH, or a usual folder the plugin
+  names) may ask, never a copy the plugin downloaded. **Cancel** ends the program that
+  asked, so ssh fails at once instead of asking again. One question at a time; the
+  question lasts as long as the job and goes with it, and a daemon that stops cancels it.
+- **A program that leaves a connection open.** A program whose entry says `keeps = "…"` may
+  leave something running after its job ends, said on the card ("ssh may leave a
+  connection open after it ends, outside chimaera's time and CPU limits; it stays when the
+  plugin is switched off or chimaera stops"). A job that asks for it (`keep`) runs without
+  the CPU limit and low priority, and when it exits by itself with status 0 within its time
+  its process group is left alone (an ssh master's `ProxyJump` hop). What it leaves has no
+  time or CPU limit. Chimaera remembers up to 4 such groups a plugin (a fifth keep job is
+  refused) and ends them when the plugin is blocked, untrusted or removed; switching the
+  plugin off in a workspace leaves them (one connection serves every project on the host),
+  and so does the daemon stopping (an update must not sign you out), after which they are
+  no longer known to it. What leaves the group on its own (`ssh -f` daemonizes the master,
+  with or without `keep`) is beyond chimaera's reach in any case, so a program without
+  `keeps` is no promise that nothing outlives its job. What it leaves may write up to
+  256 MiB into each of the job's two logs and hold them open.
 - **A tool as the agent browser's Chromium.** A plugin whose manifest says
   `provides.browser = "<program>"` (one of its tools' programs) supplies the
   [agent browser](agent-browser.md)'s headless browser on a host with none: its card's Can list
@@ -1072,12 +1114,21 @@ A 0.3 plugin may ship its own HTML/JS page for a drawing area (a `web` node), an
     `toolchain.rs` (the https download with its streamed sha256 and size cap, the safe
     unpacker, setup steps, the `current` link, Install / Update / Remove); `platform.rs`
     validates `[[programs]]` and `[[tools]]`; `capabilities.rs` makes them `program` and
-    `download` atoms (privileged); `runtime.rs` holds a tool call that answered `wait` and asks
-    `tool_resume`; switching the plugin off or a block cancels its jobs.
+    `download` atoms (privileged; `asks` and `keeps` add `program-asks` and `program-keeps`);
+    `runtime.rs` holds a tool call that answered `wait` and asks
+    `tool_resume`; switching the plugin off or a block cancels its jobs. `asks.rs` is a
+    job's question: the askpass helper (the `chimaera` binary run by the name
+    `chimaera-plugin-askpass`, a link in the daemon's runtime dir), its loopback route, the
+    one pending question per job, and the answer route.
   - **Routes** (bearer-authed): `GET /plugins/{pid}/tools`, `POST
     /plugins/{pid}/tools/{tool}/install`, `DELETE /plugins/{pid}/tools/{tool}`, `GET` / `DELETE
-    /workspaces/{id}/jobs/{job}`. `/ws/events` carries `job` frames to that workspace's windows.
-  - **UI**: `PluginTools.svelte` (the Tools section, with a progress bar while one
+    /workspaces/{id}/jobs/{job}`, `GET` / `POST
+    /workspaces/{id}/plugins/{pid}/jobs/{job}/question` (a job's question, and the answer to
+    it). `/ws/events` carries `job` frames to that workspace's windows, with the pending
+    `question` (`{id, kind, text, program}`, never an answer). `POST
+    /api/v1/plugin-askpass/{job}` is the helper's, authorized by the job's own random key,
+    not the daemon token.
+  - **UI**: `ui/SigninNode.svelte` + `ui/signin.ts` (the `signin` node), `PluginTools.svelte` (the Tools section, with a progress bar while one
     installs) and a
     screen's `install-tool` button (the same install, its progress at the top of the
     screen).
@@ -1432,3 +1483,24 @@ questions on promises and what must not change were not asked._
   claude and codex agent plugins install as a background job instead of a terminal (by analogy
   with his earlier choice for MCP sign-in); the Browse segment was removed.
 - **How settled it is / do not change:** _pending capture._
+
+### A program that asks you to sign in, the card head, and the HPC plugin — why it exists
+_Captured 2026-12-09 from the maintainer's instructions while the
+[HPC plugin](../design/hpc-plugin-plan.md) was built; no questionnaire was run._
+
+- **Problem it solves:** a project's agents need to know which clusters and servers they may
+  use for compute and how, and reaching one should not mean signing in again per agent. The
+  connection is an ordinary ssh master set up through the UI: "it would go through the UI so
+  it is easy (especially if you need to confirm like passwords and such)".
+- **Why a plugin:** "Let's try to do as much as possible of this as a plugin so it doesn't
+  affect the rest of the app".
+- **Where the sign-in shows:** not in the chat transcript ("that could be weird when they
+  want to reconnect it") and not a popup: "the login could be on the HPC side plugin (which
+  should have its own icon and thing in the left bar side right)".
+- **The new view parts:** "scoped out, smart and generic, similar to how chimaera works today
+  and the UI elements that exist and work there", extended, and "not too much of it though
+  because I dont want it bloated".
+- **Decisions:** it is called HPC; cluster to cluster is allowed ("you should be allowed to do
+  cluster to cluster if you want"); notes start collapsed and expand ("to not make this so
+  messy"); the left-bar icon is the server rack.
+- **How settled it is / do not change:** "not settled this at all, could change completely" (2026-12-10).

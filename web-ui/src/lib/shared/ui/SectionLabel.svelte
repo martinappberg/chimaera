@@ -1,12 +1,14 @@
 <script lang="ts">
   /**
    * A section's small label row: an optional glyph, the word, a count or a
-   * "from …" in regular weight, and a quiet link at the end.
+   * "from …" in regular weight, and a quiet link at the end. The dashboard's
+   * sections and `ui/1`'s labelled lists and notes use it.
    */
   import type { Snippet } from "svelte";
 
   interface Props {
-    id: string;
+    /** For a container's `aria-labelledby`. */
+    id?: string;
     text: string;
     /** A count or a source, in regular weight. */
     sub?: string | null;
@@ -14,7 +16,7 @@
     glyph?: Snippet;
   }
 
-  let { id, text, sub = null, link = null, glyph }: Props = $props();
+  let { id = undefined, text, sub = null, link = null, glyph }: Props = $props();
 </script>
 
 <div class="sec">

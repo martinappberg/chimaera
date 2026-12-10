@@ -36,6 +36,7 @@
    */
   import ConfirmDialog from "../shared/ConfirmDialog.svelte";
   import Switch from "../shared/Switch.svelte";
+  import MoreButton from "../shared/MoreButton.svelte";
   import ActivityDialog from "./ActivityDialog.svelte";
   import TrustDialog from "./TrustDialog.svelte";
   import PluginSettings from "./PluginSettings.svelte";
@@ -49,7 +50,7 @@
   import { firstSentence, setupPlan, type SetupStep } from "./nextSteps";
   import { freshInstalls, panelMemory, rememberPanel, takeFreshInstall } from "./setupPanel";
   import { tick } from "svelte";
-  import { contextMenu, type ContextMenuEntry } from "../shared/contextMenu.svelte";
+  import type { ContextMenuEntry } from "../shared/contextMenu.svelte";
   import { isWebUrl, openInSystemBrowser } from "../shared/urlOpen";
   import {
     canReinstall,
@@ -146,7 +147,7 @@
   /** The description, unclamped ("more"). */
   let descOpen = $state(false);
   let overflowing = $state(false);
-  let moreBtn = $state<HTMLButtonElement | null>(null);
+  let moreBtn = $state<MoreButton | null>(null);
   /** An open trust prompt: what it asks, and what confirming does with the
    *  digest shown (and, for an update that asks for more, Skip). */
   let asking = $state<{
@@ -516,13 +517,6 @@
     return items;
   }
 
-  function openMenu(): void {
-    const el = moreBtn;
-    if (el === null) return;
-    const r = el.getBoundingClientRect();
-    contextMenu.openAtPoint(r.right, r.bottom + 4, menuItems(), { alignRight: true });
-  }
-
   function external(e: MouseEvent, url: string): void {
     e.preventDefault();
     openInSystemBrowser(url);
@@ -592,20 +586,7 @@
             />
           </span>
         {/if}
-        <button
-          class="more"
-          bind:this={moreBtn}
-          aria-haspopup="menu"
-          aria-label="More for {p.name}"
-          title="More"
-          onclick={openMenu}
-        >
-          <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
-            <circle cx="3.5" cy="8" r="1.3" fill="currentColor" />
-            <circle cx="8" cy="8" r="1.3" fill="currentColor" />
-            <circle cx="12.5" cy="8" r="1.3" fill="currentColor" />
-          </svg>
-        </button>
+        <MoreButton bind:this={moreBtn} entries={menuItems} label="More for {p.name}" />
       {/if}
     </div>
     {#if !previewing}
@@ -1355,26 +1336,6 @@
   }
   .ctrl .opt {
     white-space: nowrap;
-  }
-  .more {
-    appearance: none;
-    border: 1px solid transparent;
-    background: none;
-    color: var(--muted);
-    width: 28px;
-    height: 28px;
-    border-radius: 7px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-    transition:
-      color 0.12s ease,
-      background-color 0.12s ease;
-  }
-  .more:hover {
-    color: var(--fg);
-    background: var(--row-hover);
   }
   /* Above the expander's cover: the controls, the name's link and the
      tags (for their tooltips). */

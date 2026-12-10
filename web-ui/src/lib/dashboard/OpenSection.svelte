@@ -34,7 +34,7 @@
   import WakeRequestCard from "./WakeRequestCard.svelte";
   import ListBox from "./ListBox.svelte";
   import ListRow from "./ListRow.svelte";
-  import SectionLabel from "./SectionLabel.svelte";
+  import SectionLabel from "../shared/ui/SectionLabel.svelte";
   import { addReplyTag, foldCount, openChats, type OpenChat } from "./open";
   import type { DashCtx } from "./dash";
 
