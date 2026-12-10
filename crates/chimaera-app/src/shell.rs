@@ -1693,6 +1693,18 @@ mod origin_tests {
     }
 
     #[test]
+    fn the_bundle_offers_mailed_codes_only_to_code_fields() {
+        // Without the key macOS pops "Fill code … From Mail" over every
+        // focused text field in the app, the chat composer included.
+        let plist = include_str!("../Info.plist");
+        let after = plist
+            .split("<key>NSAutoFillRequiresTextContentTypeForOneTimeCodeOnMac</key>")
+            .nth(1)
+            .expect("Info.plist sets NSAutoFillRequiresTextContentTypeForOneTimeCodeOnMac");
+        assert!(after.trim_start().starts_with("<true/>"));
+    }
+
+    #[test]
     fn app_origins_are_exactly_a_label_on_the_window_port() {
         let label = "a0123456789abcdef01234567";
         for allowed in [

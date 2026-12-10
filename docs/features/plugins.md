@@ -1066,7 +1066,8 @@ A 0.3 plugin may ship its own HTML/JS page for a drawing area (a `web` node), an
   in the plugin's own view, where the plugin placed a `signin` node for that job, under a
   heading that always names the program and says the plugin runs it ("ssh, run by this
   plugin, asks you to sign in"; the plugin's own label sits beside it, never in its place):
-  the question's text, a masked field and **Submit** / **Cancel** (for a host key or another
+  the question's text, a masked field (one that takes a code macOS offers from Mail or
+  Messages when the question names no password) and **Submit** / **Cancel** (for a host key or another
   yes/no question, the text unmasked and **Yes** / **No**; a notice, **OK**). Focus moves to
   the field when the question appears, unless you are typing elsewhere (a terminal, an
   editor); Enter submits. Chimaera hands your answer to the program and keeps it off every
