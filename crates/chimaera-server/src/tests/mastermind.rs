@@ -1358,7 +1358,17 @@ async fn quick_mastermind_switches_converge_and_keep_the_entry() {
     }
     set_mastermind_enabled(&state, false).await;
     set_mastermind_enabled(&state, true).await;
-    wait_until("live again after off→on", || settled_live(&state, sid)).await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !settled_live(&state, sid) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "live again after off→on: chat {:?} agents {} dormant {:?}",
+            state.chat.get(sid).map(|c| c.alive),
+            lock(&state.agents).contains_key(sid),
+            ledger::dormant_ids(&state)
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
     // Still bound, and whole after a moment more.
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert!(settled_live(&state, sid));

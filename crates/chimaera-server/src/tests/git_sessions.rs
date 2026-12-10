@@ -818,6 +818,18 @@ async fn managed_worktree_is_the_worktree_top_and_dead_registrations_go() {
         "the worktree's top, not the subfolder it started in"
     );
     state.sessions.kill(&id).ok();
+    // The kill returns at once; the program ends a moment later (on Windows
+    // its console is closed, and a program that outlives that is ended
+    // after `KILL_ESCALATION_GRACE`). Windows can't remove a folder a live
+    // process sits in, so wait for the end the user would see.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    while state.sessions.list().iter().any(|s| s.id == id && s.alive) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the killed session never ended"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
 
     // Opened as its own window, then removed outside chimaera.
     let (_, opened) = request(
@@ -828,29 +840,7 @@ async fn managed_worktree_is_the_worktree_top_and_dead_registrations_go() {
     )
     .await;
     let opened_id = opened["id"].as_str().unwrap().to_string();
-    // Forcefully, as an outside tool might: past the lock the just-killed
-    // session may still hold until the tracker's next pass. On Windows the
-    // killed session's process can sit in the folder a moment longer, and
-    // a folder in use can't be removed: try again until it has gone.
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        let out = std::process::Command::new("git")
-            .current_dir(&repo)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .args(["worktree", "remove", "-f", "-f", wt.to_str().unwrap()])
-            .output()
-            .expect("git must be installed");
-        if out.status.success() {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "git worktree remove failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
+    remove_worktree_as_outsider(&repo, &wt).await;
     let (_, listed) = request(&state, Method::GET, "/api/v1/workspaces", None).await;
     assert!(
         !listed
@@ -868,6 +858,49 @@ async fn managed_worktree_is_the_worktree_top_and_dead_registrations_go() {
             .any(|w| w["id"] == ws.as_str()),
         "the repository's own workspace stays"
     );
+}
+
+/// Remove the linked worktree `wt` of `repo` forcefully, as an outside tool
+/// might: past the lock a just-ended session may still hold until the
+/// tracker's next pass. On Windows a folder something still has open (a
+/// `git` the session tracker runs there) can't be deleted, and git's remove
+/// then fails half-way: it deletes what it can, drops the registration
+/// anyway, and every later `git worktree remove` answers "is not a working
+/// tree". What is left then is the folder: delete it, as its user would.
+async fn remove_worktree_as_outsider(repo: &std::path::Path, wt: &std::path::Path) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut registered = true;
+    let mut why = String::new();
+    loop {
+        if registered {
+            let out = std::process::Command::new("git")
+                .current_dir(repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .args(["worktree", "remove", "-f", "-f", wt.to_str().unwrap()])
+                .output()
+                .expect("git must be installed");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if out.status.success() || stderr.contains("is not a working tree") {
+                registered = false;
+            } else {
+                why = format!("git worktree remove: {}", stderr.trim());
+            }
+        }
+        if !registered {
+            match std::fs::remove_dir_all(wt) {
+                Ok(()) => return,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+                Err(err) => why = format!("{why}; the folder git left: {err}"),
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{} not removed: {why}",
+            wt.display()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
 }
 
 #[cfg(unix)]

@@ -13,7 +13,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_MORE_DATA, ERROR_SUCCESS, FILETIME, INVALID_HANDLE_VALUE,
+    ERROR_MORE_DATA, ERROR_SUCCESS, FILETIME, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -24,8 +24,9 @@ use windows_sys::Win32::System::Registry::{
     RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
+    WaitForSingleObject, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 
 // --- Strings
@@ -277,6 +278,27 @@ pub fn open_process(pid: u32, access: u32) -> Option<OwnedHandle> {
     let handle = unsafe { OpenProcess(access, 0, pid) };
     // SAFETY: a handle just opened, owned by the caller from here.
     (!handle.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
+/// A process opened by pid to wait for and end ([`wait_exit`],
+/// [`terminate`]), pinned while the handle is open.
+pub fn open_process_to_end(pid: u32) -> Option<OwnedHandle> {
+    open_process(pid, PROCESS_TERMINATE | PROCESS_SYNCHRONIZE)
+}
+
+/// Whether the process behind `process` exits within `timeout` (at once
+/// when it already has). Needs synchronize access.
+pub fn wait_exit(process: BorrowedHandle<'_>, timeout: std::time::Duration) -> bool {
+    let ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX - 1);
+    // SAFETY: the handle is open with synchronize access.
+    unsafe { WaitForSingleObject(process.as_raw_handle(), ms) == WAIT_OBJECT_0 }
+}
+
+/// End the process behind `process` now (exit code 1). Needs terminate
+/// access. False when it could not be ended (it may have exited already).
+pub fn terminate(process: BorrowedHandle<'_>) -> bool {
+    // SAFETY: the handle is open with terminate access.
+    unsafe { TerminateProcess(process.as_raw_handle(), 1) != 0 }
 }
 
 /// This process, as a handle the calls here take.

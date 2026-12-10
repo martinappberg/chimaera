@@ -504,6 +504,29 @@ async fn a_closed_terminal_ends_its_console_programs_and_spares_windowed_ones() 
     );
 }
 
+/// A terminal hung up the moment it started (a tab closed at once, a test's
+/// state dropped) leaves nothing running: the console's close never reaches
+/// a program still starting, so its host is ended once the programs have had
+/// their time. Several at once, since the close is lost only when it lands in
+/// a program's first milliseconds; each pid is checked after the settle.
+#[tokio::test]
+async fn a_terminal_hung_up_while_its_program_starts_leaves_nothing_running() {
+    let mgr = SessionManager::new();
+    let mut pids = Vec::new();
+    for _ in 0..6 {
+        let info = mgr.spawn(opts(powershell())).expect("spawn failed");
+        mgr.session(&info.id).expect("session present").hang_up();
+        pids.push(info.pid.expect("a pid"));
+    }
+    let _reap = Reap(pids.clone());
+    for pid in pids {
+        assert!(
+            ends_within(pid, crate::console::CLOSE_SETTLE + HANGUP_END).await,
+            "{pid} outlived its terminal's hangup"
+        );
+    }
+}
+
 /// Set on the copy of this test binary that [`daemon_ends`] starts as a
 /// stand-in daemon: `graceful` or `crash`.
 const DAEMON_HELPER_ENV: &str = "CHIMAERA_TEST_PTY_DAEMON_HELPER";

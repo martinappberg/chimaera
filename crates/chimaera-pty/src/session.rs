@@ -274,6 +274,11 @@ pub(crate) struct Session {
     /// assignment failed.
     #[cfg(windows)]
     tree: Option<chimaera_core::proc::ProcessTree>,
+    /// The console's host, ended when a program on the closed console never
+    /// took the close ([`crate::console::ConsoleHost`]). Taken by the
+    /// hangup; `None` when it was not found.
+    #[cfg(windows)]
+    console_host: Mutex<Option<crate::console::ConsoleHost>>,
 }
 
 impl Session {
@@ -294,14 +299,19 @@ impl Session {
                 .unwrap_or_else(|| cwd.to_string_lossy().into_owned())
         });
 
-        let pty = native_pty_system()
-            .openpty(PtySize {
+        let open = || {
+            native_pty_system().openpty(PtySize {
                 rows: opts.rows,
                 cols: opts.cols,
                 pixel_width: 0,
                 pixel_height: 0,
             })
-            .context("openpty failed")?;
+        };
+        #[cfg(windows)]
+        let (pty, console_host) = crate::console::open_with_host(open);
+        #[cfg(not(windows))]
+        let pty = open();
+        let pty = pty.context("openpty failed")?;
 
         let (mut cmd, shell) = match &opts.command {
             Some(argv) => {
@@ -555,6 +565,8 @@ impl Session {
             viewers,
             #[cfg(windows)]
             tree,
+            #[cfg(windows)]
+            console_host: Mutex::new(console_host),
         }))
     }
 
@@ -770,9 +782,13 @@ impl Session {
     }
 
     /// Windows: let the job go and close the console, which ends what is
-    /// attached to it (see [`Session::kill`]). Idempotent. The close can
-    /// wait for the console host to finish, so it runs on a thread of its
-    /// own; the reader thread keeps draining the output meanwhile.
+    /// attached to it (see [`Session::kill`]). A program the close never
+    /// reached (one still starting as it came) is left on a console nobody
+    /// holds, so a host still running [`crate::console::CLOSE_SETTLE`]
+    /// later is ended, which ends that console under it. Idempotent. The
+    /// close can wait for the console host to finish, so it runs on a
+    /// thread of its own; the reader thread keeps draining the output
+    /// meanwhile.
     #[cfg(windows)]
     pub(crate) fn hang_up(&self) {
         if let Some(tree) = &self.tree {
@@ -783,12 +799,18 @@ impl Session {
         let Some(master) = lock_unpoisoned(&self.master).take() else {
             return;
         };
+        let host = lock_unpoisoned(&self.console_host).take();
         let id = self.id.clone();
         let closed = std::thread::Builder::new()
             .name(format!("pty-close-{id}"))
-            .spawn(move || drop(master));
+            .spawn(move || {
+                drop(master);
+                if host.is_some_and(|h| h.end_if_stuck(crate::console::CLOSE_SETTLE)) {
+                    tracing::warn!(session = %id, "a program on the closed terminal never took the close; its console was ended");
+                }
+            });
         if let Err(e) = closed {
-            tracing::warn!(session = %id, error = %e, "the terminal's console was not closed");
+            tracing::warn!(session = %self.id, error = %e, "the terminal's console was not closed");
         }
     }
 

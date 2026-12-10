@@ -442,6 +442,10 @@ official `@xterm/addon-search`; shared routing is described in
   that left the console keeps running in the released job. The gap: a console program a terminal
   program starts on a hidden console of its own (`CREATE_NO_WINDOW`) is not attached and outlives
   the tab, unless it exits when its parent's pipes close, as most such helpers do.
+  A program still starting as its console closes (a shell a moment old, an agent its launcher is
+  starting) attaches without getting the close, and would run hidden for good. So a console host
+  still running 5 s after the close (`console.rs` `CLOSE_SETTLE`, the time Windows gives a close
+  handler) is ended, and the program exits at its next console read or write.
 - **Where it lives.** `session.rs::kill` (`KILL_ESCALATION_GRACE = 2s`; Windows: `hang_up`, also run
   when a session whose shell exited is dropped), `lib.rs::kill_all`, `lib.rs::hang_up_all_for_exit`
   (called last in `lifecycle.rs`' graceful stop), `chimaera_core::proc::ProcessTree::set_end_with_owner(false)`,
