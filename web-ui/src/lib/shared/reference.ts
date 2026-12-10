@@ -539,3 +539,16 @@ if (import.meta.env.DEV) {
     ok(!/[\r\n]/.test(composed), "composed references never contain newlines (never submit)");
   }
 }
+
+/** The passage a box hands to kai after the page's own selection is gone
+ *  (the chat's reply box has the keyboard by then): kai marks this range
+ *  instead of reading the selection. Taken once. */
+let handed: Range | null = null;
+export function handRange(range: Range | null): void {
+  handed = range;
+}
+export function takeHandedRange(): Range | null {
+  const r = handed;
+  handed = null;
+  return r;
+}

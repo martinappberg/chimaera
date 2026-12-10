@@ -9,6 +9,7 @@
    * panel's, with its state (`dashboard/mastermindPanelState.svelte.ts`).
    */
   import { openSettingsAt } from "../settings/jump";
+  import KaiEmpty from "./KaiEmpty.svelte";
   import ChatView from "../chat/ChatView.svelte";
   import type { OpenPathFn } from "../chat/paths";
   import { keyHintSuffix } from "../shared/keybindings";
@@ -23,7 +24,7 @@
   } from "../dashboard/mastermindPanelState.svelte";
   import { untrack } from "svelte";
   import { acquireChat, releaseChat } from "../chat/chatPool";
-  import { assistantControls, assistantMarkStale, assistantUi, dropAssistantMark, setAssistantAttached, setAssistantOpen, takeAssistantAsk } from "./assistantState.svelte";
+  import { askAssistant, assistantControls, assistantMarkStale, assistantUi, dropAssistantMark, setAssistantAttached, setAssistantOpen, takeAssistantAsk } from "./assistantState.svelte";
   import { activeSelection } from "../shared/reference";
   import { composeAssistantMessage, latestExchange, SPIN_OFF_ASK } from "./context";
   import { insertIntoComposer } from "../chat/composerBus";
@@ -93,6 +94,8 @@
   const exchange = $derived(latestExchange(held?.store.blocks ?? []));
   const running = $derived(held?.store.running ?? false);
   const briefing = $derived(exchange?.question === SPIN_OFF_ASK);
+  /** Nothing asked yet, said only once the conversation has loaded. */
+  const empty = $derived(held !== null && held.store.liveEpoch > 0 && held.store.initialized && exchange === null && !running);
   /** This pane asked for the brief and has not started its session yet. */
   let spinning = $state(false);
   $effect(() => {
@@ -242,10 +245,11 @@
       </button>
     </div>
     {#if sendError !== null}<div class="err" role="alert">{sendError}</div>{/if}
-    <div class="chat">
+    <div class="chat" class:blank={empty}>
       {#key session.id}
         <ChatView {session} {focused} bare={!assistantControls.shown} visible {onOpenFile} {onOpenPath} />
       {/key}
+      {#if empty}<KaiEmpty fill starters={$activeSelection === null} onAsk={(words) => askAssistant(words)} />{/if}
     </div>
   </div>
 </aside>
@@ -416,7 +420,12 @@
     font-size: var(--text-sm);
     border-bottom: 1px solid var(--edge);
   }
+  /* Ours says it instead of the chat's own "… is ready" line. */
+  .chat.blank :global(.empty[role="status"]) {
+    display: none;
+  }
   .chat {
+    position: relative;
     flex: 1;
     min-height: 0;
     display: flex;

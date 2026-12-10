@@ -13,6 +13,7 @@
  */
 
 import type { AssistantContext } from "./context";
+import { takeHandedRange } from "../shared/reference";
 
 /** Closed (the corner glyph only), the floating card, or the side pane. */
 export type AssistantForm = "closed" | "card" | "pane";
@@ -160,11 +161,12 @@ export function assistantMarkStale(): boolean {
 }
 export function holdAssistantMark(): void {
   dropAssistantMark();
+  const given = takeHandedRange();
   const sel = document.getSelection();
-  if (sel === null || sel.rangeCount === 0 || sel.isCollapsed) return;
+  if (given === null && (sel === null || sel.rangeCount === 0 || sel.isCollapsed)) return;
   const m = markSet(true);
   if (m === null) return;
-  marked = sel.getRangeAt(0).cloneRange();
+  marked = given ?? sel!.getRangeAt(0).cloneRange();
   m.set.add(marked);
   m.registry.set("chi-reference", m.set);
 }
@@ -235,7 +237,10 @@ export function openAssistant(near?: { x: number; y: number }): void {
 export function askAssistant(words: string, about?: { where: string; text: string; label: string }): void {
   const text = words.trim();
   // No words with a passage: chi opens holding the passage, ready for them.
-  if ((text === "" && about === undefined) || !assistantUi.available) return;
+  if ((text === "" && about === undefined) || !assistantUi.available) {
+    takeHandedRange();
+    return;
+  }
   let snapshot = assistantSnapshot();
   // The passage the question was typed against: the live selection is gone
   // by the time the reply box hands it over.
@@ -246,6 +251,9 @@ export function askAssistant(words: string, about?: { where: string; text: strin
       label: `${about.label} · selection`,
     };
   }
+  // Docked, the pane has no mark of its own: keep the passage marked here
+  // (the card takes the handed range itself when it takes the question).
+  if (about !== undefined && assistantUi.attached) holdAssistantMark();
   setAssistantOpen(true);
   assistantUi.ask = { n: ++asks, words: text, snapshot };
 }

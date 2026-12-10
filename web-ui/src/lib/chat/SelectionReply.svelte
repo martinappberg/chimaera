@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { requestChi } from "../shared/reference";
+  import { handRange, requestChi } from "../shared/reference";
   import { tick } from "svelte";
   import { quotableRange } from "./quoteSelection";
 
@@ -373,6 +373,9 @@
             const passage = open.text;
             const words = typed.trim();
             settled = passage;
+            // The box has the keyboard, so the page has no selection left
+            // for kai to mark: hand it the passage's own range.
+            handRange(open.range.cloneRange());
             close();
             onSide(passage, words, from);
           }}><span aria-hidden="true">χ</span></button

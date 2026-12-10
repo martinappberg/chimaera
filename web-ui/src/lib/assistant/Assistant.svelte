@@ -32,8 +32,9 @@
   import { ApiError } from "../net/api";
   import { resolvedTheme } from "../settings/store.svelte";
   import { openSettingsAt } from "../settings/jump";
+  import KaiEmpty from "./KaiEmpty.svelte";
   import { keyHint, keyHintSuffix } from "../shared/keybindings";
-  import { activeSelection } from "../shared/reference";
+  import { activeSelection, takeHandedRange } from "../shared/reference";
   import { getAgentDefault } from "../workspace/launcher";
   import { putMastermind, type Session } from "../workspace/sessions";
   import {
@@ -188,6 +189,11 @@
    *  text in the page, and is named by the tag alone). */
   let mark = $state.raw<Range | null>(null);
   function grabMark(): void {
+    const given = takeHandedRange();
+    if (given !== null) {
+      mark = given;
+      return;
+    }
     const sel = document.getSelection();
     if (sel === null || sel.rangeCount === 0 || sel.isCollapsed) return;
     const range = sel.getRangeAt(0);
@@ -853,10 +859,6 @@
     question === null && error === null && !failed && !needsYou && !creating && !settled &&
       (cfg === null || (chat?.store.liveEpoch ?? 0) > 0),
   );
-  const STARTERS = [
-    { label: "What needs me?", words: "What needs my attention right now?" },
-    { label: "What is this?", words: "What is this?" },
-  ];
   const hasBody = $derived(empty || question !== null || error !== null || failed || needsYou);
 </script>
 
@@ -939,18 +941,7 @@
     <div class="reveal" class:open={hasBody}><div class="clip">
     <div class="body quiet-scrollbar" aria-live="polite">
       {#if empty}
-        <div class="empty">
-          <span class="etch" aria-hidden="true">χ</span>
-          <p>Ask about what you’re looking at, or what your agents are doing.</p>
-          <!-- Only with nothing held: a selection is already the question's subject. -->
-          {#if referenced === null}
-            <div class="starters">
-              {#each STARTERS as s (s.label)}
-                <button type="button" onclick={() => void ask(s.words, context(), false)}>{s.label}</button>
-              {/each}
-            </div>
-          {/if}
-        </div>
+        <KaiEmpty starters={referenced === null} onAsk={(words) => void ask(words, context(), false)} />
       {:else if briefing}
         <div class="quiet">Writing a brief for a new session…</div>
       {:else}
@@ -1359,55 +1350,6 @@
   .quiet {
     color: var(--muted);
     font-size: var(--text-sm);
-  }
-  .empty {
-    position: relative;
-    overflow: hidden;
-    padding: 14px 0 6px;
-  }
-  /* The mark, large and barely there, behind the words. */
-  .etch {
-    position: absolute;
-    right: 2px;
-    top: 50%;
-    translate: 0 -56%;
-    font-family: "STIX Two Math", "Cambria Math", "Times New Roman", Georgia, serif;
-    font-style: italic;
-    font-size: 104px;
-    line-height: 1;
-    color: var(--fg);
-    opacity: 0.045;
-    pointer-events: none;
-    user-select: none;
-  }
-  .empty p {
-    position: relative;
-    margin: 0 0 10px;
-    max-width: 30ch;
-    color: var(--muted);
-    font-size: var(--text-sm);
-    line-height: 1.45;
-  }
-  .starters {
-    position: relative;
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-  }
-  .starters button {
-    appearance: none;
-    padding: 3px 10px;
-    border: 1px solid var(--edge);
-    border-radius: 999px;
-    background: transparent;
-    color: var(--fg);
-    font: inherit;
-    font-size: var(--text-sm);
-    cursor: pointer;
-    transition: background-color 0.12s, border-color 0.12s;
-  }
-  .starters button:hover {
-    background: color-mix(in srgb, var(--fg) 6%, transparent);
   }
   .line {
     appearance: none;
