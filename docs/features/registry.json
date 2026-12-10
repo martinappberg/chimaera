@@ -511,11 +511,13 @@
         "crates/chimaera-server/src/environment.rs",
         "crates/chimaera-server/src/environment/powershell.rs",
         "crates/chimaera-server/src/environment/registry.rs",
+        "crates/chimaera-core/src/win.rs",
         "web-ui/src/lib/settings/EnvironmentSettings.svelte",
         "web-ui/src/lib/settings/environment.ts"
       ],
       "maps": [
         "crates/chimaera-server/AGENTS.md",
+        "crates/chimaera-core/AGENTS.md",
         "web-ui/src/lib/settings/AGENTS.md"
       ],
       "rules": [
@@ -672,6 +674,7 @@
         "scripts/windows-release-signing.mjs",
         "scripts/windows-release-signing.test.mjs",
         "crates/chimaera-app/src/**",
+        "crates/chimaera-core/src/win.rs",
         "crates/chimaera-app/scripts/gen-windows-assets.mjs",
         "crates/chimaera-app/tauri.windows.conf.json",
         "crates/chimaera-app/installer/**",

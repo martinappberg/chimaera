@@ -29,6 +29,7 @@ pub mod capabilities;
 pub mod claude;
 pub mod codex;
 pub mod cron;
+pub mod cursor_launcher;
 pub mod driver;
 pub mod elicitation;
 pub mod journal;

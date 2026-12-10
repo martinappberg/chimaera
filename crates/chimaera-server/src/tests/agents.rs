@@ -113,7 +113,6 @@ async fn handshake_failure_for_every_provider(submit: bool) {
     }
 }
 
-#[cfg(unix)]
 /// A handshake failure with NO respawn recipe must not silently retire the
 /// session: it stays registered (dead) with the record Errored — the same
 /// keep-visible contract as ProtocolError — so the rail shows the failure
@@ -123,7 +122,6 @@ async fn handshake_failure_for_every_provider(submit: bool) {
 /// provider's real spawn path runs a fake that records its environment.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_cursor_chat_spawns_disable_the_browser_login() {
-    use std::os::unix::fs::PermissionsExt;
     let inherited = std::env::var_os("NO_OPEN_BROWSER").is_some();
     for kind in [
         agents::AgentKind::Cursor,
@@ -133,16 +131,12 @@ async fn only_cursor_chat_spawns_disable_the_browser_login() {
         let state = test_state();
         let dir = test_dir(&format!("browser-login-{}", kind.as_str()));
         let env_file = dir.join("env.txt");
-        let fake = dir.join("fake-acp");
-        std::fs::write(
-            &fake,
-            format!(
-                "#!/bin/sh\nenv > '{}.tmp'\nmv '{0}.tmp' '{0}'\nexec cat >/dev/null\n",
-                env_file.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fake = FakeAgent {
+            env_to: Some(env_file.clone()),
+            quiet: true,
+            ..Default::default()
+        }
+        .write(&format!("browser-login-{}-bin", kind.as_str()));
         if kind == agents::AgentKind::Antigravity {
             // Google's chat runtime is a separate executable.
             let (status, body) = request(
@@ -612,7 +606,6 @@ async fn create_agent_spawns_command_with_generated_settings() {
     state.sessions.kill(&id).ok();
 }
 
-#[cfg(unix)] // write_fake_claude is a sh script
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_mcp_respects_enterprise_policy_and_opt_out_on_launch() {
     let state = test_state();
@@ -672,7 +665,6 @@ async fn claude_mcp_respects_enterprise_policy_and_opt_out_on_launch() {
     }
 }
 
-#[cfg(unix)] // write_fake_claude is a sh script
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_mcp_retry_preserves_the_failed_chat_and_its_resume_handle() {
     let store = test_dir("claude-mcp-retry-store");
@@ -691,18 +683,15 @@ async fn claude_mcp_retry_preserves_the_failed_chat_and_its_resume_handle() {
     )
     .unwrap();
 
-    let bin = write_fake_claude("claude-mcp-retry-bin");
-    let handshake = std::fs::read_to_string(&bin).unwrap();
-    std::fs::write(
-        &bin,
-        format!(
-            "#!/bin/sh\nfor arg do\n  if [ \"$arg\" = --mcp-config ]; then\n    \
-             printf '%s\\n' 'You cannot dynamically configure MCP servers when an enterprise MCP config is present' >&2\n    \
-             exit 1\n  fi\ndone\n{}",
-            handshake.strip_prefix("#!/bin/sh\n").unwrap()
-        ),
-    )
-    .unwrap();
+    let bin = FakeAgent {
+        refuse_arg: Some((
+            "--mcp-config".into(),
+            "You cannot dynamically configure MCP servers when an enterprise MCP config is present"
+                .into(),
+        )),
+        ..Default::default()
+    }
+    .write("claude-mcp-retry-bin");
     preset_agent(
         &state,
         agents::AgentKind::Claude,
@@ -830,8 +819,6 @@ async fn gone_eventually(paths: &[PathBuf]) {
 
 /// A chat switched to the terminal and back keeps its identity, so its
 /// runtime files stay; closing it then removes them.
-// Its chat runs on `write_fake_claude`, an sh stand-in: Unix-only.
-#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_view_switch_keeps_the_runtime_files() {
     let state = test_state();
@@ -1448,23 +1435,19 @@ async fn agents_rows_flag_managed_installs() {
     assert_eq!(row("cursor")["sign_in"]["command"], "cursor-agent login");
 }
 
-#[cfg(unix)]
 /// A chat that died at startup for want of a login is started again, in
 /// place, when that agent's sign-in lands — the same session id, a second
 /// life in the same journal — and a chat of another agent is left alone.
 #[tokio::test]
 async fn a_landed_sign_in_relaunches_the_chats_that_waited_on_it() {
-    use std::os::unix::fs::PermissionsExt;
     let state = test_state();
     let ws = make_workspace(&state, "signin-relaunch").await;
     // Signed out: the fake refuses at startup with claude's own words.
-    let bin = test_dir("signin-relaunch-bin").join("claude");
-    std::fs::write(
-        &bin,
-        "#!/bin/sh\nprintf '%s\\n' 'Not logged in · Please run /login' >&2\nexit 1\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let bin = FakeAgent {
+        fail_with: Some("Not logged in · Please run /login".into()),
+        ..Default::default()
+    }
+    .write("signin-relaunch-bin");
     preset_agent(
         &state,
         agents::AgentKind::Claude,
@@ -1496,7 +1479,7 @@ async fn a_landed_sign_in_relaunches_the_chats_that_waited_on_it() {
     .expect("the startup failure settles and is read as a sign-in one");
 
     // The login lands: the same executable now answers the handshake.
-    std::fs::copy(write_fake_claude("signin-relaunch-ok"), &bin).unwrap();
+    FakeAgent::default().rewrite(&bin);
     assert_eq!(
         chat::relaunch_after_sign_in(state.clone(), agents::AgentKind::Claude).await,
         1
@@ -1523,7 +1506,6 @@ async fn a_landed_sign_in_relaunches_the_chats_that_waited_on_it() {
     );
 }
 
-#[cfg(unix)]
 /// A live chat that waited on a sign-in is started again in place when the
 /// login lands; one mid-turn is not interrupted but relaunches when that
 /// turn ends; a chat spawned while the cached verdict said signed out
@@ -1649,7 +1631,6 @@ async fn a_live_chat_that_waited_on_a_sign_in_is_relaunched_now_or_after_its_tur
     assert!(!lock(&state.agents).get(&id).unwrap().signed_out_at_start);
 }
 
-#[cfg(unix)] // write_fake_claude is a sh script
 /// A chat whose agent says its account's limit is reached is signed in the
 /// whole time, so nothing marked it as waiting on a login. A sign-in that
 /// lands (another account, from any card) starts it again in place all the
@@ -3327,7 +3308,6 @@ async fn agent_sandbox_report_is_windows_only_and_authed() {
 /// to the driver (without disturbing a separate deferred sign-in relaunch).
 /// Symmetrically, re-selecting Full access while an exit relaunch is queued
 /// cancels the exit without forwarding the synthetic mode id to the wire.
-#[cfg(unix)] // write_fake_claude is a sh script
 #[tokio::test]
 async fn pending_bypass_relaunch_cancels_or_replaces_before_turn_end() {
     use chimaera_agent::model::{AgentEvent, ACP_BYPASS_MODE};

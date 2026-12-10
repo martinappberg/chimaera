@@ -310,15 +310,11 @@ async fn run_wsl(
 mod registry {
     use std::path::PathBuf;
 
-    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
-    use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER,
-        HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_SZ,
-    };
+    use chimaera_core::win::{reg_string, reg_subkeys, Hive};
 
     const LXSS: &str = r"Software\Microsoft\Windows\CurrentVersion\Lxss";
     /// More registered distros than anyone has; bounds the walk.
-    const MAX_DISTROS: u32 = 256;
+    const MAX_DISTROS: usize = 256;
 
     fn dev_root() -> Option<String> {
         if !cfg!(debug_assertions) {
@@ -329,84 +325,19 @@ mod registry {
             .filter(|s| !s.is_empty())
     }
 
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
-    /// A `REG_SZ` value of `root\sub`, if it exists and fits.
-    fn string_value(root: HKEY, sub: &str, value: &str) -> Option<String> {
-        let (sub, value) = (wide(sub), wide(value));
-        let mut buf = [0u16; 1024];
-        let mut bytes = std::mem::size_of_val(&buf) as u32;
-        // SAFETY: the strings are NUL-terminated and outlive the call; `buf`
-        // and `bytes` describe one writable buffer of that many bytes.
-        let rc = unsafe {
-            RegGetValueW(
-                root,
-                sub.as_ptr(),
-                value.as_ptr(),
-                RRF_RT_REG_SZ,
-                std::ptr::null_mut(),
-                buf.as_mut_ptr().cast(),
-                &mut bytes,
-            )
-        };
-        if rc != ERROR_SUCCESS {
-            return None;
-        }
-        let units = &buf[..(bytes as usize / 2).min(buf.len())];
-        let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
-        Some(String::from_utf16_lossy(&units[..end]))
-    }
-
-    /// The subkey names of `root\sub`, at most [`MAX_DISTROS`].
-    fn subkeys(root: HKEY, sub: &str) -> Vec<String> {
-        let sub = wide(sub);
-        let mut key: HKEY = std::ptr::null_mut();
-        // SAFETY: `sub` is NUL-terminated; `key` receives an open handle on
-        // success, closed below.
-        if unsafe { RegOpenKeyExW(root, sub.as_ptr(), 0, KEY_READ, &mut key) } != ERROR_SUCCESS {
-            return Vec::new();
-        }
-        let mut names = Vec::new();
-        for index in 0..MAX_DISTROS {
-            let mut name = [0u16; 256];
-            let mut len = name.len() as u32;
-            // SAFETY: `name`/`len` describe one writable buffer in u16
-            // units; the optional out-parameters are null.
-            let rc = unsafe {
-                RegEnumKeyExW(
-                    key,
-                    index,
-                    name.as_mut_ptr(),
-                    &mut len,
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                )
-            };
-            if rc != ERROR_SUCCESS {
-                break;
-            }
-            names.push(String::from_utf16_lossy(&name[..len as usize]));
-        }
-        // SAFETY: `key` was opened above and is closed exactly once.
-        unsafe { RegCloseKey(key) };
-        names
-    }
-
     /// A distro of this name is registered for the current user.
     pub fn distro_registered(distro: &str) -> bool {
         let root = dev_root().unwrap_or_else(|| LXSS.to_string());
-        subkeys(HKEY_CURRENT_USER, &root).iter().any(|guid| {
-            string_value(
-                HKEY_CURRENT_USER,
-                &format!(r"{root}\{guid}"),
-                "DistributionName",
-            )
-            .is_some_and(|name| name.eq_ignore_ascii_case(distro))
-        })
+        reg_subkeys(Hive::CurrentUser, &root, MAX_DISTROS)
+            .iter()
+            .any(|guid| {
+                reg_string(
+                    Hive::CurrentUser,
+                    &format!(r"{root}\{guid}"),
+                    "DistributionName",
+                )
+                .is_some_and(|name| name.eq_ignore_ascii_case(distro))
+            })
     }
 
     /// The installed WSL package's own `wsl.exe` — never the System32
@@ -414,13 +345,13 @@ mod registry {
     /// beta required WSL 2.1.1+, which is always this package.
     pub fn wsl_exe() -> Option<PathBuf> {
         let location = match dev_root() {
-            Some(root) => string_value(
-                HKEY_CURRENT_USER,
+            Some(root) => reg_string(
+                Hive::CurrentUser,
                 &format!(r"{root}\Msi"),
                 "InstallLocation",
             ),
-            None => string_value(
-                HKEY_LOCAL_MACHINE,
+            None => reg_string(
+                Hive::LocalMachine,
                 &format!(r"{LXSS}\Msi"),
                 "InstallLocation",
             ),

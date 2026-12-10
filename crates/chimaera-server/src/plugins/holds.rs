@@ -217,9 +217,10 @@ pub(crate) fn owner_file(dir: &std::fs::File, name: &OsStr) -> bool {
 }
 
 /// What the owner-file and hold checks ask of a folder's handle, never
-/// following a link: POSIX `*at` calls on Unix, cap-std on Windows (where
-/// PowerPoint writes the same `~$<name>` owner file).
+/// following a link (`crate::confined`; on Windows PowerPoint writes the
+/// same `~$<name>` owner file).
 pub(crate) mod at {
+    use crate::confined;
     use std::ffi::{OsStr, OsString};
     use std::fs::File;
 
@@ -230,74 +231,28 @@ pub(crate) mod at {
         Other,
     }
 
-    /// A name's length as the filesystem limits it: bytes on Unix, UTF-16
-    /// units on Windows.
-    pub(crate) fn name_len(name: &OsStr) -> usize {
-        #[cfg(unix)]
-        {
-            use std::os::unix::ffi::OsStrExt;
-            name.as_bytes().len()
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::ffi::OsStrExt;
-            name.encode_wide().count()
-        }
-    }
+    pub(crate) use confined::name_len;
 
     /// What `name` in `dir` is, the link itself rather than its target;
     /// None when it isn't there.
-    #[cfg(unix)]
     pub(crate) fn kind(dir: &File, name: &OsStr) -> Option<Kind> {
-        use rustix::fs::{AtFlags, FileType};
-        let st = rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).ok()?;
-        Some(match FileType::from_raw_mode(st.st_mode) {
-            FileType::RegularFile => Kind::File,
-            FileType::Symlink => Kind::Link,
-            _ => Kind::Other,
-        })
-    }
-
-    #[cfg(windows)]
-    pub(crate) fn kind(dir: &File, name: &OsStr) -> Option<Kind> {
-        let meta = crate::download::cap_dir(dir)
-            .ok()?
-            .symlink_metadata(name)
-            .ok()?;
-        let ty = meta.file_type();
-        Some(if ty.is_symlink() {
-            Kind::Link
-        } else if ty.is_file() {
-            Kind::File
-        } else {
-            Kind::Other
+        let dir = confined::Dir::from_file(dir.try_clone().ok()?);
+        Some(match dir.stat(name).ok()?.kind {
+            confined::Kind::File => Kind::File,
+            confined::Kind::Link => Kind::Link,
+            confined::Kind::Dir | confined::Kind::Other => Kind::Other,
         })
     }
 
     /// Up to `max` of the names in `dir` (empty when it can't be listed).
-    #[cfg(unix)]
     pub(crate) fn names(dir: &File, max: usize) -> Vec<OsString> {
-        use std::os::unix::ffi::OsStrExt;
-        let Ok(entries) = rustix::fs::Dir::read_from(dir) else {
+        let Ok(entries) = dir
+            .try_clone()
+            .and_then(|d| confined::Dir::from_file(d).entries())
+        else {
             return Vec::new();
         };
-        entries
-            .take(max)
-            .filter_map(Result::ok)
-            .map(|e| OsStr::from_bytes(e.file_name().to_bytes()).to_os_string())
-            .collect()
-    }
-
-    #[cfg(windows)]
-    pub(crate) fn names(dir: &File, max: usize) -> Vec<OsString> {
-        let Ok(entries) = crate::download::cap_dir(dir).and_then(|d| d.entries()) else {
-            return Vec::new();
-        };
-        entries
-            .take(max)
-            .filter_map(Result::ok)
-            .map(|e| e.file_name())
-            .collect()
+        entries.take(max).filter_map(Result::ok).collect()
     }
 }
 

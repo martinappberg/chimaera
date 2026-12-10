@@ -2137,10 +2137,13 @@ fn bridge_argv(exe: &std::path::Path) -> Option<Vec<String>> {
     if exe.contains(['&', '<', '>', '(', ')', '@', '^', '|', '%', '!', '"']) {
         return None;
     }
-    let cmd = std::env::var_os("SystemRoot")
-        .map(|root| std::path::Path::new(&root).join("System32").join("cmd.exe"))
-        .and_then(|cmd| cmd.to_str().map(str::to_string))
-        .unwrap_or_else(|| "cmd.exe".to_string());
+    #[cfg(windows)]
+    let cmd = chimaera_core::win::system_dir()
+        .join("cmd.exe")
+        .to_str()
+        .map_or_else(|| "cmd.exe".to_string(), str::to_string);
+    #[cfg(not(windows))]
+    let cmd = "cmd.exe".to_string();
     Some(vec![cmd, "/d".into(), "/c".into(), exe])
 }
 

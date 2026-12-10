@@ -24,6 +24,7 @@
 //!   PDF viewer, the log view and `/raw` tickets work unchanged.
 
 use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
@@ -33,10 +34,9 @@ use std::time::{Duration, Instant, SystemTime};
 use axum::extract::{Path as AxPath, State};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-#[cfg(unix)]
-use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use serde_json::json;
 
+use crate::confined::{self, Beneath, Create, Dir, Kind};
 use crate::AppState;
 
 /// A read's ceiling, whatever `cap` the plugin asks for.
@@ -95,7 +95,7 @@ fn io(rel: &Path, err: impl std::fmt::Display) -> String {
 }
 
 /// The folder itself, created (0700) if missing.
-fn open_root(dir: &Path) -> Result<File, String> {
+fn open_root(dir: &Path) -> Result<Dir, String> {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -103,18 +103,16 @@ fn open_root(dir: &Path) -> Result<File, String> {
     builder
         .create(dir)
         .map_err(|e| format!("the output folder: {e}"))?;
-    crate::download::open_dir_path(dir).map_err(|e| format!("the output folder: {e}"))
-}
-
-#[cfg(unix)]
-fn dir_flags() -> OFlags {
-    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+    confined::open_dir_path(dir)
+        .map(Dir::from_file)
+        .map_err(|e| format!("the output folder: {e}"))
 }
 
 /// Bytes of `rel` from `offset`, at most `cap` (blocking).
 pub(crate) fn read(dir: &Path, rel: &Path, offset: u64, cap: usize) -> Result<Vec<u8>, String> {
     let root = open_root(dir)?;
-    let mut file = crate::download::open_beneath(&root, rel, crate::download::Beneath::Any)
+    let mut file = root
+        .open_beneath(rel, Beneath::Any)
         .map_err(|e| io(rel, e))?;
     let meta = file.metadata().map_err(|e| io(rel, e))?;
     if !meta.is_file() {
@@ -130,36 +128,25 @@ pub(crate) fn read(dir: &Path, rel: &Path, offset: u64, cap: usize) -> Result<Ve
 }
 
 /// A folder's entries, at most `cap`, sorted (blocking).
-#[cfg(unix)]
 pub(crate) fn list(
     dir: &Path,
     rel: &Path,
     cap: usize,
 ) -> Result<Vec<super::runtime::wit::Entry>, String> {
     let root = open_root(dir)?;
-    let folder = crate::download::open_beneath(&root, rel, crate::download::Beneath::Dir)
-        .map_err(|e| io(rel, e))?;
-    let entries = rustix::fs::Dir::read_from(&folder).map_err(|e| io(rel, e))?;
+    let folder = root.open_dir_beneath(rel).map_err(|e| io(rel, e))?;
     let mut out = Vec::new();
-    for entry in entries {
+    for name in folder.entries().map_err(|e| io(rel, e))? {
         if out.len() >= cap.min(LIST_MAX) {
             break;
         }
-        let entry = entry.map_err(|e| io(rel, e))?;
-        let name = entry.file_name();
-        if name.to_bytes() == b"." || name.to_bytes() == b".." {
-            continue;
-        }
-        let kind = match entry.file_type() {
-            FileType::Unknown => rustix::fs::statat(&folder, name, AtFlags::SYMLINK_NOFOLLOW)
-                .map(|st| FileType::from_raw_mode(st.st_mode))
-                .unwrap_or(FileType::Unknown),
-            known => known,
-        };
+        let name = name.map_err(|e| io(rel, e))?;
+        // The link's own kind, never its target's.
+        let kind = folder.stat(&name).ok().map(|st| st.kind);
         out.push(super::runtime::wit::Entry {
             name: name.to_string_lossy().into_owned(),
-            is_dir: kind == FileType::Directory,
-            is_symlink: kind == FileType::Symlink,
+            is_dir: kind == Some(Kind::Dir),
+            is_symlink: kind == Some(Kind::Link),
         });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -169,28 +156,22 @@ pub(crate) fn list(
 /// Keep the `keep` newest entries of folder `rel` (by modification time)
 /// and remove the rest, never following a link (blocking). A folder that
 /// isn't there yet is fine.
-#[cfg(unix)]
 pub(crate) fn prune_oldest(dir: &Path, rel: &Path, keep: usize) -> Result<(), String> {
-    use std::os::unix::ffi::OsStrExt;
     let root = open_root(dir)?;
-    let folder = match crate::download::open_beneath(&root, rel, crate::download::Beneath::Dir) {
+    let folder = match root.open_dir_beneath(rel) {
         Ok(folder) => folder,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(io(rel, e)),
     };
     let mut entries = Vec::new();
-    for entry in rustix::fs::Dir::read_from(&folder).map_err(|e| io(rel, e))? {
+    for name in folder.entries().map_err(|e| io(rel, e))? {
         if entries.len() >= LIST_MAX {
             break;
         }
-        let entry = entry.map_err(|e| io(rel, e))?;
-        let name = entry.file_name().to_bytes();
-        if name == b"." || name == b".." {
-            continue;
-        }
-        let name = std::ffi::OsStr::from_bytes(name).to_os_string();
-        if let Ok(st) = rustix::fs::statat(&folder, name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW) {
-            entries.push((st.st_mtime, name));
+        let name = name.map_err(|e| io(rel, e))?;
+        // A link's own time, never its target's.
+        if let Some(mtime) = folder.stat(&name).ok().and_then(|st| st.modified) {
+            entries.push((mtime, name));
         }
     }
     if entries.len() <= keep {
@@ -198,8 +179,9 @@ pub(crate) fn prune_oldest(dir: &Path, rel: &Path, keep: usize) -> Result<(), St
     }
     entries.sort_by_key(|(mtime, _)| std::cmp::Reverse(*mtime));
     let mut left = WALK_MAX;
-    // One that can't go (a log a `keep` job's leftover still holds open on
-    // NFS, as `.nfs*`) doesn't stop the rest; the next prune tries again.
+    // One that can't go (a log a `keep` job's leftover still holds open: on
+    // NFS as `.nfs*`, on Windows by its handle) doesn't stop the rest; the
+    // next prune tries again.
     let mut first = None;
     for (_, name) in entries.into_iter().skip(keep) {
         if let Err(e) = remove_entry(&folder, &name, &mut left) {
@@ -212,19 +194,14 @@ pub(crate) fn prune_oldest(dir: &Path, rel: &Path, keep: usize) -> Result<(), St
 /// The parent folder of `rel` beneath `root`, made on the way (never
 /// through a link, private: the output folder's), and `rel`'s last
 /// component.
-#[cfg(unix)]
-fn parent_of(root: &File, rel: &Path) -> Result<(File, std::ffi::OsString), String> {
+fn parent_of(root: &Dir, rel: &Path) -> Result<(Dir, OsString), String> {
     parent_made(root, rel, 0o700)
 }
 
-/// `parent_of`, making missing folders with `mode` (the umask applies).
-#[cfg(unix)]
-fn parent_made(
-    root: &File,
-    rel: &Path,
-    mode: rustix::fs::RawMode,
-) -> Result<(File, std::ffi::OsString), String> {
-    let mut parts: Vec<&std::ffi::OsStr> = rel
+/// `parent_of`, making missing folders with `mode` (Unix; the umask
+/// applies).
+fn parent_made(root: &Dir, rel: &Path, mode: u32) -> Result<(Dir, OsString), String> {
+    let mut parts: Vec<&OsStr> = rel
         .components()
         .map(|c| match c {
             Component::Normal(n) => Ok(n),
@@ -237,50 +214,41 @@ fn parent_made(
         .to_os_string();
     let mut dir = root.try_clone().map_err(|e| io(rel, e))?;
     for part in parts {
-        match rustix::fs::mkdirat(&dir, part, Mode::from_raw_mode(mode)) {
-            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
-            Err(e) => return Err(io(rel, e)),
-        }
-        dir = File::from(
-            rustix::fs::openat(&dir, part, dir_flags(), Mode::empty()).map_err(|e| io(rel, e))?,
-        );
+        made(dir.create_dir(part, mode)).map_err(|e| io(rel, e))?;
+        dir = dir.open_dir(part).map_err(|e| io(rel, e))?;
     }
     Ok((dir, name))
 }
 
+/// A folder made, or one already there.
+fn made(result: std::io::Result<()>) -> std::io::Result<()> {
+    match result {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        other => other,
+    }
+}
+
 /// Make folder `rel` (and those on its path) beneath the output folder,
 /// never through a link (blocking).
-#[cfg(unix)]
 pub(crate) fn make_dir(dir: &Path, rel: &Path) -> Result<(), String> {
     let root = open_root(dir)?;
     if rel.as_os_str().is_empty() {
         return Ok(());
     }
     let (parent, name) = parent_of(&root, rel)?;
-    match rustix::fs::mkdirat(&parent, name.as_os_str(), Mode::from_raw_mode(0o700)) {
-        Ok(()) | Err(rustix::io::Errno::EXIST) => {}
-        Err(e) => return Err(io(rel, e)),
-    }
+    made(parent.create_dir(&name, 0o700)).map_err(|e| io(rel, e))?;
     // It must be a folder, not a link someone left there.
-    rustix::fs::openat(&parent, name.as_os_str(), dir_flags(), Mode::empty())
-        .map(drop)
-        .map_err(|e| io(rel, e))
+    parent.open_dir(&name).map(drop).map_err(|e| io(rel, e))
 }
 
 /// Create (or truncate) file `rel` for writing, never through a link
 /// (blocking): a job's log.
-#[cfg(unix)]
 pub(crate) fn create_file(dir: &Path, rel: &Path) -> Result<File, String> {
     let root = open_root(dir)?;
     let (parent, name) = parent_of(&root, rel)?;
-    let fd = rustix::fs::openat(
-        &parent,
-        name.as_os_str(),
-        OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_raw_mode(0o600),
-    )
-    .map_err(|e| io(rel, e))?;
-    Ok(File::from(fd))
+    parent
+        .create_file(&name, Create::Truncate, 0o600)
+        .map_err(|e| io(rel, e))
 }
 
 /// A file of `len` bytes is one the plugin may write itself.
@@ -299,42 +267,62 @@ pub(crate) fn fits(rel: &Path, len: usize) -> Result<(), String> {
 
 /// Write `bytes` to `rel` (a temporary name, then a rename: a reader never
 /// sees half a file) (blocking).
-#[cfg(unix)]
 pub(crate) fn write(dir: &Path, rel: &Path, bytes: &[u8]) -> Result<(), String> {
     fits(rel, bytes.len())?;
     let root = open_root(dir)?;
     let (parent, name) = parent_of(&root, rel)?;
+    write_renamed(
+        &parent,
+        &name,
+        0o600,
+        &mut &bytes[..],
+        &|e: &dyn std::fmt::Display| io(rel, e),
+    )
+    .map(drop)
+}
+
+/// Write `from` beside `name` under a new temporary name (`mode` on Unix)
+/// and rename it into place, removing the temporary on any failure;
+/// `shown` names the target in errors. Its bytes.
+fn write_renamed(
+    parent: &Dir,
+    name: &OsStr,
+    mode: u32,
+    from: &mut dyn Read,
+    shown: &dyn Fn(&dyn std::fmt::Display) -> String,
+) -> Result<u64, String> {
     let tmp = format!(
         ".{}.{}.tmp",
         name.to_string_lossy(),
         &chimaera_core::generate_token()[..8]
     );
-    let fd = rustix::fs::openat(
-        &parent,
-        tmp.as_str(),
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_raw_mode(0o600),
-    )
-    .map_err(|e| io(rel, e))?;
-    let mut file = File::from(fd);
-    let written = file.write_all(bytes).and_then(|()| file.flush());
+    let mut file = parent
+        .create_file(&tmp, Create::New, mode)
+        .map_err(|e| shown(&e))?;
+    let written = std::io::copy(from, &mut file).and_then(|n| {
+        file.flush()?;
+        Ok(n)
+    });
     drop(file);
-    if let Err(err) = written {
-        let _ = rustix::fs::unlinkat(&parent, tmp.as_str(), AtFlags::empty());
-        return Err(io(rel, err));
-    }
-    // A folder where the file goes is refused by rename (EISDIR); a link
-    // there is replaced, never written through.
-    rustix::fs::renameat(&parent, tmp.as_str(), &parent, name.as_os_str()).map_err(|e| {
-        let _ = rustix::fs::unlinkat(&parent, tmp.as_str(), AtFlags::empty());
-        io(rel, e)
-    })
+    let n = match written {
+        Ok(n) => n,
+        Err(err) => {
+            let _ = parent.remove_file(&tmp);
+            return Err(shown(&err));
+        }
+    };
+    // A folder where the file goes is refused by the rename (EISDIR); a
+    // link there is replaced (or on Windows refused), never written through.
+    parent.rename(&tmp, parent, name).map_err(|e| {
+        let _ = parent.remove_file(&tmp);
+        shown(&e)
+    })?;
+    Ok(n)
 }
 
 /// Copy output file `rel` to `dst_rel` beneath the workspace root `dst`
 /// (**Save to workspace**, the user's click): never through a link on
 /// either side, never over an existing file unless `replace`; its bytes.
-#[cfg(unix)]
 pub(crate) fn copy_out(
     dir: &Path,
     rel: &Path,
@@ -343,53 +331,27 @@ pub(crate) fn copy_out(
     replace: bool,
 ) -> Result<u64, String> {
     let root = open_root(dir)?;
-    let mut src = crate::download::open_beneath(&root, rel, crate::download::Beneath::Any)
+    let mut src = root
+        .open_beneath(rel, Beneath::Any)
         .map_err(|e| io(rel, e))?;
     if !src.metadata().map_err(|e| io(rel, e))?.is_file() {
         return Err(io(rel, "not a regular file"));
     }
-    let dst_root = File::open(dst).map_err(|e| format!("the workspace root: {e}"))?;
+    let dst_root = confined::open_dir_path(dst)
+        .map(Dir::from_file)
+        .map_err(|e| format!("the workspace root: {e}"))?;
     // Folders made in the workspace are ordinary ones (collaborators on a
     // shared project read them), not the output folder's private ones.
     let (parent, name) = parent_made(&dst_root, dst_rel, 0o755)?;
-    let shown = || dst_rel.display().to_string();
-    match rustix::fs::statat(&parent, name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(st) if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile => {
-            return Err(format!("{}: something other than a file is there", shown()))
+    let shown = |e: &dyn std::fmt::Display| format!("{}: {e}", dst_rel.display());
+    match parent.stat(&name) {
+        Ok(st) if st.kind != Kind::File => {
+            return Err(shown(&"something other than a file is there"))
         }
-        Ok(_) if !replace => return Err(format!("{} already exists", shown())),
+        Ok(_) if !replace => return Err(format!("{} already exists", dst_rel.display())),
         _ => {}
     }
-    let tmp = format!(
-        ".{}.{}.tmp",
-        name.to_string_lossy(),
-        &chimaera_core::generate_token()[..8]
-    );
-    let fd = rustix::fs::openat(
-        &parent,
-        tmp.as_str(),
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_raw_mode(0o644),
-    )
-    .map_err(|e| format!("{}: {e}", shown()))?;
-    let mut out = File::from(fd);
-    let copied = std::io::copy(&mut (&mut src).take(QUOTA), &mut out).and_then(|n| {
-        out.flush()?;
-        Ok(n)
-    });
-    drop(out);
-    let n = match copied {
-        Ok(n) => n,
-        Err(err) => {
-            let _ = rustix::fs::unlinkat(&parent, tmp.as_str(), AtFlags::empty());
-            return Err(format!("{}: {err}", shown()));
-        }
-    };
-    rustix::fs::renameat(&parent, tmp.as_str(), &parent, name.as_os_str()).map_err(|e| {
-        let _ = rustix::fs::unlinkat(&parent, tmp.as_str(), AtFlags::empty());
-        format!("{}: {e}", shown())
-    })?;
-    Ok(n)
+    write_renamed(&parent, &name, 0o644, &mut (&mut src).take(QUOTA), &shown)
 }
 
 /// Whether any component of `rel` is hidden (starts with a dot).
@@ -405,8 +367,6 @@ pub(crate) fn remove(dir: &Path, rel: &Path) -> Result<(), String> {
         return Ok(());
     }
     let root = open_root(dir)?;
-    #[cfg(windows)]
-    let root = crate::download::cap_dir(&root).map_err(|e| io(rel, e))?;
     if rel.as_os_str().is_empty() {
         let mut left = WALK_MAX;
         return empty_folder(&root, &mut left).map_err(|e| io(rel, e));
@@ -415,35 +375,30 @@ pub(crate) fn remove(dir: &Path, rel: &Path) -> Result<(), String> {
     remove_entry(&parent, &name, &mut WALK_MAX.clone()).map_err(|e| io(rel, e))
 }
 
-#[cfg(unix)]
-fn remove_entry(parent: &File, name: &std::ffi::OsStr, left: &mut usize) -> std::io::Result<()> {
-    let st = match rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+/// Remove `name` from `parent`: a folder emptied by its own handle first,
+/// a link (on Windows a junction too) itself, never what it points at.
+/// Each name taken counts against `left`.
+fn remove_entry(parent: &Dir, name: &OsStr, left: &mut usize) -> std::io::Result<()> {
+    let st = match parent.stat(name) {
         Ok(st) => st,
-        Err(rustix::io::Errno::NOENT) => return Ok(()),
-        Err(e) => return Err(e.into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
     };
-    if FileType::from_raw_mode(st.st_mode) == FileType::Directory {
-        let dir = File::from(rustix::fs::openat(
-            parent,
-            name,
-            dir_flags(),
-            Mode::empty(),
-        )?);
-        empty_folder(&dir, left)?;
-        rustix::fs::unlinkat(parent, name, AtFlags::REMOVEDIR)?;
-    } else {
-        rustix::fs::unlinkat(parent, name, AtFlags::empty())?;
+    match st.kind {
+        Kind::Link => parent.remove_link(name),
+        Kind::Dir => {
+            let dir = parent.open_dir(name)?;
+            empty_folder(&dir, left)?;
+            // Windows won't remove a folder a handle still holds.
+            drop(dir);
+            parent.remove_dir(name)
+        }
+        Kind::File | Kind::Other => parent.remove_file(name),
     }
-    Ok(())
 }
 
-#[cfg(unix)]
-fn empty_folder(dir: &File, left: &mut usize) -> std::io::Result<()> {
-    let names: Vec<std::ffi::OsString> = rustix::fs::Dir::read_from(dir)?
-        .filter_map(Result::ok)
-        .map(|e| std::ffi::OsString::from(e.file_name().to_string_lossy().into_owned()))
-        .filter(|n| n != "." && n != "..")
-        .collect();
+fn empty_folder(dir: &Dir, left: &mut usize) -> std::io::Result<()> {
+    let names: Vec<OsString> = dir.entries()?.filter_map(Result::ok).collect();
     for name in names {
         if *left == 0 {
             return Err(std::io::Error::other("too many entries to remove"));
@@ -453,280 +408,6 @@ fn empty_folder(dir: &File, left: &mut usize) -> std::io::Result<()> {
     }
     Ok(())
 }
-
-/// The Windows twins of the descriptor-relative functions above: the same
-/// contracts on cap-std directories, whose every open is beneath the folder
-/// and refuses a junction or symlink (`open_dir_nofollow`,
-/// `FollowSymlinks::No`). Modes are not set: files inherit the folder's
-/// ACL, which is the user's own under the profile.
-#[cfg(windows)]
-mod win {
-    use super::*;
-    use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
-    use cap_std::fs::{Dir, OpenOptions};
-    use std::ffi::{OsStr, OsString};
-
-    fn entry(
-        name: OsString,
-        ty: Option<cap_std::fs::FileType>,
-    ) -> super::super::runtime::wit::Entry {
-        super::super::runtime::wit::Entry {
-            name: name.to_string_lossy().into_owned(),
-            is_dir: ty.is_some_and(|t| t.is_dir()),
-            is_symlink: ty.is_some_and(|t| t.is_symlink()),
-        }
-    }
-
-    pub(crate) fn list(
-        dir: &Path,
-        rel: &Path,
-        cap: usize,
-    ) -> Result<Vec<super::super::runtime::wit::Entry>, String> {
-        let root = open_root(dir)?;
-        let folder = crate::download::open_beneath(&root, rel, crate::download::Beneath::Dir)
-            .and_then(|f| crate::download::cap_dir(&f))
-            .map_err(|e| io(rel, e))?;
-        let mut out = Vec::new();
-        for e in folder.entries().map_err(|e| io(rel, e))? {
-            if out.len() >= cap.min(LIST_MAX) {
-                break;
-            }
-            let e = e.map_err(|e| io(rel, e))?;
-            out.push(entry(e.file_name(), e.file_type().ok()));
-        }
-        out.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(out)
-    }
-
-    pub(crate) fn prune_oldest(dir: &Path, rel: &Path, keep: usize) -> Result<(), String> {
-        let root = open_root(dir)?;
-        let folder = match crate::download::open_beneath(&root, rel, crate::download::Beneath::Dir)
-        {
-            Ok(folder) => crate::download::cap_dir(&folder).map_err(|e| io(rel, e))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(io(rel, e)),
-        };
-        let mut entries = Vec::new();
-        for e in folder.entries().map_err(|e| io(rel, e))? {
-            if entries.len() >= LIST_MAX {
-                break;
-            }
-            let e = e.map_err(|e| io(rel, e))?;
-            let name = e.file_name();
-            // `symlink_metadata`: a link's own time, never its target's.
-            if let Ok(mtime) = folder.symlink_metadata(&name).and_then(|m| m.modified()) {
-                entries.push((mtime.into_std(), name));
-            }
-        }
-        if entries.len() <= keep {
-            return Ok(());
-        }
-        entries.sort_by_key(|(mtime, _)| std::cmp::Reverse(*mtime));
-        let mut left = WALK_MAX;
-        // One that can't go (a log a `keep` job's leftover still holds open)
-        // doesn't stop the rest; the next prune tries again.
-        let mut first = None;
-        for (_, name) in entries.into_iter().skip(keep) {
-            if let Err(e) = remove_entry(&folder, &name, &mut left) {
-                first.get_or_insert_with(|| io(rel, e));
-            }
-        }
-        first.map_or(Ok(()), Err)
-    }
-
-    /// The parent folder of `rel` beneath `root`, made on the way (never
-    /// through a link), and `rel`'s last component.
-    pub(super) fn parent_of(root: &Dir, rel: &Path) -> Result<(Dir, OsString), String> {
-        let mut parts: Vec<&OsStr> = rel
-            .components()
-            .map(|c| match c {
-                Component::Normal(n) => Ok(n),
-                _ => Err(io(rel, "not a plain relative path")),
-            })
-            .collect::<Result<_, _>>()?;
-        let name = parts
-            .pop()
-            .ok_or_else(|| io(rel, "names the folder itself"))?
-            .to_os_string();
-        let mut dir = root.try_clone().map_err(|e| io(rel, e))?;
-        for part in parts {
-            match dir.create_dir(part) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(io(rel, e)),
-            }
-            dir = dir.open_dir_nofollow(part).map_err(|e| io(rel, e))?;
-        }
-        Ok((dir, name))
-    }
-
-    fn root_dir(dir: &Path) -> Result<Dir, String> {
-        crate::download::cap_dir(&open_root(dir)?).map_err(|e| format!("the output folder: {e}"))
-    }
-
-    pub(crate) fn make_dir(dir: &Path, rel: &Path) -> Result<(), String> {
-        let root = root_dir(dir)?;
-        if rel.as_os_str().is_empty() {
-            return Ok(());
-        }
-        let (parent, name) = parent_of(&root, rel)?;
-        match parent.create_dir(&name) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(io(rel, e)),
-        }
-        // It must be a folder, not a link someone left there.
-        parent
-            .open_dir_nofollow(&name)
-            .map(drop)
-            .map_err(|e| io(rel, e))
-    }
-
-    fn create_options(new: bool) -> OpenOptions {
-        let mut options = OpenOptions::new();
-        options.write(true).follow(FollowSymlinks::No);
-        if new {
-            options.create_new(true);
-        } else {
-            options.create(true).truncate(true);
-        }
-        options
-    }
-
-    pub(crate) fn create_file(dir: &Path, rel: &Path) -> Result<File, String> {
-        let root = root_dir(dir)?;
-        let (parent, name) = parent_of(&root, rel)?;
-        parent
-            .open_with(&name, &create_options(false))
-            .map(cap_std::fs::File::into_std)
-            .map_err(|e| io(rel, e))
-    }
-
-    /// Write `bytes` beside `name` under a temporary name and rename it into
-    /// place; `shown` names the target in errors.
-    fn write_renamed(
-        parent: &Dir,
-        name: &OsStr,
-        from: &mut dyn Read,
-        shown: &dyn Fn(&dyn std::fmt::Display) -> String,
-    ) -> Result<u64, String> {
-        let tmp = format!(
-            ".{}.{}.tmp",
-            name.to_string_lossy(),
-            &chimaera_core::generate_token()[..8]
-        );
-        let mut file = parent
-            .open_with(&tmp, &create_options(true))
-            .map(cap_std::fs::File::into_std)
-            .map_err(|e| shown(&e))?;
-        let written = std::io::copy(from, &mut file).and_then(|n| {
-            file.flush()?;
-            Ok(n)
-        });
-        drop(file);
-        let n = match written {
-            Ok(n) => n,
-            Err(err) => {
-                let _ = parent.remove_file(&tmp);
-                return Err(shown(&err));
-            }
-        };
-        // A folder where the file goes is refused by the rename; a link
-        // there is replaced or refused, never written through.
-        parent.rename(&tmp, parent, name).map_err(|e| {
-            let _ = parent.remove_file(&tmp);
-            shown(&e)
-        })?;
-        Ok(n)
-    }
-
-    pub(crate) fn write(dir: &Path, rel: &Path, bytes: &[u8]) -> Result<(), String> {
-        fits(rel, bytes.len())?;
-        let root = root_dir(dir)?;
-        let (parent, name) = parent_of(&root, rel)?;
-        write_renamed(
-            &parent,
-            &name,
-            &mut &bytes[..],
-            &|e: &dyn std::fmt::Display| io(rel, e),
-        )
-        .map(drop)
-    }
-
-    pub(crate) fn copy_out(
-        dir: &Path,
-        rel: &Path,
-        dst: &Path,
-        dst_rel: &Path,
-        replace: bool,
-    ) -> Result<u64, String> {
-        let root = open_root(dir)?;
-        let mut src = crate::download::open_beneath(&root, rel, crate::download::Beneath::Any)
-            .map_err(|e| io(rel, e))?;
-        if !src.metadata().map_err(|e| io(rel, e))?.is_file() {
-            return Err(io(rel, "not a regular file"));
-        }
-        let dst_root = crate::download::open_dir_path(dst)
-            .and_then(|f| crate::download::cap_dir(&f))
-            .map_err(|e| format!("the workspace root: {e}"))?;
-        let (parent, name) = parent_of(&dst_root, dst_rel)?;
-        let shown = |e: &dyn std::fmt::Display| format!("{}: {e}", dst_rel.display());
-        match parent.symlink_metadata(&name) {
-            Ok(meta) if !meta.is_file() || meta.file_type().is_symlink() => {
-                return Err(shown(&"something other than a file is there"))
-            }
-            Ok(_) if !replace => return Err(format!("{} already exists", dst_rel.display())),
-            _ => {}
-        }
-        write_renamed(&parent, &name, &mut (&mut src).take(QUOTA), &shown)
-    }
-
-    pub(super) fn remove_entry(
-        parent: &Dir,
-        name: &OsStr,
-        left: &mut usize,
-    ) -> std::io::Result<()> {
-        let meta = match parent.symlink_metadata(name) {
-            Ok(meta) => meta,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e),
-        };
-        if meta.file_type().is_symlink() {
-            // The link itself (a junction is a directory entry), never what
-            // it points at.
-            return parent.remove_file_or_symlink(name);
-        }
-        if meta.is_dir() {
-            let dir = parent.open_dir_nofollow(name)?;
-            empty_folder(&dir, left)?;
-            drop(dir);
-            parent.remove_dir(name)
-        } else {
-            parent.remove_file(name)
-        }
-    }
-
-    pub(super) fn empty_folder(dir: &Dir, left: &mut usize) -> std::io::Result<()> {
-        let names: Vec<OsString> = dir
-            .entries()?
-            .filter_map(Result::ok)
-            .map(|e| e.file_name())
-            .collect();
-        for name in names {
-            if *left == 0 {
-                return Err(std::io::Error::other("too many entries to remove"));
-            }
-            *left -= 1;
-            remove_entry(dir, &name, left)?;
-        }
-        Ok(())
-    }
-}
-
-#[cfg(windows)]
-pub(crate) use win::{copy_out, create_file, list, make_dir, prune_oldest, write};
-#[cfg(windows)]
-use win::{empty_folder, parent_of, remove_entry};
 
 /// Bytes under `dir`, walking at most `WALK_MAX` entries, never through a
 /// link (blocking); also each top-level entry of each workspace folder, for

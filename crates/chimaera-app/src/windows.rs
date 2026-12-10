@@ -428,7 +428,10 @@ mod tests {
 
     #[test]
     fn a_repeated_window_id_loads_once_and_the_file_is_rewritten() {
-        let dir = std::env::temp_dir().join(format!("chimaera-windows-dup-{}", std::process::id()));
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-windows-dup-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("windows.json");
         let mut first = WindowRecord::new(None, Some("ws-1".into()));
@@ -456,8 +459,10 @@ mod tests {
 
     #[test]
     fn registry_round_trips_and_removes() {
-        let dir =
-            std::env::temp_dir().join(format!("chimaera-windows-test-{}", std::process::id()));
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-windows-test-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("windows.json");
 

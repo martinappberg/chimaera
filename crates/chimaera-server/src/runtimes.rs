@@ -37,7 +37,7 @@
 //! `cursor-agent` launchers above; the real 2026.12.04-3564be9 zip, fetched
 //! 2026-12-06, holds `cursor-agent.cmd` and `.ps1` around a bundled
 //! `node.exe` + `index.js` and no `.exe`, so a spawn runs that node
-//! directly: `chimaera_core::script_launcher`); grok
+//! directly: `chimaera_agent::cursor_launcher`); grok
 //! `grok-<version>-windows-<arch>.exe`. Not installed on Windows: agy's
 //! separate chat runtime (an agy this new chats through `agy acp`) and
 //! grok's optional hook helpers and bundled Git.

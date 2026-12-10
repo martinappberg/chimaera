@@ -144,6 +144,9 @@ jobs:
       - run: bash scripts/build-plugins.sh
       - run: cargo fmt --all --check
       - run: cargo fmt --all --manifest-path plugins/Cargo.toml --check
+      # The app is its own workspace, so `--all` above never reaches it. Its
+      # clippy and tests run in the `windows` job.
+      - run: cargo fmt --all --manifest-path crates/chimaera-app/Cargo.toml --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo clippy --manifest-path plugins/Cargo.toml --all-targets -- -D warnings
       # Check mode: a committed daemon↔UI wire fixture (web-ui/src/lib/net/
@@ -170,9 +173,12 @@ jobs:
           CHIMAERA_BIN: ${{ github.workspace }}/target/debug/chimaera
       - run: cargo test --manifest-path plugins/Cargo.toml
 
-  # The native Windows daemon: the compile/lint/test gate for every
-  # cfg(windows) path (macOS cannot link them), then a live smoke of the real
-  # chimaera.exe -- start, authenticate, round-trip a PowerShell PTY, stop via
+  # The native Windows daemon and app: the compile/lint/test gate for the
+  # cfg(windows) paths of the root workspace and of crates/chimaera-app (its
+  # own workspace, linted and tested here so -D warnings and the Command::new
+  # rule bind it; app.yml's Windows leg still bundles it). The plugins/
+  # workspace has no Windows code and is not built here. Then a live smoke of
+  # the real chimaera.exe -- start, authenticate, round-trip a PowerShell PTY, stop via
   # the session-preserving /api/v1/stop and require the process to exit.
   windows:
     needs: ui-build
@@ -196,6 +202,7 @@ jobs:
           workspaces: |
             .
             plugins
+            crates/chimaera-app
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # Git Bash ships on the runner; the script is the same one the rust job runs.
       - run: bash scripts/build-plugins.sh
@@ -206,6 +213,13 @@ jobs:
       - run: cargo test --workspace --no-fail-fast
         env:
           CHIMAERA_WIRE_FIXTURES: check
+      # The app workspace compiles its own copy of the daemon crates, which
+      # embed the web-ui/dist downloaded above. Expect about 4 minutes more
+      # on a warm cache and 12 or so on a cold one.
+      - run: cargo clippy --all-targets -- -D warnings
+        working-directory: crates/chimaera-app
+      - run: cargo test --no-fail-fast
+        working-directory: crates/chimaera-app
       - name: Native daemon smoke
         shell: pwsh
         run: |

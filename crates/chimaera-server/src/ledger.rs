@@ -704,9 +704,8 @@ pub(crate) fn snapshot(state: &AppState) -> (Vec<LedgerEntry>, HashMap<String, S
 /// `snapshot`, plus the boot entries restore has not settled. Pending is
 /// read first: an entry is live before it settles, so it can be in both
 /// (deduped by id) but never in neither.
-/// What the next ledger write would hold (the Unix-only Mastermind boot
-/// tests).
-#[cfg(all(test, unix))]
+/// What the next ledger write would hold (the Mastermind boot tests).
+#[cfg(test)]
 pub(crate) fn snapshot_for_tests(state: &AppState) -> (Vec<LedgerEntry>, HashMap<String, String>) {
     snapshot_with_pending(state)
 }

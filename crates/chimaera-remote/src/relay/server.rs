@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use chimaera_core::proc::ProcessTree;
+use chimaera_core::proc::{ProcessTree, TreePolicy};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::process::Command;
@@ -331,8 +331,6 @@ fn shell(command: &str) -> Command {
             .unwrap_or_else(|| "/bin/sh".into());
         let mut cmd = Command::from(chimaera_core::proc::command(shell));
         cmd.arg("-c").arg(command);
-        // Its own process group: the handle a hangup needs.
-        cmd.process_group(0);
         cmd
     }
     #[cfg(windows)]
@@ -342,7 +340,6 @@ fn shell(command: &str) -> Command {
         // cmd.exe, in a job that ends with the stream.
         let mut cmd = Command::from(chimaera_core::proc::command("cmd.exe"));
         cmd.raw_arg("/D /S /C").raw_arg(format!("\"{command}\""));
-        cmd.creation_flags(chimaera_core::proc::TREE_CREATION_FLAGS);
         cmd
     }
 }
@@ -371,6 +368,8 @@ async fn exec(mut stream: Stream, command: String, stdin: bool, trees: Trees, ke
     cmd.stdin(if stdin { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // Its own tree: the handle a hangup needs.
+    TreePolicy::default().prepare(cmd.as_std_mut());
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => {
@@ -380,7 +379,7 @@ async fn exec(mut stream: Stream, command: String, stdin: bool, trees: Trees, ke
     };
     let tree = child
         .id()
-        .and_then(|pid| ProcessTree::adopt(pid).ok())
+        .and_then(|pid| TreePolicy::default().take(pid).ok())
         .map(Arc::new);
     if let Some(tree) = &tree {
         lock(&trees).insert(key, Arc::clone(tree));

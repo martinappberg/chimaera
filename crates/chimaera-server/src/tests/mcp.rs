@@ -141,7 +141,7 @@ fn the_mastermind_read_tools_are_annotated_read_only() {
     }
 }
 
-#[cfg(unix)]
+#[cfg(unix)] // its linked shell is an integrated bash
 /// The full agent-side story over MCP: unlinked -> helpful error;
 /// linked -> list, exec (by display name), and journal read all work
 /// and stay scoped.
@@ -242,7 +242,6 @@ async fn mcp_tools_scoped_to_links_and_exec_round_trip() {
     state.sessions.kill(&other).ok();
 }
 
-#[cfg(unix)]
 /// `update_plan` draws the plan card: a chat session's call journals one
 /// `plan` level-set (1-based ids, the three statuses), a malformed call is
 /// refused with the reason, and a terminal session (no chat journal) is told
@@ -451,7 +450,6 @@ async fn update_plan_journals_a_plan_level_set_for_chats_only() {
 }
 
 /// The `open_items` lines in a chat's journal, once there are `want` of them.
-#[cfg(unix)]
 async fn open_items_events(
     state: &Arc<crate::AppState>,
     sid: &str,
@@ -479,7 +477,6 @@ async fn open_items_events(
 }
 
 /// The chat's roster row from GET /sessions.
-#[cfg(unix)]
 async fn roster_row(state: &Arc<crate::AppState>, sid: &str) -> serde_json::Value {
     let (status, list) = request(state, Method::GET, "/api/v1/sessions", None).await;
     assert_eq!(status, StatusCode::OK);
@@ -497,8 +494,6 @@ async fn roster_row(state: &Arc<crate::AppState>, sid: &str) -> serde_json::Valu
 /// not explain itself, clears on [], is absent and refused with the setting
 /// off, refuses a terminal session, and the roster row carries the items
 /// and the plan brief until the chat exits.
-// Its chat runs on `write_fake_claude`, an sh stand-in: Unix-only.
-#[cfg(unix)]
 #[tokio::test]
 async fn open_items_journals_a_stamped_level_set_for_chats_only() {
     let state = test_state();

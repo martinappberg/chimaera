@@ -23,7 +23,7 @@ const AS_DAEMON: &str = "CHIMAERA_TEST_CTRL_BREAK_DETACHED";
 #[test]
 fn terminate_pid_sends_ctrl_break_into_the_childs_own_console() {
     if std::env::var_os(AS_DAEMON).is_some() {
-        return break_a_ping();
+        return break_a_witness();
     }
     let exe = std::env::current_exe().expect("test binary");
     let mut copy = proc::command(exe);
@@ -47,21 +47,67 @@ fn terminate_pid_sends_ctrl_break_into_the_childs_own_console() {
     );
 }
 
-fn break_a_ping() {
+/// Set in the console child that [`break_witness`] is: it reports the break.
+const AS_WITNESS: &str = "CHIMAERA_TEST_CTRL_BREAK_WITNESS";
+/// What the witness prints once its handler is installed, and when a break
+/// reached it. Plain words of this file's own: no program's localized output.
+const READY: &str = "witness: ready";
+const BROKEN: &str = "witness: break";
+
+static BROKEN_IN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+unsafe extern "system" fn on_ctrl(kind: u32) -> i32 {
+    use windows_sys::Win32::System::Console::CTRL_BREAK_EVENT;
+    if kind == CTRL_BREAK_EVENT {
+        BROKEN_IN.store(true, std::sync::atomic::Ordering::Release);
+        return 1;
+    }
+    0
+}
+
+/// Not a test of its own (ignored): the child the real test starts. It
+/// installs a Ctrl+Break handler, says so, and prints when a break arrived.
+#[test]
+#[ignore = "a fixture terminate_pid_sends_ctrl_break_into_the_childs_own_console starts"]
+fn break_witness() {
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+    if std::env::var_os(AS_WITNESS).is_none() {
+        return;
+    }
+    // SAFETY: `on_ctrl` is a plain handler that only stores a flag.
+    assert_ne!(unsafe { SetConsoleCtrlHandler(Some(on_ctrl), 1) }, 0);
+    println!("\n{READY}");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        if BROKEN_IN.load(std::sync::atomic::Ordering::Acquire) {
+            println!("\n{BROKEN}");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn break_a_witness() {
     assert!(
         !proc::terminate_pid(std::process::id()),
         "never this process itself"
     );
-    // ping prints "Control-Break" (and keeps going) on each break: a witness
-    // that the break arrived, with no handler of our own to write.
-    let mut child = proc::command("ping.exe")
-        .args(["-n", "30", "127.0.0.1"])
+    let exe = std::env::current_exe().expect("test binary");
+    let mut child = proc::command(exe)
+        .args([
+            "--exact",
+            "break_witness",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(AS_WITNESS, "1")
         .creation_flags(proc::TREE_CREATION_FLAGS)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn ping");
+        .expect("spawn the witness");
     let tree = proc::ProcessTree::adopt(child.id()).expect("adopt");
     let (lines, seen) = mpsc::channel();
     let stdout = child.stdout.take().expect("stdout");
@@ -83,11 +129,10 @@ fn break_a_ping() {
         }
         false
     };
-    // Its first reply: ping is running and has its handler in place.
-    assert!(wait_for("127.0.0.1:"), "ping never replied");
+    assert!(wait_for(READY), "the witness never installed its handler");
     assert!(proc::terminate_pid(child.id()), "the break was not sent");
-    let arrived = wait_for("Control-Break");
+    let arrived = wait_for(BROKEN);
     tree.kill();
     let _ = child.wait();
-    assert!(arrived, "ping never saw the break");
+    assert!(arrived, "the witness never saw the break");
 }

@@ -251,73 +251,10 @@ fn merge(
     changes
 }
 
-/// A `REG_SZ` (or `REG_EXPAND_SZ`, unexpanded) value under
-/// `HKEY_LOCAL_MACHINE\{path}`, up to 64 KiB.
-#[cfg(windows)]
-pub(crate) fn machine_string(path: &str, name: &str) -> Option<String> {
-    use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
-    use windows_sys::Win32::System::Registry::{
-        RegGetValueW, HKEY_LOCAL_MACHINE, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
-    };
-    let (path, name) = (win::wide(path), win::wide(name));
-    let mut buf = vec![0u16; 256];
-    loop {
-        let mut bytes = (buf.len() * 2) as u32;
-        // SAFETY: the key and value names are NUL-terminated; `bytes` is the
-        // buffer's size in bytes, which RegGetValueW never writes past.
-        let rc = unsafe {
-            RegGetValueW(
-                HKEY_LOCAL_MACHINE,
-                path.as_ptr(),
-                name.as_ptr(),
-                RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND,
-                std::ptr::null_mut(),
-                buf.as_mut_ptr().cast(),
-                &mut bytes,
-            )
-        };
-        let need = (bytes as usize).div_ceil(2);
-        if rc == ERROR_MORE_DATA && need > buf.len() && need <= 32 * 1024 {
-            buf.resize(need, 0);
-            continue;
-        }
-        if rc != ERROR_SUCCESS {
-            return None;
-        }
-        let units = &buf[..need.min(buf.len())];
-        let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
-        return Some(String::from_utf16_lossy(&units[..end]));
-    }
-}
-
-/// A `REG_DWORD` value under `HKEY_LOCAL_MACHINE\{path}`.
-#[cfg(windows)]
-pub(crate) fn machine_dword(path: &str, name: &str) -> Option<u32> {
-    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
-    use windows_sys::Win32::System::Registry::{
-        RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD,
-    };
-    let (path, name) = (win::wide(path), win::wide(name));
-    let mut value = 0u32;
-    let mut bytes = 4u32;
-    // SAFETY: as in `machine_string`, into one DWORD.
-    let rc = unsafe {
-        RegGetValueW(
-            HKEY_LOCAL_MACHINE,
-            path.as_ptr(),
-            name.as_ptr(),
-            RRF_RT_REG_DWORD,
-            std::ptr::null_mut(),
-            (&mut value as *mut u32).cast(),
-            &mut bytes,
-        )
-    };
-    (rc == ERROR_SUCCESS).then_some(value)
-}
-
 #[cfg(windows)]
 mod win {
     use super::{Raw, Vars};
+    use chimaera_core::win::wide;
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE, WAIT_OBJECT_0,
     };
@@ -329,10 +266,6 @@ mod win {
     use windows_sys::Win32::System::Threading::{
         CreateEventW, WaitForMultipleObjects, WaitForSingleObject, INFINITE,
     };
-
-    pub(super) fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(Some(0)).collect()
-    }
 
     /// The largest value read. Windows caps one environment variable at
     /// 32,767 characters, so a larger value can never be one; it is skipped,
@@ -755,17 +688,13 @@ mod tests {
     }
 
     /// The real registry reads to its end: `HKCU\Environment` names at
-    /// least `TEMP` on every Windows profile, and a machine value comes back.
+    /// least `TEMP` on every Windows profile. (The machine-value reads are
+    /// `chimaera_core::win`'s, tested there.)
     #[test]
     fn reads_the_registry_to_its_end() {
         let keys = win::Keys::open();
         let env = keys.read(&[]).expect("read to the end");
         assert!(env.iter().any(|(k, _)| k.eq_ignore_ascii_case("PATH")));
-        assert!(machine_string(
-            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
-            "CurrentBuildNumber"
-        )
-        .is_some_and(|b| b.parse::<u32>().is_ok()));
     }
 
     #[test]

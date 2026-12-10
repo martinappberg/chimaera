@@ -353,7 +353,10 @@ mod tests {
     #[test]
     fn intent_consumes_once_and_expires() {
         // Point the data dir at a private HOME for this test only.
-        let dir = std::env::temp_dir().join(format!("chimaera-intent-test-{}", std::process::id()));
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-intent-test-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         std::env::set_var("CHIMAERA_HOME", &dir);
 

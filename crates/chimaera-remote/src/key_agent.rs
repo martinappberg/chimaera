@@ -150,30 +150,13 @@ fn pipe_names() -> Vec<String> {
 /// user may read it); `None` when the service is not installed.
 #[cfg(windows)]
 fn service_start() -> Option<AgentStart> {
-    use windows_sys::Win32::System::Registry::{
-        RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD,
-    };
-    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
-    let (key, name) = (
-        wide(r"SYSTEM\CurrentControlSet\Services\ssh-agent"),
-        wide("Start"),
-    );
-    let mut value = 0u32;
-    let mut len = std::mem::size_of::<u32>() as u32;
-    // SAFETY: NUL-terminated strings; `value` holds the `len` bytes a DWORD
-    // read may write.
-    let status = unsafe {
-        RegGetValueW(
-            HKEY_LOCAL_MACHINE,
-            key.as_ptr(),
-            name.as_ptr(),
-            RRF_RT_REG_DWORD,
-            std::ptr::null_mut(),
-            (&mut value as *mut u32).cast(),
-            &mut len,
-        )
-    };
-    (status == 0).then(|| AgentStart::from_registry(value))
+    use chimaera_core::win::{reg_dword, Hive};
+    reg_dword(
+        Hive::LocalMachine,
+        r"SYSTEM\CurrentControlSet\Services\ssh-agent",
+        "Start",
+    )
+    .map(AgentStart::from_registry)
 }
 
 #[cfg(test)]

@@ -255,18 +255,15 @@ impl<P: Progress> Operation<P> {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        #[cfg(unix)]
-        run.command.process_group(0);
-        #[cfg(windows)]
-        run.command
-            .creation_flags(chimaera_core::proc::TREE_CREATION_FLAGS);
-        let mut child = run.command.spawn()?;
-        let Some(pid) = child.id() else {
-            return Err(io::Error::other("the process ended before it started"));
-        };
-        // A tree the engine can't stop is not run: kill_on_drop ends the
-        // leader as `child` drops.
-        let group = Group(Some(chimaera_core::proc::ProcessTree::adopt(pid)?));
+        // A tree the engine can't stop is not run.
+        let (mut child, tree) = chimaera_core::proc::spawn_tree_with(
+            &mut run.command,
+            chimaera_core::proc::TreePolicy::default(),
+            tokio::process::Command::as_std_mut,
+            tokio::process::Command::spawn,
+            tokio::process::Child::id,
+        )?;
+        let group = Group(Some(tree));
         let stdout = child.stdout.take().expect("piped");
         let stderr = child.stderr.take().expect("piped");
         let stdin = match terminal {

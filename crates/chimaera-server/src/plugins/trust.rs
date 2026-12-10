@@ -1371,9 +1371,7 @@ mod tests {
 
         // `hosts`: one name (most System32 files are also linked into
         // WinSxS), owned by SYSTEM in a TrustedInstaller folder.
-        let hosts = std::env::var_os("SystemRoot")
-            .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
-            .join(r"System32\drivers\etc\hosts");
+        let hosts = chimaera_core::win::system_dir().join(r"drivers\etc\hosts");
         machine::vetted(&hosts).expect("a system file is an administrator's");
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -657,8 +657,9 @@ mod tests {
             "s-1",
             "--header",
             "/run/a b/s-1-statusline.hdr",
-            "--passthrough",
-            "my-line --help",
+            "--passthrough-file",
+            "/run/a b/s-1-statusline.user",
+            "--help",
         ];
         match Cli::try_parse_from(line).unwrap().command {
             Command::AgentHook { args } => assert_eq!(args, line[2..]),

@@ -34,6 +34,22 @@ test('flags without it fail, with their line', () => {
   ]);
 });
 
+test('a flag that is masked off, negated or only mentioned fails', () => {
+  const src = `fn a(cmd: &mut Command) {
+    cmd.creation_flags(flags & !CREATE_NO_WINDOW);
+    cmd.creation_flags(flags & CREATE_NO_WINDOW);
+    cmd.creation_flags(CREATE_SUSPENDED | !CREATE_NO_WINDOW);
+    cmd.creation_flags(has(CREATE_NO_WINDOW));
+    cmd.creation_flags(CREATE_NO_WINDOW_EXTRA);
+    cmd.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
+    cmd.creation_flags((CREATE_SUSPENDED | chimaera_core::CREATE_NO_WINDOW));
+}`;
+  assert.deepEqual(
+    checkSource(src).map((p) => p.line),
+    [2, 3, 4, 5, 6],
+  );
+});
+
 test('a console-ok comment on the line or the line above excuses a call', () => {
   const src = `fn a(cmd: &mut Command) {
     // console-ok: the user asked for a visible console

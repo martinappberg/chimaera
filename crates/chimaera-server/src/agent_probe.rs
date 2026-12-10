@@ -541,7 +541,7 @@ impl GroupKill {
         Self(
             child
                 .id()
-                .and_then(|pid| chimaera_core::proc::ProcessTree::adopt(pid).ok()),
+                .and_then(|pid| chimaera_core::proc::TreePolicy::default().take(pid).ok()),
         )
     }
 }
@@ -554,13 +554,9 @@ impl Drop for GroupKill {
     }
 }
 
-/// Make `cmd`'s child lead its own kill tree: a process group on Unix, the
-/// creation flags a Job Object needs on Windows ([`GroupKill::of`]).
+/// Make `cmd`'s child lead its own kill tree ([`GroupKill::of`] takes it).
 pub(crate) fn own_tree(cmd: &mut tokio::process::Command) -> &mut tokio::process::Command {
-    #[cfg(unix)]
-    cmd.process_group(0);
-    #[cfg(windows)]
-    cmd.creation_flags(chimaera_core::proc::TREE_CREATION_FLAGS);
+    chimaera_core::proc::TreePolicy::default().prepare(cmd.as_std_mut());
     cmd
 }
 
@@ -594,8 +590,10 @@ async fn run_until(mut cmd: tokio::process::Command, limit: Duration, login_shel
     // Declared after `child`, so on an abandoned probe they drop first; only
     // one of them holds the group.
     let (kill, shell) = if login_shell {
-        let pid = child.id().map(|pid| nix::unistd::Pid::from_raw(pid as i32));
-        (GroupKill(None), crate::launcher::ShellProbeGroup(pid))
+        (
+            GroupKill(None),
+            crate::launcher::ShellProbeGroup::of(&child),
+        )
     } else {
         (
             GroupKill::of(&child),
@@ -2431,7 +2429,7 @@ mod tests {
 
     #[test]
     fn synced_skills_come_from_the_signed_in_accounts_folder() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-synced-{}-{}",
             std::process::id(),
             chimaera_core::generate_token()
@@ -2625,7 +2623,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_login_shell_batch_past_its_deadline_is_hung_up_on() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-probe-hup-{}-{}",
             std::process::id(),
             chimaera_core::generate_token()

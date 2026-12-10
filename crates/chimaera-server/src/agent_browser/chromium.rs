@@ -1356,7 +1356,7 @@ fn start_with_pipe(exe: &Path, args: Vec<String>) -> Result<Started, BrowserErro
     // what we read.
     let (child_in, our_out) = cloexec_pipe().map_err(|e| io("pipe", e))?;
     let (our_in, child_out) = cloexec_pipe().map_err(|e| io("pipe", e))?;
-    cmd.process_group(0);
+    chimaera_core::proc::TreePolicy::default().prepare(cmd.as_std_mut());
     let (r, w) = (child_in.as_raw_fd(), child_out.as_raw_fd());
     // SAFETY: only async-signal-safe libc calls between fork and exec.
     // Both fds are first copied above 10 so the dup2 onto 3 and 4 can't
@@ -1377,8 +1377,9 @@ fn start_with_pipe(exe: &Path, args: Vec<String>) -> Result<Started, BrowserErro
     drop(child_out);
     let reader = PipeIn::from_owned_fd(our_in).map_err(|e| io("pipe", e))?;
     let writer = PipeOut::from_owned_fd(our_out).map_err(|e| io("pipe", e))?;
-    // The group is the child's pid (`process_group(0)`).
-    let tree = child.id().and_then(|pid| ProcessTree::adopt(pid).ok());
+    let tree = child
+        .id()
+        .and_then(|pid| chimaera_core::proc::TreePolicy::default().take(pid).ok());
     Ok(Started {
         child,
         tree,

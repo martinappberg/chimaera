@@ -325,6 +325,9 @@ struct Bed {
 
 impl Bed {
     async fn new(label: &str) -> Bed {
+        // The installer runs in a daemon whose state set the launcher
+        // redirect (`AppState::new`); these tests make no state.
+        chimaera_agent::cursor_launcher::install();
         let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-install-{label}-{}",
             &chimaera_core::generate_token()[..8]
@@ -1114,7 +1117,7 @@ async fn cursor_lands_as_its_own_installer_lays_it_out() {
         // What a spawn of that launcher runs: the release's own node, so
         // the install's version check above went through no cmd.exe.
         let launch =
-            chimaera_core::script_launcher::redirect(dir.join("cursor-agent.cmd").as_os_str())
+            chimaera_agent::cursor_launcher::redirect(dir.join("cursor-agent.cmd").as_os_str())
                 .expect("the launcher runs its node");
         assert_eq!(launch.program, tree.join("node.exe"));
         assert_eq!(launch.args, [tree.join("index.js").into_os_string()]);

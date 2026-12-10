@@ -856,9 +856,23 @@ const SHELL_END_GRACE: Duration = Duration::from_millis(1000);
 /// owned. HUP and nothing after it: there is no one left to hold the child
 /// through a grace, and an outright SIGKILL here is how an rc tool's lock
 /// was left behind for the next start to wait on. A shell that ran out of
-/// time goes through [`end_shell_group`], which does follow up.
+/// time goes through [`end_shell_group`], which does follow up. `None` once
+/// the leader is reaped.
 #[cfg(unix)]
-pub(crate) struct ShellProbeGroup(pub(crate) Option<nix::unistd::Pid>);
+pub(crate) struct ShellProbeGroup(pub(crate) Option<chimaera_core::proc::ProcessTree>);
+
+#[cfg(unix)]
+impl ShellProbeGroup {
+    /// The group of `child`, spawned a moment ago from a command given its
+    /// own group (`TreePolicy::prepare`).
+    pub(crate) fn of(child: &tokio::process::Child) -> Self {
+        Self(
+            child
+                .id()
+                .and_then(|pid| chimaera_core::proc::TreePolicy::default().take(pid).ok()),
+        )
+    }
+}
 
 /// Start a login shell with the signals that end it at their defaults. A
 /// daemon started detached ignores SIGHUP (`serve --daemonize`, a WSL daemon
@@ -903,15 +917,14 @@ pub(crate) fn default_signals(cmd: &mut tokio::process::Command) {
 /// ours, so the late SIGKILL can never land on a recycled id.
 #[cfg(unix)]
 pub(crate) fn end_shell_group(mut group: ShellProbeGroup, child: tokio::process::Child) {
-    use nix::sys::signal::{killpg, Signal};
-    let Some(pgid) = group.0.take() else {
+    let Some(tree) = group.0.take() else {
         return; // Already reaped: nothing left that is ours to signal.
     };
-    let _ = killpg(pgid, Signal::SIGHUP);
+    tree.hangup();
     tokio::spawn(async move {
         let mut child = child;
         tokio::time::sleep(SHELL_END_GRACE).await;
-        let _ = killpg(pgid, Signal::SIGKILL);
+        tree.kill();
         // Do not extend anyone's deadline on a process stuck in
         // uninterruptible filesystem IO: this task waits, no caller does.
         let _ = child.wait().await;
@@ -921,8 +934,8 @@ pub(crate) fn end_shell_group(mut group: ShellProbeGroup, child: tokio::process:
 #[cfg(unix)]
 impl Drop for ShellProbeGroup {
     fn drop(&mut self) {
-        if let Some(group) = self.0 {
-            let _ = nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGHUP);
+        if let Some(tree) = &self.0 {
+            tree.hangup();
         }
     }
 }
@@ -1006,8 +1019,8 @@ async fn probe_login_shell_all(shell: &str, bins: &[&str], timeout: Duration) ->
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .process_group(0)
         .kill_on_drop(true);
+    chimaera_core::proc::TreePolicy::default().prepare(command.as_std_mut());
     default_signals(&mut command);
     let mut child = command.spawn().map_err(|e| {
         ShellProbeError::new(
@@ -1015,7 +1028,7 @@ async fn probe_login_shell_all(shell: &str, bins: &[&str], timeout: Duration) ->
             format!("Your login shell ({shell}) couldn't start: {e}."),
         )
     })?;
-    let mut group = ShellProbeGroup(child.id().map(|pid| nix::unistd::Pid::from_raw(pid as i32)));
+    let mut group = ShellProbeGroup::of(&child);
     let stdout = child.stdout.take().expect("piped stdout");
     let work = async {
         let mut bytes = Vec::new();
@@ -2118,7 +2131,7 @@ fn toml_basic_string(s: &str) -> String {
 /// every argument: std refuses one with a newline, and `"`, `%`, `&` in a
 /// `-c key="…"` override or a prompt don't survive its quoting. Cursor's
 /// `cursor-agent.cmd` is no npm shim and stays in `argv[0]`: the spawn
-/// itself runs it as its bundled node (`chimaera_core::script_launcher`).
+/// itself runs it as its bundled node (`chimaera_agent::cursor_launcher`).
 #[cfg(windows)]
 pub(crate) fn wrap_login_shell(_shell: &str, argv: Vec<String>) -> Vec<String> {
     unwrap_npm_shim(argv)

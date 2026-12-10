@@ -1910,7 +1910,7 @@ mod tests {
 
     #[test]
     fn trips_round_trip_through_their_file_and_stay_capped() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-office-test-{}",
             &chimaera_core::generate_token()[..12]
         ));

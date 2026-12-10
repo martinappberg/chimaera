@@ -517,7 +517,7 @@ fn drive_roots() -> Vec<(String, String)> {
         .map(|i| char::from(b'A' + i))
         .filter(|letter| {
             let root = format!("{letter}:\\");
-            let wide: Vec<u16> = root.encode_utf16().chain(Some(0)).collect();
+            let wide = chimaera_core::win::wide(&root);
             // SAFETY: `wide` is a NUL-terminated root path that outlives the
             // call. The answer comes from the drive's mapping, not the server.
             let remote = unsafe { GetDriveTypeW(wide.as_ptr()) } == DRIVE_REMOTE;
@@ -1307,8 +1307,7 @@ pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
 /// (blocking): an upload's and a plugin tool unpack's room to land.
 #[cfg(windows)]
 pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
-    use std::os::windows::ffi::OsStrExt;
-    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+    let wide = chimaera_core::win::wide(dir);
     let mut avail = 0u64;
     // SAFETY: `wide` is NUL-terminated and outlives the call; the out
     // pointer is a live u64 and the two optional ones are null.
@@ -1663,7 +1662,7 @@ fn rename_into_place(
 /// (no backup file is asked for), so the rename that follows is safe.
 #[cfg(windows)]
 fn replace_keeping_identity(tmp: &Path, target: &Path) -> bool {
-    use std::os::windows::ffi::OsStrExt;
+    use chimaera_core::win::wide;
     use windows_sys::Win32::Storage::FileSystem::{
         ReplaceFileW, REPLACEFILE_IGNORE_ACL_ERRORS, REPLACEFILE_IGNORE_MERGE_ERRORS,
         REPLACEFILE_WRITE_THROUGH,
@@ -1671,12 +1670,6 @@ fn replace_keeping_identity(tmp: &Path, target: &Path) -> bool {
     if !std::fs::symlink_metadata(target).is_ok_and(|m| m.is_file()) {
         return false;
     }
-    let wide = |p: &Path| -> Vec<u16> {
-        p.as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    };
     let (replaced, replacement) = (wide(target), wide(tmp));
     // SAFETY: both names are NUL-terminated UTF-16 that outlive the call;
     // the backup name and the two reserved pointers are null as documented.

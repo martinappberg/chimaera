@@ -8,7 +8,7 @@
 //! through PATHEXT and by Git Bash alike; its header says why it is not a
 //! `.cmd`. The `.shim` beside it is a few `key=value` lines: the explicit
 //! path, the managed program and how a spawn starts it (Cursor's bundled
-//! `node.exe index.js`, `chimaera_core::script_launcher`), the managed
+//! `node.exe index.js`, `chimaera_agent::cursor_launcher`), the managed
 //! install's updater pins and arguments, the theme arguments. The shim
 //! resolves the same way the Unix one does: the explicit setting, then the
 //! user's own install on PATH, then the managed one.
@@ -24,7 +24,7 @@ use std::path::Path;
 #[cfg(windows)]
 use std::path::PathBuf;
 
-use chimaera_core::script_launcher::Redirect;
+use chimaera_core::proc::Redirect;
 
 use crate::agents::AgentKind;
 use crate::runtimes::{cursor_no_auto_update_known, managed_agent_env, managed_tui_args};
@@ -144,7 +144,7 @@ pub(super) fn write_all(
         let text = if explicit.is_some() || managed.is_some() {
             let redirect = managed
                 .as_deref()
-                .and_then(|m| chimaera_core::script_launcher::redirect(m.as_os_str()));
+                .and_then(|m| chimaera_agent::cursor_launcher::redirect(m.as_os_str()));
             let text = config(
                 kind,
                 shim_dir,
@@ -442,10 +442,9 @@ mod run_tests {
         /// Run `<shims>\<bin>.exe` with `args`, PATH = the shim dir, then
         /// `path`, then System32; a home of the fixture's own.
         fn run(&self, bin: &str, args: &[&str], path: &[&Path], env: &[(&str, &str)]) -> Output {
-            let system = std::env::var_os("SystemRoot").unwrap();
             let mut dirs = vec![self.shims.clone()];
             dirs.extend(path.iter().map(|p| p.to_path_buf()));
-            dirs.push(Path::new(&system).join("System32"));
+            dirs.push(chimaera_core::win::system_dir());
             let mut command = Command::new(self.shims.join(format!("{bin}.exe")));
             command
                 .args(args)
@@ -592,10 +591,9 @@ mod run_tests {
         f.install(AgentKind::Codex);
         f.write(&HashMap::new());
         assert!(f.shims.join("codex.exe").is_file() && f.shims.join("codex.shim").is_file());
-        let system = std::env::var_os("SystemRoot").unwrap();
         let mut running = Command::new(f.shims.join("codex.exe"))
             .env("SHIM_ECHO_SLEEP_MS", "3000")
-            .env("PATH", Path::new(&system).join("System32"))
+            .env("PATH", chimaera_core::win::system_dir())
             .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap();

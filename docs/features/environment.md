@@ -107,6 +107,12 @@ has no shell to source it in.
   variables) wins over the prelude. PATH: the shim dir first, then any directory the spawn
   added, then the prelude's PATH, which keeps what it prepended. A variable the prelude removes
   is not carried.
+- **PowerShell 7's module path.** A daemon started from a PowerShell 7 window inherits a
+  `PSModulePath` of 7's module folders, and Windows PowerShell started with it loads 7's
+  modules and fails (`Get-ExecutionPolicy` errors). At start the daemon drops a `PSModulePath`
+  that names 7's folders (`chimaera_core::win::drop_powershell7_module_path`), so each
+  PowerShell builds its own from the registry; one with Windows PowerShell's folders only is
+  kept.
 - **Bounds and failure.** 30 seconds for the whole run, profiles included (Windows PowerShell
   alone took 9 seconds to start on a loaded host), and 512 KB of output per run; past either
   the process tree is ended

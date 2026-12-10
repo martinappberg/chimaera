@@ -128,11 +128,11 @@ pub(crate) fn spawn_path(shims: &str, inherited: &str) -> String {
 }
 
 /// Windows lists PATH with `;`, and its fixed default is the system
-/// directories under `%SystemRoot%`.
+/// directories under the Windows folder (`chimaera_core::win::windows_dir`).
 #[cfg(windows)]
 pub(crate) fn spawn_path(shims: &str, inherited: &str) -> String {
     if inherited.is_empty() {
-        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let root = chimaera_core::win::windows_dir().display();
         format!(r"{shims};{root}\System32;{root};{root}\System32\WindowsPowerShell\v1.0")
     } else {
         format!("{shims};{inherited}")

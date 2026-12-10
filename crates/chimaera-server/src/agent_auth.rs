@@ -291,7 +291,9 @@ async fn run_probe(state: &Arc<AppState>, kind: AgentKind, bin: &Path) -> Option
     let mut child = cmd.spawn().ok()?;
     // Dropping it never kills: only the deadline below does, while the
     // leader is unreaped.
-    let tree = chimaera_core::proc::ProcessTree::adopt(child.id()?).ok()?;
+    let tree = chimaera_core::proc::TreePolicy::default()
+        .take(child.id()?)
+        .ok()?;
     let stdout = child.stdout.take()?;
     let stderr = child.stderr.take()?;
     let work = async {

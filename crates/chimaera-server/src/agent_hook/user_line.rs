@@ -85,7 +85,8 @@ fn run_user_line(
     // instead ([`kill_line_tree`]). Windows puts it in a job that ends with
     // this process while the run waits on it: an agent ends a run that a
     // newer repaint replaced with `taskkill /T`, which misses a grandchild
-    // whose parent already exited, and the job takes that one along.
+    // whose parent already exited, and the job takes that one along. Not
+    // `proc::spawn_tree`, whose Unix arm would give the line a group.
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -106,7 +107,7 @@ fn run_user_line(
     let tree = chimaera_core::proc::ProcessTree::adopt(child.id()).ok();
     #[cfg(windows)]
     if let Some(tree) = &tree {
-        tree.end_with_owner().ok();
+        tree.set_end_with_owner(true).ok();
     }
     let deadline = Instant::now() + limit;
     let stdin = child.stdin.take();
@@ -179,7 +180,7 @@ fn run_user_line(
     // would under the agent.
     #[cfg(windows)]
     if let Some(tree) = &tree {
-        tree.outlive_owner().ok();
+        tree.set_end_with_owner(false).ok();
     }
     match child.wait() {
         Ok(status) => exit_code(status),
@@ -413,96 +414,18 @@ fn comspec() -> PathBuf {
     std::env::var_os("ComSpec")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| {
-            let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-            PathBuf::from(root).join("System32").join("cmd.exe")
-        })
+        .unwrap_or_else(|| chimaera_core::win::system_dir().join("cmd.exe"))
 }
 
 /// The executable of this process's parent, while it runs: the shell an
 /// agent ran this command through. `None` when it has exited or can't be
 /// read, or when the parent id now names a process started after this one
-/// (the id was reused).
-///
-/// The one parent-process lookup outside `chimaera_core::proc`, whose
-/// snapshot walk, creation-time check and image query are private to it;
-/// this asks for one process's parent, through one handle that pins it.
+/// (the id was reused). Read through the one handle that pins the parent.
 #[cfg(windows)]
 fn parent_shell_image() -> Option<PathBuf> {
-    use std::ffi::OsString;
-    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-        TH32CS_SNAPPROCESS,
-    };
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
-        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-
-    let own = std::process::id();
-    // SAFETY: a process snapshot; the handle is closed below.
-    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-    if snapshot == INVALID_HANDLE_VALUE {
-        return None;
-    }
-    let mut parent = None;
-    // SAFETY: zeroed is a valid PROCESSENTRY32W; dwSize is set before use.
-    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
-    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-    // SAFETY: the snapshot handle is open and `entry` is sized.
-    let mut more = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
-    while more {
-        if entry.th32ProcessID == own {
-            parent = Some(entry.th32ParentProcessID);
-            break;
-        }
-        // SAFETY: as above.
-        more = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
-    }
-    // SAFETY: closing the snapshot handle this function opened.
-    unsafe { CloseHandle(snapshot) };
-    let parent = parent.filter(|pid| *pid != 0)?;
-
-    let created = |process| {
-        let zero = FILETIME {
-            dwLowDateTime: 0,
-            dwHighDateTime: 0,
-        };
-        let (mut creation, mut exit, mut kernel, mut user) = (zero, zero, zero, zero);
-        // SAFETY: the handle is open with query rights; the four FILETIMEs
-        // outlive the call.
-        let ok =
-            unsafe { GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user) };
-        (ok != 0)
-            .then(|| (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
-    };
-    // SAFETY: opening a process for limited queries; closed below.
-    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, parent) };
-    if process.is_null() {
-        return None;
-    }
-    // SAFETY: the pseudo handle needs no closing.
-    let ours = created(unsafe { GetCurrentProcess() });
-    let image = (|| {
-        if created(process)? > ours? {
-            return None;
-        }
-        let mut name = vec![0u16; 32 * 1024];
-        let mut len = name.len() as u32;
-        // SAFETY: the handle is open; `name` holds `len` UTF-16 units and
-        // outlives the call, which writes back how many it used.
-        let ok = unsafe {
-            QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, name.as_mut_ptr(), &mut len)
-        };
-        (ok != 0).then(|| {
-            use std::os::windows::ffi::OsStringExt;
-            PathBuf::from(OsString::from_wide(&name[..len as usize]))
-        })
-    })();
-    // SAFETY: closing the handle this function opened.
-    unsafe { CloseHandle(process) };
-    image
+    use std::os::windows::io::AsHandle;
+    let (_, parent) = chimaera_core::win::open_parent()?;
+    chimaera_core::win::image_path(parent.as_handle())
 }
 
 /// Write the input to the user's line: what was read, then the rest of
@@ -839,8 +762,7 @@ mod tests {
             );
             (code, String::from_utf8_lossy(&out).trim_end().to_string())
         };
-        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
-        let powershell = system.join(r"WindowsPowerShell\v1.0\powershell.exe");
+        let powershell = chimaera_core::win::windows_powershell();
         assert_eq!(
             run(
                 ShellKind::PowerShell,

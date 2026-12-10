@@ -10,11 +10,12 @@
 pub mod cluster;
 pub mod paths;
 pub mod proc;
-pub mod script_launcher;
 pub mod shellint;
 pub mod slurm;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+#[cfg(windows)]
+pub mod win;
 
 use std::io::ErrorKind;
 use std::io::Write;
@@ -328,13 +329,15 @@ pub fn login_shell() -> String {
 }
 
 /// The user's interactive shell on Windows: PowerShell 7 (`pwsh.exe`) when it
-/// is on `PATH`, else Windows PowerShell, else `%COMSPEC%` (cmd.exe).
+/// is on `PATH`, else Windows PowerShell (by its System32 path, never one a
+/// PATH folder holds), else `%COMSPEC%` (cmd.exe).
 #[cfg(windows)]
 pub fn login_shell() -> String {
     if let Some(pwsh) = paths::find_on_path("pwsh.exe", None) {
         return pwsh.to_string_lossy().into_owned();
     }
-    if let Some(ps) = paths::find_on_path("powershell.exe", None) {
+    let ps = win::windows_powershell();
+    if ps.is_file() {
         return ps.to_string_lossy().into_owned();
     }
     std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string())

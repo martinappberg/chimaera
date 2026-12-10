@@ -308,10 +308,11 @@ impl Session {
                 let program = argv
                     .first()
                     .ok_or_else(|| anyhow::anyhow!("empty command"))?;
-                // A Cursor launcher runs as its bundled node here too, as
-                // in every other spawn (`chimaera_core::script_launcher`).
+                // A launcher the process redirects (the daemon's: Cursor's
+                // `cursor-agent.cmd`) runs as its program here too, as in
+                // every other spawn (`chimaera_core::proc::launcher_redirect`).
                 let mut cmd =
-                    match chimaera_core::script_launcher::redirect(std::ffi::OsStr::new(program)) {
+                    match chimaera_core::proc::launcher_redirect(std::ffi::OsStr::new(program)) {
                         Some(redirect) => {
                             let mut cmd = CommandBuilder::new(&redirect.program);
                             cmd.args(&redirect.args);
@@ -775,7 +776,7 @@ impl Session {
     #[cfg(windows)]
     pub(crate) fn hang_up(&self) {
         if let Some(tree) = &self.tree {
-            if let Err(e) = tree.outlive_owner() {
+            if let Err(e) = tree.set_end_with_owner(false) {
                 tracing::warn!(session = %self.id, error = %e, "programs started in the terminal may end with it");
             }
         }

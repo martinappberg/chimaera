@@ -17,6 +17,8 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 async fn exercise(adapter: AcpAdapter, env: &str, args: &[&str]) {
     let bin = std::env::var(env).expect("set the ACP test executable path");
+    // As the daemon does: Cursor's Windows launcher starts as its node.
+    chimaera_agent::cursor_launcher::install();
     let dir = tempfile::tempdir().unwrap();
     let manager = Arc::new(ChatManager::new(
         dir.path().join("journal"),

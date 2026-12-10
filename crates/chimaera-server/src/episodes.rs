@@ -2023,7 +2023,7 @@ mod tests {
     fn scratch(label: &str) -> PathBuf {
         use std::sync::atomic::{AtomicU64, Ordering};
         static N: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-server-test-{}-{label}-{}",
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)

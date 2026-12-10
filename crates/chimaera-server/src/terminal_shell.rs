@@ -230,9 +230,7 @@ fn display_name(path: &str) -> String {
 fn detect() -> Vec<PathBuf> {
     use chimaera_core::paths::find_on_path;
     let env_path = |name: &str| std::env::var_os(name).map(PathBuf::from);
-    let windir = env_path("SystemRoot")
-        .or_else(|| env_path("windir"))
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let system = chimaera_core::win::system_dir();
     let mut found = Vec::new();
 
     if let Some(pwsh) = find_on_path("pwsh.exe", None) {
@@ -243,11 +241,8 @@ fn detect() -> Vec<PathBuf> {
             push_unique(&mut found, base.join(r"PowerShell\7\pwsh.exe"));
         }
     }
-    push_unique(
-        &mut found,
-        windir.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
-    );
-    let cmd = env_path("COMSPEC").unwrap_or_else(|| windir.join(r"System32\cmd.exe"));
+    push_unique(&mut found, chimaera_core::win::windows_powershell());
+    let cmd = env_path("COMSPEC").unwrap_or_else(|| system.join("cmd.exe"));
     push_unique(&mut found, cmd);
     // Claude Code's own lookup first (`git_bash`), so the Git Bash Settings
     // lists is the one the Claude row's notice speaks of; then installs that
@@ -260,7 +255,7 @@ fn detect() -> Vec<PathBuf> {
         push_unique(&mut found, root.join(r"bin\bash.exe"));
     }
     if wsl_has_distro() {
-        push_unique(&mut found, windir.join(r"System32\wsl.exe"));
+        push_unique(&mut found, system.join("wsl.exe"));
     }
     found
 }
@@ -305,39 +300,13 @@ fn git_roots() -> Vec<PathBuf> {
 /// how to install one.
 #[cfg(windows)]
 fn wsl_has_distro() -> bool {
-    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
-    use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
-    };
-    let path: Vec<u16> = r"Software\Microsoft\Windows\CurrentVersion\Lxss"
-        .encode_utf16()
-        .chain(Some(0))
-        .collect();
-    let mut key: HKEY = std::ptr::null_mut();
-    // SAFETY: `path` is NUL-terminated and outlives the call; `key` is
-    // written only on success.
-    let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, KEY_READ, &mut key) };
-    if rc != ERROR_SUCCESS {
-        return false;
-    }
-    let mut name = [0u16; 256];
-    let mut len = name.len() as u32;
-    // SAFETY: `name` is as long as `len` says; the key is open.
-    let rc = unsafe {
-        RegEnumKeyExW(
-            key,
-            0,
-            name.as_mut_ptr(),
-            &mut len,
-            std::ptr::null(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
-    };
-    // SAFETY: opened above, closed once.
-    unsafe { RegCloseKey(key) };
-    rc == ERROR_SUCCESS
+    use chimaera_core::win::{reg_subkeys, Hive};
+    !reg_subkeys(
+        Hive::CurrentUser,
+        r"Software\Microsoft\Windows\CurrentVersion\Lxss",
+        1,
+    )
+    .is_empty()
 }
 
 /// The shells on this host: `/etc/shells` (the OS's list of login shells),
@@ -522,6 +491,8 @@ mod tests {
                 })
                 .expect("Claude Code's Git Bash is listed");
             assert!(same_program(first_bash, &claudes), "{found:?}");
+        } else {
+            eprintln!("skipped the Git Bash order: Claude Code finds no Git Bash on this host");
         }
     }
 }

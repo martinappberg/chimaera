@@ -175,59 +175,24 @@ fn helper_prompt(args: &[String]) -> String {
     }
 }
 
-/// End the ssh that ran this helper (its parent, checked by image name so a
-/// recycled pid is never hit). Best effort: if the parent is not ssh, the
-/// cancel degrades to ssh's own "no answer" — it asks again.
+/// End the ssh that ran this helper: its parent, only while that is still
+/// the process that started it (created no later than this one) and its
+/// image is ssh, held open meanwhile so its pid can't be reused. Best
+/// effort: if the parent is not ssh, the cancel degrades to ssh's own "no
+/// answer" — it asks again.
 #[cfg(windows)]
 fn end_asking_ssh() {
-    if let Some(pid) = parent_process()
-        .filter(|(_, image)| image.eq_ignore_ascii_case("ssh.exe"))
-        .map(|(pid, _)| pid)
-    {
-        chimaera_core::proc::kill_pid(pid);
-    }
-}
-
-/// This process's parent: its pid and image name, from one process snapshot.
-#[cfg(windows)]
-fn parent_process() -> Option<(u32, String)> {
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-        TH32CS_SNAPPROCESS,
+    use std::os::windows::io::AsHandle;
+    let Some((pid, parent)) = chimaera_core::win::open_parent() else {
+        return;
     };
-
-    let me = std::process::id();
-    // SAFETY: a snapshot handle checked against INVALID_HANDLE_VALUE, walked
-    // with a correctly sized entry, and closed exactly once.
-    unsafe {
-        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snapshot == INVALID_HANDLE_VALUE {
-            return None;
-        }
-        let mut entries: Vec<(u32, u32, String)> = Vec::new();
-        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
-        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        let mut more = Process32FirstW(snapshot, &mut entry) != 0;
-        while more {
-            let len = entry
-                .szExeFile
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(entry.szExeFile.len());
-            entries.push((
-                entry.th32ProcessID,
-                entry.th32ParentProcessID,
-                String::from_utf16_lossy(&entry.szExeFile[..len]),
-            ));
-            more = Process32NextW(snapshot, &mut entry) != 0;
-        }
-        CloseHandle(snapshot);
-        let parent = entries.iter().find(|(pid, _, _)| *pid == me)?.1;
-        entries
-            .into_iter()
-            .find(|(pid, _, _)| *pid == parent)
-            .map(|(pid, _, image)| (pid, image))
+    let is_ssh = chimaera_core::win::image_path(parent.as_handle()).is_some_and(|image| {
+        image
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("ssh.exe"))
+    });
+    if is_ssh {
+        chimaera_core::proc::kill_pid(pid);
     }
 }
 
@@ -1124,13 +1089,16 @@ mod portable_tests {
         }
     }
 
-    /// The cancel path's parent lookup finds a real, different process.
+    /// The cancel path's parent lookup finds a real, different process and
+    /// reads its image.
     #[cfg(windows)]
     #[test]
-    fn the_parent_process_is_found_by_snapshot() {
-        let (pid, image) = parent_process().expect("a parent");
+    fn the_parent_process_is_found_and_its_image_read() {
+        use std::os::windows::io::AsHandle;
+        let (pid, parent) = chimaera_core::win::open_parent().expect("a parent");
         assert_ne!(pid, std::process::id());
-        assert!(!image.is_empty());
+        let image = chimaera_core::win::image_path(parent.as_handle()).expect("its image");
+        assert!(image.file_name().is_some(), "{}", image.display());
     }
 }
 
@@ -1178,7 +1146,10 @@ mod tests {
     fn ask_against(tag: &str, reply: Vec<u8>) -> (Reply, String) {
         // A private dir, not `runtime_dir()`: another test points CHIMAERA_HOME
         // at a temp dir and removes it again while the suite runs in parallel.
-        let dir = std::env::temp_dir().join(format!("askpass-ask-{tag}-{}", std::process::id()));
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "askpass-ask-{tag}-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let sock = dir.join("s");
         std::fs::remove_file(&sock).ok();
@@ -1223,7 +1194,10 @@ mod tests {
     /// the prompt as unanswered at the helper's deadline, which ends ssh.
     #[test]
     fn a_relay_that_never_replies_is_a_cancel_at_the_deadline() {
-        let dir = std::env::temp_dir().join(format!("askpass-silent-{}", std::process::id()));
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "askpass-silent-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let sock = dir.join("s");
         std::fs::remove_file(&sock).ok();
@@ -1306,7 +1280,10 @@ mod tests {
         printed: &str,
     ) -> (String, std::process::ExitStatus) {
         let _exec = lock(&EXEC_LOCK);
-        let dir = std::env::temp_dir().join(format!("askpass-shim-{tag}-{}", std::process::id()));
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "askpass-shim-{tag}-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let fake = dir.join("helper");
         std::fs::write(

@@ -121,7 +121,7 @@ pub(crate) fn show_about(window: &WebviewWindow) {
         use std::sync::atomic::{AtomicBool, Ordering};
         use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION};
         let version = window.app_handle().package_info().version.to_string();
-        let text = wide(&format!(
+        let text = wide(format!(
             "chimaera\nVersion {version}\nBuild {}",
             chimaera_core::BUILD_ID
         ));
@@ -210,9 +210,7 @@ pub(crate) fn edit_command(window: &WebviewWindow, action: &str) -> Result<(), S
 }
 
 #[cfg(windows)]
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(std::iter::once(0)).collect()
-}
+use chimaera_core::win::wide;
 
 /// The caption buttons' input sink: a child window over the page's three
 /// buttons, above WebView2's window, that draws nothing (layered, with no

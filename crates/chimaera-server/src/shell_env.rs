@@ -309,16 +309,14 @@ async fn capture(source: &Source, budget: Duration) -> Result<Vec<(String, Strin
     // Never reached on Windows (`ready`).
     #[cfg(unix)]
     {
-        command.process_group(0);
+        chimaera_core::proc::TreePolicy::default().prepare(command.as_std_mut());
         crate::launcher::default_signals(&mut command);
     }
     let mut child = command.spawn().map_err(|e| CaptureError::Start(e.kind()))?;
     // Dropped unless the shell is reaped first: an rc's children are hung up
     // on with a capture that was abandoned.
     #[cfg(unix)]
-    let mut group = crate::launcher::ShellProbeGroup(
-        child.id().map(|pid| nix::unistd::Pid::from_raw(pid as i32)),
-    );
+    let mut group = crate::launcher::ShellProbeGroup::of(&child);
     let mut stdout = child.stdout.take().expect("piped stdout");
     let end_line = format!("\n{end}\n");
     let work = async {

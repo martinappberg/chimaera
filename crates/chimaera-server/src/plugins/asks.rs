@@ -248,13 +248,7 @@ fn key_matches(headers: &HeaderMap, key: &str) -> bool {
     else {
         return false;
     };
-    let want = key.as_bytes();
-    given.len() == want.len()
-        && given
-            .iter()
-            .zip(want)
-            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-            == 0
+    chimaera_core::tokens_equal(given, key.as_bytes())
 }
 
 fn error(status: StatusCode, what: &str) -> Response {
@@ -736,7 +730,8 @@ struct Parent(Option<(u32, u64)>);
 impl Parent {
     fn now() -> Parent {
         let own = chimaera_core::proc::pid_started_at(std::process::id());
-        let parent = parent_pid().map(|pid| (pid, chimaera_core::proc::pid_started_at(pid)));
+        let parent = chimaera_core::win::parent_of(std::process::id())
+            .map(|pid| (pid, chimaera_core::proc::pid_started_at(pid)));
         Parent(parent_to_end(parent, own))
     }
 
@@ -756,39 +751,6 @@ fn parent_to_end(parent: Option<(u32, Option<u64>)>, own: Option<u64>) -> Option
     let (pid, started) = parent?;
     let started = started?;
     (pid > 4 && started <= own?).then_some((pid, started))
-}
-
-/// This process's parent pid, from one process snapshot.
-#[cfg(windows)]
-fn parent_pid() -> Option<u32> {
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-        TH32CS_SNAPPROCESS,
-    };
-    let own = std::process::id();
-    // SAFETY: a process snapshot; the handle is closed below.
-    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-    if snapshot == INVALID_HANDLE_VALUE {
-        return None;
-    }
-    let mut parent = None;
-    // SAFETY: zeroed is a valid PROCESSENTRY32W; dwSize is set before use.
-    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
-    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-    // SAFETY: the snapshot handle is open and `entry` is sized.
-    let mut more = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
-    while more {
-        if entry.th32ProcessID == own {
-            parent = Some(entry.th32ParentProcessID);
-            break;
-        }
-        // SAFETY: as above.
-        more = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
-    }
-    // SAFETY: closing the snapshot handle this function opened.
-    unsafe { CloseHandle(snapshot) };
-    parent
 }
 
 enum HelperReply {
@@ -1068,7 +1030,8 @@ mod tests {
         assert_eq!(parent_to_end(Some((4, Some(1))), Some(100)), None);
         // This test's own parent (cargo) was created before it.
         let own = chimaera_core::proc::pid_started_at(std::process::id());
-        let parent = parent_pid().map(|p| (p, chimaera_core::proc::pid_started_at(p)));
+        let parent = chimaera_core::win::parent_of(std::process::id())
+            .map(|p| (p, chimaera_core::proc::pid_started_at(p)));
         assert!(parent_to_end(parent, own).is_some());
     }
 }

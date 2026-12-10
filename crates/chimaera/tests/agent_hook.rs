@@ -170,8 +170,7 @@ fn the_users_line_runs_in_the_shell_that_ran_the_command() {
             .status()
             .ok();
     };
-    let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap());
-    let powershell = system.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let powershell = chimaera_core::win::windows_powershell();
     warm(
         powershell.to_str().unwrap(),
         &[
@@ -204,6 +203,8 @@ fn the_users_line_runs_in_the_shell_that_ran_the_command() {
         warm(bash, &["-c", "true"]);
         std::fs::write(&user, "j=$(cat); printf 'sh:%s' \"${j:0:22}\"").unwrap();
         assert_eq!(run(bash, &["-c", &hook]), "sh:{\"model\":{\"id\":\"opus\"}");
+    } else {
+        eprintln!("skipped the Git Bash half: {bash} is not installed");
     }
 }
 
@@ -312,8 +313,7 @@ fn a_pinned_copy_runs_through_every_shell() {
         assert!(output.status.success(), "{shell}: {output:?}");
         String::from_utf8_lossy(&output.stdout).trim().to_string()
     };
-    let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap());
-    let cmd = system.join(r"System32\cmd.exe");
+    let cmd = chimaera_core::win::system_dir().join("cmd.exe");
     assert_eq!(
         run(
             cmd.to_str().unwrap(),
@@ -322,7 +322,7 @@ fn a_pinned_copy_runs_through_every_shell() {
         ),
         "pinned"
     );
-    let powershell = system.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let powershell = chimaera_core::win::windows_powershell();
     assert_eq!(
         run(
             powershell.to_str().unwrap(),

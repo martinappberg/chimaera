@@ -3,9 +3,9 @@ name: app
 # PR build-check for the native-shell bundle (Tauri) on all three desktop
 # platforms — one matrix so the build recipe can never drift per-OS. It lives
 # in its own cargo workspace, so ci.yml's root-workspace clippy never touches
-# it — this catches app breakage before merge. The windows leg is the ONLY
-# compile gate for the app's cfg(windows) code paths (macOS dev machines
-# cannot cross-check them: dependency C builds need the Windows SDK).
+# it — this catches app breakage before merge. Clippy and fmt for the app
+# run in ci.yml (fmt in `rust`, clippy and tests in `windows`, both required);
+# this workflow proves the bundle builds on each OS.
 # release.yml builds every bundle again before it publishes, so no main-push
 # trigger here.
 #
