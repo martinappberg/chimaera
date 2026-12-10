@@ -41,14 +41,14 @@ export interface ParsedAgentText {
   messages: AgentMessage[];
 }
 
-/** `[message #12 from "name" (s-1a2b, claude) to you — …]`, with `from the
- *  workspace Mastermind "name"` for the Mastermind. Names never hold a `"`
+/** `[message #12 from "name" (s-1a2b, claude) to you — …]`, with `from kai
+ *  "name"` for kai (older transcripts say `from the workspace Mastermind`). Names never hold a `"`
  *  (the daemon replaces it with `'`), so the quotes delimit them; the vendor
  *  is optional so a header without one still parses. */
 const HEADER =
-  /^\[message #(\d+) from (the workspace Mastermind )?"([^"\n]*)" \(([^,()\s]+)(?:, ?([^()\s]+))?\)(.*)\]\s*$/;
+  /^\[message #(\d+) from ((?:the workspace Mastermind|kai) )?"([^"\n]*)" \(([^,()\s]+)(?:, ?([^()\s]+))?\)(.*)\]\s*$/;
 /** The recipient, right after the sender. */
-const TO = /^\s*to (you|everyone|the Mastermind)\b/;
+const TO = /^\s*to (you|everyone|kai|the Mastermind)\b/;
 /** A reply marker anywhere in the header (`re #10`, `in reply to #10`). The
  *  header's own instruction ("reply_to 12") carries no `#`, so it can't match. */
 const REPLY = /\b(?:re|reply to|in reply to|replying to|answering)\s+#(\d+)\b/i;
@@ -75,7 +75,7 @@ export function parseHeader(line: string): Omit<AgentMessage, "body"> | null {
     fromName: m[3],
     fromSid: m[4],
     fromAgent: knownVendor(m[5]),
-    to: to === undefined ? null : to === "the Mastermind" ? "mastermind" : (to as AgentMessageTo),
+    to: to === undefined ? null : to === "kai" || to === "the Mastermind" ? "mastermind" : (to as AgentMessageTo),
     mastermind: m[2] !== undefined,
     replyTo: reply === null ? null : Number(reply[1]),
   };

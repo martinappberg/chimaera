@@ -138,7 +138,7 @@
         return { mark: "✕", tone: "err", title: "the session ended unexpectedly" };
       case "note":
         return first.note?.mastermind === true
-          ? { mark: "✉", tone: "accent", title: "a message from the Mastermind" }
+          ? { mark: "✉", tone: "accent", title: "a message from kai" }
           : { mark: "✉", tone: "muted", title: "a message" };
       case "highlight":
         return { mark: "★", tone: "accent", title: "put on the dashboard" };
@@ -255,7 +255,7 @@
       {@const n = first.note}
       <span class="name">{n?.from_name ?? name}</span>
       {#if n?.mastermind === true}
-        <span class="mm" title="direction from the workspace Mastermind">Mastermind</span>
+        <span class="mm" title="direction from kai">kai</span>
       {/if}
       <span class="to">→ {noteTo}</span>
       <!-- eslint-disable-next-line svelte/no-at-html-tags -- sanitized in inlineMarkdown -->
@@ -319,7 +319,7 @@
           </span>
         {/if}
         {#if first.via === "mastermind"}
-          <span class="via" title="this prompt was relayed by the workspace Mastermind">via Mastermind</span>
+          <span class="via" title="this prompt was relayed by kai">via kai</span>
         {/if}
         {#if tierTitle !== null}
           <!-- Fidelity is worn as a quiet mark + tooltip, never as words. -->

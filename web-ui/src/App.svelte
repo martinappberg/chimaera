@@ -5245,7 +5245,7 @@
   {/if}
   {#if activeWsId === null}
     <!-- Home: a real launcher, not an empty IDE. The rail and stage only
-         exist once a workspace scopes this window. A Mastermind is never a
+         exist once a workspace scopes this window. kai is never a
          worker: keep it out of the per-workspace live/attention rollups. -->
     <!-- Home stays mounted under its Settings page (parked: hidden + inert)
          so the page is a sheet over Home, not a replacement. Both surfaces
@@ -6684,7 +6684,7 @@
 {#if $attachRequest !== null && activeWsId !== null}
   <!-- The "Use mycelium for Knowledge" sheet: one modal instance for every
        surface that opens it (Knowledge's empty card, the dashboard line,
-       the plugin card, the Mastermind dock). Lazy — it rides the plugins
+       the plugin card, kai's dock). Lazy — it rides the plugins
        chunk, not the always-loaded shell. -->
   {#await import("./lib/plugins/AttachSheet.svelte") then { default: AttachSheet }}
     <!-- Keyed: the sheet checks its workspace once when it opens, so a

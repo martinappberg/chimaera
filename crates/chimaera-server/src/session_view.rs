@@ -1016,7 +1016,7 @@ mod tests {
                 ),
                 case(
                     "chat_mastermind",
-                    "the workspace's Mastermind chat (mastermind true; the UI keeps it off the rail)",
+                    "kai's chat (mastermind true; the UI keeps it off the rail)",
                     finish_row(
                         chat(&samples::chat_info("s-mm", false), Some(&claude_running), true),
                         Some(&git_facts(None)),

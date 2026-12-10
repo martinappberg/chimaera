@@ -879,7 +879,7 @@ pub(crate) async fn restore(state: &Arc<AppState>, boot: BootLedger) {
         let settled = match plan {
             RestorePlan::Respawn if dormant => {
                 tracing::info!(session = %entry.id,
-                    "the Mastermind is off (mastermind.enabled); its session waits, unspawned");
+                    "kai is off (mastermind.enabled); its session waits, unspawned");
                 park(state, entry.clone());
                 true
             }
@@ -913,7 +913,7 @@ pub(crate) async fn restore(state: &Arc<AppState>, boot: BootLedger) {
                     }
                     Err(err) if err.is::<RestoreStopped>() => false,
                     Err(err) if err.is::<crate::chat::MastermindMcpUnavailable>() => {
-                        tracing::info!(session = %entry.id, %err, "Mastermind parked");
+                        tracing::info!(session = %entry.id, %err, "kai parked");
                         park(state, entry.clone());
                         true
                     }
@@ -1080,14 +1080,14 @@ fn park_one(state: &AppState, sid: &str, known: Option<&LedgerEntry>) {
         .find(|e| e.id == sid)
         .or_else(|| known.cloned());
     let Some(entry) = entry else {
-        tracing::warn!(session = %sid, "a Mastermind to park has no ledger entry; left running");
+        tracing::warn!(session = %sid, "kai to park has no ledger entry; left running");
         return;
     };
     park(state, entry);
     crate::lock(&state.ledger).parking.insert(sid.to_string());
     if state.chat.kill(sid) {
         tracing::info!(session = %sid,
-            "the Mastermind is off; its session stopped and waits, unspawned");
+            "kai is off; its session stopped and waits, unspawned");
     } else {
         crate::lock(&state.ledger).parking.remove(sid);
     }
@@ -1133,7 +1133,7 @@ async fn wake_dormant(state: &Arc<AppState>) {
         }
         if parking(state, &entry.id) || state.chat.contains(&entry.id) {
             tracing::warn!(session = %entry.id,
-                "the Mastermind's previous process has not exited; it waits for the next switch");
+                "kai's previous process has not exited; it waits for the next switch");
             continue;
         }
         match respawn(state, &entry, workspace).await {
@@ -1146,7 +1146,7 @@ async fn wake_dormant(state: &Arc<AppState>) {
                 }
             }
             Err(err) => tracing::warn!(session = %entry.id, %err,
-                "the Mastermind was switched on but its session did not come back; it waits for the next boot"),
+                "kai was switched on but its session did not come back; it waits for the next boot"),
         }
     }
     state.changes.notify_waiters();

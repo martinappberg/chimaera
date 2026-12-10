@@ -346,8 +346,8 @@
 <div class="dock" bind:this={rootEl}>
   <header class="head">
     {#if cfg !== null}
-      <BrandMark size={13} title="Mastermind" />
-      <span class="title">Mastermind</span>
+      <BrandMark size={13} title="kai" />
+      <span class="title">kai</span>
       <span class="chip agentchip">{boundAgent ?? "…"}</span>
       <!-- The badge IS the control: this is the Mastermind's act gate (ours,
            not the agent's own permission mode) — click to switch it. -->
@@ -395,7 +395,7 @@
                 confirm = { kind: "retire" };
               }}
             >
-              retire the Mastermind
+              retire kai
             </button>
           </div>
         {/if}
@@ -413,8 +413,8 @@
     {/if}
     <button
       class="hbtn"
-      title="close the Mastermind{keyHintSuffix('mastermind')}"
-      aria-label="close the Mastermind"
+      title="close kai{keyHintSuffix('mastermind')}"
+      aria-label="close kai"
       onclick={onCollapse}>»</button
     >
   </header>
@@ -433,7 +433,7 @@
     <div class="confirm" class:danger={c.kind === "retire"}>
       <span class="ctext">
         {c.kind === "retire"
-          ? "retire the Mastermind? its session ends."
+          ? "retire kai? its session ends."
           : `switch to ${modeLabel(c.to)}? this restarts the session.`}
       </span>
       <button
@@ -458,8 +458,8 @@
       <p>
         <b>Agent communication is off.</b>
         {cfg !== null
-          ? "The Mastermind can't see or reach your agents while it's off — it's kept, and picks up again when you turn it back on."
-          : "The Mastermind is part of it: it sees and messages the agents here."}
+          ? "kai can't see or reach your agents while it's off — it's kept, and picks up again when you turn it back on."
+          : "kai is part of it: it sees and messages the agents here."}
       </p>
       {#if onOpenSettings !== undefined}
         <button class="mini" onclick={() => onOpenSettings(COMMS_SETTING)}>Open Settings</button>
@@ -472,7 +472,7 @@
          choices that matter. It exists only after the user starts it. -->
     <div class="setup">
       <BrandMark size={26} draw title="chimaera" />
-      <h3>Mastermind</h3>
+      <h3>kai</h3>
       <p class="help">
         One agent that knows every inch of this workspace: it sees every session, answers your
         questions, and delegates work to other agents. It never does the work itself — and it bills
@@ -523,7 +523,7 @@
         title={commsOn ? undefined : "agent communication is off — turn it on in Settings → Agents"}
         onclick={() => appoint(mode)}
       >
-        {pending ? "starting…" : "start the Mastermind"}
+        {pending ? "starting…" : "start kai"}
       </button>
       {#if error !== null}
         <div class="err">{error}</div>
@@ -536,7 +536,7 @@
     <div class="gone">
       <BrandMark size={20} title="chimaera" />
       <p>
-        the Mastermind degraded to a terminal (its chat handshake failed) —
+        kai degraded to a terminal (its chat handshake failed) —
         open it to see why, or reset and start over.
       </p>
       <button
@@ -551,7 +551,7 @@
     {#if live?.ui === "chat" && commsOn}
       <!-- The prompt row: "Brief me" always (one click, one turn — the canned
            brief over the session's socket), the inbox whenever agents
-           left something for the Mastermind, and the other suggestions while
+           left something for kai, and the other suggestions while
            the transcript is empty. Each is a user click that starts one turn. -->
       <div class="chips">
         <button
@@ -561,7 +561,7 @@
             ? "one turn: Needs you · Done · Problems · Next — billed to your account"
             : mm === null || !mm.store.connected
               ? "not connected"
-              : "the Mastermind is busy"}
+              : "kai is busy"}
           onclick={() => sendPrompt(BRIEF_PROMPT)}>Brief me</button
         >
         {#if contextAsk !== null}
@@ -575,7 +575,7 @@
           <button
             class="sugg inbox"
             disabled={handing}
-            title="hand these messages to the Mastermind — one turn, billed to your account"
+            title="hand these messages to kai — one turn, billed to your account"
             onclick={readInbox}
           >
             {handing ? "handing over…" : `${unread} new message${unread === 1 ? "" : "s"} from agents`}
@@ -589,7 +589,7 @@
           {#if offerKnowledge !== null}
             {@const kp = offerKnowledge}
             <button class="quietline" onclick={() => openAttachSheet(kp.id)}>
-              Use {kp.name} for Knowledge → gives the Mastermind what your agents recorded here to read
+              Use {kp.name} for Knowledge → gives kai what your agents recorded here to read
             </button>
           {/if}
         {/if}
@@ -608,7 +608,7 @@
         />
       {/key}
       {#if live === null}
-        <button class="cta quiet" disabled={pending} onclick={retire}>Reset Mastermind</button>
+        <button class="cta quiet" disabled={pending} onclick={retire}>Reset kai</button>
         {#if error !== null}<div class="err">{error}</div>{/if}
       {/if}
     </div>
@@ -621,7 +621,7 @@
     <!-- Bound but the session is gone: say so, offer the way back. -->
     <div class="gone">
       <BrandMark size={20} title="chimaera" />
-      <p>the Mastermind session is gone — set it up again.</p>
+      <p>kai's session is gone — set it up again.</p>
       <button class="cta quiet" disabled={pending} onclick={retire}>reset</button>
     </div>
   {/if}

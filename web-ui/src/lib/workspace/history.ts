@@ -324,7 +324,7 @@ export function startedByLabel(
     case "you":
       return "you";
     case "mastermind":
-      return "the Mastermind";
+      return "kai";
     case "restart":
       return "a restart";
     default: {
@@ -339,7 +339,7 @@ export function startedByLabel(
 export function recordTitle(
   r: Pick<HistoryRecord, "title" | "first_prompt" | "agent"> & { mastermind?: boolean },
 ): string {
-  return r.title ?? r.first_prompt ?? (r.mastermind === true ? "Mastermind" : r.agent);
+  return r.title ?? r.first_prompt ?? (r.mastermind === true ? "kai" : r.agent);
 }
 
 export interface HistoryGitAnchor {

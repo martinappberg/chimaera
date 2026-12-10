@@ -65,7 +65,7 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
   tokens rather than fixed rem/px sizes.
 - **Content surfaces stay independently legible.** Chat defaults to a 14.5 px base at line height
   1.6 and overrides the shared scale within each `ChatView` (panes, the subagent read-only view,
-  and the Mastermind panel) and exposes font size/family and line height. Terminal
+  and kai's panel) and exposes font size/family and line height. Terminal
   keeps its xterm-specific font controls. Editor typography
   covers code, diffs, and the JSON editor; rendered Markdown defaults to 14 px (half a pixel under Chat's 14.5), so
   an agent's reply and the document it wrote read alike,
@@ -91,7 +91,7 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
   ([agents.md](agents.md#threads--conversations-under-an-agent)), and `mastermind.enabled` (titled **kai, the workspace assistant**, default on) is the one switch of the
   workspace assistant ([assistant.md](assistant.md)); all three are daemon-read, and
   `keys.mastermind` is not shown in Settings while the assistant is
-  off (`settings/gates.ts`; the switch itself always shows). Mastermind's
+  off (`settings/gates.ts`; the switch itself always shows). kai's
   agent/mode are workspace state edited in its setup card, while Environment preludes remain scoped
   records rather than being flattened into global preferences.
 

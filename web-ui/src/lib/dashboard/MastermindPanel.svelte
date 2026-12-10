@@ -93,13 +93,13 @@
   class:overlay
   class:resizing={dragWidth !== null}
   style:width="{width + (overlay ? 16 : 8)}px"
-  aria-label="Mastermind"
+  aria-label="kai"
 >
   <div
     class="resize"
     role="separator"
     aria-orientation="vertical"
-    aria-label="resize the Mastermind panel"
+    aria-label="resize kai panel"
     title="drag to resize · double-click to reset"
     onpointerdown={onResizeDown}
     ondblclick={() => setMastermindPanelWidth(PANEL_DEFAULT)}

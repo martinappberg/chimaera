@@ -646,7 +646,7 @@ pub(crate) fn cap(text: &str, max: usize) -> String {
     format!("{}…", text[..end].trim_end())
 }
 
-/// The attribution line the Mastermind's relays carried before agent
+/// The attribution line the workspace assistant's relays carried before agent
 /// communication (still in older journals and transcripts).
 pub(crate) const MASTERMIND_RELAY_PREFIX: &str = "[via the workspace Mastermind";
 /// How agent communication frames a message from the Mastermind (`comms`).
@@ -675,7 +675,9 @@ pub(crate) fn prompt_title(prompt: &str) -> (String, Option<String>) {
         let from_mastermind = trimmed
             .lines()
             .find(|l| l.starts_with(MASTERMIND_MESSAGE_PREFIX))
-            .is_some_and(|h| h.contains(" from the workspace Mastermind "));
+            .is_some_and(|h| {
+                h.contains(" from kai ") || h.contains(" from the workspace Mastermind ")
+            });
         let body: Vec<&str> = trimmed
             .lines()
             .skip_while(|l| !l.starts_with(MASTERMIND_MESSAGE_PREFIX))

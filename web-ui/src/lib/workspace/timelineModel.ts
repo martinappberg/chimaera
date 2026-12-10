@@ -322,7 +322,7 @@ export function commandLabel(text: string, max = 48): string {
 export function messageRecipient(note: TimelineNote, nameOf: (sid: string) => string | undefined): string {
   const to = note.to;
   if (to === undefined || to === "everyone") return "everyone";
-  if (to === "mastermind") return "the Mastermind";
+  if (to === "mastermind") return "kai";
   const named = note.to_name?.trim();
   return named !== undefined && named !== "" ? named : (nameOf(to) ?? to);
 }
