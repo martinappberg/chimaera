@@ -957,6 +957,8 @@ fn settle_unclear_start(
 pub(crate) struct Attached {
     stop: tokio::sync::oneshot::Sender<()>,
     pid: Option<u32>,
+    /// A stream on the host's relay connection: closing it ends the job.
+    on_relay: bool,
 }
 
 fn hold_attached(app: &AppHandle, alias: &str, jid: &str, mut child: chimaera_remote::RemoteChild) {
@@ -966,6 +968,7 @@ fn hold_attached(app: &AppHandle, alias: &str, jid: &str, mut child: chimaera_re
     let held = Attached {
         stop: tx,
         pid: child.id(),
+        on_relay: child.rides_relay_connection(),
     };
     if let Some(old) = lock(&shell.attached_jobs).insert(key.clone(), held) {
         let _ = old.stop.send(());
@@ -1898,50 +1901,7 @@ fn local_api(
     path: &str,
     body: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let url = format!("http://127.0.0.1:{port}{path}");
-    let agent = crate::http::agent();
-    let auth = format!("Bearer {token}");
-    let timeout = Some(Duration::from_secs(20));
-    let sent = match method {
-        "POST" => agent
-            .post(&url)
-            .header("Authorization", &auth)
-            .config()
-            .timeout_global(timeout)
-            .http_status_as_error(false)
-            .build()
-            .send_json(body),
-        "GET" | "DELETE" => {
-            let request = if method == "GET" {
-                agent.get(&url)
-            } else {
-                agent.delete(&url)
-            };
-            request
-                .header("Authorization", &auth)
-                .config()
-                .timeout_global(timeout)
-                .http_status_as_error(false)
-                .build()
-                .call()
-        }
-        _ => return Err(format!("unsupported method {method}")),
-    };
-    let mut response = sent.map_err(|e| format!("the local daemon didn't answer: {e}"))?;
-    let status = response.status();
-    let text = response
-        .body_mut()
-        .read_to_string()
-        .map_err(|e| format!("the local daemon's answer was unreadable: {e}"))?;
-    let v: serde_json::Value = serde_json::from_str(&text).unwrap_or(json!({}));
-    if !status.is_success() {
-        return Err(v
-            .get("error")
-            .and_then(|e| e.as_str())
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("the local daemon answered HTTP {}", status.as_u16())));
-    }
-    Ok(v)
+    super::daemon_api(port, token, method, path, body, Duration::from_secs(20))
 }
 
 /// Where the login-node terminals' hidden workspace is rooted: an empty
@@ -2082,7 +2042,7 @@ pub(crate) fn end_attached_jobs(app: &AppHandle) {
     for ((alias, _), a) in held {
         // A job held over the relay: closing the host's connection makes
         // the relay hang the job up, as ending its ssh does below.
-        if a.pid.is_none() {
+        if a.on_relay {
             chimaera_remote::transport::disconnect(&alias);
         }
         #[cfg(unix)]

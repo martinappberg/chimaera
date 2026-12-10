@@ -692,7 +692,7 @@ async fn authenticated_request<R: tokio::io::AsyncRead + Unpin>(
         tracing::warn!("askpass: malformed relay request");
         return None;
     };
-    if !chimaera_remote::terminal_bridge::same(client_token.trim().as_bytes(), token.as_bytes()) {
+    if !chimaera_core::tokens_equal(client_token.trim().as_bytes(), token.as_bytes()) {
         tracing::warn!("askpass: relay request with a bad token refused");
         return None;
     }
@@ -852,7 +852,7 @@ pub fn run_helper() {
     let alias = std::env::var(chimaera_remote::ASKPASS_ALIAS_ENV)
         .ok()
         .filter(|alias| !alias.is_empty());
-    match ask_tcp(port, token, alias.as_deref(), &prompt) {
+    match ask_tcp(port, token, alias.as_deref(), &prompt, HELPER_REPLY_WAIT) {
         Ok(Reply::Secret(secret)) => print!("{secret}"),
         Ok(Reply::Cancelled) => cancelled(),
         Ok(Reply::Unanswered) | Err(_) => {}
@@ -861,17 +861,47 @@ pub fn run_helper() {
 }
 
 /// One loopback relay round trip: the token line, then the same framing as
-/// the unix socket's.
+/// the unix socket's, and the relay's reply back within `wait`.
 #[cfg(windows)]
-fn ask_tcp(port: u16, token: &str, alias: Option<&str>, prompt: &str) -> Result<Reply> {
+fn ask_tcp(
+    port: u16,
+    token: &str,
+    alias: Option<&str>,
+    prompt: &str,
+    wait: Duration,
+) -> Result<Reply> {
+    use std::io::ErrorKind;
+
     let mut stream =
         std::net::TcpStream::connect(("127.0.0.1", port)).context("connect askpass relay")?;
     stream.write_all(token.as_bytes())?;
     stream.write_all(b"\n")?;
     stream.write_all(&scoped_request(alias, prompt))?;
     stream.shutdown(Shutdown::Write)?;
-    let mut reply = String::new();
-    stream.read_to_string(&mut reply)?;
+    let deadline = std::time::Instant::now() + wait;
+    let mut bytes = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            // See HELPER_REPLY_WAIT: past it, the prompt got no answer.
+            return Ok(Reply::Cancelled);
+        }
+        stream.set_read_timeout(Some(left))?;
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => bytes.extend_from_slice(&buf[..n]),
+            // The socket's receive timeout ran out (WSAETIMEDOUT), or an
+            // interrupted read: the loop's deadline decides.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) => {}
+            Err(e) => return Err(e).context("read askpass reply"),
+        }
+    }
+    let reply = String::from_utf8(bytes).context("askpass reply is not UTF-8")?;
     Ok(decode_reply(&reply))
 }
 
@@ -886,8 +916,10 @@ fn scoped_request(alias: Option<&str>, prompt: &str) -> Vec<u8> {
 /// the request), so no reply by then means the app is wedged: the prompt is
 /// treated as one that got no answer, which ends ssh like the relay's own
 /// timeout does, rather than ssh waiting forever or asking the wedged app
-/// again.
-#[cfg(unix)]
+/// again. About 3 min 20 s: longer than anyone takes to type a password or
+/// approve a Duo push, since the relay's own [`PROMPT_TIMEOUT`] is what
+/// bounds the person; this only catches an app that stopped answering. The
+/// unix socket helper and the Windows loopback helper wait the same.
 const HELPER_REPLY_WAIT: Duration = PROMPT_TIMEOUT
     .saturating_add(PROMPT_READ_TIMEOUT)
     .saturating_add(Duration::from_secs(10));
@@ -1011,12 +1043,84 @@ mod portable_tests {
                 s.write_all(&reply).unwrap();
                 request
             });
-            let got = ask_tcp(port, "tok", Some("cluster"), "Password:").unwrap();
+            let got = ask_tcp(
+                port,
+                "tok",
+                Some("cluster"),
+                "Password:",
+                Duration::from_secs(30),
+            )
+            .unwrap();
             assert_eq!(
                 server.join().unwrap(),
                 "tok\nchimaera-askpass-scope-v1\ncluster\nPassword:"
             );
             assert_eq!(got, want);
+        }
+    }
+
+    /// A relay that took the request and never answers (a wedged app) is a
+    /// prompt that got no answer once the wait is over, so ssh is ended
+    /// rather than left waiting.
+    #[cfg(windows)]
+    #[test]
+    fn the_tcp_helper_gives_up_on_a_relay_that_never_replies() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (done, held) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            s.read_to_string(&mut request).unwrap();
+            // Holds the connection open, unanswered, until the helper is done.
+            let _ = held.recv();
+        });
+        let started = std::time::Instant::now();
+        let got = ask_tcp(port, "tok", None, "Password:", Duration::from_millis(300)).unwrap();
+        assert_eq!(got, Reply::Cancelled);
+        assert!(started.elapsed() < Duration::from_secs(10));
+        done.send(()).unwrap();
+        server.join().unwrap();
+    }
+
+    /// Connections still sending are capped; one that has been read (or
+    /// refused) frees its place.
+    #[test]
+    fn connections_still_sending_are_capped() {
+        let reading = Readers::default();
+        let held: Vec<_> = (0..chimaera_remote::terminal_bridge::MAX_PENDING)
+            .map(|_| reading.admit().expect("under the cap"))
+            .collect();
+        assert!(reading.admit().is_none(), "past the cap");
+        drop(held);
+        assert!(reading.admit().is_some());
+    }
+
+    /// The Windows relay hands on a request only after its token line.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_relay_request_needs_the_whole_token() {
+        let token = "a".repeat(64);
+        let send = |text: String| async move {
+            let (mut client, mut server) = tokio::io::duplex(1024);
+            client.write_all(text.as_bytes()).await.unwrap();
+            client.shutdown().await.unwrap();
+            authenticated_request(&mut server, &"a".repeat(64)).await
+        };
+        assert_eq!(
+            send(format!("{token}\nscoped prompt")).await.as_deref(),
+            Some("scoped prompt")
+        );
+        // A trailing CR or space is the helper's line ending, not the token.
+        assert!(send(format!("{token} \r\nx")).await.is_some());
+        for wrong in [
+            format!("{}b\nx", "a".repeat(63)),
+            format!("{}\nx", "a".repeat(63)),
+            format!("{token}a\nx"),
+            "\nx".to_string(),
+            token.clone(),
+        ] {
+            assert_eq!(send(wrong.clone()).await, None, "{wrong:?}");
         }
     }
 
@@ -1398,48 +1502,6 @@ mod tests {
         );
     }
 
-    /// Connections still sending are capped; one that has been read (or
-    /// refused) frees its place.
-    #[test]
-    fn connections_still_sending_are_capped() {
-        let reading = Readers::default();
-        let held: Vec<_> = (0..chimaera_remote::terminal_bridge::MAX_PENDING)
-            .map(|_| reading.admit().expect("under the cap"))
-            .collect();
-        assert!(reading.admit().is_none(), "past the cap");
-        drop(held);
-        assert!(reading.admit().is_some());
-    }
-
-    /// The Windows relay hands on a request only after its token line.
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn a_relay_request_needs_the_whole_token() {
-        use tokio::io::AsyncWriteExt;
-        let token = "a".repeat(64);
-        let send = |text: String| async move {
-            let (mut client, mut server) = tokio::io::duplex(1024);
-            client.write_all(text.as_bytes()).await.unwrap();
-            client.shutdown().await.unwrap();
-            authenticated_request(&mut server, &"a".repeat(64)).await
-        };
-        assert_eq!(
-            send(format!("{token}\nscoped prompt")).await.as_deref(),
-            Some("scoped prompt")
-        );
-        // A trailing CR or space is the helper's line ending, not the token.
-        assert!(send(format!("{token} \r\nx")).await.is_some());
-        for wrong in [
-            format!("{}b\nx", "a".repeat(63)),
-            format!("{}\nx", "a".repeat(63)),
-            format!("{token}a\nx"),
-            "\nx".to_string(),
-            token.clone(),
-        ] {
-            assert_eq!(send(wrong.clone()).await, None, "{wrong:?}");
-        }
-    }
-
     /// The daemon gets back the user's own askpass, never the app's shim.
     #[test]
     fn only_the_users_own_askpass_is_remembered_for_the_daemon() {
@@ -1467,7 +1529,10 @@ mod tests {
     /// it: a world-accessible dir at either level, or a symlink.
     #[test]
     fn the_tmp_fallback_dir_must_be_private_at_both_levels() {
-        let root = std::env::temp_dir().join(format!("askpass-private-{}", std::process::id()));
+        let root = chimaera_core::test_support::temp_path(format!(
+            "chimaera-askpass-private-{}",
+            std::process::id()
+        ));
         std::fs::remove_dir_all(&root).ok();
         std::fs::create_dir_all(&root).unwrap();
 

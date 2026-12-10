@@ -349,19 +349,13 @@ pub(super) async fn remote_workspaces(
         (t.local_port, t.manifest.token.clone())
     };
     tokio::task::spawn_blocking(move || {
-        let mut response = crate::http::agent()
-            .get(&format!("http://127.0.0.1:{port}/api/v1/workspaces"))
-            .header("Authorization", &format!("Bearer {token}"))
-            .config()
-            .timeout_global(Some(Duration::from_secs(10)))
-            .build()
-            .call()
+        let listed = super::daemon_workspaces(port, &token, Duration::from_secs(10))
             .map_err(|e| format!("could not list workspaces: {e}"))?;
-        let body = response
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| format!("could not read workspaces: {e}"))?;
-        serde_json::from_str(&body).map_err(|e| format!("bad workspaces payload: {e}"))
+        if listed.is_array() {
+            Ok(listed)
+        } else {
+            Err("bad workspaces payload".to_string())
+        }
     })
     .await
     .map_err(|e| format!("{e}"))?
@@ -1466,17 +1460,11 @@ pub(super) fn local_workspace_roots(app: &AppHandle) -> impl FnOnce() -> Vec<std
         let Some((port, token)) = daemon else {
             return Vec::new();
         };
-        let listed = crate::http::agent()
-            .get(&format!("http://127.0.0.1:{port}/api/v1/workspaces"))
-            .header("Authorization", &format!("Bearer {token}"))
-            .config()
-            .timeout_global(Some(Duration::from_secs(5)))
-            .build()
-            .call()
-            .ok()
-            .and_then(|mut response| response.body_mut().read_to_string().ok())
-            .and_then(|body| serde_json::from_str::<Vec<serde_json::Value>>(&body).ok())
-            .unwrap_or_default();
+        let Ok(serde_json::Value::Array(listed)) =
+            super::daemon_workspaces(port, &token, Duration::from_secs(5))
+        else {
+            return Vec::new();
+        };
         listed
             .iter()
             .filter_map(|ws| ws.get("root")?.as_str())
@@ -1616,8 +1604,12 @@ fn dropped_path(path: std::path::PathBuf) -> Option<DroppedPath> {
     if !readable {
         return None;
     }
+    // Not lossy: a reference to a path the page can't spell is no reference.
+    path.to_str()?;
     Some(DroppedPath {
-        path: path.to_str()?.to_string(),
+        // The wire form (`C:/Users/me/x.pdf`): the page compares it, as a
+        // string, with the daemon's paths of the same files.
+        path: chimaera_core::paths::wire_path(&path),
         name,
         size: if dir { 0 } else { meta.len() },
         dir,
@@ -2086,13 +2078,23 @@ mod tests {
 
     #[test]
     fn a_dropped_entry_is_reported_only_when_it_is_there_and_opens() {
-        let dir = std::env::temp_dir().join(format!("chimaera-dropped-{}", std::process::id()));
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-dropped-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(dir.join("raw data")).unwrap();
         let file = dir.join("meeting notes.txt");
         std::fs::write(&file, b"hello drop\n").unwrap();
 
         let got = dropped_path(file.clone()).expect("a readable file is reported");
-        assert_eq!(got.path, file.to_str().unwrap());
+        assert_eq!(got.path, chimaera_core::paths::wire_path(&file));
+        // The wire form on Windows: forward slashes, an upper-case drive.
+        #[cfg(windows)]
+        {
+            assert!(!got.path.contains('\\'), "{}", got.path);
+            assert!(got.path.as_bytes()[0].is_ascii_uppercase(), "{}", got.path);
+            assert!(got.path.ends_with("/meeting notes.txt"), "{}", got.path);
+        }
         assert_eq!(got.name, "meeting notes.txt");
         assert_eq!((got.size, got.dir), (11, false));
 
@@ -2116,7 +2118,6 @@ mod tests {
                 assert!(dropped_path(file.clone()).is_none());
             }
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

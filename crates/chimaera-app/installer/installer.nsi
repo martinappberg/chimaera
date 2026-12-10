@@ -518,6 +518,16 @@ FunctionEnd
 ; image path), so a run with no daemon starts no PowerShell; the stop is a
 ; hidden PowerShell that reads the manifest itself, so the token is never on a
 ; command line or in any output.
+;
+; The script is a file, but PowerShell never runs it as one: an execution
+; policy set by Group Policy overrides -ExecutionPolicy Bypass and refuses an
+; unsigned script file, while it governs no -EncodedCommand text. The fixed
+; command below reads the file into a script block and runs it with the
+; install folder, both handed over in environment variables (paths need no
+; quoting there). It is the base64 of this text as UTF-16LE (update.rs's test
+; holds the same text and checks the encoding):
+;   & ([scriptblock]::Create([IO.File]::ReadAllText($env:CHIMAERA_STOP_SCRIPT))) $env:CHIMAERA_STOP_DIR
+!define CHIMAERA_STOP_COMMAND "JgAgACgAWwBzAGMAcgBpAHAAdABiAGwAbwBjAGsAXQA6ADoAQwByAGUAYQB0AGUAKABbAEkATwAuAEYAaQBsAGUAXQA6ADoAUgBlAGEAZABBAGwAbABUAGUAeAB0ACgAJABlAG4AdgA6AEMASABJAE0AQQBFAFIAQQBfAFMAVABPAFAAXwBTAEMAUgBJAFAAVAApACkAKQAgACQAZQBuAHYAOgBDAEgASQBNAEEARQBSAEEAXwBTAFQATwBQAF8ARABJAFIA"
 !macro CHIMAERA_DAEMON_FUNCTIONS UN
 Function ${UN}ChimaeraDaemonScript
   InitPluginsDir
@@ -602,7 +612,8 @@ Function ${UN}ChimaeraManifestHere
 FunctionEnd
 
 ; The native PowerShell: this installer is a 32-bit process, and a 32-bit
-; PowerShell cannot read a 64-bit process's path.
+; PowerShell cannot read a 64-bit process's path. The two variables are
+; cleared again so nothing this installer starts later inherits them.
 Function ${UN}ChimaeraDaemonRun
   Push $0
   Push $1
@@ -610,8 +621,12 @@ Function ${UN}ChimaeraDaemonRun
   ${If} ${FileExists} "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
     StrCpy $1 "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
   ${EndIf}
-  nsExec::Exec '"$1" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\chimaera-daemon.ps1" "$INSTDIR"'
+  System::Call 'kernel32::SetEnvironmentVariableW(w "CHIMAERA_STOP_SCRIPT", w "$PLUGINSDIR\chimaera-daemon.ps1")'
+  System::Call 'kernel32::SetEnvironmentVariableW(w "CHIMAERA_STOP_DIR", w "$INSTDIR")'
+  nsExec::Exec '"$1" -NoProfile -NonInteractive -EncodedCommand ${CHIMAERA_STOP_COMMAND}'
   Pop $0
+  System::Call 'kernel32::SetEnvironmentVariableW(w "CHIMAERA_STOP_SCRIPT", p 0)'
+  System::Call 'kernel32::SetEnvironmentVariableW(w "CHIMAERA_STOP_DIR", p 0)'
   Pop $1
   Pop $0
 FunctionEnd
@@ -897,8 +912,28 @@ Section Install
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
   SetDetailsPrint none
 
+  ; chimaera: a daemon pins its build as a hard link to this exe
+  ; (.chimaera\builds\<build id>\chimaera.exe), and File writes over an
+  ; existing file in place, which would give the pin the new build's bytes
+  ; (and fails outright while a pinned image runs). Renamed aside, the old
+  ; file keeps its bytes under the pin's name and File makes a new one; a
+  ; rename works while either name's image runs. The aside name goes right
+  ; after; one still running from this folder's own name refuses its delete,
+  ; and the next install or the uninstall removes it.
+  Delete "$INSTDIR\${MAINBINARYNAME}.exe.old-*"
+  ${If} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+    System::Call "kernel32::GetTickCount() i .r0"
+    StrCpy $R9 "$INSTDIR\${MAINBINARYNAME}.exe.old-$0"
+    ClearErrors
+    Rename "$INSTDIR\${MAINBINARYNAME}.exe" $R9
+    ${IfThen} ${Errors} ${|} StrCpy $R9 "" ${|}
+  ${Else}
+    StrCpy $R9 ""
+  ${EndIf}
+
   ; Copy main executable
   File "${MAINBINARYSRCPATH}"
+  ${IfThen} $R9 != "" ${|} Delete $R9 ${|}
 
   ; Copy resources
   {{#each resources_dirs}}
@@ -1078,6 +1113,8 @@ Section Uninstall
   ; Delete the app directory and its content from disk
   ; Copy main executable
   Delete "$INSTDIR\${MAINBINARYNAME}.exe"
+  ; chimaera: and an old exe an install set aside but could not remove.
+  Delete "$INSTDIR\${MAINBINARYNAME}.exe.old-*"
 
   ; Delete resources
   {{#each resources}}
@@ -1157,6 +1194,17 @@ Section Uninstall
   ; We do this when not updating (to preserve the registry value on updates)
   ${If} $UpdateMode <> 1
     DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${PRODUCTNAME}"
+  ${EndIf}
+
+  ; chimaera: the daemon's pinned builds (.chimaera\builds\<build id>\, see
+  ; chimaera_core::builds_dir) are program files, not the person's data, and
+  ; only a running daemon sweeps them, so they go with the program whatever
+  ; the app-data choice; the rest of .chimaera (workspaces, hosts, settings)
+  ; stays, as the confirm page says. The daemon from this folder is stopped by
+  ; now. Another daemon on the same home (a CLI install) puts its own build
+  ; back within ten minutes (pin.rs), and a file whose image still runs stays where it is.
+  ${If} $UpdateMode <> 1
+    RMDir /r "$PROFILE\.chimaera\builds"
   ${EndIf}
 
   ; Delete app data if the checkbox is selected

@@ -44,6 +44,11 @@
 //! recorder (`chimaera_core::PANE_AGENT_JS`). The parsing and the pure rules
 //! are `drive.rs`; the native half is `mac/agent.rs` (AppKit events) and
 //! `win/agent.rs` (the view's DevTools protocol).
+//!
+//! The bridge's own rules — what each message means, the take-over and
+//! agent-activity drops, the navigation and popup policy, the calls into the
+//! bridge — are written once in `bridge.rs`, over a few hooks each platform
+//! answers; `mac.rs` and `win.rs` keep the transport and the placement.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -53,13 +58,16 @@ use serde::{Deserialize, Serialize};
 use tauri::webview::PageLoadEvent;
 use tauri::{AppHandle, Manager, Webview};
 
+#[cfg(any(target_os = "macos", windows))]
+mod bridge;
 mod drive;
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(windows)]
 mod win;
 
-// The platform half: the same functions on each.
+// The platform half: the same functions on each, and the hooks `bridge.rs`
+// names.
 #[cfg(target_os = "macos")]
 use mac as native;
 #[cfg(windows)]
@@ -314,6 +322,27 @@ fn link_lets_out(href: &str, at: Instant, now: Instant, url: &tauri::Url) -> boo
     })
 }
 
+/// The bridge reports that, while an agent drives a view, are the agent's
+/// doing and are dropped: an agent's injected click must not focus a pane,
+/// open the user's browser (`link`), close a tab (`key`), take the reference,
+/// or send or draft as the user (`page_send`, `page_draft`, `web_act`,
+/// `web_reference`). A new user-gesture report kind belongs here.
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+fn agent_driven(kind: &str) -> bool {
+    matches!(
+        kind,
+        "focus"
+            | "link"
+            | "key"
+            | "selection"
+            | "reference"
+            | "page_send"
+            | "page_draft"
+            | "web_act"
+            | "web_reference"
+    )
+}
+
 /// A link out of a view: the user's real browser for web URLs (validated
 /// the same way as every other rendered link), nothing for the rest.
 #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
@@ -514,7 +543,7 @@ pub(super) async fn native_view_chip(
     }
     #[cfg(any(target_os = "macos", windows))]
     {
-        native::call(&app, label, "chip", chip).await.map(|_| ())
+        bridge::call(&app, label, "chip", chip).await.map(|_| ())
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
@@ -539,7 +568,7 @@ pub(super) async fn native_view_command(
     }
     #[cfg(any(target_os = "macos", windows))]
     {
-        native::call(&app, label, "command", serde_json::Value::String(command))
+        bridge::call(&app, label, "command", serde_json::Value::String(command))
             .await
             .map(|_| ())
     }
@@ -570,7 +599,7 @@ pub(super) async fn native_view_region(
         serde_json::json!({"x": rect.x, "y": rect.y, "width": rect.width, "height": rect.height});
     #[cfg(any(target_os = "macos", windows))]
     {
-        native::call(&app, label, "region", arg).await
+        bridge::call(&app, label, "region", arg).await
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
@@ -671,9 +700,40 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        agent_subframe, child_label, clip_box, decide, link_lets_out, proxy_base, valid_id,
-        view_path_allowed, zoom_step, Policy, ViewRect,
+        agent_driven, agent_subframe, child_label, clip_box, decide, link_lets_out, proxy_base,
+        valid_id, view_path_allowed, zoom_step, Policy, ViewRect,
     };
+
+    #[test]
+    fn an_agents_gestures_never_speak_as_the_user() {
+        for kind in [
+            "focus",
+            "link",
+            "key",
+            "selection",
+            "reference",
+            "page_send",
+            "page_draft",
+            "web_act",
+            "web_reference",
+        ] {
+            assert!(agent_driven(kind), "{kind}");
+        }
+        // What the page says of itself, whoever drives it.
+        for kind in [
+            "page",
+            "page_size",
+            "page_themed",
+            "hover",
+            "web_status",
+            "web_answer",
+            "input",
+            "wheel",
+            "",
+        ] {
+            assert!(!agent_driven(kind), "{kind}");
+        }
+    }
 
     #[test]
     fn zoom_steps_like_a_browser_and_clamps() {
