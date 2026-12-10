@@ -309,7 +309,7 @@ is not moved to the background: its result may be what the next step needs.
 
 ## kai inside it
 
-- **What & when.** The workspace kai ([dashboard.md](dashboard.md#the-mastermind-panel))
+- **What & when.** kai, the workspace assistant ([dashboard.md](dashboard.md#the-mastermind-panel))
   uses the same four tools; its extra tier is `workspace_status`, `list_changed_files`,
   `read_timeline`, `spawn_agent`, `spawn_terminal`, `interrupt_agent`.
 - **Key behaviors.** Its `message_agent` carries direction (`origin: "mastermind"`, the
@@ -326,7 +326,7 @@ is not moved to the background: its result may be what the next step needs.
   `workspace_agents` / `message_agent` descriptions do not name kai; `to: "mastermind"`
   is refused with `this workspace has no kai: message an agent by its id, or
   "everyone"`; a bound kai is not listed and is never delivered to or woken; the
-  kai tier's tools are unknown tools. A bound kai is not running while the setting is
+  the tools of kai's tier are unknown tools. A bound kai is not running while the setting is
   off: it is not respawned at boot, switching the setting off stops a live one, and appointing
   one is refused (409, "turn it on in Settings first"). The binding,
   the routes and the wire fields stay, so switching it on restores kai: the dormant

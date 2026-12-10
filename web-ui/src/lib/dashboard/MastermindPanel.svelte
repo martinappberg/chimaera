@@ -99,7 +99,7 @@
     class="resize"
     role="separator"
     aria-orientation="vertical"
-    aria-label="resize kai panel"
+    aria-label="resize kai's panel"
     title="drag to resize · double-click to reset"
     onpointerdown={onResizeDown}
     ondblclick={() => setMastermindPanelWidth(PANEL_DEFAULT)}

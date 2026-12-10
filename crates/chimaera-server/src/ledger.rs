@@ -1080,7 +1080,7 @@ fn park_one(state: &AppState, sid: &str, known: Option<&LedgerEntry>) {
         .find(|e| e.id == sid)
         .or_else(|| known.cloned());
     let Some(entry) = entry else {
-        tracing::warn!(session = %sid, "kai to park has no ledger entry; left running");
+        tracing::warn!(session = %sid, "kai's session to park has no ledger entry; left running");
         return;
     };
     park(state, entry);

@@ -94,6 +94,13 @@ describe("parseAgentText", () => {
     expect(toMm.messages[0]).toMatchObject({ to: "mastermind", fromAgent: "codex" });
   });
 
+  it("still reads the header older transcripts carry", () => {
+    const old = parseAgentText(
+      '[message #13 from the workspace Mastermind "Mastermind" (s-0e11, claude) to the Mastermind — direction.]\nStop and write the tests first.',
+    );
+    expect(old.messages[0]).toMatchObject({ id: 13, mastermind: true, to: "mastermind" });
+  });
+
   it("keeps the leading why-line as a caption, brackets removed", () => {
     const parsed = parseAgentText(
       `[chimaera delivered these when your turn ended: the user lets agents in this workspace wake each other]\n${PEER}\n> one\n${PEER.replace("#12", "#15")}\n> two`,

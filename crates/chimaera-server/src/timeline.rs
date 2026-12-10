@@ -1092,6 +1092,18 @@ mod tests {
     }
 
     #[test]
+    fn both_message_header_wordings_title_as_the_assistant() {
+        for header in [
+            "[message #3 from kai \"M\" (s-m, claude) to you — direction.]",
+            "[message #3 from the workspace Mastermind \"M\" (s-m, claude) to you — direction.]",
+        ] {
+            let (title, via) = prompt_title(&format!("{header}\n> write the tests first"));
+            assert_eq!(title, "write the tests first", "{header}");
+            assert_eq!(via.as_deref(), Some("mastermind"), "{header}");
+        }
+    }
+
+    #[test]
     fn mastermind_relays_lose_their_attribution_line() {
         let (title, via) = prompt_title(
             "[via the workspace Mastermind — the coordinating agent the user appointed]\nre-run DE without S3",

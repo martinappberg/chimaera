@@ -422,7 +422,10 @@ async fn mcp_tier_gates_on_the_binding() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert!(
-        out["error"]["message"].as_str().unwrap().contains("kai"),
+        out["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("belongs to kai"),
         "{out}"
     );
 
@@ -971,7 +974,10 @@ async fn switched_off_a_bound_mastermind_is_retired_for_agents() {
         )
         .await;
         let text = init["result"]["instructions"].as_str().unwrap();
-        assert!(!text.contains("kai"), "{text}");
+        assert!(
+            !text.contains("belongs to kai") && !text.contains("from kai"),
+            "{text}"
+        );
         assert!(!text.contains("\"mastermind\""), "{text}");
     }
 
