@@ -1162,6 +1162,23 @@ fn hook_command(source_path: &str, key: &str) -> Option<String> {
     Some(command_summary(command))
 }
 
+/// A codex hook's "what it runs" line: the hook list's own `command` (on
+/// `handlerType: "command"` rows since 0.164.0, and the only source for a
+/// hook declared in a `plugin.json` or inline in `config.toml`, which have no
+/// hooks.json to read), else the hooks.json read. Bounded either way: the
+/// list is the agent's output.
+fn codex_hook_command(hook: &Value, source_path: &str, key: &str) -> Option<String> {
+    let summary = match hook
+        .get("command")
+        .and_then(Value::as_str)
+        .filter(|c| !c.trim().is_empty())
+    {
+        Some(command) => command_summary(command),
+        None => hook_command(source_path, key)?,
+    };
+    Some(crate::timeline::cap(&summary, 80))
+}
+
 fn command_summary(command: &str) -> String {
     let words: Vec<&str> = command
         .split(|c: char| c.is_whitespace() || c == ';')
@@ -1209,7 +1226,7 @@ fn codex_hooks(raw: &Value) -> Vec<Value> {
                         "source": h.get("source"),
                         "trust": h.get("trustStatus"),
                         "hash": h.get("currentHash"),
-                        "command": hook_command(source, key),
+                        "command": codex_hook_command(h, source, key),
                     });
                     // No matcher = fires always; absent, never a JSON null.
                     if let Some(m) = h.get("matcher").and_then(Value::as_str) {
@@ -2527,6 +2544,41 @@ mod tests {
         );
         assert_eq!(command_summary("echo hi"), "echo hi");
         assert_eq!(pascal("post_tool_use"), "PostToolUse");
+    }
+
+    /// A hook declared inline in config.toml (or in a plugin.json) has no
+    /// hooks.json behind its key; the list's own `command` names it (codex
+    /// 0.176.0, `handlerType: "command"`). Without one, the file read stays.
+    #[test]
+    fn codex_hooks_take_the_listed_command_first() {
+        let raw = json!({"hooks": {"hooks": [
+            {
+                "key": "/nowhere/config.toml:user_prompt_submit:0:0",
+                "eventName": "userPromptSubmit",
+                "handlerType": "command",
+                "command": "\"$HOME/hooks/guard.sh\" check",
+                "sourcePath": "/nowhere/config.toml",
+                "source": "user",
+            },
+            {
+                "key": "/nowhere/hooks.json:stop:0:0",
+                "eventName": "stop",
+                "handlerType": "mcpTool",
+                "sourcePath": "/nowhere/hooks.json",
+            },
+            {
+                "key": "/nowhere/config.toml:stop:0:1",
+                "eventName": "stop",
+                "handlerType": "command",
+                "command": "x".repeat(4096),
+                "sourcePath": "/nowhere/config.toml",
+            },
+        ]}});
+        let hooks = codex_hooks(&raw);
+        assert_eq!(hooks[0]["command"], "guard.sh check");
+        assert_eq!(hooks[0]["event"], "UserPromptSubmit");
+        assert_eq!(hooks[1]["command"], Value::Null, "no command, no file");
+        assert!(hooks[2]["command"].as_str().unwrap().len() <= 80);
     }
 
     #[test]

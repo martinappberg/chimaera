@@ -12,23 +12,24 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use tokio::task::JoinHandle;
 
 /// Grok Build's stable channel, verified by chat-smoke-acp (PROTOCOL.md
-/// Pass 59).
-pub const TESTED_GROK_VERSION: &str = "1.0.70";
+/// Pass 76).
+pub const TESTED_GROK_VERSION: &str = "1.0.106";
 /// The standalone `agy-acp-server` release the installer fetches beside the
 /// agy CLI (`runtimes.rs`), verified by chat-smoke-acp (Pass 59). Not the
 /// CLI's built-in `agy acp`, a different server.
 pub const TESTED_AGY_VERSION: &str = "1.4.5";
 /// The agy CLI whose own `agy acp` server was probed (PROTOCOL.md Pass 62
-/// on 1.5.12, Pass 64 on 1.5.18, Pass 73 on 1.5.26). Chat prefers it from
-/// [`AGY_CLI_CHAT_MIN`] (the daemon's launcher).
-pub const TESTED_AGY_CLI_VERSION: &str = "1.5.26";
+/// on 1.5.12, Pass 64 on 1.5.18, Pass 73 on 1.5.26, Pass 76 on 1.5.28). Chat
+/// prefers it from [`AGY_CLI_CHAT_MIN`] (the daemon's launcher).
+pub const TESTED_AGY_CLI_VERSION: &str = "1.5.28";
 /// The first agy CLI whose `agy acp` keeps a turn open while a subagent it
 /// started still runs: 1.5.12 ended the turn first, and 1.5.15 fixed it per
 /// agy's changelog. Verified live on 1.5.18 (Pass 64: `end_turn` came after
 /// the child reported); 1.5.15–1.5.17 were not run.
 pub const AGY_CLI_CHAT_MIN: (u64, u64, u64) = (1, 5, 15);
 /// `cursor-agent --version` of the build whose `acp` server was probed
-/// (PROTOCOL.md, ACP › Cursor; Pass 59).
+/// (PROTOCOL.md, ACP › Cursor; Pass 59). Not moved in Pass 76: 2026.12.10's
+/// handshake matches, but no turn could be run to pass the live gate.
 pub const TESTED_CURSOR_VERSION: &str = "2026.10.22-27dcf5f";
 const MAX_PENDING: usize = 64;
 /// The option Chimaera adds to an MCP tool ask that offers no lasting
@@ -66,6 +67,11 @@ pub struct AcpAdapter {
     /// Pass 62): the running prompt answers `end_turn` and the work goes on
     /// under the new request.
     pub steers: bool,
+    /// A message sent while a turn runs goes to `_x.ai/interject {sessionId,
+    /// text}` (Grok, Pass 76): the running turn reads it at its next model
+    /// call. Text only — Grok refuses content blocks (`-32602 missing field
+    /// text`) — so a message with an image keeps the queue.
+    pub interjects: bool,
     /// The server supports a launch-gated no-prompt flag (`agy acp
     /// --dangerously-skip-permissions`, `cursor-agent --force acp`, #527):
     /// advertised as [`ACP_BYPASS_MODE`] / [`NO_PROMPT_MODE_LABEL`] and
@@ -83,6 +89,7 @@ pub const GROK: AcpAdapter = AcpAdapter {
     sign_in: false,
     elicitation: false,
     steers: false,
+    interjects: true,
     launch_bypass: false,
 };
 /// Google's standalone `agy-acp-server` (`agy_acp_server.par`). Deprecated: it serves a chat
@@ -98,6 +105,7 @@ pub const ANTIGRAVITY: AcpAdapter = AcpAdapter {
     sign_in: false,
     elicitation: false,
     steers: false,
+    interjects: false,
     launch_bypass: false,
 };
 /// The agy CLI's own server, `agy acp`: the same agent kind and frames
@@ -118,6 +126,7 @@ pub const CURSOR: AcpAdapter = AcpAdapter {
     sign_in: true,
     elicitation: false,
     steers: false,
+    interjects: false,
     launch_bypass: true,
 };
 
@@ -335,7 +344,7 @@ impl Driver for AcpAdapter {
                 if rejects_mcp_registration(&err.error) && without_chimaera_mcp(&mut params) =>
             {
                 mcp_skipped = true;
-                rpc(sink, stream, 4, method, params).await?
+                rpc(sink, stream, 4, method, params.clone()).await?
             }
             result => result?,
         };
@@ -351,6 +360,10 @@ impl Driver for AcpAdapter {
             mapper.mcp_auto_approve = spec.mcp_auto_approve.clone();
         }
         mapper.cwd = spec.cwd.clone();
+        // What Grok's always-approve switch re-sends with `session/resume`:
+        // the servers this session was opened with, so the switch never
+        // changes them.
+        mapper.mcp_servers = params["mcpServers"].clone();
         mapper.launch_bypass_active = spec.launch_bypass && self.launch_bypass;
         mapper.adopt(self);
         mapper.offer_grok_modes(self.kind);
@@ -416,6 +429,11 @@ enum Pending {
     Mode(String, bool),
     /// Grok's `/always-approve on|off` prompt: (on, chosen).
     AlwaysApprove(bool, bool),
+    /// Grok's `session/resume {_meta.yoloMode}` on the open session: (on,
+    /// chosen).
+    YoloResume(bool, bool),
+    /// Grok's `_x.ai/interject`, whose message is `AcpMapper::steer`.
+    Interject,
     Model(String),
     /// Grok's `_x.ai/session/info`: the context window after a turn.
     GrokSessionInfo,
@@ -459,6 +477,10 @@ struct Steer {
     item: Queued,
     /// `SendIfRunning`: a refusal settles it `Dropped`, never a later turn.
     if_running: bool,
+    /// Sent as Grok's `_x.ai/interject`: read once Grok echoes it
+    /// (`_x.ai/session/interjection`), and never promoted to the turn's
+    /// prompt, as no prompt of its own carries it.
+    interject: bool,
 }
 /// One `agy acp` form question: `q<N>` with its option consts, parallel to
 /// the [`Question`]'s options, and whether `q<N>_other` takes free text.
@@ -524,6 +546,18 @@ pub struct AcpMapper {
     /// The limit chip last sent, so an unchanged billing read adds nothing.
     rate_limit_sent: Option<AgentEvent>,
     always_approve: bool,
+    /// Grok switches always-approve with `session/resume {_meta.yoloMode}`
+    /// on its open session (Pass 76): no prompt, no wait for the turn. Set
+    /// when Grok advertises `sessionCapabilities.resume`; cleared for good
+    /// when Grok refuses one, which falls back to the `/always-approve`
+    /// prompt.
+    yolo_resume: bool,
+    /// The value the last unanswered `YoloResume` asked for: what a new pick
+    /// is compared against while it is out.
+    yolo_target: Option<bool>,
+    /// The `mcpServers` the session was opened with (`session/resume`
+    /// re-states them).
+    mcp_servers: Value,
     /// An always-approve change travels as a prompt, which Grok runs only
     /// between turns, and its command is listed only after the handshake.
     /// The request waits here (mode id, chosen) until it can be sent.
@@ -568,6 +602,8 @@ pub struct AcpMapper {
     elicitation: bool,
     /// `AcpAdapter::steers`.
     steers: bool,
+    /// `AcpAdapter::interjects`.
+    interjects: bool,
     steer: Option<Steer>,
     /// Open questions by request id (Antigravity only).
     questions: HashMap<String, AskedQuestion>,
@@ -592,6 +628,26 @@ fn turn_usage(usage: &Value) -> Option<Usage> {
         input_tokens: input,
         output_tokens: output,
         total_tokens: tokens("totalTokens"),
+        ..Usage::default()
+    })
+}
+
+/// Grok's turn tokens, `PromptResponse._meta.usage` (live 1.0.106: `{inputTokens,
+/// outputTokens, totalTokens, cachedReadTokens, cacheCreationTokens,
+/// reasoningTokens, modelCalls, …}`, summed over the turn's model calls).
+/// Its `inputTokens` already holds the cached reads (total = input +
+/// output), so nothing is added to it. The flat `_meta.inputTokens` beside
+/// it counts only the turn's last model call and is not read.
+fn grok_turn_usage(usage: &Value) -> Option<Usage> {
+    let tokens = |key: &str| usage[key].as_u64().unwrap_or(0);
+    let (input, output) = (tokens("inputTokens"), tokens("outputTokens"));
+    (input > 0 || output > 0).then(|| Usage {
+        input_tokens: input,
+        output_tokens: output,
+        total_tokens: match tokens("totalTokens") {
+            0 => input.saturating_add(output),
+            total => total,
+        },
         ..Usage::default()
     })
 }
@@ -666,8 +722,11 @@ fn output_content(output: &str) -> ToolContent {
 /// Antigravity shell output as the command printed it: `agy acp` opens a
 /// finished call's text with "Created At: …\nCompleted At: …\nCommand exited
 /// with code N.\n\nCommand output:\n" (the two time lines absent when the
-/// command went async), and both servers keep the terminal's `\r\n`. Only
-/// that exact preamble is cut; capped text in, so the copy stays bounded.
+/// command went async), and both servers keep the terminal's `\r\n`. A
+/// command that printed nothing is the whole sentence "Command exited with
+/// code N.\n\nNo output from the command." (1.5.28, Pass 76), which is no
+/// output at all. Only those exact forms are cut; capped text in, so the
+/// copy stays bounded.
 fn agy_shell_text(text: &str) -> String {
     let mut rest = text;
     for label in ["Created At: ", "Completed At: "] {
@@ -677,16 +736,24 @@ fn agy_shell_text(text: &str) -> String {
             }
         }
     }
-    let body = rest
-        .strip_prefix("Command exited with code ")
-        .and_then(|r| r.split_once(".\n\nCommand output:\n"))
-        .filter(|(code, _)| {
-            let code = code.strip_prefix('-').unwrap_or(code);
-            !code.is_empty() && code.len() <= 12 && code.bytes().all(|b| b.is_ascii_digit())
-        })
-        .map(|(_, body)| body)
-        .unwrap_or(text);
-    body.replace("\r\n", "\n")
+    let exit_code = |code: &str| {
+        let code = code.strip_prefix('-').unwrap_or(code);
+        !code.is_empty() && code.len() <= 12 && code.bytes().all(|b| b.is_ascii_digit())
+    };
+    let Some(after) = rest.strip_prefix("Command exited with code ") else {
+        return text.replace("\r\n", "\n");
+    };
+    if let Some((code, body)) = after.split_once(".\n\nCommand output:\n") {
+        if exit_code(code) {
+            return body.replace("\r\n", "\n");
+        }
+    }
+    if let Some((code, tail)) = after.split_once(".\n\nNo output from the command.") {
+        if exit_code(code) && tail.trim().is_empty() {
+            return String::new();
+        }
+    }
+    text.replace("\r\n", "\n")
 }
 
 /// A frame's `content` list as one row content (≤ 4 blocks, capped).
@@ -707,15 +774,15 @@ fn tool_content(content: &Value, kind: &str) -> Option<ToolContent> {
                 })
             } else if v["content"]["type"] == "text" {
                 let output = output_content(v["content"]["text"].as_str().unwrap_or_default());
-                Some(match output {
+                match output {
+                    // A command that printed nothing draws no output.
                     ToolContent::Output { text, truncated } if kind == ANTIGRAVITY.kind => {
-                        ToolContent::Output {
-                            text: agy_shell_text(&text),
-                            truncated,
-                        }
+                        let text = agy_shell_text(&text);
+                        (!text.is_empty() || truncated)
+                            .then_some(ToolContent::Output { text, truncated })
                     }
-                    other => other,
-                })
+                    other => Some(other),
+                }
             } else {
                 None
             }
@@ -887,6 +954,10 @@ impl AcpMapper {
             grok_modes: false,
             rate_limit_sent: None,
             always_approve: false,
+            yolo_resume: kind == GROK.kind
+                && init["agentCapabilities"]["sessionCapabilities"]["resume"].is_object(),
+            yolo_target: None,
+            mcp_servers: json!([]),
             deferred_mode: None,
             deferred_effort: None,
             kind,
@@ -900,6 +971,7 @@ impl AcpMapper {
             cwd: std::path::PathBuf::new(),
             elicitation: false,
             steers: false,
+            interjects: false,
             steer: None,
             questions: HashMap::new(),
             forms: HashMap::new(),
@@ -920,14 +992,15 @@ impl AcpMapper {
         mapper
     }
     /// What the adapter itself brings to its sessions: form questions,
-    /// mid-turn prompts with the `send_if_running` control they make real, and
+    /// mid-turn prompts or interjections with the `send_if_running` control they make real, and
     /// launch-gated no-prompt mode (#527).
     fn adopt(&mut self, adapter: &AcpAdapter) {
         self.elicitation = adapter.elicitation;
         self.steers = adapter.steers;
+        self.interjects = adapter.interjects;
         self.launch_bypass_offered = adapter.launch_bypass;
         self.caps.commands.retain(|c| c != "send_if_running");
-        if adapter.steers {
+        if adapter.steers || adapter.interjects {
             self.caps.commands.push("send_if_running".into());
         }
         self.apply_launch_bypass();
@@ -1019,9 +1092,11 @@ impl AcpMapper {
     /// Whether a message can join the running turn now: `agy acp` refuses a
     /// prompt while a permission or a question is open (`-32603 "the running
     /// prompt is waiting for a permission or question answer"`, Pass 62), and
-    /// one steer at a time keeps the hand-off unambiguous.
+    /// one steer at a time keeps the hand-off unambiguous. Grok's interject
+    /// is held to the same conditions: its behaviour with an approval open
+    /// is unprobed.
     fn can_steer(&self) -> bool {
-        self.steers
+        (self.steers || self.interjects)
             && self.turn.is_some()
             && !self.interrupted
             && !self.switching()
@@ -1032,34 +1107,50 @@ impl AcpMapper {
             && self.questions.is_empty()
             && self.forms.is_empty()
     }
+    /// Whether these blocks can join the running turn now: Grok's interject
+    /// carries text alone, so a message with an image (or nothing to say)
+    /// keeps the queue.
+    fn can_steer_blocks(&self, blocks: &[ContentBlock]) -> bool {
+        self.can_steer()
+            && (!self.interjects
+                || (blocks
+                    .iter()
+                    .all(|b| matches!(b, ContentBlock::Text { .. }))
+                    && !blocks_text(blocks).is_empty()))
+    }
     fn send_steer(&mut self, item: Queued, if_running: bool, step: &mut DriverStep) {
         let Some(turn) = self.turn.clone() else {
             return;
         };
-        let prompt = Self::prompt_blocks(&item);
         let wire_id = self.next_id;
         let before = self.pending.len();
-        self.request(
-            "session/prompt",
-            json!({"sessionId":self.native,"prompt":prompt}),
-            Pending::Steer(turn),
-            step,
-        );
-        if self.pending.len() == before {
-            // Refused for capacity: it waits for the turn's end, or misses it.
-            self.steer = Some(Steer {
-                wire_id,
-                item,
-                if_running,
-            });
-            self.unsteer(step);
-            return;
+        let interject = self.interjects;
+        if interject {
+            self.request(
+                "_x.ai/interject",
+                json!({"sessionId":self.native,"text":blocks_text(&item.blocks)}),
+                Pending::Interject,
+                step,
+            );
+        } else {
+            let prompt = Self::prompt_blocks(&item);
+            self.request(
+                "session/prompt",
+                json!({"sessionId":self.native,"prompt":prompt}),
+                Pending::Steer(turn),
+                step,
+            );
         }
         self.steer = Some(Steer {
             wire_id,
             item,
             if_running,
+            interject,
         });
+        if self.pending.len() == before {
+            // Refused for capacity: it waits for the turn's end, or misses it.
+            self.unsteer(step);
+        }
     }
     /// A steer the agent refused or cancelled before taking it: an ordinary
     /// message waits for the turn's end, first in line (it was sent before
@@ -1132,13 +1223,15 @@ impl AcpMapper {
     }
     fn set_grok_mode(&mut self, target: &str, chosen: bool, step: &mut DriverStep) {
         let offered = self.modes.iter().any(|m| m.id == target);
-        if self.turn.is_some() {
+        // `session/resume` switches mid-turn; the prompt waits for the turn.
+        let by_resume = self.yolo_resume;
+        if self.turn.is_some() && !by_resume {
             step.events.push(AgentEvent::Notice {
                 text: "Grok changes this between turns. It will switch when this turn ends.".into(),
             });
         }
         // A restore runs before Grok has listed its commands.
-        if self.busy() || (!offered && self.restoring) {
+        if (self.busy() && !by_resume) || (!offered && self.restoring) {
             self.deferred_mode = Some((target.into(), chosen));
             return;
         }
@@ -1149,6 +1242,25 @@ impl AcpMapper {
             return;
         }
         let on = target == ALWAYS_APPROVE;
+        if by_resume {
+            if on != self.yolo_target.unwrap_or(self.always_approve) {
+                let before = self.pending.len();
+                self.request(
+                    "session/resume",
+                    json!({"sessionId":self.native,"cwd":self.cwd,"mcpServers":self.mcp_servers,"_meta":{"yoloMode":on}}),
+                    Pending::YoloResume(on, chosen),
+                    step,
+                );
+                if self.pending.len() > before {
+                    self.yolo_target = Some(on);
+                }
+            } else if chosen && self.yolo_target.is_none() {
+                // Already there: a pick still reads back (one in flight reads
+                // back with its answer).
+                self.changed("mode", target.into(), true, step);
+            }
+            return;
+        }
         if on == self.always_approve {
             // Already there: a pick still reads back, a restore has nothing to say.
             if chosen {
@@ -1810,9 +1922,15 @@ impl AcpMapper {
             });
         } else {
             self.accept_context(step);
+            let result = &frame["result"];
+            let usage = turn_usage(&result["usage"]).or_else(|| {
+                (self.kind == GROK.kind)
+                    .then(|| grok_turn_usage(&result["_meta"]["usage"]))
+                    .flatten()
+            });
             step.events.push(AgentEvent::TurnCompleted {
                 turn_id,
-                usage: turn_usage(&frame["result"]["usage"]).unwrap_or_default(),
+                usage: usage.unwrap_or_default(),
             });
             // Free reads (no model call), live 1.0.46. Never
             // stacked: a Grok that leaves them unanswered must
@@ -1845,6 +1963,11 @@ impl AcpMapper {
         // A question still open when the turn ends would hold the agent's
         // request forever: it is answered cancelled.
         self.withdraw_questions(true, step);
+        // An interjection Grok never echoed was not read by this turn: it
+        // goes as the next prompt (a `SendIfRunning` missed its turn).
+        if self.steer.as_ref().is_some_and(|s| s.interject) {
+            self.unsteer(step);
+        }
         self.resume(step);
     }
     fn accept_context(&mut self, step: &mut DriverStep) {
@@ -2194,7 +2317,7 @@ impl Mapper for AcpMapper {
                     });
                     return step;
                 }
-                if !after_turn && self.can_steer() {
+                if !after_turn && self.can_steer_blocks(&blocks) {
                     step.events
                         .push(Self::echo(&blocks, id.clone(), true, false));
                     self.send_steer(Queued::new(id, blocks), false, &mut step);
@@ -2207,7 +2330,7 @@ impl Mapper for AcpMapper {
                 }
             }
             AgentCommand::SendIfRunning { id, blocks } => {
-                if self.can_steer() && self.pending.len() < MAX_PENDING {
+                if self.can_steer_blocks(&blocks) && self.pending.len() < MAX_PENDING {
                     step.events
                         .push(Self::echo(&blocks, id.clone(), true, false));
                     self.send_steer(Queued::new(id, blocks), true, &mut step);
@@ -2366,7 +2489,8 @@ impl Mapper for AcpMapper {
     fn on_frame(&mut self, frame: &Value) -> DriverStep {
         let mut step = DriverStep::default();
         if frame.get("method").is_none() {
-            let Some(pending) = frame["id"].as_u64().and_then(|id| self.pending.remove(&id)) else {
+            let wire_id = frame["id"].as_u64();
+            let Some(pending) = wire_id.and_then(|id| self.pending.remove(&id)) else {
                 return step;
             };
             let error = frame.get("error").map(|e| text(&e["message"]));
@@ -2380,7 +2504,7 @@ impl Mapper for AcpMapper {
                     if error.is_none()
                         && frame["result"]["stopReason"] == "end_turn"
                         && self.turn.as_ref() == Some(&turn_id)
-                        && self.steer.is_some() =>
+                        && self.steer.as_ref().is_some_and(|s| !s.interject) =>
                 {
                     self.flush_into(&mut step);
                     if let Some(steer) = self.steer.take() {
@@ -2402,7 +2526,47 @@ impl Mapper for AcpMapper {
                         self.resume(&mut step);
                     }
                 }
+                // Grok answers `{result: {status: "queued"}}` and echoes the
+                // text as `_x.ai/session/interjection`, which is what settles
+                // it `sent`. Anything else, for the steer still in flight,
+                // puts it back on the queue path (Pass 76).
+                Pending::Interject => {
+                    let result = &frame["result"];
+                    let queued = error.is_none()
+                        && (result["result"]["status"] == "queued" || result["status"] == "queued");
+                    if !queued
+                        && self
+                            .steer
+                            .as_ref()
+                            .is_some_and(|s| s.interject && Some(s.wire_id) == wire_id)
+                    {
+                        self.unsteer(&mut step);
+                        self.resume(&mut step);
+                    }
+                }
                 Pending::Prompt(turn_id) => self.end_turn(turn_id, frame, error, &mut step),
+                // Answered at once, mid-turn too (live 1.0.106): the answer
+                // is the switch's acknowledgement. A refusal means this Grok
+                // has no such switch: the `/always-approve` prompt takes over
+                // for this and every later pick.
+                Pending::YoloResume(on, chosen) => {
+                    if !self
+                        .pending
+                        .values()
+                        .any(|p| matches!(p, Pending::YoloResume(..)))
+                    {
+                        self.yolo_target = None;
+                    }
+                    if error.is_some() {
+                        self.yolo_resume = false;
+                        self.yolo_target = None;
+                        let target = if on { ALWAYS_APPROVE } else { "default" };
+                        self.set_grok_mode(target, chosen, &mut step);
+                    } else {
+                        self.always_approve = on;
+                        self.changed("mode", self.grok_mode().into(), chosen, &mut step);
+                    }
+                }
                 // The command ran inside Grok when no model call was billed
                 // for it; anything else was read as an ordinary message.
                 Pending::AlwaysApprove(on, chosen) => {
@@ -2435,7 +2599,20 @@ impl Mapper for AcpMapper {
                     } else {
                         &info["context"]
                     };
-                    if let Some(event) = context_usage(&context["used"], &context["total"]) {
+                    if let Some(mut event) = context_usage(&context["used"], &context["total"]) {
+                        // The threshold Grok compacts at (`autoCompactThresholdPercent`,
+                        // 80 by default on 1.0.106), as tokens of this window.
+                        if let AgentEvent::ContextUsage {
+                            max_tokens,
+                            auto_compact_at,
+                            ..
+                        } = &mut event
+                        {
+                            *auto_compact_at = context["autoCompactThresholdPercent"]
+                                .as_f64()
+                                .filter(|pct| *pct > 0.0 && *pct <= 100.0)
+                                .map(|pct| (*max_tokens as f64 * pct / 100.0).ceil() as u64);
+                        }
                         step.events.push(event);
                     }
                 }
@@ -2490,6 +2667,41 @@ impl Mapper for AcpMapper {
             return step;
         }
         let params = &frame["params"];
+        // Grok echoes an interjection it took (Pass 76): the running turn
+        // reads it at its next model call, so the message is `sent`.
+        if frame["method"] == "_x.ai/session/interjection" && frame.get("id").is_none() {
+            if params["sessionId"] == self.native
+                && self.steer.as_ref().is_some_and(|s| s.interject)
+            {
+                self.flush_into(&mut step);
+                let steer = self.steer.take().expect("checked above");
+                Self::settle_sent(&steer.item, &mut step);
+            }
+            return step;
+        }
+        // Grok's session list reports the session's always-approve state
+        // truthfully for the `session/resume` switch (not for the
+        // `/always-approve` prompt, which leaves it `false`, Pass 63): with
+        // nothing in flight, the report is the state.
+        if frame["method"] == "_x.ai/sessions/changed" && frame.get("id").is_none() {
+            let reported = rows(&params["upserted"])
+                .find(|row| row["sessionId"] == self.native)
+                .and_then(|row| row["yolo"].as_bool());
+            if let Some(yolo) = reported.filter(|_| {
+                self.yolo_resume
+                    && self.grok_modes
+                    && self.yolo_target.is_none()
+                    && !self.switching()
+            }) {
+                if yolo != self.always_approve {
+                    self.always_approve = yolo;
+                    if self.modes.iter().any(|m| m.id == ALWAYS_APPROVE) {
+                        self.changed("mode", self.grok_mode().into(), false, &mut step);
+                    }
+                }
+            }
+            return step;
+        }
         if frame["method"] == "_x.ai/mcp/server_status"
             && params["sessionId"] == self.native
             && params["name"] == CHIMAERA_SERVER
@@ -2881,12 +3093,13 @@ impl Mapper for AcpMapper {
                     ended
                         .then(|| raw_shell_output(&update["rawOutput"]))
                         .flatten()
-                        .map(|output| match output {
-                            ToolContent::Output { text, truncated } if agy => ToolContent::Output {
-                                text: agy_shell_text(&text),
-                                truncated,
-                            },
-                            other => other,
+                        .and_then(|output| match output {
+                            ToolContent::Output { text, truncated } if agy => {
+                                let text = agy_shell_text(&text);
+                                (!text.is_empty() || truncated)
+                                    .then_some(ToolContent::Output { text, truncated })
+                            }
+                            other => Some(other),
                         })
                 });
                 if ended {
@@ -5258,6 +5471,11 @@ mod tests {
             .expect("ACP handshake stalled")
             .unwrap();
             assert!(opened.mapper.mcp_auto_approve.is_none());
+            // A later always-approve `session/resume` re-states what was opened.
+            assert_eq!(
+                opened.mapper.mcp_servers,
+                json!([{"name":"other","command":"other","args":[],"env":[]}])
+            );
             assert!(opened.initial.iter().flat_map(|step| &step.events).any(|event| {
                 matches!(event, AgentEvent::Notice { text } if text.contains("opened this chat without Chimaera MCP tools"))
             }));
@@ -5633,5 +5851,462 @@ mod tests {
             .any(|e| matches!(e, AgentEvent::ModeChanged { .. })));
         assert_eq!(m.mode.as_deref(), Some(ACP_BYPASS_MODE));
         assert!(m.modes.iter().any(|mode| mode.id == ACP_BYPASS_MODE));
+    }
+
+    /// A Grok 1.0.106 session as the handshake leaves it: `session/resume`
+    /// advertised, the always-approve command listed, opened in `/work/ws`
+    /// with one MCP server.
+    fn grok() -> AcpMapper {
+        let init = json!({"agentCapabilities":{"loadSession":true,
+            "promptCapabilities":{"image":true,"audio":false,"embeddedContext":true},
+            "sessionCapabilities":{"list":{},"resume":{},"close":{}}}});
+        let mut m = AcpMapper::new("session".into(), &init, &json!({}), GROK.kind);
+        m.cwd = "/work/ws".into();
+        m.mcp_servers =
+            json!([{"type":"http","name":"chimaera","url":"http://127.0.0.1:1/mcp","headers":[]}]);
+        m.adopt(&GROK);
+        m.offer_grok_modes(GROK.kind);
+        commands(&mut m, &["compact", "always-approve"]);
+        m
+    }
+    fn interjection(text: &str) -> Value {
+        json!({"jsonrpc":"2.0","method":"_x.ai/session/interjection","params":{"sessionId":"session","text":text}})
+    }
+    fn sent_ids(step: &DriverStep) -> Vec<String> {
+        step.events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::UserMessageUpdate {
+                    id,
+                    state: UserMessageState::Sent,
+                } => Some(id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+    fn echo_id(step: &DriverStep) -> String {
+        match &step.events[..] {
+            [AgentEvent::UserMessage {
+                id: Some(id),
+                queued: true,
+                after_turn: false,
+                ..
+            }] => id.clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+    /// Live 1.0.106 (Pass 76): `_x.ai/interject {sessionId, text}` while a
+    /// turn runs answers `{result: {status: "queued"}}`, Grok echoes the text
+    /// as `_x.ai/session/interjection`, and the running turn reads it.
+    #[test]
+    fn grok_interjects_a_running_turn_and_falls_back_to_the_queue() {
+        let mut m = grok();
+        assert!(m.caps.commands.contains(&"send_if_running".into()));
+        let turn = send(&mut m, "Run exactly `sleep 10`, then reply FIRST.");
+        let steer = send(&mut m, "Also end your reply with the word MANGO.");
+        assert_eq!(steer.outbound.len(), 1);
+        assert_eq!(steer.outbound[0]["method"], "_x.ai/interject");
+        assert_eq!(
+            steer.outbound[0]["params"],
+            json!({"sessionId":"session","text":"Also end your reply with the word MANGO."})
+        );
+        let id = echo_id(&steer);
+        // The echo (live, ahead of the answer) is the read.
+        let read = m.on_frame(&interjection("Also end your reply with the word MANGO."));
+        assert_eq!(sent_ids(&read), [id]);
+        let answered = m.on_frame(
+            &json!({"jsonrpc":"2.0","id":steer.outbound[0]["id"],"result":{"result":{"status":"queued"}}}),
+        );
+        assert!(answered.events.is_empty() && answered.outbound.is_empty());
+        // The same turn ends: no prompt of the interjection's own follows.
+        let done =
+            m.on_frame(&json!({"id":turn.outbound[0]["id"],"result":{"stopReason":"end_turn"}}));
+        assert!(done
+            .events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::TurnCompleted { .. })));
+        assert!(done
+            .outbound
+            .iter()
+            .all(|f| f["method"] != "session/prompt"));
+        assert!(m.steer.is_none() && m.queue.is_empty());
+
+        // Refused: it waits for the turn's end and goes as the next prompt.
+        let mut m = grok();
+        let turn = send(&mut m, "job");
+        let steer = send(&mut m, "later please");
+        let refused = m.on_frame(&json!({"id":steer.outbound[0]["id"],"error":{"code":-32602,"message":"Invalid params","data":"invalid params: missing field `text`"}}));
+        assert!(refused.events.is_empty() && refused.outbound.is_empty());
+        let ended =
+            m.on_frame(&json!({"id":turn.outbound[0]["id"],"result":{"stopReason":"end_turn"}}));
+        let next = ended
+            .outbound
+            .iter()
+            .find(|f| f["method"] == "session/prompt")
+            .expect("the refused message goes next");
+        assert_eq!(next["params"]["prompt"][0]["text"], "later please");
+
+        // Taken but never echoed by the turn's end: this turn did not read
+        // it, so it goes next, with what queued behind it, in the order sent.
+        let mut m = grok();
+        let turn = send(&mut m, "job");
+        let steer = send(&mut m, "first");
+        m.on_frame(&json!({"id":steer.outbound[0]["id"],"result":{"result":{"status":"queued"}}}));
+        let behind = send(&mut m, "second");
+        assert!(behind.outbound.is_empty(), "one interjection at a time");
+        let ended =
+            m.on_frame(&json!({"id":turn.outbound[0]["id"],"result":{"stopReason":"end_turn"}}));
+        let next = ended
+            .outbound
+            .iter()
+            .find(|f| f["method"] == "session/prompt")
+            .unwrap();
+        let texts: Vec<_> = next["params"]["prompt"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(texts, ["first", "second"]);
+        // A late echo for a message already re-queued changes nothing.
+        assert!(m.on_frame(&interjection("first")).events.is_empty());
+
+        // An answer other than "queued" is a refusal too.
+        let mut m = grok();
+        let turn = send(&mut m, "job");
+        let steer = send(&mut m, "x");
+        m.on_frame(
+            &json!({"id":steer.outbound[0]["id"],"result":{"result":{"status":"rejected"}}}),
+        );
+        assert!(m.steer.is_none() && m.queue.len() == 1);
+        m.on_frame(&json!({"id":turn.outbound[0]["id"],"result":{"stopReason":"end_turn"}}));
+
+        // An image cannot ride an interjection: it keeps the queue.
+        let mut m = grok();
+        send(&mut m, "job");
+        let image = m.on_command(AgentCommand::Send {
+            blocks: vec![
+                ContentBlock::Text { text: "see".into() },
+                ContentBlock::Image {
+                    media_type: "image/png".into(),
+                    data: "AAAA".into(),
+                    path: None,
+                },
+            ],
+        });
+        assert!(image.outbound.is_empty());
+        assert!(matches!(
+            &image.events[..],
+            [AgentEvent::UserMessage {
+                queued: true,
+                after_turn: true,
+                ..
+            }]
+        ));
+        // ... and a SendIfRunning with one misses the turn at once.
+        let dropped = m.on_command(AgentCommand::SendIfRunning {
+            id: "agent-1".into(),
+            blocks: vec![ContentBlock::Image {
+                media_type: "image/png".into(),
+                data: "AAAA".into(),
+                path: None,
+            }],
+        });
+        assert!(
+            matches!(&dropped.events[..], [AgentEvent::UserMessageUpdate { id, state: UserMessageState::Dropped }] if id == "agent-1")
+        );
+
+        // A SendIfRunning interjects; refused, it is dropped, never queued.
+        let mut m = grok();
+        send(&mut m, "job");
+        let step = m.on_command(AgentCommand::SendIfRunning {
+            id: "agent-2".into(),
+            blocks: vec![ContentBlock::Text { text: "hi".into() }],
+        });
+        assert_eq!(step.outbound[0]["method"], "_x.ai/interject");
+        let refused = m.on_frame(&json!({"id":step.outbound[0]["id"],"error":{"message":"busy"}}));
+        assert!(
+            matches!(&refused.events[..], [AgentEvent::UserMessageUpdate { id, state: UserMessageState::Dropped }] if id == "agent-2")
+        );
+        assert!(m.queue.is_empty());
+
+        // While an approval is open nothing interjects; idle, a send is a turn.
+        let mut m = grok();
+        send(&mut m, "job");
+        m.on_frame(&permission(json!(3)));
+        assert!(send(&mut m, "wait").outbound.is_empty());
+        let mut m = grok();
+        assert_eq!(
+            send(&mut m, "hello").outbound[0]["method"],
+            "session/prompt"
+        );
+        // Other agents' interjection echoes are not read as one.
+        let mut c = AcpMapper::new("session".into(), &json!({}), &json!({}), CURSOR.kind);
+        c.adopt(&CURSOR);
+        send(&mut c, "job");
+        assert!(send(&mut c, "wait").outbound.is_empty());
+        assert!(c.on_frame(&interjection("wait")).events.is_empty());
+    }
+    /// Live 1.0.106 (Pass 76): `session/resume {sessionId, cwd, mcpServers,
+    /// _meta: {yoloMode}}` on the open session switches always-approve, mid-turn
+    /// too, answered at once; `_x.ai/sessions/changed` reports `yolo`.
+    #[test]
+    fn grok_always_approve_switches_by_resume_without_waiting_for_the_turn() {
+        let mut m = grok();
+        let turn = send(&mut m, "job");
+        let step = m.on_command(AgentCommand::SetMode {
+            mode_id: "always-approve".into(),
+        });
+        assert!(
+            step.events.is_empty(),
+            "no between-turns notice: {:?}",
+            step.events
+        );
+        assert_eq!(step.outbound.len(), 1);
+        assert_eq!(step.outbound[0]["method"], "session/resume");
+        assert_eq!(
+            step.outbound[0]["params"],
+            json!({"sessionId":"session","cwd":"/work/ws",
+                "mcpServers":[{"type":"http","name":"chimaera","url":"http://127.0.0.1:1/mcp","headers":[]}],
+                "_meta":{"yoloMode":true}})
+        );
+        // A report while the switch is out says nothing.
+        let early = m.on_frame(
+            &json!({"method":"_x.ai/sessions/changed","params":{"upserted":[
+            {"sessionId":"session","yolo":false,"activity":"working"}],"removed":[]}}),
+        );
+        assert!(early.events.is_empty());
+        // Picking the same target again sends nothing more.
+        let again = m.on_command(AgentCommand::SetMode {
+            mode_id: "always-approve".into(),
+        });
+        assert!(again.outbound.is_empty() && again.events.is_empty());
+        let acked = m.on_frame(&json!({"id":step.outbound[0]["id"],"result":{"models":{},"configOptions":[],"_meta":{}}}));
+        assert_eq!(mode_events(&acked), [("always-approve".to_string(), true)]);
+        assert!(m.always_approve);
+        // The turn was never held up.
+        let done =
+            m.on_frame(&json!({"id":turn.outbound[0]["id"],"result":{"stopReason":"end_turn"}}));
+        assert!(done
+            .outbound
+            .iter()
+            .all(|f| f["method"] != "session/prompt"));
+        // Grok's own report is the state once nothing is in flight; another
+        // session's row is not this one's.
+        let other = m.on_frame(
+            &json!({"method":"_x.ai/sessions/changed","params":{"upserted":[
+            {"sessionId":"other","yolo":false}],"removed":[]}}),
+        );
+        assert!(other.events.is_empty());
+        let same = m.on_frame(
+            &json!({"method":"_x.ai/sessions/changed","params":{"upserted":[
+            {"sessionId":"session","yolo":true,"activity":"idle"}],"removed":[]}}),
+        );
+        assert!(same.events.is_empty());
+        let flipped = m.on_frame(
+            &json!({"method":"_x.ai/sessions/changed","params":{"upserted":[
+            {"sessionId":"session","yolo":false,"activity":"idle"}],"removed":[]}}),
+        );
+        assert_eq!(mode_events(&flipped), [("default".to_string(), false)]);
+        assert!(!m.always_approve);
+
+        // A Grok that refuses the switch falls back to the prompt, which
+        // waits for the turn, and keeps it for every later pick.
+        let mut m = grok();
+        let turn = send(&mut m, "job");
+        let step = m.on_command(AgentCommand::SetMode {
+            mode_id: "always-approve".into(),
+        });
+        let refused = m.on_frame(&json!({"id":step.outbound[0]["id"],"error":{"code":-32601,"message":"Method not found"}}));
+        assert!(refused.outbound.is_empty());
+        assert!(refused
+            .events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Notice { text } if text.contains("between turns"))));
+        assert!(!m.yolo_resume);
+        let done =
+            m.on_frame(&json!({"id":turn.outbound[0]["id"],"result":{"stopReason":"end_turn"}}));
+        let slash = done
+            .outbound
+            .iter()
+            .find(|f| f["method"] == "session/prompt")
+            .expect("the prompt goes once the turn ends");
+        assert_eq!(slash["params"]["prompt"][0]["text"], "/always-approve on");
+        let acked = m.on_frame(
+            &json!({"id":slash["id"],"result":{"stopReason":"end_turn","_meta":{"totalTokens":0}}}),
+        );
+        assert_eq!(mode_events(&acked), [("always-approve".to_string(), true)]);
+        // The prompt leaves Grok's report at `yolo: false`: not read now.
+        let report = m.on_frame(
+            &json!({"method":"_x.ai/sessions/changed","params":{"upserted":[
+            {"sessionId":"session","yolo":false}],"removed":[]}}),
+        );
+        assert!(report.events.is_empty());
+        assert!(m.always_approve);
+
+        // A Grok without `session/resume` uses the prompt from the start.
+        let mut m = AcpMapper::new("session".into(), &json!({}), &json!({}), GROK.kind);
+        m.adopt(&GROK);
+        m.offer_grok_modes(GROK.kind);
+        commands(&mut m, &["always-approve"]);
+        let step = m.on_command(AgentCommand::SetMode {
+            mode_id: "always-approve".into(),
+        });
+        assert_eq!(step.outbound[0]["method"], "session/prompt");
+
+        // A restore before the command list waits for it, then resumes.
+        let init = json!({"agentCapabilities":{"sessionCapabilities":{"resume":{}}}});
+        let mut m = AcpMapper::new("session".into(), &init, &json!({}), GROK.kind);
+        m.adopt(&GROK);
+        m.offer_grok_modes(GROK.kind);
+        m.restoring = true;
+        let held = m.on_command(AgentCommand::SetMode {
+            mode_id: "always-approve".into(),
+        });
+        m.restoring = false;
+        assert!(held.outbound.is_empty());
+        let listed = commands(&mut m, &["always-approve"]);
+        let resume = listed
+            .outbound
+            .iter()
+            .find(|f| f["method"] == "session/resume")
+            .expect("the restore goes out once listed");
+        assert_eq!(resume["params"]["_meta"]["yoloMode"], true);
+        let acked = m.on_frame(&json!({"id":resume["id"],"result":{}}));
+        assert_eq!(mode_events(&acked), [("always-approve".to_string(), false)]);
+    }
+    /// Live 1.0.106 (Pass 76): Grok's turn tokens ride `result._meta.usage`,
+    /// `inputTokens` holding the cached reads already.
+    #[test]
+    fn grok_turn_usage_comes_from_the_prompt_meta() {
+        let mut m = grok();
+        let turn = send(&mut m, "hi");
+        let done = m.on_frame(&json!({"jsonrpc":"2.0","id":turn.outbound[0]["id"],"result":{"stopReason":"end_turn","_meta":{
+            "totalTokens":21013,"modelId":"grok-4.7","inputTokens":20919,"outputTokens":87,"cachedReadTokens":20736,"reasoningTokens":83,
+            "usage":{"inputTokens":41719,"outputTokens":134,"totalTokens":41853,"cachedReadTokens":22272,"cacheCreationTokens":0,
+                "reasoningTokens":108,"modelCalls":2,"apiDurationMs":3484,"costUsdTicks":508340000,"numTurns":1}}}}));
+        assert!(
+            done.events.iter().any(|e| matches!(e, AgentEvent::TurnCompleted { usage, .. }
+                if usage.input_tokens == 41719 && usage.output_tokens == 134 && usage.total_tokens == 41853)),
+            "{:?}",
+            done.events
+        );
+        // Other agents' `_meta` is never read as usage.
+        let mut c = AcpMapper::new("session".into(), &json!({}), &json!({}), CURSOR.kind);
+        let turn = send(&mut c, "hi");
+        let done = c.on_frame(&json!({"id":turn.outbound[0]["id"],"result":{"stopReason":"end_turn","_meta":{"usage":{"inputTokens":5,"outputTokens":5}}}}));
+        assert!(done.events.iter().any(
+            |e| matches!(e, AgentEvent::TurnCompleted { usage, .. } if *usage == Usage::default())
+        ));
+        assert_eq!(
+            grok_turn_usage(&json!({"inputTokens":10,"outputTokens":2})).map(|u| u.total_tokens),
+            Some(12)
+        );
+        assert!(grok_turn_usage(&json!({})).is_none());
+    }
+    /// Live 1.0.106 (Pass 76): `_x.ai/session/info` reports the threshold Grok
+    /// compacts at, as a percentage of the window.
+    #[test]
+    fn grok_context_carries_its_auto_compact_threshold() {
+        let mut m = grok();
+        let turn = send(&mut m, "hi");
+        let done =
+            m.on_frame(&json!({"id":turn.outbound[0]["id"],"result":{"stopReason":"end_turn"}}));
+        let info = done
+            .outbound
+            .iter()
+            .find(|f| f["method"] == "_x.ai/session/info")
+            .unwrap();
+        let step = m.on_frame(&json!({"id":info["id"],"result":{"result":{"sessionId":"session","context":{
+            "used":21975,"total":256000,"compactionCount":0,"usagePct":9,"autoCompactThresholdPercent":80}}}}));
+        let billing = done
+            .outbound
+            .iter()
+            .find(|f| f["method"] == "_x.ai/billing")
+            .unwrap();
+        m.on_frame(&json!({"id":billing["id"],"error":{"message":"no"}}));
+        assert!(
+            matches!(
+                &step.events[..],
+                [AgentEvent::ContextUsage {
+                    total_tokens: 21975,
+                    max_tokens: 256000,
+                    auto_compact_at: Some(204800),
+                    ..
+                }]
+            ),
+            "{:?}",
+            step.events
+        );
+        // An absent or nonsensical percentage reports no threshold.
+        for pct in [json!(null), json!(0), json!(250), json!("80")] {
+            let turn = send(&mut m, "again");
+            let done = m
+                .on_frame(&json!({"id":turn.outbound[0]["id"],"result":{"stopReason":"end_turn"}}));
+            let info = done
+                .outbound
+                .iter()
+                .find(|f| f["method"] == "_x.ai/session/info")
+                .unwrap();
+            let step = m.on_frame(&json!({"id":info["id"],"result":{"result":{"context":{
+                "used":1,"total":1000,"autoCompactThresholdPercent":pct}}}}));
+            assert!(
+                matches!(
+                    &step.events[..],
+                    [AgentEvent::ContextUsage {
+                        auto_compact_at: None,
+                        ..
+                    }]
+                ),
+                "{pct}: {:?}",
+                step.events
+            );
+            let billing = done
+                .outbound
+                .iter()
+                .find(|f| f["method"] == "_x.ai/billing")
+                .unwrap();
+            m.on_frame(&json!({"id":billing["id"],"error":{"message":"no"}}));
+        }
+    }
+    /// Live 1.5.28 (Pass 76): a command that printed nothing.
+    #[test]
+    fn agy_shell_without_output_draws_none() {
+        assert_eq!(
+            agy_shell_text("Command exited with code 0.\n\nNo output from the command."),
+            ""
+        );
+        assert_eq!(
+            agy_shell_text("Created At: a\nCompleted At: b\nCommand exited with code 1.\n\nNo output from the command.\n"),
+            ""
+        );
+        // A command whose own output says so keeps it.
+        assert_eq!(
+            agy_shell_text(
+                "Command exited with code 0.\n\nCommand output:\nNo output from the command."
+            ),
+            "No output from the command."
+        );
+        assert_eq!(
+            agy_shell_text("Command exited with code 0.\n\nNo output from the command. But more"),
+            "Command exited with code 0.\n\nNo output from the command. But more"
+        );
+        let mut m = agy_cli();
+        send(&mut m, "go");
+        m.on_frame(&update(json!({"sessionUpdate":"tool_call","toolCallId":"x","name":"run_command","kind":"execute","title":"touch a","status":"in_progress","rawInput":{"CommandLine":"touch a"}})));
+        let text = "Command exited with code 0.\n\nNo output from the command.";
+        let done = m.on_frame(&update(json!({"sessionUpdate":"tool_call_update","toolCallId":"x","status":"completed","kind":"execute","title":"touch a","rawOutput":{"output":text,"exit_code":0},"content":[{"type":"content","content":{"type":"text","text":text}}]})));
+        assert!(
+            matches!(
+                done.events.last(),
+                Some(AgentEvent::ToolCallUpdate {
+                    status: ToolStatus::Completed,
+                    content: None,
+                    ..
+                })
+            ),
+            "{:?}",
+            done.events
+        );
     }
 }

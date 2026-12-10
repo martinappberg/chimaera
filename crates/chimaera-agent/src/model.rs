@@ -1021,9 +1021,10 @@ pub struct BackgroundTask {
     pub description: String,
     /// The agent's own status word (`running` until a task_updated patch).
     pub status: String,
-    /// Driver-stamped epoch ms at first sight — the elapsed display's
-    /// anchor, journaled so replay shows honest ages (there is no
-    /// start-time on the wire).
+    /// Epoch ms the task started — the elapsed display's anchor, journaled
+    /// so replay shows honest ages. The agent's own start time where its
+    /// wire carries one (claude 2.1.341 `start_time`), else the driver's
+    /// first sight.
     pub started_at_ms: u64,
     /// The workflow's `meta.name` (claude `task_started.workflow_name`,
     /// `local_workflow` lanes only) — the row's title. All the workflow

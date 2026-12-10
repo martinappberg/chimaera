@@ -1283,8 +1283,8 @@ is supported. Unknown enablement blocks setup rather than claiming the package i
 - **What & when.** Codex runs no plugin hook until the user trusts it — a real security
   boundary. Chimaera removes the trip to codex's `/hooks`, never the decision.
 - **How it's used.** The attach sheet's step 2 lists each of the plugin's codex hooks in plain
-  words — event, matcher, what it runs (the script from the plugin's own `hooks.json`; a
-  dispatcher is named by its handler), with a warning on mycelium's Stop hook ("can keep a turn
+  words — event, matcher, what it runs (the command Codex lists for the hook, else the script
+  from the plugin's own `hooks.json`; a dispatcher is named by its handler), with a warning on mycelium's Stop hook ("can keep a turn
   going until .living/ is updated"). Trusting posts exactly the `{key, hash}` pairs shown.
 - **Where it lives.** `agent_probe::trust_hooks` → `POST /workspaces/{id}/plugins/{pid}/trust-hooks`.
 - **Key behaviors.** Re-lists `hooks/list` first and writes only hooks whose `pluginId` is this

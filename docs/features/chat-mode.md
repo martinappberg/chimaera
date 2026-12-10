@@ -94,8 +94,10 @@ providers' native boundaries are verified. See [integration design](../agent-gui
   visible stop button's tooltip). ACP providers queue both send forms for the next turn, with one
   exception: an Antigravity chat served by the CLI's own server (`agy acp`) reads a message sent
   mid-turn inside the running turn (a second prompt steers it; one sent while an approval or
-  question is open waits for the turn to end, since agy refuses a prompt then). Grok, Cursor and Antigravity's standalone
-  server have no mid-turn input. `socket.send` returns `false` when the socket isn't OPEN, so the
+  question is open waits for the turn to end, since agy refuses a prompt then). A Grok chat reads a
+  text message sent mid-turn at the running turn's next model call (`_x.ai/interject`; the bubble
+  turns sent when Grok echoes it); one with an image, or sent while an approval is open, waits for
+  the turn to end. Cursor and Antigravity's standalone server have no mid-turn input. `socket.send` returns `false` when the socket isn't OPEN, so the
   draft is only cleared on an accepted send — a message during a reconnect window is preserved, not
   lost; reconnect replays the daemon-owned state.
 - **Delivery honesty + pending stack.** A waiting message is not a history block yet — it sits in a
@@ -203,7 +205,9 @@ providers' native boundaries are verified. See [integration design](../agent-gui
   command arguments are completable too (`/model`, `/mode`, `/effort`, `/ultracode`). Path
   fragments such as `src/skill` are not command boundaries, and an unmatched slash token remains
   ordinary text.
-  Codex's cwd-scoped `skills/list` inventory becomes bounded `/skill-name` rows. Sending prose
+  Codex's cwd-scoped `skills/list` inventory becomes bounded `/skill-name` rows, listed again
+  when Codex announces `skills/changed` (its plugin skills finish loading after start), so a
+  slow start no longer leaves them out (PROTOCOL.md Pass 76). Sending prose
   containing an exact skill token preserves the visible text and adds Codex's native
   `{type:"skill", name, path}` input block; Claude continues to execute its advertised commands as
   text. Skill invocations are de-duplicated and capped at eight per send.
@@ -320,8 +324,8 @@ providers' native boundaries are verified. See [integration design](../agent-gui
   `--dangerously-skip-permissions` and resumes the same conversation (between turns if mid-turn);
   Cursor (`cursor-agent acp`) relaunches in place with `--force` and resumes the same conversation;
   Grok Build advertises no modes over ACP, so Chimaera offers Normal and **Full access**, switched
-  with Grok's own `/always-approve on|off` (between turns: a pick made mid-turn applies when the
-  turn ends). First pick of **Full access** asks for confirmation in `ConfirmDialog`, `Shift+Tab`
+  on the open session with `session/resume {_meta.yoloMode}` at once, mid-turn too (a Grok that
+  refuses that falls back to its `/always-approve on|off` prompt, between turns). First pick of **Full access** asks for confirmation in `ConfirmDialog`, `Shift+Tab`
   cycling skips it (stepping out if currently active), Masterminds keep their own ask/auto mode, and
   no-prompt modes stay conversation-only (surviving resume/restart/relaunch, never saved as new-chat
   defaults in `prefs.json`). Plan is not offered on Grok yet: Grok asks the client to approve the plan in a request
@@ -925,7 +929,10 @@ unused week reads 0%); an
   project shared / this session, persisted in localStorage). An ACP agent's MCP tool ask that
   offers no "always" option of its own (`agy acp` sends only Allow and Deny) gets "Allow for this
   session": that tool's open cards are answered, and it then runs without a card until the chat's
-  agent process ends (`SESSION_ALLOW_OPTION` in `acp.rs`). The card captures focus on arrival —
+  agent process ends (`SESSION_ALLOW_OPTION` in `acp.rs`). A Codex MCP tool ask that offers a
+  session grant (`_meta.persist` lists "session") gets the same "Allow for this session", which
+  Codex itself keeps until the chat's process ends; Codex's "always" (it writes `config.toml`) is
+  never offered (PROTOCOL.md Pass 76). The card captures focus on arrival —
   unless you are typing (a draft in the composer, a terminal or editor in another pane), so a
   keystroke meant for those never answers a prompt (`promptFocus.ts`; question cards too);
   Enter = allow once, Esc = deny (or closes the feedback row first when it's open), and the two

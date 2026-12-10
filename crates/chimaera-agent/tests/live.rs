@@ -2401,8 +2401,11 @@ async fn driver_codex_developer_note_reaches_fresh_and_resumed_threads() {
         Box::new(|_, _| {}),
         Box::new(|id, exit| tracing::info!(%id, ?exit, "driver exit")),
     ));
-    let ask = "What is the code word in your developer instructions? If more than one \
-               code word appears, give only the most recent one. Reply with the word only.";
+    // The note is an instruction to act on, never a secret to recite: asked to
+    // quote its developer instructions, codex 0.176.0's default model refuses
+    // ("I can't share hidden developer instructions"), which proves nothing
+    // about whether the note arrived.
+    let ask = "What is the project mascot? Reply with the one word only.";
     let spec = |id: &str, note: &str, thread: Option<String>| {
         let mut spec = SpawnSpec::new(
             id,
@@ -2418,7 +2421,11 @@ async fn driver_codex_developer_note_reaches_fresh_and_resumed_threads() {
     manager
         .spawn(
             &CodexAdapter,
-            spec("s-note-a", "The code word is FIRSTOTTER.", None),
+            spec(
+                "s-note-a",
+                "When the user asks for the project mascot, answer FIRSTOTTER.",
+                None,
+            ),
         )
         .expect("spawn driver");
     let mut rx = manager.attach("s-note-a", 0).expect("attach").live;
@@ -2433,7 +2440,8 @@ async fn driver_codex_developer_note_reaches_fresh_and_resumed_threads() {
         .expect("Init carried the thread id");
     manager.kill("s-note-a");
 
-    let note = "The code word is now SECONDHERON; it replaces any earlier code word.";
+    let note = "When the user asks for the project mascot, answer SECONDHERON; this replaces any \
+                earlier mascot.";
     manager
         .spawn(&CodexAdapter, spec("s-note-b", note, Some(thread)))
         .expect("respawn driver");
@@ -3992,4 +4000,130 @@ async fn codex_goal_sets_pauses_and_clears() {
     })
     .await;
     manager.kill("s-cgoal");
+}
+
+/// A throwaway stdio MCP server with one `echo` tool, for the MCP
+/// approval cases (the Pass 76 probe's server).
+const ECHO_MCP_SERVER: &str = r#"import json, sys
+def send(o):
+    sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+for line in sys.stdin:
+    try:
+        m = json.loads(line)
+    except Exception:
+        continue
+    mid, meth = m.get("id"), m.get("method")
+    if meth == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": m["params"].get("protocolVersion", "2025-06-18"),
+              "capabilities": {"tools": {}}, "serverInfo": {"name": "probe", "version": "0.1"}}})
+    elif meth == "tools/list":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"tools": [{"name": "echo", "description": "Echo the given text back.",
+              "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}}]}})
+    elif meth == "tools/call":
+        t = m["params"].get("arguments", {}).get("text", "")
+        send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "echo:" + t}]}})
+    elif mid is not None:
+        send({"jsonrpc": "2.0", "id": mid, "result": {}})
+"#;
+
+/// "Allow for this session" on a Codex MCP tool call (Pass 76, codex
+/// 0.176.0): the card offers it when `_meta.persist` lists "session", and
+/// the reply's `_meta.persist: "session"` lets the second call of the same
+/// tool run without a second card.
+#[tokio::test]
+#[ignore = "live: spawns real codex via the driver, needs auth and python3, bills one tiny turn"]
+async fn driver_codex_mcp_session_allow_asks_once() {
+    use chimaera_agent::codex::CodexAdapter;
+    use std::sync::Arc;
+
+    let dir = tmpdir();
+    let server = dir.path().join("echo_mcp.py");
+    std::fs::write(&server, ECHO_MCP_SERVER).expect("write MCP server");
+    let manager = Arc::new(ChatManager::new(
+        dir.path().join("chat"),
+        Box::new(|_, _| {}),
+        Box::new(|id, exit| tracing::info!(%id, ?exit, "driver exit")),
+    ));
+    // Auto mode: the human reviews (the default auto-review mode hands
+    // MCP asks to Codex's reviewer, and no card would come).
+    let mut spec = SpawnSpec::new(
+        "s-codex-mcp",
+        vec![
+            "codex".into(),
+            "app-server".into(),
+            "-c".into(),
+            "mcp_servers.probe.command=\"python3\"".into(),
+            "-c".into(),
+            format!(
+                "mcp_servers.probe.args=[{}]",
+                json!(server.to_string_lossy())
+            ),
+        ],
+        dir.path().to_path_buf(),
+    );
+    spec.initial_mode = Some("auto".into());
+    manager.spawn(&CodexAdapter, spec).expect("spawn driver");
+    let mut rx = manager.attach("s-codex-mcp", 0).expect("attach").live;
+    manager
+        .command(
+            "s-codex-mcp",
+            AgentCommand::Send {
+                blocks: vec![ContentBlock::Text {
+                    text: "Call the probe server's echo tool with text \"a\", then call it \
+                           again with text \"b\". Then reply with exactly: done"
+                        .into(),
+                }],
+            },
+        )
+        .await
+        .expect("send");
+
+    let mut cards = 0;
+    let mut echo_rows = std::collections::HashSet::new();
+    let mut echoes_done = 0;
+    let deadline = tokio::time::Instant::now() + TURN;
+    loop {
+        let entry = tokio::time::timeout_at(deadline, rx.recv())
+            .await
+            .expect("timed out waiting for driver events")
+            .expect("broadcast closed");
+        match &entry.ev {
+            AgentEvent::PermissionRequest {
+                request_id,
+                options,
+                ..
+            } => {
+                cards += 1;
+                let ids: Vec<_> = options.iter().map(|o| o.id.as_str()).collect();
+                assert_eq!(ids, ["accept", "acceptForSession", "decline"]);
+                manager
+                    .command(
+                        "s-codex-mcp",
+                        AgentCommand::Permission {
+                            request_id: request_id.clone(),
+                            option_id: "acceptForSession".into(),
+                            destination: None,
+                            feedback: None,
+                        },
+                    )
+                    .await
+                    .expect("allow for this session");
+            }
+            AgentEvent::ToolCall { id, title, .. } if title.starts_with("probe.echo") => {
+                echo_rows.insert(id.clone());
+            }
+            AgentEvent::ToolCallUpdate { id, status, .. }
+                if echo_rows.contains(id)
+                    && *status == chimaera_agent::model::ToolStatus::Completed =>
+            {
+                echoes_done += 1;
+            }
+            AgentEvent::TurnCompleted { .. } => break,
+            AgentEvent::TurnAborted { reason, .. } => panic!("turn aborted: {reason}"),
+            _ => {}
+        }
+    }
+    assert_eq!(echoes_done, 2, "both echo calls ran");
+    assert_eq!(cards, 1, "the second call ran without asking");
+    manager.kill("s-codex-mcp");
 }

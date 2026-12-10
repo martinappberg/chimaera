@@ -1510,7 +1510,7 @@ pub(crate) fn observe_hook(
     }
     // A chat's turns are the protocol's (`observe_chat`); hooks under
     // stream-json miss them.
-    if matches!(event, "Stop" | "StopFailure" | "SessionEnd") && !is_chat {
+    if matches!(event, "Stop" | "StopFailure" | "Interrupt" | "SessionEnd") && !is_chat {
         l.turn_at = None;
     }
     if let Some(path) = touched {

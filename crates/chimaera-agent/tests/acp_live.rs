@@ -8,8 +8,8 @@ use chimaera_agent::{
     driver::SpawnSpec,
     journal::SeqEvent,
     model::{
-        AgentCommand, AgentEvent, ContentBlock, PermissionOptionKind, ToolContent, ToolStatus,
-        UserMessageState,
+        AgentCommand, AgentEvent, ContentBlock, PermissionOptionKind, ToolContent, ToolKind,
+        ToolStatus, UserMessageState,
     },
     ChatManager,
 };
@@ -166,7 +166,10 @@ async fn exercise(adapter: AcpAdapter, env: &str, args: &[&str]) {
         exercise_question(&manager, &mut rx).await;
     }
     if adapter.steers {
-        exercise_steer(&manager, &mut rx).await;
+        exercise_steer(&manager, &mut rx, false).await;
+    }
+    if adapter.kind == GROK.kind {
+        exercise_grok_always_approve(&manager, &mut rx).await;
     }
     manager.kill("acp");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -310,11 +313,14 @@ async fn exercise_question(
     assert!(reply.to_lowercase().contains("beta"), "{reply}");
 }
 
-/// `agy acp` takes a prompt sent mid-turn into the running turn: the message
-/// settles `sent` before that turn ends, which answers it (Pass 62).
+/// A message sent mid-turn joins the running turn: `agy acp` takes it as a
+/// second prompt (Pass 62), Grok as `_x.ai/interject` (Pass 76). It settles
+/// `sent` before that turn ends. `unasked`: the command runs with no approval
+/// (Grok in always-approve), so the message goes once its row opens.
 async fn exercise_steer(
     manager: &ChatManager,
     rx: &mut tokio::sync::broadcast::Receiver<Arc<SeqEvent>>,
+    unasked: bool,
 ) {
     send(
         manager,
@@ -326,9 +332,20 @@ async fn exercise_steer(
         matches!(
             e,
             AgentEvent::PermissionRequest { .. } | AgentEvent::TurnCompleted { .. }
-        )
+        ) || (unasked
+            && matches!(
+                e,
+                AgentEvent::ToolCall {
+                    kind: ToolKind::Execute,
+                    ..
+                }
+            ))
     })
     .await;
+    assert!(
+        !matches!(ask, AgentEvent::TurnCompleted { .. }),
+        "the turn ended before the message could join it"
+    );
     if let AgentEvent::PermissionRequest {
         request_id,
         options,
@@ -395,6 +412,129 @@ async fn exercise_steer(
     }
     assert!(sent, "the steer never settled sent");
     assert!(reply.to_lowercase().contains("banana"), "{reply}");
+}
+
+/// Grok's always-approve rides `session/resume {_meta.yoloMode}` (Pass 76):
+/// switched on between turns, a shell command runs with no card; a message
+/// sent mid-turn is interjected; switched off mid-turn, the same turn's next
+/// command asks again.
+async fn exercise_grok_always_approve(
+    manager: &ChatManager,
+    rx: &mut tokio::sync::broadcast::Receiver<Arc<SeqEvent>>,
+) {
+    let set_mode = |mode: &'static str| async move {
+        manager
+            .command(
+                "acp",
+                AgentCommand::SetMode {
+                    mode_id: mode.into(),
+                },
+            )
+            .await
+            .unwrap();
+    };
+    set_mode("always-approve").await;
+    let switched = until(rx, |e| {
+        matches!(
+            e,
+            AgentEvent::ModeChanged { chosen: true, .. }
+                | AgentEvent::Notice { .. }
+                | AgentEvent::Error { .. }
+        )
+    })
+    .await;
+    assert!(
+        matches!(&switched, AgentEvent::ModeChanged { mode_id, .. } if mode_id == "always-approve"),
+        "{switched:?}"
+    );
+    send(
+        manager,
+        "Use your shell tool to run exactly: rm -f yolo-one.txt . Do not delegate. Then reply with only done.",
+    )
+    .await;
+    let ended = until(rx, |e| {
+        matches!(
+            e,
+            AgentEvent::PermissionRequest { .. }
+                | AgentEvent::TurnCompleted { .. }
+                | AgentEvent::TurnAborted { .. }
+        )
+    })
+    .await;
+    assert!(
+        matches!(ended, AgentEvent::TurnCompleted { .. }),
+        "always-approve still asked: {ended:?}"
+    );
+
+    exercise_steer(manager, rx, true).await;
+
+    send(
+        manager,
+        "Use your shell tool for two separate commands, one after the other: first run exactly: sleep 8 . Then run exactly: rm -f yolo-two.txt . Do not combine them or delegate. Then reply with only done.",
+    )
+    .await;
+    until(rx, |e| {
+        matches!(
+            e,
+            AgentEvent::ToolCall {
+                kind: ToolKind::Execute,
+                ..
+            }
+        )
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    set_mode("default").await;
+    let mut switched = false;
+    let mut asks = 0;
+    loop {
+        match until(rx, |e| {
+            matches!(
+                e,
+                AgentEvent::ModeChanged { chosen: true, .. }
+                    | AgentEvent::PermissionRequest { .. }
+                    | AgentEvent::TurnCompleted { .. }
+                    | AgentEvent::TurnAborted { .. }
+            )
+        })
+        .await
+        {
+            AgentEvent::ModeChanged { mode_id, .. } => {
+                assert_eq!(mode_id, "default");
+                switched = true;
+            }
+            AgentEvent::PermissionRequest {
+                request_id,
+                options,
+                ..
+            } => {
+                assert!(switched, "asked before the switch was acknowledged");
+                asks += 1;
+                let option_id = options
+                    .iter()
+                    .find(|o| o.kind == PermissionOptionKind::AllowOnce)
+                    .unwrap()
+                    .id
+                    .clone();
+                manager
+                    .command(
+                        "acp",
+                        AgentCommand::Permission {
+                            request_id,
+                            option_id,
+                            feedback: None,
+                            destination: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+            AgentEvent::TurnCompleted { .. } => break,
+            other => panic!("mid-turn switch: {other:?}"),
+        }
+    }
+    assert!(switched, "the switch was never acknowledged in the turn");
+    assert!(asks >= 1, "the command after the switch ran unasked");
 }
 
 /// agy-acp 1.2.1 offered effort-suffixed model ids; 1.4.5 offers the model

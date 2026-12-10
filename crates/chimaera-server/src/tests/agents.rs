@@ -2567,6 +2567,35 @@ async fn the_cluster_context_rides_session_start_once_and_after_a_lost_context()
     state.sessions.kill(&id).ok();
 }
 
+/// A chat's turn ends are the protocol's: the `Interrupt` hook it also
+/// fires (through the same `--settings`) moves no state, since it can land
+/// after a Send now's next turn opened. Other hooks still do.
+#[tokio::test]
+async fn interrupt_hook_moves_only_a_terminals_state() {
+    let state = test_state();
+    let id = "s-chat-only".to_string();
+    lock(&state.agents).insert(
+        id.clone(),
+        agents::AgentRecord::new("k".into(), agents::AgentKind::Claude),
+    );
+    let interrupt = serde_json::json!({
+        "hook_event_name": "Interrupt", "source": "user",
+        "reason": "stop", "via": "client",
+    });
+    lock(&state.agents).get_mut(&id).unwrap().state = agent_state::AgentState::Running;
+    assert_eq!(post_hook(&state, &id, "k", interrupt).await, StatusCode::OK);
+    assert_eq!(
+        lock(&state.agents)[&id].state,
+        agent_state::AgentState::Running
+    );
+    let stop = serde_json::json!({"hook_event_name": "Stop"});
+    assert_eq!(post_hook(&state, &id, "k", stop).await, StatusCode::OK);
+    assert_eq!(
+        lock(&state.agents)[&id].state,
+        agent_state::AgentState::Finished
+    );
+}
+
 #[tokio::test]
 async fn agent_events_state_transitions() {
     let state = test_state();
@@ -2603,6 +2632,19 @@ async fn agent_events_state_transitions() {
             "running",
         ),
         (serde_json::json!({"hook_event_name": "Stop"}), "finished"),
+        // Esc in a terminal (captured, claude 2.1.341): the stopped turn
+        // fires `Interrupt` and no `Stop` (Pass 76).
+        (
+            serde_json::json!({"hook_event_name": "UserPromptSubmit", "prompt": "go"}),
+            "running",
+        ),
+        (
+            serde_json::json!({
+                "hook_event_name": "Interrupt", "source": "user",
+                "reason": "stop", "via": "terminal",
+            }),
+            "finished",
+        ),
         // A `/compact` on the idle session (captured, claude 2.1.332): its
         // compaction fork's typeless SubagentStop, then the `compact`
         // SessionStart, and no Stop. The session stays finished, as it does

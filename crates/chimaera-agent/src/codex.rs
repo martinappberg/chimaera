@@ -34,10 +34,10 @@ use sha2::{Digest, Sha256};
 
 use crate::ndjson::JsonlChild;
 
-/// CLI version these frame shapes were verified against (2026-11-04, the
-/// codex chat-smoke cases 15/15 incl. both multi-agent runtimes through the
-/// driver + generated-schema diff from 0.164.0; PROTOCOL.md Pass 59).
-pub const TESTED_CODEX_VERSION: &str = "0.172.0";
+/// CLI version these frame shapes were verified against (2026-12-10, the
+/// codex chat-smoke cases through the driver + generated-schema diff from
+/// 0.172.0; PROTOCOL.md Pass 76).
+pub const TESTED_CODEX_VERSION: &str = "0.176.0";
 
 /// The collab `wait` row's title. The main-thread fold (`lib.rs`) reads it
 /// as "waiting on a subagent": a steer ends that wait at once (0.162.1, live,
@@ -363,6 +363,16 @@ impl Driver for CodexDriver {
         for frame in &hs.server_requests {
             initial.push(mapper.on_frame(frame));
         }
+        // No turn runs yet, so this journals only the context meter.
+        if let Some(frame) = hs.token_usage {
+            initial.push(mapper.on_frame(&frame));
+        }
+        mapper.cwd = spec.cwd.clone();
+        if hs.skills_changed {
+            let mut step = DriverStep::default();
+            mapper.skills_refresh(&mut step);
+            initial.push(step);
+        }
         // The remembered approval mode (Auto review / Read only / …), applied
         // like a header pick when it differs from the thread's opening mode.
         mapper.bootstrapping = true;
@@ -414,6 +424,11 @@ struct CodexHandshake {
     /// Server requests that arrived during the handshake, in order, replayed
     /// through the mapper so each is answered (see `HandshakeSideband`).
     server_requests: Vec<Value>,
+    /// The parent's newest context usage announced during the handshake
+    /// (see `HandshakeSideband`), replayed through the mapper.
+    token_usage: Option<Value>,
+    /// The skill inventory changed after the handshake asked for it.
+    skills_changed: bool,
     mcp_disabled: bool,
     mcp_connection_failed: bool,
     /// The user's config names a `model_reasoning_summary`, so turns must
@@ -555,6 +570,7 @@ async fn codex_handshake(
         .as_str()
         .map(String::from)
         .ok_or_else(|| format!("thread open result missing thread.id: {result}"))?;
+    side.thread_id = Some(thread_id.clone());
     // Current app-server returns the effective model at the top level. Keep
     // the requested value as a compatibility fallback for older binaries so
     // Init and plan-mode settings still reflect the user's launch choice.
@@ -623,13 +639,20 @@ async fn codex_handshake(
                 )
                 .await
                 {
-                    Ok(_) => rollback_error = None,
+                    Ok(_) => {
+                        rollback_error = None;
+                        settled = true;
+                    }
                     Err(RpcFailure::Transport(msg)) => return Err(msg),
                     Err(failure) => {
                         rollback_error.get_or_insert_with(|| failure.describe("thread/rollback"));
                     }
                 }
             }
+        }
+        // The resume announced the usage of a turn the rewind just dropped.
+        if settled {
+            side.token_usage = None;
         }
     }
 
@@ -732,6 +755,8 @@ async fn codex_handshake(
     let skills_id = next_id;
     next_id += 1;
     let mut slash_commands = Vec::new();
+    // A `skills/changed` before this request is already in its answer.
+    side.skills_changed = false;
     if sink
         .send(&json!({
             "id": skills_id, "method": "skills/list",
@@ -761,6 +786,8 @@ async fn codex_handshake(
         rollback_error,
         remote_control_status: side.remote_control_status,
         server_requests: side.server_requests,
+        token_usage: side.token_usage,
+        skills_changed: side.skills_changed,
         mcp_disabled: config.as_ref().is_some_and(|result| {
             result["config"]["mcp_servers"][CHIMAERA_MCP_SERVER]["enabled"] == false
         }),
@@ -919,11 +946,23 @@ const NOTICED_DEPRECATIONS_CAP: usize = 32;
 /// app-server waiting on a reply that never comes, so each is replayed into
 /// `on_server_request` (a card, an answer, or a refusal) once the mapper
 /// exists.
+/// A resumed thread's context usage is announced right after the
+/// `thread/resume` answer (live 0.172.0 and 0.176.0), inside the handshake,
+/// so the newest parent-thread `thread/tokenUsage/updated` is kept and
+/// replayed too; without it the meter stays empty until the first turn.
+/// `skills/changed` (0.176.0: plugin skills finished loading) is remembered
+/// while the handshake's own `skills/list` is outstanding, because that
+/// answer may predate the plugin skills.
 #[derive(Default)]
 struct HandshakeSideband {
     remote_control_status: Option<Value>,
     server_requests: Vec<Value>,
     mcp_connection_failed: bool,
+    /// The opened thread, once known: usage frames for any other thread (or
+    /// before the open answer) are not the parent's meter.
+    thread_id: Option<String>,
+    token_usage: Option<Value>,
+    skills_changed: bool,
 }
 
 /// Server requests held across the handshake. None is expected there; the
@@ -936,6 +975,13 @@ impl HandshakeSideband {
         let method = frame["method"].as_str().unwrap_or_default();
         if method == "remoteControl/status/changed" {
             self.remote_control_status = Some(frame.clone());
+        } else if method == "thread/tokenUsage/updated" {
+            let thread = frame["params"]["threadId"].as_str();
+            if self.thread_id.is_some() && thread == self.thread_id.as_deref() {
+                self.token_usage = Some(frame.clone());
+            }
+        } else if method == "skills/changed" {
+            self.skills_changed = true;
         } else if let Some(status) = chimaera_mcp_startup_status(frame) {
             self.mcp_connection_failed = status == "failed";
         } else if frame.get("id").is_some() && !method.is_empty() {
@@ -1120,6 +1166,8 @@ enum PendingRpc {
     GoalClear {
         then: Option<(String, Option<u64>)>,
     },
+    /// `skills/list` after `skills/changed`; a refusal keeps the catalog.
+    SkillsList,
 }
 
 /// What a `thread/goal/set` was for — its refusal says which.
@@ -1683,6 +1731,12 @@ pub fn rate_limit_usage(result: &Value) -> (Vec<crate::model::UsageWindow>, bool
 struct CodexMapper {
     thread_id: String,
     catalog: CodexCatalog,
+    /// The thread's working directory, the one `skills/list` re-lists.
+    cwd: std::path::PathBuf,
+    /// A `skills/list` refresh is outstanding; `skills_relist` asks for one
+    /// more after it, so a burst of `skills/changed` costs at most two.
+    skills_listing: bool,
+    skills_relist: bool,
     /// Launcher-probed `--version` line, echoed on every Init (journal truth).
     agent_version: Option<String>,
     model: Option<String>,
@@ -1969,6 +2023,9 @@ impl CodexMapper {
         Self {
             thread_id,
             catalog,
+            cwd: std::path::PathBuf::new(),
+            skills_listing: false,
+            skills_relist: false,
             agent_version,
             model,
             pending_model: None,
@@ -2258,6 +2315,42 @@ impl CodexMapper {
             "id": id, "method": "thread/goal/clear",
             "params": { "threadId": self.thread_id },
         }));
+    }
+
+    /// Re-list the skills after `skills/changed`, one request at a time.
+    fn skills_refresh(&mut self, step: &mut DriverStep) {
+        if self.skills_listing {
+            self.skills_relist = true;
+            return;
+        }
+        self.skills_listing = true;
+        let id = self.rpc_id();
+        self.pending_rpcs.insert(id, PendingRpc::SkillsList);
+        step.outbound.push(json!({
+            "id": id, "method": "skills/list",
+            "params": { "cwds": [self.cwd], "forceReload": false },
+        }));
+    }
+
+    /// A `skills/list` answer replaces the catalog when it differs, journaled
+    /// as `Catalog` (Claude's `commands_changed` event). A refusal or an
+    /// answer without the list keeps the rows already offered.
+    fn on_skills_listed(&mut self, result: Option<&Value>, step: &mut DriverStep) {
+        self.skills_listing = false;
+        if let Some(result) = result.filter(|r| r["data"].is_array()) {
+            let commands = parse_codex_skills(result);
+            if commands != self.catalog.slash_commands {
+                self.catalog.slash_commands = commands;
+                step.events.push(AgentEvent::Catalog {
+                    models: self.catalog.models.clone(),
+                    modes: codex_modes(),
+                    slash_commands: self.catalog.slash_commands.clone(),
+                });
+            }
+        }
+        if std::mem::take(&mut self.skills_relist) {
+            self.skills_refresh(step);
+        }
     }
 
     fn goal_active(&self) -> bool {
@@ -2730,6 +2823,10 @@ impl CodexMapper {
                     });
                 }
             }
+            // 0.176.0 announces the skill inventory changing (plugin skills
+            // finished loading, after a `skills/list` that missed them) with
+            // no payload: ask again.
+            "skills/changed" => self.skills_refresh(&mut step),
             // Additional safety checks add latency; say so once per turn.
             "model/safetyBuffering/updated" => {
                 if frame["params"]["showBufferingUi"] == json!(true) && !self.safety_notified {
@@ -3648,6 +3745,13 @@ impl CodexMapper {
                     text: goal_refusal(refusal, err, "thread/goal/clear"),
                 });
             }
+            (PendingRpc::SkillsList, None) => {
+                self.on_skills_listed(Some(&frame["result"]), step);
+            }
+            (PendingRpc::SkillsList, Some(err)) => {
+                tracing::debug!(error = %err, "codex skills/list refresh refused");
+                self.on_skills_listed(None, step);
+            }
         }
     }
 
@@ -3954,16 +4058,21 @@ impl CodexMapper {
                     if let Some(flushed) = self.coalescer.flush() {
                         step.events.push(flushed);
                     }
-                    step.events.push(AgentEvent::ToolCall {
-                        id,
-                        kind: ToolKind::Fetch,
-                        title: format!("search: {}", item["query"].as_str().unwrap_or("the web")),
-                        locations: Vec::new(),
-                        status: ToolStatus::InProgress,
-                        cross_turn: false,
-                        command: None,
-                    });
-                } else {
+                }
+                // 0.176.0 starts the item with `query: ""` and `action: null`
+                // and names the search only on completion, so the completed
+                // item re-titles the row (a ToolCall re-emit is an in-progress
+                // upsert) before its status lands.
+                step.events.push(AgentEvent::ToolCall {
+                    id: id.clone(),
+                    kind: ToolKind::Fetch,
+                    title: web_search_title(item, 120),
+                    locations: Vec::new(),
+                    status: ToolStatus::InProgress,
+                    cross_turn: false,
+                    command: None,
+                });
+                if completed {
                     // Honor the item status like every other item type — a
                     // failed search must not render as a successful one.
                     let failed =
@@ -3975,7 +4084,7 @@ impl CodexMapper {
                         } else {
                             ToolStatus::Completed
                         },
-                        content: None,
+                        content: web_search_results(&item["results"]),
                     });
                 }
             }
@@ -4967,13 +5076,7 @@ impl CodexMapper {
                         ),
                         true,
                     ),
-                    Some("webSearch") => (
-                        format!(
-                            "search: {}",
-                            truncate_label(item["query"].as_str().unwrap_or("the web"), 60),
-                        ),
-                        true,
-                    ),
+                    Some("webSearch") => (web_search_title(item, 60), true),
                     Some("imageGeneration") => ("Generating an image".to_string(), true),
                     Some("imageView") => ("Viewing an image".to_string(), true),
                     Some("dynamicToolCall") => (
@@ -5600,9 +5703,9 @@ impl CodexMapper {
         // with a REQUIRED `action` (`accept` / `decline`); an approval-style
         // `{"decision": …}` fails deserialization server-side and codex
         // silently rejects the tool call. `_meta.persist` advertises
-        // session/always variants, but their accept payload is unmined —
-        // only the verified once/decline pair is offered (unknown decision
-        // shapes decline silently, so nothing unverified may ship).
+        // session/always variants; only "session" is offered (its reply's
+        // `_meta.persist`, live 0.176.0). "always" writes the user's
+        // config.toml, which a chat card must never do.
         if method == "mcpServer/elicitation/request" {
             let server = params["serverName"].as_str().unwrap_or("mcp");
             if params["_meta"]["codex_approval_kind"] != "mcp_tool_call" {
@@ -5657,7 +5760,7 @@ impl CodexMapper {
                     .as_ref()
                     .filter(|a| a.server == server)
                 {
-                    let tool = elicitation_tool_name(&raw_title, server);
+                    let tool = elicitation_tool_name(&params["_meta"], &raw_title, server);
                     // Whole-server consent doesn't hinge on the name — the
                     // structured serverName + codex_approval_kind already
                     // scope it, and auto mode must survive a rewording.
@@ -5691,6 +5794,23 @@ impl CodexMapper {
                 PermissionOptionKind::AllowOnce,
                 json!({ "action": "accept", "content": {} }),
             );
+            // Held by the app-server process: it ends when the chat's
+            // process restarts. Same id, words and kind as the command
+            // card's session option, so the UI treats both alike.
+            if persist_offers_session(&params["_meta"]["persist"]) {
+                opt(
+                    &mut options,
+                    &mut decisions,
+                    "acceptForSession",
+                    "Allow for this session".into(),
+                    PermissionOptionKind::AllowAlways,
+                    json!({
+                        "action": "accept",
+                        "content": {},
+                        "_meta": { "persist": "session" },
+                    }),
+                );
+            }
             opt(
                 &mut options,
                 &mut decisions,
@@ -7543,19 +7663,105 @@ fn mode_wire_fields(mode_id: &str, model: Option<&str>, effort: Option<&str>) ->
     }
 }
 
-/// The tool name from a codex MCP tool-call elicitation message, parsed
-/// against the EXACT pinned shape (Pass 19): `Allow the {server} MCP server
-/// to run tool "{name}"?` — prefix/suffix anchored, and the name must be
-/// quote-free `[A-Za-z0-9_-]+` (every real MCP tool name; an injected name
-/// carrying quotes or spaces fails closed to the user-facing prompt).
-fn elicitation_tool_name<'a>(message: &'a str, server: &str) -> Option<&'a str> {
+/// The tool name of a codex MCP tool-call elicitation: `_meta.tool_name`
+/// (structured, from Codex's own tool registry; Pass 76), else the message
+/// parsed against the EXACT pinned shape (Pass 19): `Allow the {server} MCP
+/// server to run tool "{name}"?`, prefix/suffix anchored. Either way the name
+/// must be quote-free `[A-Za-z0-9_-]+` (every real MCP tool name; an injected
+/// name carrying quotes or spaces fails closed to the user-facing prompt).
+fn elicitation_tool_name<'a>(meta: &'a Value, message: &'a str, server: &str) -> Option<&'a str> {
+    let valid = |name: &str| {
+        !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    };
+    if let Some(name) = meta["tool_name"].as_str().filter(|n| valid(n)) {
+        return Some(name);
+    }
     let prefix = format!("Allow the {server} MCP server to run tool \"");
     let name = message.strip_prefix(&prefix)?.strip_suffix("\"?")?;
-    (!name.is_empty()
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
-    .then_some(name)
+    valid(name).then_some(name)
+}
+
+/// A `webSearch` row's title: "open: <host>" for an `openPage` action,
+/// else "search: <query>", the query from the action or the item; an empty
+/// query (every `item/started` at 0.176.0) is no query. `max` bounds the
+/// agent-chosen part.
+fn web_search_title(item: &Value, max: usize) -> String {
+    let action = &item["action"];
+    if action["type"] == "openPage" {
+        if let Some(url) = action["url"].as_str().filter(|u| !u.is_empty()) {
+            return format!("open: {}", truncate_label(url_host(url), max));
+        }
+    }
+    let query = [&action["query"], &item["query"]]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .find(|q| !q.is_empty())
+        .unwrap_or("the web");
+    format!("search: {}", truncate_label(query, max))
+}
+
+/// The host of `url` (no scheme, credentials, port or path); the whole
+/// string when it has no scheme.
+fn url_host(url: &str) -> &str {
+    let Some((_, rest)) = url.split_once("://") else {
+        return url;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    match host.rsplit_once(':') {
+        Some((name, port)) if !name.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => name,
+        _ => host,
+    }
+}
+
+/// Results a completed `webSearch` shows, one "title — url" line each.
+const WEB_SEARCH_RESULTS_MAX: usize = 10;
+
+/// A completed `webSearch` item's `results` (opaque upstream JSON; 0.176.0
+/// sends `{type: "text_result", title, url, domain, snippet, ref_id}`) as
+/// the row's output: at most `WEB_SEARCH_RESULTS_MAX` http(s) results, each
+/// part bounded, the whole through `cap_output`. Agent output is untrusted;
+/// the row shows it as plain text.
+fn web_search_results(results: &Value) -> Option<ToolContent> {
+    let lines: Vec<String> = results
+        .as_array()?
+        .iter()
+        .filter_map(|r| {
+            let url = r["url"]
+                .as_str()
+                .filter(|u| u.starts_with("https://") || u.starts_with("http://"))?;
+            let url = truncate_label(url, 512);
+            let title = r["title"]
+                .as_str()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(|t| truncate_label(&t.replace(['\n', '\r'], " "), 160));
+            Some(match title {
+                Some(title) => format!("{title} — {url}"),
+                None => url,
+            })
+        })
+        .take(WEB_SEARCH_RESULTS_MAX)
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let (text, truncated) = cap_output(&lines.join("\n"));
+    Some(ToolContent::Output { text, truncated })
+}
+
+/// An MCP tool-call elicitation's `_meta.persist` (a list, or one word)
+/// offers a session-scoped allow.
+fn persist_offers_session(persist: &Value) -> bool {
+    match persist {
+        Value::String(word) => word == "session",
+        Value::Array(words) => words.iter().any(|w| w == "session"),
+        _ => false,
+    }
 }
 
 /// Stable, bounded presentation of an unstable auto-review action payload.
@@ -11098,12 +11304,15 @@ mod tests {
                     title,
                     "Allow the chimaera MCP server to run tool \"list_terminals\"?"
                 );
-                // Only the two live-verified payloads are offered — the
-                // persist variants stay off until their shape is mined.
+                // `persist` lists "session": once, this session, deny.
+                // "always" (it writes the user's config.toml) is never
+                // offered.
                 assert_eq!(
                     options.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
-                    ["accept", "decline"]
+                    ["accept", "acceptForSession", "decline"]
                 );
+                assert_eq!(options[1].label, "Allow for this session");
+                assert_eq!(options[1].kind, PermissionOptionKind::AllowAlways);
                 assert_eq!(input_preview["server"], "chimaera");
                 request_id.clone()
             }
@@ -11121,6 +11330,68 @@ mod tests {
             step.outbound[0]["result"],
             json!({ "action": "accept", "content": {} })
         );
+    }
+
+    /// "Allow for this session" on an MCP tool call answers with
+    /// `_meta.persist: "session"`, the reply live 0.176.0 honours (the next
+    /// call of that tool ran without asking; Pass 76). The frame is the
+    /// captured one. Without "session" in `persist` the option is absent.
+    #[test]
+    fn mcp_elicitation_session_allow_answers_with_persist_meta() {
+        let frame = json!({
+            "method": "mcpServer/elicitation/request", "id": 0,
+            "params": {
+                "threadId": "thr-1", "turnId": "u-1", "serverName": "probe",
+                "environmentId": null, "mode": "form",
+                "_meta": {
+                    "codex_approval_kind": "mcp_tool_call",
+                    "persist": ["session", "always"],
+                    "tool_name": "echo",
+                    "tool_description": "Echo the given text back.",
+                    "tool_params": {"text": "a"},
+                    "tool_params_display": [{"name": "text", "value": "a", "display_name": "text"}],
+                },
+                "message": "Allow the probe MCP server to run tool \"echo\"?",
+                "requestedSchema": {"type": "object", "properties": {}},
+            },
+        });
+        let mut m = mapper();
+        let step = m.on_frame(&frame);
+        let AgentEvent::PermissionRequest { request_id, .. } = &step.events[0] else {
+            panic!("expected PermissionRequest, got {:?}", step.events);
+        };
+        let step = m.on_command(AgentCommand::Permission {
+            request_id: request_id.clone(),
+            option_id: "acceptForSession".into(),
+            destination: None,
+            feedback: None,
+        });
+        assert_eq!(
+            step.outbound[0],
+            json!({ "id": 0, "result": {
+                "action": "accept", "content": {}, "_meta": { "persist": "session" },
+            }})
+        );
+
+        for persist in [json!(["always"]), json!(null), json!("always")] {
+            let mut frame = frame.clone();
+            frame["params"]["_meta"]["persist"] = persist;
+            let step = mapper().on_frame(&frame);
+            let AgentEvent::PermissionRequest { options, .. } = &step.events[0] else {
+                panic!("expected PermissionRequest");
+            };
+            assert_eq!(
+                options.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
+                ["accept", "decline"]
+            );
+        }
+        let mut frame = frame.clone();
+        frame["params"]["_meta"]["persist"] = json!("session");
+        let step = mapper().on_frame(&frame);
+        let AgentEvent::PermissionRequest { options, .. } = &step.events[0] else {
+            panic!("expected PermissionRequest");
+        };
+        assert!(options.iter().any(|o| o.id == "acceptForSession"));
     }
 
     /// The mined tool-call elicitation frame, parameterized by tool name.
@@ -11254,27 +11525,64 @@ mod tests {
             &step.events[0],
             AgentEvent::PermissionRequest { .. }
         ));
+
+        // 0.176.0 names the tool in `_meta.tool_name`: a reworded message
+        // still matches the consent through it, with no card, exactly the
+        // answer of today; a `_meta` name outside the list still asks.
+        let mut frame = elicitation_frame(86, "workspace_status");
+        frame["params"]["message"] = json!("Allow chimaera to run the workspace_status tool?");
+        frame["params"]["_meta"]["tool_name"] = json!("workspace_status");
+        let step = m.on_frame(&frame);
+        assert!(step.events.is_empty());
+        assert_eq!(
+            step.outbound[0],
+            json!({ "id": 86, "result": { "action": "accept", "content": {} } })
+        );
+        let mut frame = elicitation_frame(87, "workspace_status");
+        frame["params"]["_meta"]["tool_name"] = json!("spawn_agent");
+        let step = m.on_frame(&frame);
+        assert!(matches!(
+            &step.events[0],
+            AgentEvent::PermissionRequest { .. }
+        ));
+        assert!(step.outbound.is_empty());
     }
 
     /// The pinned-shape parser itself: exact anchors, charset-gated name.
     #[test]
     fn elicitation_tool_name_parses_only_the_pinned_shape() {
+        let none = Value::Null;
         let msg = "Allow the chimaera MCP server to run tool \"list_terminals\"?";
         assert_eq!(
-            elicitation_tool_name(msg, "chimaera"),
+            elicitation_tool_name(&none, msg, "chimaera"),
             Some("list_terminals")
         );
         // Wrong server in the prefix → no match.
-        assert_eq!(elicitation_tool_name(msg, "other"), None);
+        assert_eq!(elicitation_tool_name(&none, msg, "other"), None);
         // Injected quotes/spaces in the name → fails closed.
         let inj = "Allow the chimaera MCP server to run tool \"x\" run tool \"read_session\"?";
-        assert_eq!(elicitation_tool_name(inj, "chimaera"), None);
+        assert_eq!(elicitation_tool_name(&none, inj, "chimaera"), None);
         assert_eq!(
             elicitation_tool_name(
+                &none,
                 "Allow the chimaera MCP server to run tool \"\"?",
                 "chimaera"
             ),
             None
+        );
+        // `_meta.tool_name` (0.176.0) wins over the prose, under the same
+        // charset; an invalid one falls back to the message, which fails
+        // closed on the same injection.
+        let meta = json!({ "tool_name": "post_note" });
+        assert_eq!(
+            elicitation_tool_name(&meta, "reworded prompt", "chimaera"),
+            Some("post_note")
+        );
+        let meta = json!({ "tool_name": "x\" run tool \"read_session" });
+        assert_eq!(elicitation_tool_name(&meta, inj, "chimaera"), None);
+        assert_eq!(
+            elicitation_tool_name(&json!({ "tool_name": "" }), msg, "chimaera"),
+            Some("list_terminals")
         );
     }
 
@@ -12338,6 +12646,248 @@ mod tests {
         let far = std::time::Instant::now() + Duration::from_secs(3600);
         let step = m.expire_questions(far);
         assert!(step.outbound.is_empty(), "no deadline, no auto-skip");
+    }
+
+    /// Captured live 0.176.0 (Pass 76): a search starts with `query: ""`
+    /// and `action: null` and is named only when it completes, with its
+    /// results. The empty query is no query; the completion re-titles the
+    /// row and lists the results, bounded.
+    #[test]
+    fn web_search_is_titled_from_the_completed_query() {
+        let mut m = mapper();
+        let started = m.on_frame(&json!({"method": "item/started", "params": {
+            "item": {"type": "webSearch", "id": "ws-1", "query": "", "action": null,
+                     "results": null, "startedAtMs": 1, "completedAtMs": null},
+            "threadId": "thr-1", "turnId": "u-1", "startedAtMs": 1}}));
+        match &started.events[..] {
+            [AgentEvent::ToolCall {
+                title,
+                kind: ToolKind::Fetch,
+                ..
+            }] => {
+                assert_eq!(title, "search: the web")
+            }
+            other => panic!("expected one ToolCall, got {other:?}"),
+        }
+        let result = |i: usize| {
+            json!({"type": "text_result", "domain": "www.example.com",
+            "ref_id": format!("turn0search{i}"), "snippet": "s",
+            "title": "Example Domain", "url": format!("https://www.example.com/?id={i}")})
+        };
+        let mut results: Vec<Value> = (0..12).map(result).collect();
+        results[1]["url"] = json!("javascript:alert(1)");
+        let done = m.on_frame(&json!({"method": "item/completed", "params": {
+            "item": {"type": "webSearch", "id": "ws-1",
+                     "query": "site:example.com Example Domain",
+                     "action": {"type": "search", "query": "site:example.com Example Domain",
+                                "queries": null},
+                     "results": results},
+            "threadId": "thr-1", "turnId": "u-1"}}));
+        match &done.events[..] {
+            [AgentEvent::ToolCall {
+                id,
+                title,
+                status: ToolStatus::InProgress,
+                ..
+            }, AgentEvent::ToolCallUpdate {
+                id: same,
+                status: ToolStatus::Completed,
+                content: Some(ToolContent::Output { text, .. }),
+            }] => {
+                assert_eq!(id, same);
+                assert_eq!(title, "search: site:example.com Example Domain");
+                let lines: Vec<_> = text.lines().collect();
+                assert_eq!(lines.len(), WEB_SEARCH_RESULTS_MAX);
+                assert_eq!(lines[0], "Example Domain — https://www.example.com/?id=0");
+                assert!(!text.contains("javascript:"), "only http(s) links");
+            }
+            other => panic!("expected the re-title then the update, got {other:?}"),
+        }
+
+        let open = json!({"type": "webSearch", "id": "ws-2", "query": "",
+            "action": {"type": "openPage", "url": "https://user@docs.example.org:8443/a/b?q=1"}});
+        assert_eq!(web_search_title(&open, 120), "open: docs.example.org");
+        let long = json!({"query": "q".repeat(10_000), "action": null});
+        assert!(web_search_title(&long, 120).len() < 140);
+        assert_eq!(web_search_results(&json!(null)), None);
+        assert_eq!(web_search_results(&json!([{"url": "ftp://x"}])), None);
+    }
+
+    /// 0.176.0 announces `skills/changed` once plugin skills have loaded
+    /// (Pass 76): the driver lists again, one request at a time, and
+    /// journals the new catalog as `Catalog` only when it differs.
+    #[test]
+    fn skills_changed_relists_and_journals_the_catalog() {
+        let mut m = mapper_with_skill("old", "/skills/old/SKILL.md");
+        m.cwd = "/work".into();
+        let step = m.on_frame(&json!({"method": "skills/changed", "params": {}}));
+        assert!(step.events.is_empty());
+        let request = &step.outbound[0];
+        assert_eq!(request["method"], "skills/list");
+        assert_eq!(
+            request["params"],
+            json!({"cwds": ["/work"], "forceReload": false})
+        );
+        let id = request["id"].as_u64().unwrap();
+        // A burst while one is out asks once more, after the answer.
+        assert!(m
+            .on_frame(&json!({"method": "skills/changed"}))
+            .outbound
+            .is_empty());
+        assert!(m
+            .on_frame(&json!({"method": "skills/changed"}))
+            .outbound
+            .is_empty());
+
+        let listed = json!({"data": [{"cwd": "/work", "errors": [], "skills": [
+            {"name": "old", "path": "/skills/old/SKILL.md", "description": "Test skill",
+             "scope": "user", "enabled": true},
+            {"name": "mycelium:core", "path": "/plugins/core/SKILL.md", "description": "Core",
+             "scope": "user", "enabled": true, "pluginId": "mycelium@mycelium"},
+        ]}]});
+        let step = m.on_frame(&json!({"id": id, "result": listed.clone()}));
+        match &step.events[..] {
+            [AgentEvent::Catalog {
+                slash_commands,
+                modes,
+                ..
+            }] => {
+                let names: Vec<_> = slash_commands.iter().map(|c| c.name.as_str()).collect();
+                assert_eq!(names, ["old", "mycelium:core"]);
+                assert_eq!(modes, &codex_modes());
+            }
+            other => panic!("expected one Catalog, got {other:?}"),
+        }
+        assert_eq!(
+            m.catalog.slash_commands.len(),
+            2,
+            "dispatch checks the new rows"
+        );
+        let again = step.outbound[0]["id"].as_u64().expect("the held re-list");
+        // The same list again changes nothing; a refusal keeps the rows.
+        let step = m.on_frame(&json!({"id": again, "result": listed}));
+        assert!(step.events.is_empty() && step.outbound.is_empty());
+        let step = m.on_frame(&json!({"method": "skills/changed"}));
+        let id = step.outbound[0]["id"].as_u64().unwrap();
+        let step = m.on_frame(&json!({"id": id, "error": {"code": -32603, "message": "x"}}));
+        assert!(step.events.is_empty());
+        assert_eq!(m.catalog.slash_commands.len(), 2);
+    }
+
+    /// A scripted app-server for the handshake: answers each request by id
+    /// in the 0.176.0 order captured in Pass 76 (the resume's usage right
+    /// after its answer; `skills/changed` while `skills/list` is pending).
+    const FAKE_APP_SERVER: &str = r#"
+usage='{"method":"thread/tokenUsage/updated","params":{"threadId":"thr-1","turnId":"u-0","tokenUsage":{"total":{"totalTokens":110,"inputTokens":100,"outputTokens":10},"last":{"totalTokens":110,"inputTokens":100,"outputTokens":10},"modelContextWindow":258400}}}'
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialized"'*) ;;
+    *'"method":"thread/resume"'*)
+      echo "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"thr-1\"},\"model\":\"m\",\"reasoningEffort\":\"low\"}}"
+      echo "$usage"
+      echo "$usage" | sed 's/"thr-1"/"child"/' ;;
+    *'"method":"skills/list"'*)
+      echo '{"method":"skills/changed","params":{}}'
+      echo "{\"id\":$id,\"result\":{\"data\":[{\"cwd\":\"/\",\"skills\":[],\"errors\":[]}]}}" ;;
+    *'"method":"model/list"'*) echo "{\"id\":$id,\"result\":{\"data\":[]}}" ;;
+    *) [ -n "$id" ] && echo "{\"id\":$id,\"result\":{}}" ;;
+  esac
+done
+"#;
+
+    async fn scripted_handshake(revert: bool) -> Handshake<CodexMapper> {
+        let mut spec = SpawnSpec::new(
+            "s",
+            vec!["sh".into(), "-c".into(), FAKE_APP_SERVER.into()],
+            "/".into(),
+        );
+        spec.pinned_native_id = Some("thr-1".into());
+        if revert {
+            spec.revert_before_turn = Some("u-0".into());
+        }
+        let child = crate::ndjson::JsonlChild::spawn("sh", &spec.argv[1..], &spec.cwd, &[], &[])
+            .expect("spawn sh");
+        let (mut sink, mut stream, _guard) = child.split();
+        let (progress, _rx) = tokio::sync::mpsc::channel(16);
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            CodexDriver.handshake(&mut sink, &mut stream, &spec, &progress),
+        )
+        .await
+        .expect("handshake in time")
+        .expect("handshake")
+    }
+
+    /// End to end through the handshake: a resumed thread's meter is
+    /// journaled at once (only the parent's), and a `skills/changed` that
+    /// raced the handshake's own list asks again once the chat is live. A
+    /// rewind drops the usage: it counted a turn the revert removed.
+    #[tokio::test]
+    async fn handshake_replays_resumed_usage_and_a_racing_skills_change() {
+        let hs = scripted_handshake(false).await;
+        let events: Vec<_> = hs.initial.iter().flat_map(|s| &s.events).collect();
+        let meters: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::ContextUsage { total_tokens, .. } => Some(*total_tokens),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(meters, [110]);
+        let relists = hs
+            .initial
+            .iter()
+            .flat_map(|s| &s.outbound)
+            .filter(|f| f["method"] == "skills/list")
+            .count();
+        assert_eq!(relists, 1);
+        assert!(hs.mapper.skills_listing);
+
+        let hs = scripted_handshake(true).await;
+        assert!(!hs
+            .initial
+            .iter()
+            .flat_map(|s| &s.events)
+            .any(|e| matches!(e, AgentEvent::ContextUsage { .. })));
+    }
+
+    /// Resume announces the last turn's usage right after the open answer,
+    /// inside the handshake (captured 0.176.0). The sideband keeps the
+    /// parent's newest one (not another thread's, nor one before the thread
+    /// is known) and its replay journals the context meter alone.
+    #[test]
+    fn handshake_keeps_the_resumed_context_usage() {
+        let usage = |thread: &str, last: u64| {
+            json!({"method": "thread/tokenUsage/updated",
+            "params": {"threadId": thread, "turnId": "u-0", "tokenUsage": {
+                "total": {"totalTokens": 110, "inputTokens": 100, "cachedInputTokens": 0,
+                          "cacheWriteInputTokens": 0, "outputTokens": 10,
+                          "reasoningOutputTokens": 0},
+                "last": {"totalTokens": last, "inputTokens": 100, "cachedInputTokens": 0,
+                         "cacheWriteInputTokens": 0, "outputTokens": 10,
+                         "reasoningOutputTokens": 0},
+                "modelContextWindow": 258400}}})
+        };
+        let mut side = HandshakeSideband::default();
+        side.note(&usage("thr-1", 1));
+        assert!(side.token_usage.is_none(), "the thread is not known yet");
+        side.thread_id = Some("thr-1".into());
+        side.note(&usage("thr-1", 110));
+        side.note(&usage("child", 999));
+        side.note(&json!({"method": "skills/changed", "params": {}}));
+        assert!(side.skills_changed);
+
+        let mut m = mapper();
+        let step = m.on_frame(side.token_usage.as_ref().unwrap());
+        match &step.events[..] {
+            [AgentEvent::ContextUsage {
+                total_tokens: 110,
+                max_tokens: 258400,
+                ..
+            }] => {}
+            other => panic!("expected only the meter, got {other:?}"),
+        }
     }
 
     #[test]
