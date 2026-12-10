@@ -9,7 +9,6 @@
 /// environment variable is never named with a slash, while each written
 /// path starts with a drive or `//` and so puts one between its own `%` and
 /// any other word's.
-#[cfg_attr(not(windows), allow(dead_code))]
 pub(super) fn cmd_would_expand(line: &str) -> bool {
     // The stretches between consecutive `%`: not the text before the first
     // one nor after the last, which nothing encloses.
@@ -60,7 +59,7 @@ pub(super) fn shell_word(s: &str) -> Option<String> {
     windows_word(s)
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 fn windows_word(s: &str) -> Option<String> {
     let s = plain_windows_path(s)?;
     if s.is_empty()
@@ -96,7 +95,7 @@ fn windows_word(s: &str) -> Option<String> {
 /// `s` without a verbatim prefix, as the plain path it names, and checked
 /// to be one of the two forms [`windows_word`] can write: a drive path
 /// (or a relative one), or a UNC path with a server and a share.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 fn plain_windows_path(s: &str) -> Option<std::borrow::Cow<'_, str>> {
     use std::borrow::Cow;
     let is_sep = |c: char| c == '\\' || c == '/';

@@ -17,6 +17,7 @@
 //!   `/etc/os-release` ([`linux_command`]); a host with environment modules
 //!   (a cluster) leads with `module load git`.
 
+#[cfg(any(target_os = "macos", test))]
 use std::path::Path;
 
 use serde_json::json;
@@ -30,7 +31,7 @@ const LINUX_URL: &str = "https://git-scm.com/downloads/linux";
 
 /// The macOS stub every Mac has; the real git appears behind it once the
 /// Command Line Tools (or Xcode) are installed.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(target_os = "macos")]
 pub(super) const MACOS_STUB: &str = "/usr/bin/git";
 
 /// The `install` block for the daemon's host. `clt_missing`: macOS's stub
@@ -108,7 +109,7 @@ fn linux_command(os_release: &str) -> Option<&'static str> {
 /// real git (`<dir>/usr/bin/git`: the Command Line Tools' or Xcode's).
 /// `answer` is its trimmed stdout when it succeeded, `None` when it failed
 /// (no developer folder: the Command Line Tools are not installed).
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(any(target_os = "macos", test))]
 pub(super) fn developer_dir_has_git(answer: Option<&str>, exists: impl Fn(&Path) -> bool) -> bool {
     answer
         .filter(|dir| dir.starts_with('/'))
@@ -130,7 +131,7 @@ pub(super) enum StubTools {
 }
 
 /// Where the Command Line Tools and Xcode put their developer folder.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(any(target_os = "macos", test))]
 const USUAL_DEVELOPER_DIRS: [&str; 2] = [
     "/Library/Developer/CommandLineTools",
     "/Applications/Xcode.app/Contents/Developer",
@@ -139,7 +140,7 @@ const USUAL_DEVELOPER_DIRS: [&str; 2] = [
 /// [`StubTools`] from `xcode-select -p`'s answer: `Some(answer)` when it
 /// ran in time ([`developer_dir_has_git`]'s `answer`), `None` when it timed
 /// out or could not run, in which case the usual folders are looked in.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(any(target_os = "macos", test))]
 pub(super) fn stub_tools(
     answer: Option<Option<&str>>,
     exists: impl Fn(&Path) -> bool,

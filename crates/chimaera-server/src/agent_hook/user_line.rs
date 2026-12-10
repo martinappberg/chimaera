@@ -303,7 +303,7 @@ fn user_line_command(cmd: &str) -> std::process::Command {
 /// A shell a status line command may have been run through, by how it
 /// takes a command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 enum ShellKind {
     /// `bash`, `sh` and kin: `-c <command>`.
     Posix,
@@ -313,7 +313,7 @@ enum ShellKind {
     Cmd,
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 impl ShellKind {
     /// The kind of shell an executable is, by its file name; `None` for one
     /// that isn't a shell (an agent that started this command itself).
@@ -334,7 +334,7 @@ impl ShellKind {
 /// `CLAUDE_CODE_POWERSHELL_RESPECT_EXECUTION_POLICY` is set, `${VAR}` of
 /// its three variables read from the environment, and its exit-code
 /// epilogue, which keeps a failing last command from failing the run.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 fn powershell_args(cmd: &str, respect_policy: bool) -> Vec<String> {
     let mut args = vec!["-NoProfile".to_string(), "-NonInteractive".to_string()];
     if !respect_policy {
@@ -359,7 +359,7 @@ fn powershell_args(cmd: &str, respect_policy: bool) -> Vec<String> {
 /// Windows: one whose first word names a `.sh` file runs through `bash`
 /// (Windows can't start a script by itself). The first word is read as
 /// bash reads it: quotes join, a backslash takes the next character.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 fn bash_line(cmd: &str) -> String {
     let trimmed = cmd.trim();
     let mut first = String::new();

@@ -24,9 +24,12 @@ use std::path::Path;
 #[cfg(windows)]
 use std::path::PathBuf;
 
+#[cfg(any(windows, test))]
 use chimaera_core::proc::Redirect;
 
+#[cfg(any(windows, test))]
 use crate::agents::AgentKind;
+#[cfg(any(windows, test))]
 use crate::runtimes::{cursor_no_auto_update_known, managed_agent_env, managed_tui_args};
 
 /// The shim program, the same bytes under every agent's name.
@@ -40,7 +43,7 @@ const ASIDE: &str = ".old-";
 /// The `.shim` text for `kind`: `managed` is the managed install's program
 /// as detection resolves it, `redirect` how a spawn really starts it.
 /// `None` when a value can't be written on one line (or isn't Unicode).
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 pub(crate) fn config(
     kind: AgentKind,
     shim_dir: &Path,
@@ -120,7 +123,6 @@ pub(crate) fn config(
 /// Whether `dir` holds a Chimaera shim for `bin`: detection never takes one
 /// for the user's own install (a daemon started from a Chimaera terminal
 /// inherits its PATH).
-#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn is_shim_dir(dir: &Path, bin: &str) -> bool {
     dir.join(format!("{bin}.shim")).is_file()
 }

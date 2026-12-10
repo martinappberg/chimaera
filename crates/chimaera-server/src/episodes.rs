@@ -2251,7 +2251,7 @@ mod tests {
             [".claude/worktrees/feat/figs/a.png"]
         );
         // Outside the root, in a managed worktree: absolute.
-        let real_outer = std::fs::canonicalize(&outer).unwrap();
+        let real_outer = chimaera_core::paths::canonicalize(&outer).unwrap();
         assert_eq!(
             confirm_outputs("ws-wt-out", job(&root, &outer, &candidates), window).await,
             [chimaera_core::paths::wire_path(
@@ -2540,7 +2540,9 @@ mod tests {
             confirmed.outputs,
             ["other/new.png", "other/edited_old.png", "figs/old.png"].map(|p| {
                 if p.starts_with("other/") {
-                    chimaera_core::paths::wire_path(&std::fs::canonicalize(cwd.join(p)).unwrap())
+                    chimaera_core::paths::wire_path(
+                        &chimaera_core::paths::canonicalize(&cwd.join(p)).unwrap(),
+                    )
                 } else {
                     p.to_string()
                 }

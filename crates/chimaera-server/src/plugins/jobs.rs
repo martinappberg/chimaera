@@ -1139,9 +1139,9 @@ pub(crate) async fn start(
             let root = root.clone();
             let c = c.to_string();
             tokio::task::spawn_blocking(move || {
-                let dir =
-                    std::fs::canonicalize(root.join(&rel)).map_err(|e| format!("{c}: {e}"))?;
-                let base = std::fs::canonicalize(&root).map_err(|e| e.to_string())?;
+                let dir = chimaera_core::paths::canonicalize(&root.join(&rel))
+                    .map_err(|e| format!("{c}: {e}"))?;
+                let base = chimaera_core::paths::canonicalize(&root).map_err(|e| e.to_string())?;
                 if !dir.starts_with(&base) || !dir.is_dir() {
                     return Err(format!("{c}: not a folder inside the workspace"));
                 }
@@ -2192,7 +2192,18 @@ mod tests {
             if keep {
                 assert_eq!(flags & timed, 0, "keep: no CPU budget: {line}");
                 assert_eq!(flags & JOB_OBJECT_LIMIT_PRIORITY_CLASS, 0, "keep: {line}");
-                assert_ne!(priority, BELOW_NORMAL_PRIORITY_CLASS, "keep: {line}");
+                // A child of a below-normal process starts below normal by
+                // itself (GitHub's runner runs its steps so): the job's
+                // flags above are what says the job set none.
+                // SAFETY: the pseudo-handle of this process needs no closing.
+                let own = unsafe {
+                    windows_sys::Win32::System::Threading::GetPriorityClass(
+                        windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                    )
+                };
+                if own != BELOW_NORMAL_PRIORITY_CLASS {
+                    assert_ne!(priority, BELOW_NORMAL_PRIORITY_CLASS, "keep: {line}");
+                }
             } else {
                 assert_ne!(flags & timed, 0, "a CPU budget: {line}");
                 assert_eq!(

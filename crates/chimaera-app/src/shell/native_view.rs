@@ -52,6 +52,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
+#[cfg(any(target_os = "macos", windows, test))]
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -93,7 +94,7 @@ impl ViewRect {
             && self.height >= 0.0
     }
 
-    #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+    #[cfg(any(target_os = "macos", windows, test))]
     fn parts(&self) -> (f64, f64, f64, f64) {
         (self.x, self.y, self.width, self.height)
     }
@@ -103,7 +104,7 @@ impl ViewRect {
 /// the scroller an embed card sits in), or `None` when nothing of it is
 /// left. The page keeps `rect`'s position inside that box, so a card half
 /// scrolled out is cropped rather than squeezed or shifted.
-#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+#[cfg(any(target_os = "macos", windows, test))]
 fn clip_box(rect: ViewRect, clip: Option<ViewRect>) -> Option<ViewRect> {
     let Some(clip) = clip else {
         return Some(rect);
@@ -125,6 +126,7 @@ fn clip_box(rect: ViewRect, clip: Option<ViewRect>) -> Option<ViewRect> {
 /// again for the same URL never reloads the view.
 struct View {
     owner: String,
+    #[cfg(any(target_os = "macos", windows))]
     id: String,
     url: String,
 }
@@ -136,7 +138,7 @@ pub(super) struct NativeViews {
 }
 
 /// `(owner label, view id)` of a live view.
-#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+#[cfg(any(target_os = "macos", windows))]
 fn owner_of(app: &AppHandle, label: &str) -> Option<(String, String)> {
     let views = app.try_state::<NativeViews>()?;
     let views = lock(&views.views);
@@ -159,6 +161,7 @@ pub(super) enum NavAction {
 }
 
 /// Page zoom levels, as browsers step them.
+#[cfg(any(target_os = "macos", windows, test))]
 const ZOOM_LEVELS: [f64; 13] = [
     0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0,
 ];
@@ -166,7 +169,7 @@ const ZOOM_LEVELS: [f64; 13] = [
 /// The next zoom level from `current` (`up` or down), clamped to the ends.
 /// A level between two steps (a page zoom set elsewhere) moves to the
 /// nearest step in that direction.
-#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+#[cfg(any(target_os = "macos", windows, test))]
 pub(super) fn zoom_step(current: f64, up: bool) -> f64 {
     const EPS: f64 = 1e-3;
     if up {
@@ -186,7 +189,7 @@ pub(super) fn zoom_step(current: f64, up: bool) -> f64 {
 }
 
 /// What a view does with a main-frame navigation.
-#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+#[cfg(any(target_os = "macos", windows, test))]
 #[derive(Debug, PartialEq)]
 enum Policy {
     Allow,
@@ -217,6 +220,7 @@ fn view_path_allowed(url: &tauri::Url) -> bool {
 }
 
 /// `/proxy/{id}` of a proxied app's URL, or `None` for anything else.
+#[cfg(any(target_os = "macos", windows, test))]
 fn proxy_base(url: &str) -> Option<String> {
     let rest = url.split_once("://")?.1;
     let path = &rest[rest.find('/')?..];
@@ -230,6 +234,7 @@ fn proxy_base(url: &str) -> Option<String> {
 /// The pure part of the policy: `same_origin` = `url` is on the owner's
 /// daemon origin; `app_origin` = `url` is an app origin of that daemon;
 /// `asked` = the URL the page last asked the view for.
+#[cfg(any(target_os = "macos", windows, test))]
 fn decide(asked: &str, same_origin: bool, app_origin: bool, url: &tauri::Url) -> Policy {
     // The only non-daemon document a view's main frame may hold: its own
     // empty start. A page's `blob:`/`data:` frames are subframes (allowed
@@ -254,7 +259,7 @@ fn decide(asked: &str, same_origin: bool, app_origin: bool, url: &tauri::Url) ->
 }
 
 /// The policy for a main-frame navigation in view `label`.
-#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+#[cfg(any(target_os = "macos", windows, test))]
 fn main_frame_policy(app: &AppHandle, label: &str, url: &tauri::Url) -> Policy {
     let Some(views) = app.try_state::<NativeViews>() else {
         return Policy::HandOff(url.clone());
@@ -279,6 +284,7 @@ fn main_frame_policy(app: &AppHandle, label: &str, url: &tauri::Url) -> Policy {
 /// daemon files and proxied apps. Anything else would let an agent frame
 /// the open web (`<iframe src=https://…>`) and read it by screenshot; a
 /// user's pane keeps letting a page frame what it likes.
+#[cfg(any(target_os = "macos", windows, test))]
 fn agent_subframe(url: &tauri::Url, same_origin: bool, app_origin: bool) -> bool {
     matches!(url.scheme(), "about" | "data" | "blob")
         || (same_origin && view_path_allowed(url))
@@ -286,7 +292,7 @@ fn agent_subframe(url: &tauri::Url, same_origin: bool, app_origin: bool) -> bool
 }
 
 /// `agent_subframe` for view `label`, against its owner's origin.
-#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+#[cfg(any(target_os = "macos", windows))]
 fn agent_subframe_allowed(app: &AppHandle, label: &str, url: &tauri::Url) -> bool {
     let Some(views) = app.try_state::<NativeViews>() else {
         return false;
@@ -303,13 +309,14 @@ fn agent_subframe_allowed(app: &AppHandle, label: &str, url: &tauri::Url) -> boo
 }
 
 /// A link the user clicked lets that URL out to their browser this long.
+#[cfg(any(target_os = "macos", windows, test))]
 const LINK_FRESH: Duration = Duration::from_millis(1500);
 
 /// Whether a navigation to `url` may go to the user's browser: it is the
 /// link the user clicked at `at` (a trusted click the bridge reported), the
 /// same URL bar the fragment, and recent. A script's `a.click()` is a link
 /// activation to WebKit too, so this — not `navigationType` — is the gate.
-#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+#[cfg(any(target_os = "macos", windows, test))]
 fn link_lets_out(href: &str, at: Instant, now: Instant, url: &tauri::Url) -> bool {
     if now.saturating_duration_since(at) >= LINK_FRESH {
         return false;
@@ -327,7 +334,7 @@ fn link_lets_out(href: &str, at: Instant, now: Instant, url: &tauri::Url) -> boo
 /// open the user's browser (`link`), close a tab (`key`), take the reference,
 /// or send or draft as the user (`page_send`, `page_draft`, `web_act`,
 /// `web_reference`). A new user-gesture report kind belongs here.
-#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+#[cfg(any(target_os = "macos", windows, test))]
 fn agent_driven(kind: &str) -> bool {
     matches!(
         kind,
@@ -345,7 +352,7 @@ fn agent_driven(kind: &str) -> bool {
 
 /// A link out of a view: the user's real browser for web URLs (validated
 /// the same way as every other rendered link), nothing for the rest.
-#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+#[cfg(any(target_os = "macos", windows))]
 fn hand_off(url: &tauri::Url) {
     if matches!(url.scheme(), "http" | "https") {
         let _ = super::commands::open_external(url.to_string());
@@ -364,7 +371,7 @@ fn own_label(webview: &Webview, id: &str) -> Result<String, String> {
 const UNSUPPORTED: &str = "pane views need the macOS or Windows app for now";
 
 /// How a platform's `show` treats a view.
-#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+#[cfg(any(target_os = "macos", windows))]
 #[derive(Debug, Clone, Copy)]
 struct ShowAs {
     /// Load the URL into an existing view (the page asked for a new one).
@@ -430,6 +437,7 @@ pub(super) fn native_view_show(
         label.clone(),
         View {
             owner,
+            #[cfg(any(target_os = "macos", windows))]
             id,
             url: parsed.to_string(),
         },

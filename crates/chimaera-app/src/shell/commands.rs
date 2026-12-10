@@ -1371,6 +1371,7 @@ pub(super) async fn request_notification_permission() -> crate::notify::Permissi
 pub(super) fn test_notification() {
     crate::notify::post(crate::notify::Toast {
         id: format!("chimaera-test-{}", super::next_test_notification_id()),
+        #[cfg(target_os = "macos")]
         thread: "chimaera-test".to_string(),
         title: "Chimaera".to_string(),
         subtitle: "Notifications are on".to_string(),

@@ -135,7 +135,7 @@ pub(crate) struct Viewers {
 /// (`C:\\…\\cmd.exe - ping host`) and ConPTY never reports the title going
 /// back, so that form counts as no title too: the session's naming polls the
 /// running command itself. Any other title is kept.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 pub(crate) fn console_title(title: String) -> Option<String> {
     let head = title
         .split_once(" - ")

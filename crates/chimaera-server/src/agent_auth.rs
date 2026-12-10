@@ -394,7 +394,6 @@ async fn probe_and_store(state: &Arc<AppState>, kind: AgentKind, bin: &Path) -> 
 }
 
 /// A verdict as if just probed — tests plant what a CLI would have said.
-#[cfg_attr(not(unix), allow(dead_code))]
 #[cfg(test)]
 pub(crate) fn preset_verdict(
     state: &AppState,
@@ -1074,11 +1073,12 @@ async fn no_browser_dir(runtime: PathBuf) -> std::io::Result<PathBuf> {
 }
 
 /// `PATH`'s separator, for a prefix put before a whole PATH value as is.
+#[cfg(any(unix, test))]
 const PATH_SEPARATOR: char = if cfg!(windows) { ';' } else { ':' };
 
 /// `dir` first on the environment's PATH (the session PATH, else the
 /// daemon's).
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg(any(unix, test))]
 fn with_path_prefix(mut env: Vec<(String, String)>, dir: &Path) -> Vec<(String, String)> {
     let prefix = dir.display().to_string();
     if let Some(entry) = env.iter_mut().find(|(k, _)| k == "PATH") {

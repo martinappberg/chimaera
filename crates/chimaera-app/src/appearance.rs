@@ -53,7 +53,7 @@ impl AppearanceBootstrap {
     /// default background is white for the seconds a loaded machine takes).
     /// `#rgb`, `#rrggbb` and `rgb(r, g, b)` parse; any other CSS colour falls
     /// back to the stock dark background in dark mode, and to none in light.
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg(any(windows, test))]
     pub fn first_paint_rgb(&self) -> Option<(u8, u8, u8)> {
         parse_rgb(self.background.trim()).or(match self.mode {
             AppearanceMode::Dark => Some((0x17, 0x17, 0x1c)),
@@ -62,6 +62,7 @@ impl AppearanceBootstrap {
     }
 }
 
+#[cfg(any(windows, test))]
 fn parse_rgb(css: &str) -> Option<(u8, u8, u8)> {
     if let Some(hex) = css.strip_prefix('#') {
         let digit = |i: usize, n: usize| u8::from_str_radix(hex.get(i..i + n)?, 16).ok();

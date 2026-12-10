@@ -917,12 +917,12 @@ mod console {
 /// UTF-16 units gathered into UTF-8, a surrogate pair split across reads
 /// kept until its second half comes.
 #[derive(Default)]
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 pub(crate) struct Utf16 {
     units: Vec<u16>,
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 impl Utf16 {
     pub(crate) fn push(&mut self, unit: u16) {
         self.units.push(unit);

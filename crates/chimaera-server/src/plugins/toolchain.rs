@@ -190,7 +190,7 @@ fn expand_dir(
 ) -> Result<PathBuf, String> {
     let mut out = String::new();
     let mut rest = raw;
-    if rest == "~" || rest.starts_with("~/") || (cfg!(windows) && rest.starts_with("~\\")) {
+    if chimaera_core::paths::is_tilde(rest) {
         let home = home.ok_or("there is no home folder, so ~ can't be expanded")?;
         out.push_str(&home.to_string_lossy());
         rest = &rest[1..];

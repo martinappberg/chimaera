@@ -432,7 +432,6 @@ mod tests {
     fn toast(title: &str, subtitle: &str, body: &str) -> Toast {
         Toast {
             id: "chimaera\u{1f}host\u{1f}w-1\u{1f}s-1\u{1f}b-1".into(),
-            thread: String::new(),
             title: title.into(),
             subtitle: subtitle.into(),
             body: body.into(),

@@ -312,7 +312,7 @@ async fn journal_budget_spares_chats_the_ledger_resurrects() {
 #[tokio::test]
 async fn hidden_workspace_is_unlisted_and_its_sessions_stay_out_of_the_ledger() {
     let state = test_state();
-    let root = std::fs::canonicalize(test_dir("ledger-hidden-root")).unwrap();
+    let root = chimaera_core::paths::canonicalize(&test_dir("ledger-hidden-root")).unwrap();
     let body = serde_json::json!({"root": root.to_string_lossy(), "hidden": true});
     let (status, ws) = request(
         &state,
@@ -331,7 +331,7 @@ async fn hidden_workspace_is_unlisted_and_its_sessions_stay_out_of_the_ledger() 
         "idempotent per root"
     );
 
-    let shown = std::fs::canonicalize(test_dir("ledger-shown-root")).unwrap();
+    let shown = chimaera_core::paths::canonicalize(&test_dir("ledger-shown-root")).unwrap();
     let (_, plain) = request(
         &state,
         Method::POST,

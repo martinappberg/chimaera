@@ -182,6 +182,7 @@ fn toast(alias: &str, jid: &str, kind: &str, title: String, job_name: &str, body
     crate::notify::post(crate::notify::Toast {
         // Not a `chimaera` route id: a click just brings the app forward.
         id: format!("cluster-{alias}-{jid}-{kind}"),
+        #[cfg(target_os = "macos")]
         thread: format!("cluster/{alias}"),
         title,
         subtitle: job_name.to_string(),

@@ -243,7 +243,7 @@ pub(crate) fn inbox_powershell() -> Option<String> {
 enum Profiles {
     /// The ones a terminal of this shell loads: `$PROFILE`'s four, read by
     /// the shell itself so they are the very files a terminal runs.
-    #[cfg_attr(test, allow(dead_code))]
+    #[cfg(not(test))]
     User,
     /// These files, in order (tests: never the developer's own profile).
     #[cfg(test)]
@@ -598,6 +598,7 @@ fn capture_blocking(
     cmd.env(RUN_VAR, prelude);
     cmd.env_remove(PROFILE_CAPTURE_VAR);
     match profiles {
+        #[cfg(not(test))]
         Profiles::User => cmd.env(PROFILES_VAR, "*"),
         #[cfg(test)]
         Profiles::Files(files) => {

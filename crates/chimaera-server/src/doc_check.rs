@@ -1037,7 +1037,7 @@ impl Checker<'_> {
         if decoded.is_empty() {
             return;
         }
-        let (resolved, spelling) = if decoded == "~" || decoded.starts_with("~/") {
+        let (resolved, spelling) = if chimaera_core::paths::is_tilde(&decoded) {
             (
                 chimaera_core::paths::expand_tilde(&decoded),
                 Spelling::Absolute,

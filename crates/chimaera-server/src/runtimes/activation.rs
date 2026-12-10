@@ -207,7 +207,7 @@ fn version_of_package(package: &str) -> Option<String> {
 /// a part that has a prefix replaces the whole path. So every part must,
 /// read as a path of its own, be that one plain name, and none may hold a
 /// `:` (a drive, or an alternate data stream).
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 fn beneath_root(managed_bin: &Path, target: &Path) -> Option<PathBuf> {
     let mut parts = target.components();
     if parts.next() != Some(Component::ParentDir) {
@@ -417,20 +417,20 @@ fn has_running_image(tree: &Path) -> bool {
 /// What [`take_unused_tree`] names a folder on its way out:
 /// `.gone-<its name>-<token>`. The name says whose it was, so a sweep of the
 /// agents root can take that agent's install lock first ([`sweep_gone_root`]).
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 const GONE_PREFIX: &str = ".gone-";
 /// The token's length in a `.gone-` name.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 const GONE_TOKEN: usize = 12;
 /// The most entries a sweep reads from one folder: far more than an install
 /// leaves in the agents root or an agent's folder.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(windows)]
 const SWEEP_READ_MAX: usize = 4096;
 /// The most leftovers one sweep removes; the rest go with the next one.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(windows)]
 const SWEEP_REMOVE_MAX: usize = 16;
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 fn gone_name(name: &str) -> String {
     format!(
         "{GONE_PREFIX}{name}-{}",
@@ -439,7 +439,7 @@ fn gone_name(name: &str) -> String {
 }
 
 /// The folder name a `.gone-` name was taken from, if `name` is one.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 fn gone_of(name: &str) -> Option<&str> {
     let rest = name.strip_prefix(GONE_PREFIX)?;
     let (of, token) = rest.rsplit_once('-')?;

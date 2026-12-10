@@ -31,6 +31,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -747,7 +748,7 @@ fn well_known_agent_paths(bin: &str, home: Option<&Path>) -> Vec<PathBuf> {
 /// `~/bin` mirror Unix; Grok's `install.ps1` uses `~/.grok/bin`; Antigravity
 /// `%LOCALAPPDATA%\agy\bin`; Cursor's `%LOCALAPPDATA%\cursor-agent`; npm
 /// global shims (`codex.cmd`) `%APPDATA%\npm`; WinGet's portable links last.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 fn well_known_windows_paths(
     bin: &str,
     home: Option<&Path>,
@@ -1126,8 +1127,8 @@ async fn probe_login_shell_all(shell: &str, bins: &[&str], timeout: Duration) ->
 /// past it (`agent_bins` / `agent_misses` are the cache).
 /// Unused on Windows, where detection asks no shell (see [`resolve_bin`]).
 #[derive(Default)]
-#[cfg_attr(windows, allow(dead_code))]
 pub(crate) struct ShellProbes {
+    #[cfg(not(windows))]
     flights: std::sync::Mutex<HashMap<FlightKey, (Arc<AtomicBool>, Flight)>>,
     /// When each agent was last resolved to the end (`look`), probe and
     /// all: a catalog refresh inside `CATALOG_REFRESH_EVERY` of it serves
@@ -1136,11 +1137,13 @@ pub(crate) struct ShellProbes {
 }
 
 /// The login shell and the budget a flight runs with.
+#[cfg(not(windows))]
 type FlightKey = (String, Duration);
+#[cfg(not(windows))]
 type Flight = futures::future::Shared<futures::future::BoxFuture<'static, Arc<ShellAnswers>>>;
 
 impl ShellProbes {
-    #[cfg_attr(windows, allow(dead_code))]
+    #[cfg(not(windows))]
     async fn answer(
         &self,
         shell: &str,
@@ -1366,7 +1369,7 @@ fn not_found(kind: AgentKind, shell: &str) -> String {
 /// `code` pattern; users symlink it to `agy` by hand on Linux), while the
 /// real CLI binary is `agy` itself.
 fn agy_is_ide_shim(path: &Path) -> bool {
-    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let target = chimaera_core::paths::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     target
         .components()
         .any(|c| c.as_os_str().to_string_lossy() == "Antigravity.app")
@@ -2171,7 +2174,7 @@ if [ -n "${{CHIMAERA_SHIMS:-}}" ]; then PATH="$CHIMAERA_SHIMS:$PATH"; export PAT
 /// it, else `node` on PATH) or the native executable it points at. Anything
 /// else — an `.exe`, a `.cmd` that isn't npm's, a shim whose target is gone —
 /// is returned untouched.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 pub(crate) fn unwrap_npm_shim(mut argv: Vec<String>) -> Vec<String> {
     let Some(first) = argv.first() else {
         return argv;
@@ -2225,6 +2228,7 @@ pub(crate) fn unwrap_npm_shim(mut argv: Vec<String>) -> Vec<String> {
 }
 
 /// What an npm `cmd-shim` runs.
+#[cfg(any(windows, test))]
 #[derive(Debug, PartialEq)]
 enum ShimTarget {
     /// `node <script>`.
@@ -2239,6 +2243,7 @@ enum ShimTarget {
 /// shim), `node  "%~dp0\…\cli.js" %*` (older shims) or `"%dp0%\…\x.exe"
 /// %*` (a native bin). Any other shape — shebang arguments, a different
 /// interpreter — is not read, so the shim runs as written.
+#[cfg(any(windows, test))]
 fn parse_cmd_shim(text: &str, dir: &Path) -> Option<ShimTarget> {
     let line = text.lines().rev().find(|l| l.contains("%*"))?;
     let before = line[..line.find("%*")?].trim_end();

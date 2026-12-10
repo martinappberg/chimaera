@@ -64,6 +64,10 @@ pub fn canonicalize(path: &Path) -> io::Result<PathBuf> {
 /// profile folder as the shell reports it (the `Profile` known folder, which
 /// `%USERPROFILE%` normally names; setting that variable does not move it);
 /// `HOME` is not a Windows convention and is usually unset.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the one place dirs::home_dir is called; everything else goes through here"
+)]
 pub fn home_dir() -> Option<PathBuf> {
     #[cfg(unix)]
     {
@@ -78,21 +82,19 @@ pub fn home_dir() -> Option<PathBuf> {
     }
 }
 
+/// Whether `raw` names the home folder the way [`expand_tilde`] expands it:
+/// `~`, or `~/…` (and on Windows `~\…`). Not `~user`.
+pub fn is_tilde(raw: &str) -> bool {
+    raw == "~" || raw.starts_with("~/") || (cfg!(windows) && raw.starts_with("~\\"))
+}
+
 /// Expand a leading `~` or `~/` (and on Windows `~\`) against `home`.
 /// Anything else, including `~user`, is returned unchanged.
 pub fn expand_tilde_with(raw: &str, home: Option<&Path>) -> PathBuf {
-    let Some(home) = home else {
-        return PathBuf::from(raw);
-    };
-    if raw == "~" {
-        return home.to_path_buf();
-    }
-    let rest = raw
-        .strip_prefix("~/")
-        .or_else(|| cfg!(windows).then(|| raw.strip_prefix("~\\")).flatten());
-    match rest {
-        Some(rest) => home.join(rest),
-        None => PathBuf::from(raw),
+    match home {
+        Some(home) if raw == "~" => home.to_path_buf(),
+        Some(home) if is_tilde(raw) => home.join(&raw[2..]),
+        _ => PathBuf::from(raw),
     }
 }
 
@@ -499,6 +501,13 @@ mod tests {
         );
         assert_eq!(expand_tilde_with("/abs", Some(home)), PathBuf::from("/abs"));
         assert_eq!(expand_tilde_with("~/x", None), PathBuf::from("~/x"));
+        assert!(is_tilde("~") && is_tilde("~/a"));
+        assert!(!is_tilde("~bob/a") && !is_tilde("a/~") && !is_tilde(""));
+        assert_eq!(is_tilde(r"~\a"), cfg!(windows));
+        assert_eq!(
+            expand_tilde_with(r"~\a", Some(home)) == home.join("a"),
+            cfg!(windows)
+        );
     }
 
     #[test]

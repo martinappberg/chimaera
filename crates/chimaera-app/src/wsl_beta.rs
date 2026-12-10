@@ -135,7 +135,7 @@ fn read_record(dir: &Path) -> Option<BetaRecord> {
 
 /// wsl.exe speaks UTF-16LE unless `WSL_UTF8=1`, which older WSL ignores:
 /// sniff for NULs so parsing never sees interleaved zero bytes.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 fn decode_wsl_output(bytes: &[u8]) -> String {
     if bytes.iter().take(64).any(|&b| b == 0) {
         let units: Vec<u16> = bytes
@@ -153,7 +153,7 @@ fn decode_wsl_output(bytes: &[u8]) -> String {
 
 /// Whether `wsl --list --running --quiet` output names `distro`. Distro
 /// names are case-insensitive in WSL; a BOM or `\r` is not part of a name.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 fn lists_distro(output: &str, distro: &str) -> bool {
     output
         .lines()
@@ -165,7 +165,7 @@ fn lists_distro(output: &str, distro: &str) -> bool {
 /// its manifest, only while that pid is still a `chimaera`), then wait up to
 /// ~15 s in one invocation, never KILL. Exit 0 = stopped, 3 = still alive,
 /// 4 = nothing of ours was running.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 const STOP_SCRIPT: &str = r#"m="$HOME/.chimaera/manifest.json"
 [ -r "$m" ] || exit 4
 pid=$(sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$m" | head -n 1)
@@ -180,7 +180,7 @@ done
 exit 0"#;
 
 /// The stop script's exit code as the user's answer.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 fn stop_result(code: Option<i32>, distro: &str, stderr: &str) -> Result<StopOutcome, String> {
     match code {
         Some(0) => Ok(StopOutcome::Stopped),

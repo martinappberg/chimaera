@@ -3,7 +3,7 @@
     test,
     allow(
         clippy::disallowed_methods,
-        reason = "unit tests spawn under the test runner's console; production code is linted in the non-test build"
+        reason = "unit tests spawn under the test runner's console and may use std's canonicalize and home; production code is linted in the non-test build"
     )
 )]
 
@@ -121,7 +121,7 @@ pub fn builds_match(local: &str, remote: Option<&str>) -> bool {
 fn state_home() -> Option<PathBuf> {
     match std::env::var_os("CHIMAERA_HOME") {
         Some(v) if !v.is_empty() => Some(PathBuf::from(v)),
-        _ if is_dev_build() => dirs::home_dir().map(|h| h.join(".chimaera-dev")),
+        _ if is_dev_build() => paths::home_dir().map(|h| h.join(".chimaera-dev")),
         _ => None,
     }
 }
@@ -142,7 +142,7 @@ fn env_dir(name: &str) -> Option<PathBuf> {
 fn data_dir_in(home: Option<&Path>) -> PathBuf {
     match home {
         Some(home) => home.join("data"),
-        None => dirs::home_dir()
+        None => paths::home_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join(".chimaera"),
     }
@@ -187,7 +187,7 @@ pub fn config_dir() -> PathBuf {
         None => {
             let base = match std::env::var_os("XDG_CONFIG_HOME") {
                 Some(base) if !base.is_empty() => PathBuf::from(base),
-                _ => dirs::home_dir()
+                _ => paths::home_dir()
                     .unwrap_or_else(|| PathBuf::from("."))
                     .join(".config"),
             };
@@ -210,7 +210,7 @@ pub fn cache_dir() -> PathBuf {
         None => {
             let base = match std::env::var_os("XDG_CACHE_HOME") {
                 Some(base) if !base.is_empty() => PathBuf::from(base),
-                _ => dirs::home_dir()
+                _ => paths::home_dir()
                     .unwrap_or_else(|| PathBuf::from("."))
                     .join(".cache"),
             };

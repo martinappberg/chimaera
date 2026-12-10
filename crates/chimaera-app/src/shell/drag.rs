@@ -64,26 +64,26 @@ pub(crate) fn rect_of(window: &tauri::WebviewWindow) -> Option<WinRect> {
 
 /// Lift a window's client-space point into the LOGICAL global space
 /// (macOS: client px are logical px, so this is a plain translation).
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(any(target_os = "macos", test))]
 fn global_of_client_logical(win: &WinRect, cx: f64, cy: f64) -> (f64, f64) {
     (win.x + cx, win.y + cy)
 }
 
 /// Lift a window's client-space point into the PHYSICAL global space
 /// (Windows/Linux: client px scale by the window's own DPI factor).
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg(any(not(target_os = "macos"), test))]
 fn global_of_client_physical(win: &WinRect, cx: f64, cy: f64) -> (f64, f64) {
     (win.x + cx * win.scale, win.y + cy * win.scale)
 }
 
 /// Drop a global point back into a window's client space — the inverse of
 /// `global_of_client_*`, used to hand a hovered target its own coordinates.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(any(target_os = "macos", test))]
 fn client_of_global_logical(win: &WinRect, gx: f64, gy: f64) -> (f64, f64) {
     (gx - win.x, gy - win.y)
 }
 
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg(any(not(target_os = "macos"), test))]
 fn client_of_global_physical(win: &WinRect, gx: f64, gy: f64) -> (f64, f64) {
     ((gx - win.x) / win.scale, (gy - win.y) / win.scale)
 }

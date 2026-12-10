@@ -376,7 +376,6 @@ pub(crate) fn shell_name_of(program: &str) -> String {
 /// without `.exe`, in lower case. Windows file names ignore case and its own
 /// tools ship in capitals (`PING.EXE`), so this reads like the Unix names
 /// ("ping") and matches them in the exec policy's lists.
-#[cfg_attr(not(windows), allow(dead_code))]
 fn windows_program_name(file_name: &str) -> Option<String> {
     let stem = match file_name.len().checked_sub(4) {
         Some(cut)
@@ -392,7 +391,7 @@ fn windows_program_name(file_name: &str) -> Option<String> {
 /// Human path for a cwd outside the workspace: home-relative when possible.
 #[cfg(not(windows))]
 fn display_path(path: &Path) -> String {
-    if let Ok(home) = std::env::var("HOME") {
+    if let Some(home) = chimaera_core::paths::home_dir() {
         if let Ok(rel) = path.strip_prefix(&home) {
             return if rel.as_os_str().is_empty() {
                 "~".to_string()

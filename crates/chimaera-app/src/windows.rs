@@ -231,7 +231,6 @@ impl WindowRegistry {
     /// `on`, keeping its last normal frame (what it returns to when
     /// restored); a maximized window is not full screen. Deferred
     /// persistence, as `set_geometry`.
-    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn set_maximized(&mut self, id: &str, on: Option<(i32, i32)>) {
         if let Some(record) = self.items.iter_mut().find(|r| r.id == id) {
             if !record.maximized || record.maximized_on != on || record.fullscreen {
@@ -246,7 +245,6 @@ impl WindowRegistry {
     /// Mark a window full screen, keeping its frame and `maximized` (what
     /// leaving full screen returns to). Deferred persistence, as
     /// `set_geometry`.
-    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn set_fullscreen(&mut self, id: &str) {
         if let Some(record) = self.items.iter_mut().find(|r| r.id == id) {
             if !record.fullscreen {
@@ -294,7 +292,7 @@ impl WindowRegistry {
 /// A screen rectangle in physical pixels: a monitor's work area (the screen
 /// minus the taskbar) or a window's outer frame. Windows only, like the fit
 /// below: macOS and the Linux window managers keep windows on screen.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScreenRect {
     pub x: i32,
@@ -303,7 +301,7 @@ pub struct ScreenRect {
     pub height: i32,
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 impl ScreenRect {
     fn overlap(&self, other: &ScreenRect) -> i64 {
         let w = (self.x + self.width).min(other.x + other.width) - self.x.max(other.x);
@@ -330,7 +328,7 @@ impl ScreenRect {
 /// monitor that is gone lands there. The frame shrinks to the area, never
 /// grows, and keeps as much of its position as fits. A frame across two
 /// monitors goes to the one it overlaps most.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 pub fn fit_to_work_area(frame: ScreenRect, areas: &[ScreenRect]) -> Option<ScreenRect> {
     if areas.iter().any(|area| area.contains(&frame)) {
         return None;
@@ -349,7 +347,7 @@ pub fn fit_to_work_area(frame: ScreenRect, areas: &[ScreenRect]) -> Option<Scree
 /// window's logical size; sizing to the fit's numbers would shrink it on a
 /// larger scale and grow it on a smaller one. So the size comes from `after`
 /// alone and is only ever reduced, to fit the area it is on now.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 pub fn settle_after_move(
     before: ScreenRect,
     after: ScreenRect,
@@ -362,14 +360,14 @@ pub fn settle_after_move(
 /// Whether any of `frame` lies on one of `areas`: by the fit's own rule a
 /// frame touching an area is fitted onto it, so a saved position there is
 /// worth restoring. One on no area would put the window off every screen.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 pub fn on_a_work_area(frame: ScreenRect, areas: &[ScreenRect]) -> bool {
     areas.iter().any(|area| area.overlap(&frame) > 0)
 }
 
 /// The area `fit_to_work_area` puts `frame` on: one that holds it whole,
 /// else the one it overlaps most, else the first.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 fn target_area(frame: ScreenRect, areas: &[ScreenRect]) -> Option<&ScreenRect> {
     areas
         .iter()
@@ -385,7 +383,7 @@ fn target_area(frame: ScreenRect, areas: &[ScreenRect]) -> Option<&ScreenRect> {
 
 /// `frame` shrunk to `area` where it is larger, then moved the least that
 /// puts it wholly on it.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 fn clamp_into(frame: ScreenRect, area: &ScreenRect) -> ScreenRect {
     let width = frame.width.min(area.width);
     let height = frame.height.min(area.height);
@@ -401,7 +399,7 @@ fn clamp_into(frame: ScreenRect, area: &ScreenRect) -> ScreenRect {
 /// first. A window maximized on a monitor that is still there goes back to
 /// that one alone: Win+Shift+Arrow moves a maximized window without
 /// changing its normal frame, which may still name another monitor.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 pub fn restore_areas(areas: &[ScreenRect], maximized_on: Option<(i32, i32)>) -> Vec<ScreenRect> {
     match maximized_on.and_then(|(x, y)| areas.iter().find(|a| a.x == x && a.y == y)) {
         Some(area) => vec![*area],

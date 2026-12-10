@@ -107,8 +107,7 @@ fn home_dir() -> anyhow::Result<PathBuf> {
 
 /// Expand a leading `~` to the user's home directory; other paths pass through.
 pub(crate) fn expand_tilde(raw: &str) -> anyhow::Result<PathBuf> {
-    let tilde = raw == "~" || raw.starts_with("~/") || (cfg!(windows) && raw.starts_with("~\\"));
-    if !tilde {
+    if !chimaera_core::paths::is_tilde(raw) {
         return Ok(PathBuf::from(raw));
     }
     Ok(chimaera_core::paths::expand_tilde_with(

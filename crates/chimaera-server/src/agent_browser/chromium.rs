@@ -838,7 +838,7 @@ fn profile_fs_ok(_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(any(target_os = "linux", test))]
 fn network_fs_name(magic: u64) -> Option<&'static str> {
     Some(match magic {
         0x6969 => "NFS",

@@ -131,6 +131,10 @@ fn mode() -> Mode {
 pub fn fixture_path(family: &str) -> PathBuf {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     // Canonical so a failure names the real file, not `crates/x/../../…`.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test-only crate with no chimaera-core; the path is only named in a message, never compared"
+    )]
     let root = root.canonicalize().unwrap_or(root);
     root.join(FIXTURE_DIR).join(format!("{family}.json"))
 }

@@ -296,8 +296,7 @@ impl ComputeService {
         }
     }
 
-    #[cfg_attr(not(unix), allow(dead_code))]
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn with_bindir_and_job(dir: PathBuf, job: &str) -> Self {
         ComputeService {
             self_job: Some(job.to_string()),

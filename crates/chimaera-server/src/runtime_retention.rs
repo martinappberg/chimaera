@@ -280,7 +280,7 @@ fn prune_agy_chat(root: &Path, versions: &[String]) -> anyhow::Result<()> {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
-    let active = match named.canonicalize() {
+    let active = match chimaera_core::paths::canonicalize(&named) {
         Ok(path) => path,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
@@ -300,7 +300,7 @@ fn prune_agy_chat(root: &Path, versions: &[String]) -> anyhow::Result<()> {
         for entry in bounded_entries(&chat)? {
             if entry.file_type()?.is_dir()
                 && entry.file_name().to_str().is_some_and(valid_version)
-                && !active.starts_with(entry.path().canonicalize()?)
+                && !active.starts_with(chimaera_core::paths::canonicalize(&entry.path())?)
                 && entry.path().join("agy_acp_server.par").is_file()
                 && entry.path().join("localharness_external").is_file()
             {
@@ -348,10 +348,9 @@ fn active_version(root: &Path, kind: AgentKind, executable: &str) -> anyhow::Res
     // What the pointer names, as a link in `bin` resolves it.
     let entry = root.join("bin").join(&target);
     anyhow::ensure!(entry.is_file(), "activated agent package is missing");
+    let canonical = chimaera_core::paths::canonicalize;
     anyhow::ensure!(
-        entry
-            .canonicalize()?
-            .starts_with(root.join(kind.as_str()).join(version).canonicalize()?),
+        canonical(&entry)?.starts_with(canonical(&root.join(kind.as_str()).join(version))?),
         "agent activation link leaves its version directory"
     );
     Ok(version.to_string())

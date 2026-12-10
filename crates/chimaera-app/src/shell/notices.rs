@@ -368,6 +368,7 @@ fn apply(app: &AppHandle, key: &Key, poll: Poll) {
             };
             toasts.push(Toast {
                 id,
+                #[cfg(target_os = "macos")]
                 thread: format!(
                     "{}/{}",
                     key.as_deref().unwrap_or("local"),

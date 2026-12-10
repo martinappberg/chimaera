@@ -189,7 +189,10 @@ fn same_program(a: &Path, b: &Path) -> bool {
     } else {
         a == b
             || matches!(
-                (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+                (
+                    chimaera_core::paths::canonicalize(a),
+                    chimaera_core::paths::canonicalize(b)
+                ),
                 (Ok(x), Ok(y)) if x == y
             )
     }
@@ -349,7 +352,7 @@ fn read_capped(path: &str, cap: u64) -> String {
 
 /// The absolute paths `/etc/shells` lists, comments and the shells that
 /// refuse a login left out.
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg(any(not(windows), test))]
 fn etc_shells(text: &str) -> Vec<PathBuf> {
     text.lines()
         .map(|line| line.split('#').next().unwrap_or("").trim())
