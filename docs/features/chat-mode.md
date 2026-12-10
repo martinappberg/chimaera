@@ -931,8 +931,8 @@ unused week reads 0%); an
   session": that tool's open cards are answered, and it then runs without a card until the chat's
   agent process ends (`SESSION_ALLOW_OPTION` in `acp.rs`). A Codex MCP tool ask that offers a
   session grant (`_meta.persist` lists "session") gets the same "Allow for this session" for that
-  one tool (another tool of the same server still asks), which Codex itself keeps until the
-  chat's process ends; Codex's "always" (it writes `config.toml`) is
+  one tool (another tool of the same server still asks), kept for the chat's session like a
+  command allowed for the session, also across a sleep and wake; Codex's "always" (it writes `config.toml`) is
   never offered (PROTOCOL.md Pass 76). The card captures focus on arrival —
   unless you are typing (a draft in the composer, a terminal or editor in another pane), so a
   keystroke meant for those never answers a prompt (`promptFocus.ts`; question cards too);

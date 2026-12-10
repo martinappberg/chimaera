@@ -5831,10 +5831,13 @@ impl CodexMapper {
                 PermissionOptionKind::AllowOnce,
                 json!({ "action": "accept", "content": {} }),
             );
-            // Held by the app-server process: it ends when the chat's
-            // process restarts. Same id, words and kind as the command
-            // card's session option, so the UI treats both alike.
-            if persist_offers_session(&params["_meta"]["persist"]) {
+            // Held by the app-server process for that one tool of that one
+            // server, so the driver records it too (`SessionGrants`): a
+            // process started for the sleeping chat is answered from it.
+            // Same id, words and kind as the command card's session option,
+            // so the UI treats both alike.
+            let session_offered = persist_offers_session(&params["_meta"]["persist"]);
+            if session_offered {
                 opt(
                     &mut options,
                     &mut decisions,
@@ -5856,6 +5859,24 @@ impl CodexMapper {
                 PermissionOptionKind::RejectOnce,
                 json!({ "action": "decline" }),
             );
+            // Only an exact (server, tool) pair is a grant: an ask whose
+            // tool name fails the charset rule is never recorded nor matched.
+            let grant = elicitation_tool_name(&params["_meta"], &raw_title, server)
+                .filter(|_| session_offered && server.len() <= MCP_GRANT_NAME_MAX)
+                .filter(|tool| tool.len() <= MCP_GRANT_NAME_MAX)
+                .map(|tool| json!({ "mcp": { "server": server, "tool": tool } }));
+            if let Some(grant) = grant {
+                // Answered with the session reply, so Codex learns the grant
+                // again.
+                if self.session_granted(&grant) {
+                    if let Some(result) = decisions.get("acceptForSession") {
+                        step.outbound
+                            .push(json!({ "id": rpc_id, "result": result }));
+                        return;
+                    }
+                }
+                self.pending_grants.insert(request_id.clone(), grant);
+            }
             self.pending_approvals
                 .insert(request_id.clone(), (rpc_id, decisions));
             step.events.push(AgentEvent::PermissionRequest {
@@ -7862,6 +7883,9 @@ fn web_search_results(results: &Value) -> Option<ToolContent> {
     let (text, truncated) = cap_output(&lines.join("\n"));
     Some(ToolContent::Output { text, truncated })
 }
+
+/// Longest server or tool name an MCP session grant records.
+const MCP_GRANT_NAME_MAX: usize = 256;
 
 /// An MCP tool-call elicitation's `_meta.persist` (a list, or one word)
 /// offers a session-scoped allow.
@@ -11328,6 +11352,76 @@ mod tests {
                 text: "auto review: Automatic approval review approvedButNotExecuted".into()
             }]
         );
+    }
+
+    /// An MCP tool allowed "for this session" (`_meta.persist: "session"`)
+    /// is recorded like a command grant: a later process of the session
+    /// (the chat slept since) answers the same server's same tool with the
+    /// session reply, so Codex holds the grant again; another tool, another
+    /// server, an "Allow" once, or an ask that offers no session grant
+    /// still asks.
+    #[test]
+    fn an_mcp_session_grant_answers_the_next_process_for_that_tool_only() {
+        let ask = |id: u64, server: &str, tool: &str, persist: Value| {
+            json!({
+                "id": id,
+                "method": "mcpServer/elicitation/request",
+                "params": {
+                    "threadId": "thr-1", "turnId": "u-1", "serverName": server,
+                    "mode": "form",
+                    "_meta": {
+                        "codex_approval_kind": "mcp_tool_call",
+                        "persist": persist, "tool_name": tool,
+                        "tool_description": "d", "tool_params": {},
+                    },
+                    "message": format!("Allow the {server} MCP server to run tool \"{tool}\"?"),
+                    "requestedSchema": { "type": "object", "properties": {} },
+                },
+            })
+        };
+        let both = || json!(["session", "always"]);
+        let answer = |m: &mut CodexMapper, step: &DriverStep, option: &str| {
+            let AgentEvent::PermissionRequest { request_id, .. } = &step.events[0] else {
+                panic!("expected a prompt, got {:?}", step.events);
+            };
+            m.on_command(AgentCommand::Permission {
+                request_id: request_id.clone(),
+                option_id: option.into(),
+                destination: None,
+                feedback: None,
+            });
+        };
+        let grants = crate::driver::SessionGrants::default();
+        let mut first = mapper();
+        first.grants = grants.clone();
+        let step = first.on_frame(&ask(1, "probe", "echo", both()));
+        answer(&mut first, &step, "acceptForSession");
+        let step = first.on_frame(&ask(2, "probe", "shout", both()));
+        answer(&mut first, &step, "accept");
+        assert_eq!(grants.all().len(), 1, "only the session answer is a grant");
+
+        let mut woken = mapper();
+        woken.grants = grants;
+        let step = woken.on_frame(&ask(7, "probe", "echo", both()));
+        assert!(step.events.is_empty(), "no prompt: {:?}", step.events);
+        assert_eq!(
+            step.outbound[0],
+            json!({ "id": 7, "result": {
+                "action": "accept", "content": {}, "_meta": { "persist": "session" },
+            }})
+        );
+        for (id, server, tool, persist) in [
+            (8, "probe", "shout", both()),
+            (9, "other", "echo", both()),
+            (10, "probe", "echo", json!(["always"])),
+        ] {
+            let step = woken.on_frame(&ask(id, server, tool, persist));
+            assert!(
+                matches!(step.events[0], AgentEvent::PermissionRequest { .. }),
+                "{server}.{tool} (id {id}) still asks"
+            );
+            assert!(step.outbound.is_empty());
+        }
     }
 
     /// A command allowed "for this session" is answered the same way when
