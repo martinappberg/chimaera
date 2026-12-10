@@ -11,6 +11,8 @@
   import { pageVisible } from "../shared/visibility";
   import { openInSystemBrowser } from "../shared/urlOpen";
   import Chevron from "../shared/Chevron.svelte";
+  import Dot from "../shared/ui/Dot.svelte";
+  import type { DotState } from "../shared/ui/tone";
   import { agentName, agentPluginsRevision, type AgentId } from "./store";
   import { agentExtensionAction } from "./pluginActions";
   import {
@@ -32,6 +34,8 @@
   import AgentExtensionControls from "./AgentExtensionControls.svelte";
   import ConnectionDialog from "./ConnectionDialog.svelte";
   import NoticeMark from "./NoticeMark.svelte";
+
+  const CONNECTION_DOT: Record<string, DotState> = { ok: "on", warn: "warn", error: "bad", quiet: "off" };
   import RefreshButton from "./RefreshButton.svelte";
   import { NO_ANSWER, followOutcome, followProbe, settlePending } from "./probeFollow";
 
@@ -128,7 +132,7 @@
   {@const source = withSource ? sourceLabel(connection) : null}
   {@const words = statusTitle(connection.status, connection.source)}
   <div class="row">
-    <span class="dot {statusTone(connection.status)}" role="img" aria-label={words} title={words}></span>
+    <Dot state={CONNECTION_DOT[statusTone(connection.status)] ?? "off"} label={words} title={words} />
     <span class="identity">
       <span class="name" title={connection.name}>{connection.name}</span>
       {#if source}<span class="source">{source}</span>{/if}
@@ -239,11 +243,6 @@
   .row:last-child { border-bottom: none; }
   .row.more { grid-template-columns: minmax(0, 1fr) minmax(64px, auto); padding-left: 0; }
 
-  .dot { width: 8px; height: 8px; border-radius: 50%; box-sizing: border-box; }
-  .dot.ok { background: var(--accent); }
-  .dot.warn { background: var(--warn); }
-  .dot.error { background: var(--err); }
-  .dot.quiet { border: 1.5px solid color-mix(in srgb, var(--muted) 75%, transparent); }
 
   .identity { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
   .name { font-size: var(--text-sm); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

@@ -2,8 +2,11 @@
   /**
    * A session's state dot in the rail's vocabulary (`dotState`): accent only
    * for an active turn, warn for needs-you, a hollow ring for finished,
-   * muted for idle or unknown — never a made-up green.
+   * muted for idle or unknown — never a made-up green. Drawn with the
+   * shared `Dot`.
    */
+  import Dot from "../shared/ui/Dot.svelte";
+  import type { DotState } from "../shared/ui/tone";
   import { dotState, dotTitle, type Session } from "../workspace/sessions";
 
   interface Props {
@@ -11,43 +14,16 @@
   }
 
   let { session }: Props = $props();
+
+  const RAIL: Record<string, DotState> = {
+    alive: "on",
+    attn: "warn",
+    err: "bad",
+    rate: "rate",
+    done: "off",
+    starting: "off",
+    idle: "idle",
+  };
 </script>
 
-<span class="dot {dotState(session)}" title={dotTitle(session)}></span>
-
-<style>
-  .dot {
-    flex: none;
-    display: inline-block;
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: var(--muted);
-    opacity: 0.4;
-  }
-  .dot.alive {
-    background: var(--accent);
-    opacity: 1;
-  }
-  .dot.attn {
-    background: var(--warn);
-    opacity: 1;
-  }
-  .dot.err {
-    background: var(--err);
-    opacity: 1;
-  }
-  .dot.rate {
-    background: var(--rate);
-    opacity: 1;
-  }
-  .dot.done,
-  .dot.starting {
-    background: transparent;
-    border: 1.5px solid var(--muted);
-    opacity: 0.9;
-  }
-  .dot.idle {
-    opacity: 0.55;
-  }
-</style>
+<Dot state={RAIL[dotState(session)] ?? "dim"} size={7} title={dotTitle(session)} />

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { diffLines, nodes, optionValues, seedField, str, tone, type FormCtx } from "./screen";
+import { cardStatus, stateDot, diffLines, disclosureOpen, menuRows, nodes, optionValues, richCard, rowMark, seedField, str, tone, type FormCtx } from "./screen";
 
 describe("a screen's small rules", () => {
   it("reads tones and nodes defensively", () => {
@@ -74,5 +74,73 @@ describe("a form field across redraws", () => {
     f.values.tags = ["y"];
     f.dirty.tags = true;
     expect(seedField(f, "tags", ["x"])).toEqual(["y"]);
+  });
+});
+
+describe("cards, rows and menus", () => {
+  it("marks a row by its state, and nothing for anything else", () => {
+    expect(rowMark({ state: "idle" })).toEqual({ kind: "dot", dot: "off" });
+    expect(rowMark({ state: "busy" })).toEqual({ kind: "dot", dot: "on" });
+    expect(rowMark({ state: "ok" })).toEqual({ kind: "icon", icon: "check", tone: "accent" });
+    expect(rowMark({ state: "warn" })).toEqual({ kind: "dot", dot: "warn" });
+    expect(rowMark({ state: "bad" })).toEqual({ kind: "icon", icon: "x", tone: "bad" });
+    expect(rowMark({ state: "running" })).toBeNull();
+    expect(rowMark({})).toBeNull();
+    expect(rowMark(null)).toBeNull();
+  });
+
+  it("draws states in the app's dot vocabulary, never a made-up green", () => {
+    expect(stateDot("ok")).toBe("on");
+    expect(stateDot("busy")).toBe("on");
+    expect(stateDot("idle")).toBe("off");
+    expect(stateDot("warn")).toBe("warn");
+    expect(stateDot("bad")).toBe("bad");
+  });
+
+  it("reads a card's status: words, and a dot only with a state", () => {
+    expect(cardStatus({ text: "connected", state: "ok" })).toEqual({ text: "connected", state: "ok" });
+    expect(cardStatus({ text: "2 running" })).toEqual({ text: "2 running", state: null });
+    expect(cardStatus({ text: "x", state: "purple" })).toEqual({ text: "x", state: null });
+    expect(cardStatus({ state: "ok" })).toBeNull();
+    expect(cardStatus("connected")).toBeNull();
+  });
+
+  it("keeps the menu rows it can run", () => {
+    expect(
+      menuRows([
+        { label: "Remove", action: "remove", payload: { id: 1 }, tone: "bad" },
+        { label: "Edit", action: "edit" },
+        { label: "", action: "x" },
+        { label: "No action" },
+        "junk",
+      ]),
+    ).toEqual([
+      { label: "Remove", action: "remove", payload: { id: 1 }, danger: true },
+      { label: "Edit", action: "edit", payload: null, danger: false },
+    ]);
+    expect(menuRows(undefined)).toEqual([]);
+  });
+
+  it("draws a card with a head only when it uses a head's props", () => {
+    expect(richCard({ type: "card", title: "Plain", children: [] })).toBe(false);
+    expect(richCard({ type: "card", title: "A", subtitle: "kind" })).toBe(true);
+    expect(richCard({ type: "card", collapsible: true })).toBe(true);
+    expect(richCard({ type: "card", status: { text: "on" } })).toBe(true);
+    expect(richCard({ type: "card", badges: [{ text: "here" }] })).toBe(true);
+    expect(richCard({ type: "card", actions: [{ type: "button", label: "Go", action: "go" }] })).toBe(true);
+    expect(richCard({ type: "card", menu: [{ label: "Edit", action: "edit" }] })).toBe(true);
+    expect(richCard({ type: "card", badges: [], actions: [], menu: [] })).toBe(false);
+  });
+
+  it("keeps the user's toggle while the plugin keeps sending the same `collapsed`", () => {
+    expect(disclosureOpen(true, undefined, true)).toBe(false);
+    expect(disclosureOpen(true, undefined, undefined)).toBe(true);
+    // the user opened a collapsed card; a redraw with the same value keeps it open
+    expect(disclosureOpen(true, true, true)).toBe(true);
+    // the user closed an open card; a redraw keeps it closed
+    expect(disclosureOpen(false, false, undefined)).toBe(false);
+    // the plugin changed its mind: its value wins
+    expect(disclosureOpen(true, false, true)).toBe(false);
+    expect(disclosureOpen(false, true, false)).toBe(true);
   });
 });

@@ -917,28 +917,29 @@ daemon log).
 | Node | Props (required in bold) |
 |---|---|
 | `stack`, `row`, `grid`, `card` | `children`; `gap`; row `align` (`center`, `end`, `between`); grid `columns` (1–6); card `title` |
+| `card` with a head | any of `subtitle` (quiet, after the title), `badges` `[{text, tone?}]`, `status` `{text, state?}` (its words, after the app's state dot when it has a `state`: `ok`/`busy` the accent dot, `warn`, `bad`, `idle` a hollow ring), `actions` (buttons in the head, small unless they say a `size`), `menu` `[{label, action, payload?, tone?}]` (a "…" button with the app's menu; `tone: "bad"` marks a destructive row), `collapsible` (a chevron and the title open and close it), `collapsed` (start closed; the user's toggle holds while you keep sending the same value, a different one wins) — one thing you manage: a host, a connection, a dataset. Without them a card stays the plain titled box |
 | `split` | **`children`** (two); `ratio` (0.1–0.9) — stacked in a narrow window |
 | `tabs` | **`tabs`**: `[{title, children}]` |
-| `section` | **`title`**, `children`, `collapsed` |
+| `section` | **`title`**, `children`, `collapsed`; `level: 2` draws it as a quiet line with a chevron after it ("and 31 more ›") |
 | `divider` | — |
 | `text` | **`text`**, `tone`, `size`, `emphasis`, `mono` |
 | `heading` | **`text`**, `level` (1–3) |
-| `markdown` | **`text`** (chat's renderer and its sanitizing) |
+| `markdown` | **`text`** (chat's renderer and its sanitizing); `label` makes it a note: the app's section label over the text in a tinted block |
 | `code` | **`text`**, `language`; syntax colors through the shared extension/Mod code renderer, bounded to 100,000 characters or 2,000 lines with a truncation notice |
 | `keyvalue` | **`items`**: `[{key, value, tone?}]` |
 | `badge` | **`text`**, `tone` |
 | `status` | **`text`**, `state` (`idle busy ok warn bad`: a spinner for busy, a check for ok), `detail` (muted, beside it) — one pill for a process's state, a build's |
-| `icon` | **`name`** (`check x alert info clock file folder play stop refresh download external grid list book bolt settings search slides`), `label`, `tone` |
+| `icon` | **`name`** (`check x alert info clock file folder play stop refresh download external grid list book bolt settings search plus slides`), `label`, `tone` |
 | `progress` | `value` (0–1; absent: indeterminate), `label` |
 | `empty` | **`title`**, `text`, `action` `{label, action, payload}` |
 | `callout` | **`text`**, `title`, `tone`, `actions` (buttons beside it: a notice with its fix) |
-| `list` | **`items`**: `[{title, subtitle?, badges?, actions?: [nodes], action?, payload?, file?, line?}]`; `more` `{query, args}` pages through `query` (it answers `{items, more?}`). A row's title runs its `action`, or without one opens its `file`; with both, the title runs the action and the subtitle opens the file |
+| `list` | **`items`**: `[{title, subtitle?, meta?, mono?, state?, badges?, actions?: [nodes], action?, payload?, file?, line?}]` (`meta`: quiet words after the title, an id; `mono`: title and meta in the code face; `state` leads the row with a mark: `busy` the accent dot (running), `idle` a ring (waiting), `warn` its dot, `ok` a check (finished), `bad` an x (failed)); `label` (the app's section label above the rows, which are then ruled, their buttons going under the text in a narrow pane); `more` `{query, args}` pages through `query` (it answers `{items, more?}`). A row's title runs its `action`, or without one opens its `file`; with both, the title runs the action and the subtitle opens the file |
 | `table` | **`columns`** `[{key, title, align?}]`, **`rows`** `[{<key>: text}]`; `more` as for a list (`{rows, more?}`) |
 | `file` | **`path`** (a workspace path or `output:<path>`), `label`, `line` — a card that opens it |
 | `link` | **`text`**; `href` (http/https, opens outside) or `file` + `line` |
 | `image` | **`src`**, **`alt`** |
 | `slides` | **`slides`**: `[{title, builds: [{src, notes?, clip?}], hidden?, notes?, file?, line?, tag?}]` (a build is a picture: a workspace path or `output:<path>`; ≤ 600 slides, 40 builds each; a build's `clip` `{src, loop?, auto?, rate?}` is the video that ends on that picture: the show plays it when a click moves on to the build and holds its last frame, `loop` plays it round until the next click, `auto` moves on when it ends); `id` (names the deck: two windows on it keep step in a show), `start` (the title of the slide to open on, the first of that title when titles repeat; a new `startKey` opens on it again, for a "show this slide" action), `width` + `height` (the slides' shape, 16:9 without), `label` — a deck of pictures you rendered, in the app's slide viewer: the picture in the image viewer (zoom, the area tool that points an agent at part of a slide), a thumbnail strip, keys that walk a slide's builds and then the slides, **@** (the slide's `file` and `line` to an agent), **present** (full screen, a click a build, `hidden` slides skipped; each picture swaps in once decoded and a clip shows from its first frame, so a click never flashes) and **presenter** (this slide, the next click, the notes, a timer, a strip of every slide, hidden ones too, that jumps the show; **show in window** opens the show in a new window that follows it, for the projector). Paging is the viewer's own: no action comes back to you. It keeps its place by `title` when you draw again |
-| `button` | **`label`**, **`action`**, `payload`, `tone`, `icon`, `disabled`, `title` (its tooltip) |
+| `button` | **`label`**, **`action`**, `payload`, `tone`, `icon`, `disabled`, `title` (its tooltip), `size: "small"` |
 | `toggle` | **`label`**, **`name`**, `value`, `action` (sends `{value}` beside the payload) |
 | `select` | **`label`**, **`name`**, **`options`** (`[{value, label}]` or strings), `value`, `action` |
 | `segmented` | **`name`**, **`options`** (`[{value, label, icon?, title?}]` or strings), `value`, `action` (sends `{value}` beside the payload), `label` — the app's own switch (Split · Source · PDF) |
@@ -952,7 +953,13 @@ daemon log).
 | `signin` | **`job`** (one of your jobs started with `ask`), `label` (≤ 200 characters shown beside the heading, never in its place: the heading always reads "ssh, run by this plugin, asks you to sign in"), `fallback` — draws nothing until that job's program asks, then its question: the text, a masked field with **Submit** and **Cancel**, **Yes** / **No** for a yes/no question, or **OK** for a notice. The host hands the answer to the program, not to you; [programs that ask](#a-program-that-asks-and-a-connection-that-stays). Give it a `fallback` (the terminal command to run): a chimaera before this node draws that instead |
 
 A node this chimaera doesn't know draws its `fallback` (a node, or `"drop"`),
-else a quiet "needs a newer chimaera" with its children. Actions a plugin names
+else a quiet "needs a newer chimaera" with its children. A prop it doesn't
+know is ignored, by the daemon's check and by the window alike: an older
+chimaera draws a `card` with a head as the plain titled box with all its
+children (no head buttons, no menu, never folded), a labelled `markdown`
+as plain text, a `list` without its marks, meta and label, a minor
+`section` as a plain one. Set `[requires] chimaera` to the release that
+added a prop your view can't do without. Actions a plugin names
 but never handles (the app carries them out): `open-file {file, line?}`,
 `open-view {view}`, `open-url {url}`, `copy {text}`, `save-to-workspace {from,
 to}` (the user's click copies an output file into the workspace; asks before

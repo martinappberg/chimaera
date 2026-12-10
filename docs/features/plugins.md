@@ -840,6 +840,12 @@ login node up to three agents are asked side by side
   - A screen is data: semantic props only (tone, size, icon names), so light, dark and the
     brand hold; markdown goes through chat's sanitizer; links open outside; images and files
     come from the workspace or the plugin's output folder only.
+  - A screen draws with the app's own pieces, not a look of its own: a `card` with a head (a
+    thing the plugin manages: name, kind, tags, its state as the app's state dot and word, small
+    buttons, a "…" menu, folding) uses `shared/ui/Dot`, `shared/ui/Badge`, `shared/MoreButton`
+    and `shared/Chevron`; a labelled `markdown` is the dashboard's section label over a
+    `Callout`; a list's rows lead with the same dot, a check or an x. A prop an older chimaera
+    doesn't know is ignored, so the same tree draws plainer there.
   - A deck a plugin rendered (the `slides` node: pictures, one or more builds a slide) draws in
     the slide viewers' chrome (`ui/DeckNode.svelte`): the picture in the image viewer with its
     area tool, a thumbnail strip, keys that walk a slide's builds and then the slides, **@** for

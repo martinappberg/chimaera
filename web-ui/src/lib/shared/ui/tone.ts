@@ -17,3 +17,8 @@ export interface BadgeSpec {
   text: string;
   tone?: Tone;
 }
+
+/** The shared state dot's states (`Dot.svelte`): `on` live or connected
+ *  (accent), `warn` needs you, `bad` broke, `off` a hollow ring (off,
+ *  waiting, finished), `idle` / `dim` muted, `rate` rate-limited. */
+export type DotState = "on" | "warn" | "bad" | "off" | "idle" | "dim" | "rate";

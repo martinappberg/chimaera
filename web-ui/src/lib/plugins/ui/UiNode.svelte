@@ -22,6 +22,12 @@
   import DeckNode from "./DeckNode.svelte";
   import WebNode from "./WebNode.svelte";
   import SigninNode from "./SigninNode.svelte";
+  import Chevron from "../../shared/Chevron.svelte";
+  import MoreButton from "../../shared/MoreButton.svelte";
+  import Dot from "../../shared/ui/Dot.svelte";
+  import Badge from "../../shared/ui/Badge.svelte";
+  import Callout from "../../shared/ui/Callout.svelte";
+  import SectionLabel from "../../shared/ui/SectionLabel.svelte";
   import Switch from "../../shared/Switch.svelte";
   import FileIcon from "../../shared/FileIcon.svelte";
   import { pluginIcon, UNKNOWN_ICON } from "./icons";
@@ -33,7 +39,13 @@
   import { fetchGitDiff } from "../../workspace/git";
   import {
     KNOWN_NODES,
+    cardStatus,
     diffLines,
+    disclosureOpen,
+    menuRows,
+    richCard,
+    rowMark,
+    stateDot,
     nodes,
     optionValues,
     provideForm,
@@ -192,6 +204,28 @@
     }
   });
 
+  // A collapsible card or section: open unless the plugin draws it
+  // `collapsed`; the user's toggle holds while the plugin keeps sending the
+  // same `collapsed`.
+  let open = $state(true);
+  let wasCollapsed: unknown = undefined;
+  $effect(() => {
+    const c = node.collapsed;
+    untrack(() => {
+      open = disclosureOpen(open, wasCollapsed, c);
+      wasCollapsed = c === true;
+    });
+  });
+  function setOpen(next: boolean): void {
+    open = next;
+  }
+  const rich = $derived(kind === "card" && richCard(node));
+  const headStatus = $derived(cardStatus(node.status));
+  const menu = $derived(kind === "card" ? menuRows(node.menu) : []);
+  /** Buttons in a card's head: small unless the plugin says otherwise. */
+  const small = (n: UiNodeData): UiNodeData => (n.type === "button" && n.size === undefined ? { ...n, size: "small" } : n);
+  const anyMark = $derived(kind === "list" && listItems.some((i) => rowMark(i) !== null));
+
   // `status`: idle | busy | ok | warn | bad.
   const statusState = $derived(
     ["idle", "busy", "ok", "warn", "bad"].includes(str(node.state)) ? str(node.state) : "idle",
@@ -317,9 +351,18 @@
   </svg>
 {/snippet}
 
+{#snippet mark(m: ReturnType<typeof rowMark>)}
+  <span class="mark" aria-hidden="true">
+    {#if m?.kind === "dot"}<Dot state={m.dot} />{:else if m?.kind === "icon"}<span class="tone-{m.tone}"
+        >{@render icon(m.icon, undefined, 14)}</span
+      >{/if}
+  </span>
+{/snippet}
+
 {#snippet actionButton(b: Record<string, unknown>)}
   <button
     class="opt small"
+    class:compact={b.size === "small"}
     class:primary={b.tone === "accent"}
     class:danger={b.tone === "bad"}
     disabled={b.disabled === true || screen.busy}
@@ -378,10 +421,56 @@
     {/if}
   </div>
 {:else if kind === "section"}
-  <details class="section" open={node.collapsed !== true}>
-    <summary>{str(node.title)}</summary>
+  <details
+    class="section"
+    class:minor={node.level === 2}
+    {open}
+    ontoggle={(e) => setOpen((e.currentTarget as HTMLDetailsElement).open)}
+  >
+    <summary>{str(node.title)}{#if node.level === 2}<Chevron {open} size={11} />{/if}</summary>
     <div class="section-body stack gap-m">{@render kids(children)}</div>
   </details>
+{:else if kind === "card" && rich}
+  <div class="xcard" class:closed={!open}>
+    <div class="xhead">
+      <div class="xname">
+        {#if node.collapsible === true}
+          <button type="button" class="xtoggle" aria-expanded={open} onclick={() => setOpen(!open)}>
+            <Chevron {open} size={12} />
+            <span class="xtitle">{str(node.title)}</span>
+            {#if typeof node.subtitle === "string"}<span class="xsub"><span aria-hidden="true">·</span> {node.subtitle}</span>{/if}
+          </button>
+        {:else}
+          <span class="xtitle">{str(node.title)}</span>
+          {#if typeof node.subtitle === "string"}<span class="xsub"><span aria-hidden="true">·</span> {node.subtitle}</span>{/if}
+        {/if}
+        {#each Array.isArray(node.badges) ? (node.badges as Record<string, unknown>[]) : [] as b, j (j)}
+          <Badge text={str(b?.text)} tone={tone(b?.tone)} />
+        {/each}
+      </div>
+      {#if headStatus !== null || nodes(node.actions).length > 0 || menu.length > 0}
+        <div class="xside">
+          {#if headStatus !== null}
+            <span class="xstatus"
+              >{#if headStatus.state !== null}<Dot state={stateDot(headStatus.state)} />{/if}{headStatus.text}</span
+            >
+          {/if}
+          {#each nodes(node.actions) as a, j (`${j}:${a.type}`)}<UiNode node={small(a)} depth={depth + 1} />{/each}
+          {#if menu.length > 0}
+            <MoreButton
+              size={24}
+              label="More for {str(node.title, 'this')}"
+              disabled={screen.busy}
+              entries={() => menu.map((r) => ({ label: r.label, danger: r.danger || undefined, onSelect: () => run(r.action, r.payload) }))}
+            />
+          {/if}
+        </div>
+      {/if}
+    </div>
+    {#if children.length > 0}
+      <div class="xbody stack" class:indent={node.collapsible === true} hidden={!open}>{@render kids(children)}</div>
+    {/if}
+  </div>
 {:else if kind === "card"}
   <div class="card stack gap-s">
     {#if typeof node.title === "string"}<div class="card-title">{node.title}</div>{/if}
@@ -408,7 +497,15 @@
     <h4 class="heading">{str(node.text)}</h4>
   {/if}
 {:else if kind === "markdown"}
-  <div class="markdown"><Markdown text={str(node.text)} /></div>
+  {#if typeof node.label === "string" && node.label !== ""}
+    <!-- A note: a quiet label over the text in a tinted block. -->
+    <div class="note">
+      <SectionLabel text={node.label} />
+      <Callout><div class="note-body"><Markdown text={str(node.text)} /></div></Callout>
+    </div>
+  {:else}
+    <div class="markdown"><Markdown text={str(node.text)} /></div>
+  {/if}
 {:else if kind === "code"}
   <!-- This capped vertical scroller must remain keyboard reachable in WebKit. -->
   <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
@@ -483,21 +580,27 @@
   </div>
 {:else if kind === "list"}
   <div class="list-wrap">
-    <ul class="list">
+    {#if typeof node.label === "string" && node.label !== ""}<SectionLabel text={node.label} />{/if}
+    <ul class="list" class:ruled={typeof node.label === "string" && node.label !== ""}>
       {#each listItems as item, i (i)}
         <li class="item">
+          {#if anyMark}{@render mark(rowMark(item))}{/if}
           <div class="item-main">
-            {#if typeof item?.action === "string" || typeof item?.file === "string"}
-              <button
-                class="item-title link"
-                onclick={() =>
-                  typeof item.action === "string"
-                    ? run(item.action, item.payload)
-                    : run("open-file", { file: item.file, line: item.line })}>{str(item.title)}</button
-              >
-            {:else}
-              <span class="item-title">{str(item?.title)}</span>
-            {/if}
+            <div class="item-line">
+              {#if typeof item?.action === "string" || typeof item?.file === "string"}
+                <button
+                  class="item-title link"
+                  class:mono={item.mono === true}
+                  onclick={() =>
+                    typeof item.action === "string"
+                      ? run(item.action, item.payload)
+                      : run("open-file", { file: item.file, line: item.line })}>{str(item.title)}</button
+                >
+              {:else}
+                <span class="item-title" class:mono={item?.mono === true}>{str(item?.title)}</span>
+              {/if}
+              {#if typeof item?.meta === "string" && item.meta !== ""}<span class="item-meta" class:mono={item.mono === true}>{item.meta}</span>{/if}
+            </div>
             {#if typeof item?.subtitle === "string"}
               {#if typeof item.action === "string" && typeof item.file === "string"}
                 <!-- A row with both: its title runs the action, so its
@@ -789,6 +892,169 @@
   }
   .section-body {
     padding-top: 8px;
+  }
+  /* A minor section: a quiet line (a count, "and 12 more") that opens to
+     more, its chevron after the words. */
+  .section.minor > summary {
+    list-style: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-weight: 400;
+    font-size: var(--text-xs);
+    color: var(--muted);
+    border-radius: 4px;
+  }
+  .section.minor > summary::-webkit-details-marker {
+    display: none;
+  }
+  .section.minor > summary:hover {
+    color: var(--fg);
+  }
+  .section > summary:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 2px;
+  }
+  /* --- a card with a head: a name, its state, its controls; a body ------- */
+  .xcard {
+    border: 1px solid var(--edge);
+    border-radius: var(--radius-card);
+    min-width: 0;
+  }
+  .xhead {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 10px;
+    padding: 9px 12px;
+    min-height: 26px;
+  }
+  .xname {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    flex: 1 1 14em;
+    min-width: 0;
+  }
+  .xtoggle {
+    appearance: none;
+    border: 0;
+    background: none;
+    padding: 0;
+    margin: 0;
+    font: inherit;
+    color: inherit;
+    display: inline-flex;
+    align-items: baseline;
+    gap: 8px;
+    min-width: 0;
+    text-align: left;
+    cursor: pointer;
+    border-radius: 4px;
+  }
+  .xtoggle:hover .xtitle {
+    text-decoration: underline;
+    text-decoration-color: color-mix(in srgb, var(--fg) 30%, transparent);
+    text-underline-offset: 3px;
+  }
+  .xtoggle :global(.chev) {
+    align-self: center;
+  }
+  .xtoggle:hover :global(.chev) {
+    color: var(--fg);
+  }
+  .xtoggle:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 3px;
+  }
+  .xtitle {
+    font-size: var(--text-md);
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+  }
+  .xsub {
+    font-size: var(--text-sm);
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+  }
+  .xside {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: none;
+    margin-left: auto;
+  }
+  .xstatus {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--text-sm);
+    color: var(--muted);
+    white-space: nowrap;
+    margin-right: 4px;
+  }
+  .xbody {
+    gap: 14px;
+    padding: 2px 14px 14px 12px;
+  }
+  .xbody.indent {
+    padding-left: 32px;
+  }
+  /* A minor section right after a list reads as the list's last line. */
+  .list-wrap + .section.minor {
+    margin-top: -6px;
+  }
+  @container plugin-screen (max-width: 520px) {
+    .xbody.indent {
+      padding-left: 12px;
+    }
+  }
+  .xbody[hidden] {
+    display: none;
+  }
+  /* --- a note (a labelled markdown): the section label over a Callout ---- */
+  .note {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+  .note-body {
+    flex: 1 1 100%;
+    min-width: 0;
+    line-height: 1.55;
+    overflow-wrap: anywhere;
+  }
+  .note-body :global(.md) {
+    font-size: inherit;
+    --chat-line-height: 1.55;
+  }
+  .note-body :global(p),
+  .note-body :global(ul),
+  .note-body :global(ol) {
+    margin: 0;
+  }
+  .note-body :global(* + p),
+  .note-body :global(* + ul),
+  .note-body :global(* + ol) {
+    margin-top: 6px;
+  }
+  /* --- a list row's leading mark ------------------------------------------- */
+  .mark {
+    flex: none;
+    width: 14px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    align-self: center;
+  }
+  .mark :global(.icon) {
+    vertical-align: middle;
   }
   .card {
     border: 1px solid var(--edge);
@@ -1110,6 +1376,49 @@
     font-size: var(--text-sm);
     text-align: left;
     overflow-wrap: anywhere;
+  }
+  .item-line {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 2px 8px;
+    min-width: 0;
+  }
+  .item-title.mono,
+  .item-meta.mono {
+    font-family: var(--mono);
+    font-size: var(--text-sm);
+  }
+  .item-meta {
+    font-size: var(--text-xs);
+    color: var(--muted);
+  }
+  .item-meta.mono {
+    color: var(--muted);
+  }
+  .list.ruled .item {
+    border-bottom: none;
+    border-top: 1px solid var(--edge);
+    padding: 7px 0;
+    gap: 10px;
+  }
+  /* In a narrow pane a row's buttons go under its text, at the right. */
+  .list.ruled .item {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+  .list.ruled .item-main {
+    flex: 1 1 16em;
+  }
+  .list.ruled .item-main + :global(.opt) {
+    margin-left: auto;
+  }
+  /* `size: "small"` (a card's head draws its buttons small): the recipe the
+     Extensions cards and the file bar use for their small buttons. Not the
+     bare `small` class, which every screen button has carried unstyled. */
+  .opt.compact {
+    font-size: var(--text-xs);
+    padding: 2px 10px;
   }
   .item-sub {
     font-size: var(--text-xs);

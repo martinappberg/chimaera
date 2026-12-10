@@ -6,6 +6,7 @@
  * docs/agent-guides/plugins.md ("Screens").
  */
 import { getContext, setContext } from "svelte";
+import type { DotState } from "../../shared/ui/tone";
 
 export type Tone = "neutral" | "accent" | "good" | "warn" | "bad";
 
@@ -116,6 +117,84 @@ export function nodes(v: unknown): { type: string; [k: string]: unknown }[] {
 
 export function str(v: unknown, fallback = ""): string {
   return typeof v === "string" ? v : typeof v === "number" || typeof v === "boolean" ? String(v) : fallback;
+}
+
+// --- cards, rows, menus ---------------------------------------------------------
+
+/** The states a status, a card's `status` and a list row's mark share. */
+export type State = "idle" | "busy" | "ok" | "warn" | "bad";
+
+export function state(v: unknown): State | null {
+  return v === "idle" || v === "busy" || v === "ok" || v === "warn" || v === "bad" ? v : null;
+}
+
+/** What leads a list row: its `state` in the app's dot vocabulary (idle a
+ *  ring: waiting; busy the accent dot: running; warn the warn dot), with
+ *  ok a check (finished) and bad an x (failed); else nothing. */
+export type Mark = { kind: "dot"; dot: DotState } | { kind: "icon"; icon: string; tone: Tone };
+
+export function rowMark(item: Record<string, unknown> | null | undefined): Mark | null {
+  const s = state(item?.state);
+  if (s === "ok") return { kind: "icon", icon: "check", tone: "accent" };
+  if (s === "bad") return { kind: "icon", icon: "x", tone: "bad" };
+  return s === null ? null : { kind: "dot", dot: stateDot(s) };
+}
+
+/** A state as the shared dot draws it (`shared/ui/Dot.svelte`): ok and busy
+ *  the accent dot (live, connected), warn and bad theirs, idle the ring. */
+export function stateDot(s: State): DotState {
+  return s === "ok" || s === "busy" ? "on" : s === "warn" ? "warn" : s === "bad" ? "bad" : "off";
+}
+
+/** A card's `status`: its words, after a dot in its state's tone (idle
+ *  hollow) when it has a `state`. */
+export function cardStatus(v: unknown): { text: string; state: State | null } | null {
+  if (typeof v !== "object" || v === null) return null;
+  const r = v as Record<string, unknown>;
+  const text = str(r.text);
+  return text === "" ? null : { text, state: state(r.state) };
+}
+
+/** A card's `menu` rows (`[{label, action, payload?, tone?}]`): rows without a
+ *  label or an action are dropped; `tone: "bad"` marks a destructive one. */
+export interface MenuRow {
+  label: string;
+  action: string;
+  payload: unknown;
+  danger: boolean;
+}
+
+export function menuRows(v: unknown): MenuRow[] {
+  return (Array.isArray(v) ? v : []).flatMap((o) => {
+    if (typeof o !== "object" || o === null) return [];
+    const r = o as Record<string, unknown>;
+    const label = str(r.label);
+    const action = str(r.action);
+    return label === "" || action === "" ? [] : [{ label, action, payload: r.payload ?? null, danger: r.tone === "bad" }];
+  });
+}
+
+/** Whether a `card` draws as a header with a body (any of the props that
+ *  need one); without them it keeps the plain titled box. */
+export function richCard(node: Record<string, unknown>): boolean {
+  return (
+    node.collapsible === true ||
+    typeof node.subtitle === "string" ||
+    cardStatus(node.status) !== null ||
+    (Array.isArray(node.badges) && node.badges.length > 0) ||
+    nodes(node.actions).length > 0 ||
+    menuRows(node.menu).length > 0
+  );
+}
+
+/** Whether a disclosure (a collapsible card, a section) is open after the
+ *  plugin draws it with `collapsed`: the user's own choice holds while the
+ *  plugin keeps sending the same `collapsed`; a different one wins. `was` is
+ *  the `collapsed` it was last drawn with (undefined: the first draw). */
+export function disclosureOpen(open: boolean, was: unknown, collapsed: unknown): boolean {
+  const now = collapsed === true;
+  if (was === undefined) return !now;
+  return (was === true) === now ? open : !now;
 }
 
 // --- the diff node ------------------------------------------------------------

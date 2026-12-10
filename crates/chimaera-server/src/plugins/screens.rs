@@ -256,6 +256,39 @@ impl Walk {
                 }
             }
         }
+        // A card's head: its buttons, and its "…" menu's rows (each a label
+        // and an action the plugin may use).
+        if kind == "card" {
+            for (j, a) in fields
+                .get("actions")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                self.node(a, &format!("{at}.actions[{j}]"), depth + 1);
+            }
+            for (j, row) in fields
+                .get("menu")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                let mat = format!("{at}.menu[{j}]");
+                if row
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .is_none_or(|l| l.trim().is_empty())
+                {
+                    self.problem(&mat, "a menu row has a label");
+                }
+                match row.get("action").and_then(Value::as_str) {
+                    Some(_) => self.action(&format!("{mat}.action"), row.get("action")),
+                    None => self.problem(&mat, "a menu row has an action"),
+                }
+            }
+        }
         // A callout's own buttons (a notice with its fix beside it).
         if kind == "callout" {
             for (j, a) in fields
@@ -884,6 +917,50 @@ mod tests {
             .collect();
         let long = json!({"ui": "1", "root": {"type": "list", "items": rows}});
         assert!(check_tree(&long.to_string()).is_err());
+    }
+
+    #[test]
+    fn a_card_head_is_checked() {
+        let ok = json!({"ui": "1", "root": {"type": "card", "title": "alpha", "collapsible": true,
+            "subtitle": "a kind", "status": {"text": "connected", "state": "ok"},
+            "badges": [{"text": "here", "tone": "accent"}],
+            "actions": [{"type": "button", "label": "Connect", "action": "connect", "size": "small"}],
+            "menu": [{"label": "Remove", "action": "remove", "payload": {"id": 1}, "tone": "bad"}],
+            "children": [
+                {"type": "markdown", "label": "About this", "text": "Notes."},
+                {"type": "list", "label": "Jobs", "items": [
+                    {"title": "align", "meta": "4101", "mono": true, "state": "busy",
+                     "actions": [{"type": "button", "label": "Log", "action": "log"}]}]},
+                {"type": "section", "title": "3 more", "level": 2, "collapsed": true, "children": []}]}});
+        check_tree(&ok.to_string()).unwrap();
+        let bad = json!({"ui": "1", "root": {"type": "card", "title": "alpha",
+            "actions": [{"type": "button", "label": "Go"}],
+            "menu": [{"label": "", "action": "x"}, {"label": "Edit"}, {"label": "Bad", "action": "no spaces"}]}});
+        let problems = check_tree(&bad.to_string()).unwrap_err();
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.starts_with("root.actions[0].action:")),
+            "{problems:?}"
+        );
+        assert!(
+            problems
+                .iter()
+                .any(|p| p == "root.menu[0]: a menu row has a label"),
+            "{problems:?}"
+        );
+        assert!(
+            problems
+                .iter()
+                .any(|p| p == "root.menu[1]: a menu row has an action"),
+            "{problems:?}"
+        );
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.starts_with("root.menu[2].action:")),
+            "{problems:?}"
+        );
     }
 
     #[test]

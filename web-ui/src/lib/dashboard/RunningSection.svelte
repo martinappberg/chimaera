@@ -29,7 +29,7 @@
   import { getSetting } from "../settings/store.svelte";
   import ListBox from "./ListBox.svelte";
   import ListRow from "./ListRow.svelte";
-  import SectionLabel from "./SectionLabel.svelte";
+  import SectionLabel from "../shared/ui/SectionLabel.svelte";
   import StateDot from "./StateDot.svelte";
   import {
     ActivityClock,
