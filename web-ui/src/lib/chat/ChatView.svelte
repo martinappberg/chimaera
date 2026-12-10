@@ -1729,7 +1729,7 @@
     if (!socket.send({ type: afterTurn ? "send_after_turn" : "send", blocks })) return false;
     // A sleeping chat holds the message for the process it now starts; it
     // shows as sent meanwhile.
-    store.holdSleepSend(text, blocks.filter((b) => b.type === "image").length);
+    store.holdSleepSend(text, blocks.filter((b) => b.type === "image").length, session.asleep === true);
     store.markWakeAsked();
     return true;
   }
@@ -4145,9 +4145,10 @@
          jump first, so chronology remains visually honest. -->
     {#if !visible || atLiveEdge}
     <!-- Sent to a sleeping chat: drawn as the delivered message its echo
-         replaces in place once the woken process reads it. -->
+         replaces in place once the woken process reads it; after a failed
+         wake, as an undelivered send. -->
     {#each store.sleepSends as send (send.key)}
-      <div class="msg user">
+      <div class="msg user" class:pending-msg={send.dropped} class:dropped={send.dropped}>
         {#if send.text.length > 0}
           <div class="bubble-row">
             <div class="bubble">
@@ -4161,6 +4162,9 @@
               </UserFold>
             </div>
           </div>
+        {/if}
+        {#if send.dropped}
+          <span class="delivery dropped">not delivered</span>
         {/if}
         {#if send.attachments > 0}
           <span class="bubble-meta">

@@ -224,7 +224,7 @@ async fn process_table() -> Option<Vec<ProcessRow>> {
         return None;
     }
     let mut ps = tokio::process::Command::new("ps");
-    ps.args(["-axo", "pid=,ppid=,etime="])
+    ps.args(["-A", "-o", "pid=,ppid=,etime="])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
@@ -263,6 +263,12 @@ async fn wake_inner(state: &Arc<AppState>, id: &str) -> Result<(), String> {
         return Ok(());
     };
     if !info.asleep || state.stopping.load(std::sync::atomic::Ordering::Relaxed) {
+        return Ok(());
+    }
+    // A view switch, rewind or fork owns the chat's process for now and
+    // starts its own. It refuses while a wake is marked (`ChatSwitchGuard`),
+    // and the mark is set before this look, so one of the two gives way.
+    if crate::lock(&state.chat_switching).contains_key(id) {
         return Ok(());
     }
     // The sleep's stop may still be running: the session takes a new

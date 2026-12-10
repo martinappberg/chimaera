@@ -717,6 +717,13 @@ describe("session-rows: every row shape through the workspace helpers", () => {
       expect(s.next_wake).toBeNull();
       expect(s.goal).toBeNull();
     },
+    chat_asleep: (s) => {
+      // A sleeping chat is an open chat: alive, in the rail, not ended.
+      expect(s.ui).toBe("chat");
+      expect(s.alive).toBe(true);
+      expect(s.asleep).toBe(true);
+      expect(isBusy(s)).toBe(false);
+    },
     chat_mastermind: (s) => {
       expect(isMastermind(s)).toBe(true);
       expect(isBusy(s)).toBe(true);

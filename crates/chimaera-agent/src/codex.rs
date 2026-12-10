@@ -6045,7 +6045,9 @@ impl CodexMapper {
     /// Whether the session already holds `grant` (the shapes built in
     /// [`Self::on_server_request`]). A command and a host match exactly.
     /// A file change matches a grant with the same grant root, or one whose
-    /// files include every file it touches.
+    /// files include every file it touches while asking for no root the
+    /// grant did not carry: accepting for the session grants the request's
+    /// own root.
     fn session_granted(&self, grant: &Value) -> bool {
         let files = |g: &Value| -> Vec<String> {
             g["files"]
@@ -6073,7 +6075,12 @@ impl CodexMapper {
             let same_root =
                 !grant["grantRoot"].is_null() && held["grantRoot"] == grant["grantRoot"];
             let held_files = files(held);
-            same_root || (!asked.is_empty() && asked.iter().all(|f| held_files.contains(f)))
+            let no_wider_root =
+                grant["grantRoot"].is_null() || held["grantRoot"] == grant["grantRoot"];
+            same_root
+                || (no_wider_root
+                    && !asked.is_empty()
+                    && asked.iter().all(|f| held_files.contains(f)))
         })
     }
 
@@ -11168,6 +11175,20 @@ mod tests {
             );
             assert!(step.outbound.is_empty());
         }
+
+        // A file grant covers the same files again, and never a request
+        // that adds a write root the grant did not carry.
+        woken
+            .grants
+            .add(json!({ "files": ["/w/a.rs"], "grantRoot": null }));
+        assert!(woken.session_granted(&json!({ "files": ["/w/a.rs"], "grantRoot": null })));
+        assert!(!woken.session_granted(&json!({ "files": ["/w/a.rs"], "grantRoot": "/w" })));
+        assert!(!woken.session_granted(&json!({ "files": ["/w/b.rs"], "grantRoot": null })));
+        woken
+            .grants
+            .add(json!({ "files": ["/r/x.rs"], "grantRoot": "/r" }));
+        assert!(woken.session_granted(&json!({ "files": ["/r/y.rs"], "grantRoot": "/r" })));
+        assert!(woken.session_granted(&json!({ "files": ["/r/x.rs"], "grantRoot": null })));
     }
 
     #[test]

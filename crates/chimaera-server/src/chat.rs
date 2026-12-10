@@ -808,11 +808,43 @@ pub(crate) fn close_without_process(state: &Arc<AppState>, info: &ChatInfo) {
     );
 }
 
+/// A parked Mastermind's session leaves the live maps (see
+/// [`handle_chat_exit`]): after its process's exit, or at once for one that
+/// was asleep and has no exit to come.
+pub(crate) fn settle_parked(state: &AppState, id: &str) {
+    let resume = state
+        .chat
+        .remove(id)
+        .and_then(|info| info.native_session_id);
+    crate::lock(&state.chat_recipes).remove(id);
+    crate::lock(&state.session_workspaces).remove(id);
+    if let Some(record) = crate::lock(&state.agents).remove(id) {
+        crate::history::close(
+            state,
+            id,
+            &record,
+            None,
+            None,
+            chimaera_agent::model::SessionUi::Chat,
+            resume.as_deref(),
+        );
+    }
+    crate::ledger::take_parking(state, id);
+    state.changes.notify_waiters();
+}
+
 /// Settle the driver's exit without changing the user's chosen surface.
 async fn handle_chat_exit(state: &Arc<AppState>, id: &str, exit: DriverExit) {
     // A sleep ends the process and nothing else: the chat, its plan, its
     // open items and its recipe wait for the wake (`sleep`).
     if matches!(exit, DriverExit::Slept) {
+        // Unless the Mastermind was switched off during the stop: then the
+        // parked session goes now, as after any exit.
+        if crate::ledger::is_parking(state, id)
+            && !state.stopping.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            settle_parked(state, id);
+        }
         return;
     }
     // What `update_plan`'s `advance` steps from, and the open items the
@@ -834,25 +866,7 @@ async fn handle_chat_exit(state: &Arc<AppState>, id: &str, exit: DriverExit) {
     // LAST: a wake waits for it (and for the registry slot), and a respawn
     // between the two would have its fresh identity removed here.
     if crate::ledger::is_parking(state, id) {
-        let resume = state
-            .chat
-            .remove(id)
-            .and_then(|info| info.native_session_id);
-        crate::lock(&state.chat_recipes).remove(id);
-        crate::lock(&state.session_workspaces).remove(id);
-        if let Some(record) = crate::lock(&state.agents).remove(id) {
-            crate::history::close(
-                state,
-                id,
-                &record,
-                None,
-                None,
-                chimaera_agent::model::SessionUi::Chat,
-                resume.as_deref(),
-            );
-        }
-        crate::ledger::take_parking(state, id);
-        state.changes.notify_waiters();
+        settle_parked(state, id);
         return;
     }
     // Startup cleanup and deliberate view switches must own the lifecycle
@@ -1299,18 +1313,28 @@ impl ChatSwitchGuard {
     fn acquire(state: &Arc<AppState>, id: &str, target: &str) -> Option<Self> {
         use std::collections::hash_map::Entry;
 
-        let mut switching = crate::lock(&state.chat_switching);
-        match switching.entry(id.to_string()) {
-            Entry::Occupied(_) => None,
-            Entry::Vacant(slot) => {
-                slot.insert(target.to_string());
-                Some(Self {
-                    state: Arc::clone(state),
-                    id: id.to_string(),
-                    target: target.to_string(),
-                })
+        let guard = {
+            let mut switching = crate::lock(&state.chat_switching);
+            match switching.entry(id.to_string()) {
+                Entry::Occupied(_) => return None,
+                Entry::Vacant(slot) => {
+                    slot.insert(target.to_string());
+                    Self {
+                        state: Arc::clone(state),
+                        id: id.to_string(),
+                        target: target.to_string(),
+                    }
+                }
             }
+        };
+        // A sleeping chat's wake is a lifecycle change too, and is starting
+        // a process for this id right now. It marks itself first and then
+        // looks here (`sleep::wake_inner`), so one of the two always sees
+        // the other.
+        if crate::lock(&state.chat_waking).contains(id) {
+            return None;
         }
+        Some(guard)
     }
 }
 
@@ -1363,6 +1387,13 @@ async fn stop_for_respawn(
             )
             .await
         } else {
+            // A sleep's stop may still be running: the successor waits for
+            // the old process to be gone, as after a kill.
+            wait_until_freed(
+                || !state.chat.is_stopping(id),
+                "chat driver did not stop in time",
+            )
+            .await?;
             state.chat.remove(id);
             Ok(())
         }

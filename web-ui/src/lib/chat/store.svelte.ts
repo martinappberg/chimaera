@@ -231,20 +231,23 @@ export interface CheckpointRef {
   seq?: number;
 }
 
-/** A user message the agent has NOT consumed yet — shown in the scrollable
- *  transcript tail, deliberately kept OUT of transcript `blocks` so it can
- *  never splice into a running turn's output. Rebuilt purely from journaled
- *  events (`UserMessage{queued}` + its `UserMessageUpdate`), so replay agrees:
- *  `sent` moves it into `blocks`, `cancelled` removes it, `dropped` keeps it
- *  here marked "not delivered". */
 /** A message sent to a sleeping chat, until its process echoes it. */
 export interface SleepSend {
   key: number;
   text: string;
   /** Images sent with it: counted, since the saved copies come with the echo. */
   attachments: number;
+  /** The wake failed (`exited`): kept, marked "not delivered", so the words
+   *  are not lost. */
+  dropped: boolean;
 }
 
+/** A user message the agent has NOT consumed yet — shown in the scrollable
+ *  transcript tail, deliberately kept OUT of transcript `blocks` so it can
+ *  never splice into a running turn's output. Rebuilt purely from journaled
+ *  events (`UserMessage{queued}` + its `UserMessageUpdate`), so replay agrees:
+ *  `sent` moves it into `blocks`, `cancelled` removes it, `dropped` keeps it
+ *  here marked "not delivered". */
 export interface PendingSend {
   /** Delivery key (the wire's client-minted uuid) — the `UserMessageUpdate` /
    *  `CancelQueued` match key. */
@@ -801,7 +804,7 @@ export class ChatStore {
    *  "Resuming…" line, in place of a startup screen. A wake from elsewhere
    *  shows through the `startup_progress` it journals. */
   get resuming(): boolean {
-    return this.asleep && (this.wakeAsked || this.startupDetail !== null);
+    return this.asleep && (this.wakeAsked || this.startupDetail !== null || this.sleepSends.some((s) => !s.dropped));
   }
   /** Note a wake this view asked for; nothing while the chat is awake. */
   markWakeAsked(): void {
@@ -813,10 +816,13 @@ export class ChatStore {
    *  local, never replayed. */
   sleepSends = $state.raw<SleepSend[]>([]);
   private sleepSendKey = 0;
-  /** A send that just left for a sleeping chat; nothing while awake. */
-  holdSleepSend(text: string, attachments: number): void {
-    if (!this.asleep) return;
-    this.sleepSends = [...this.sleepSends, { key: this.sleepSendKey++, text, attachments }];
+  /** A send that just left for a sleeping chat; nothing while awake.
+   *  `rowAsleep`: the session row already says asleep while this socket's
+   *  `asleep` event is still on its way. Held for an awake chat by a stale
+   *  row, the bubble only gives way to the echo sooner. */
+  holdSleepSend(text: string, attachments: number, rowAsleep = false): void {
+    if (!this.asleep && !rowAsleep) return;
+    this.sleepSends = [...this.sleepSends, { key: this.sleepSendKey++, text, attachments, dropped: false }];
   }
   degraded = $state(false);
   connected = $state(false);
@@ -1345,7 +1351,10 @@ export class ChatStore {
         const origin = typeof ev.origin === "string" ? ev.origin : null;
         // The woken process read what was sent while it slept: the echo
         // takes the held bubble's place, at the same end of the transcript.
-        if (origin === null && this.sleepSends.length > 0) this.sleepSends = this.sleepSends.slice(1);
+        if (origin === null) {
+          const held = this.sleepSends.findIndex((s) => !s.dropped);
+          if (held >= 0) this.sleepSends = this.sleepSends.filter((_, i) => i !== held);
+        }
         if (ev.queued === true && id !== null) {
           // Queued: park it in the pending stack, NOT in the transcript at its
           // mid-turn send position (that splice would split the agent's live
@@ -2312,7 +2321,9 @@ export class ChatStore {
       case "exited":
         this.processEnded(entry.seq);
         // Held for a process that never came (a failed wake): not delivered.
-        this.sleepSends = [];
+        if (this.sleepSends.some((s) => !s.dropped)) {
+          this.sleepSends = this.sleepSends.map((s) => (s.dropped ? s : { ...s, dropped: true }));
+        }
         this.exited = { status: (ev.status as number | null) ?? null };
         this.setAsleep(false);
         break;
@@ -2602,9 +2613,6 @@ export class ChatStore {
     }
   }
 
-  /** Close the running turn's open-items record: one block of what the turn
-   *  did to them (`openTurnSummary`), none when it did nothing. Every kind
-   *  of close calls this (completed, aborted, a fatal error, exit). */
   /** The driver process ended (`exited`, or stopped for a sleep): settle
    *  everything it owned. */
   private processEnded(seq: number): void {
@@ -2633,6 +2641,9 @@ export class ChatStore {
     this.expirePendingAsks();
   }
 
+  /** Close the running turn's open-items record: one block of what the turn
+   *  did to them (`openTurnSummary`), none when it did nothing. Every kind
+   *  of close calls this (completed, aborted, a fatal error, exit). */
   private closeOpenTurn(seq: number): void {
     const turn = this.openTurn;
     this.openTurn = null;

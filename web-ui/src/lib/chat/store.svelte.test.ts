@@ -2658,11 +2658,27 @@ describe("a sleeping chat", () => {
     expect(store.pendingSends.map((p) => p.text)).toEqual(["second"]);
   });
 
-  it("drops held sends when the wake fails", () => {
+  it("keeps held sends as not delivered when the wake fails, until a reset", () => {
     const store = fold([...HISTORY, { type: "asleep" }]);
-    store.holdSleepSend("lost", 0);
+    store.holdSleepSend("kept", 0);
     store.apply({ seq: 7, ts: 7, ev: { type: "error", message: "could not start", fatal: true } } as SeqEvent);
     store.apply({ seq: 8, ts: 8, ev: { type: "exited", status: null } } as SeqEvent);
+    expect(store.sleepSends.map((s) => [s.text, s.dropped])).toEqual([["kept", true]]);
+    expect(store.resuming).toBe(false);
+    // A journal reset rebuilds the transcript without them.
+    store.onReady({ ...session, alive: false }, 0, 1);
+    expect(store.sleepSends).toEqual([]);
+  });
+
+  it("holds a send the session row already calls asleep, and resumes once the sleep lands", () => {
+    const store = fold(HISTORY);
+    store.holdSleepSend("in the window", 0, true);
+    expect(store.sleepSends.map((s) => s.text)).toEqual(["in the window"]);
+    expect(store.resuming).toBe(false);
+    store.apply({ seq: 6, ts: 6, ev: { type: "asleep" } } as SeqEvent);
+    expect(store.resuming).toBe(true);
+    store.apply({ seq: 7, ts: 7, ev: { type: "init", agent: "claude" } } as SeqEvent);
+    store.apply({ seq: 8, ts: 8, ev: { type: "user_message", text: "in the window", id: "u9" } } as SeqEvent);
     expect(store.sleepSends).toEqual([]);
   });
 

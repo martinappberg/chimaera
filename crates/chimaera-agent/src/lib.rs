@@ -951,6 +951,10 @@ struct ChatSession {
     /// `OPEN_COMMANDS_MAX`; past it the oldest stay, which is the careful
     /// side.
     open_commands: Mutex<HashMap<String, u64>>,
+    /// Daemon-authored events for a session with no pump, in the order
+    /// they were handed over (`annotate`).
+    annotations: Mutex<VecDeque<AgentEvent>>,
+    annotation_order: tokio::sync::Mutex<()>,
     process: Mutex<ProcessState>,
     /// What the user allowed "for this session", across its processes.
     grants: driver::SessionGrants,
@@ -1440,7 +1444,10 @@ impl ChatManager {
                         .iter()
                         .filter(|kept| !held.iter().any(|cmd| cmd.same_setting(kept)))
                         .cloned();
-                    for cmd in sticky.chain(held.iter().cloned()).take(CMD_QUEUE) {
+                    // Held commands always fit (`command_as` caps them at the
+                    // queue); a remembered setting gives way before one does.
+                    let room = CMD_QUEUE.saturating_sub(held.len());
+                    for cmd in sticky.take(room).chain(held.iter().cloned()) {
                         let _ = link.cmd_tx.try_send(cmd);
                     }
                     state.process = Process::Live(link);
@@ -1465,6 +1472,8 @@ impl ChatManager {
                     initialized: AtomicBool::new(false),
                     last_activity_ms: AtomicU64::new(now_ms()),
                     open_commands: Mutex::new(HashMap::new()),
+                    annotations: Mutex::new(VecDeque::new()),
+                    annotation_order: tokio::sync::Mutex::new(()),
                     process: Mutex::new(ProcessState {
                         process: Process::Live(link),
                         held: VecDeque::new(),
@@ -1853,8 +1862,14 @@ impl ChatManager {
         }
         let entry = session.journal.append(ev).await;
         let _ = session.events_tx.send(Arc::clone(&entry));
-        if session.busy().is_some() {
-            session.last_activity_ms.store(now_ms(), Ordering::Relaxed);
+        // Working counts as activity. Asked at most once a second: a
+        // streaming turn is hundreds of events, and the answer reads the
+        // whole carryover.
+        let now = now_ms();
+        if now.saturating_sub(session.last_activity_ms.load(Ordering::Relaxed)) >= 1000
+            && session.busy().is_some()
+        {
+            session.last_activity_ms.store(now, Ordering::Relaxed);
         }
         (self.on_event)(id, &entry);
     }
@@ -2063,10 +2078,26 @@ impl ChatManager {
             // A sleeping session has no pump: journal it directly. `absorb`
             // serializes per session, so it still takes its seq in order.
             None if session.is_asleep() || session.stopping() => {
+                {
+                    let mut waiting = session.annotations.lock().expect("annotations lock");
+                    anyhow::ensure!(waiting.len() < EVENT_QUEUE, "event queue unavailable");
+                    waiting.push_back(ev);
+                }
+                // Each task journals the oldest waiting event, not its own,
+                // so they keep the order they were handed over in whichever
+                // task runs first.
                 let manager = Arc::clone(self);
                 let id = id.to_string();
                 tokio::spawn(async move {
-                    manager.absorb(&id, &session, ev).await;
+                    let _turn = session.annotation_order.lock().await;
+                    let next = session
+                        .annotations
+                        .lock()
+                        .expect("annotations lock")
+                        .pop_front();
+                    if let Some(ev) = next {
+                        manager.absorb(&id, &session, ev).await;
+                    }
                 });
                 Ok(())
             }
@@ -2115,8 +2146,12 @@ impl ChatManager {
             return Err(Busy("it is not running"));
         };
         // Commands are ordered behind this lock, so none can slip into the
-        // process between the check and the stop.
-        let _order = session.command_order.lock().await;
+        // process between the check and the stop. One being delivered right
+        // now is work, and a delivery stuck on a wedged driver must not
+        // hold up whoever asks (the idle sweep goes chat by chat).
+        let Ok(_order) = session.command_order.try_lock() else {
+            return Err(Busy("a message is being delivered"));
+        };
         if let Some(busy) = session.busy() {
             return Err(busy);
         }
@@ -2132,6 +2167,10 @@ impl ChatManager {
         }
         state.slept = carry;
         state.process = Process::Stopping(link);
+        // Asleep from here on, for every reader: a wake asked for during
+        // the stop waits for it, and a close or a respawn does not take the
+        // stopping process for one to kill and wait on.
+        session.info.lock().expect("info lock").asleep = true;
         Ok(())
     }
 
@@ -2168,6 +2207,12 @@ impl ChatManager {
             let state = session.process.lock().expect("process lock");
             matches!(state.process, Process::Asleep)
         })
+    }
+
+    /// Whether a sleep's stop is still running: the old process is going
+    /// and the session cannot take a new one yet.
+    pub fn is_stopping(&self, id: &str) -> bool {
+        self.get_session(id).is_ok_and(|session| session.stopping())
     }
 
     /// Count the user's attention as activity: an idle timeout starts over.
@@ -2229,6 +2274,8 @@ impl ChatManager {
             initialized: AtomicBool::new(false),
             last_activity_ms: AtomicU64::new(now_ms()),
             open_commands: Mutex::new(HashMap::new()),
+            annotations: Mutex::new(VecDeque::new()),
+            annotation_order: tokio::sync::Mutex::new(()),
             process: Mutex::new(ProcessState {
                 process: Process::Asleep,
                 held: VecDeque::new(),
@@ -2340,13 +2387,19 @@ impl ChatManager {
             .and_then(|s| s.main_thread.lock().expect("main thread lock").snapshot())
     }
 
-    /// The live process's [`Carryover`] — what a restart would cut off.
+    /// The session's [`Carryover`] — what a restart would cut off. A
+    /// sleeping session's is the one taken at its sleep: the stopped
+    /// process's own was cleared with it.
     pub fn carryover(&self, id: &str) -> Option<Carryover> {
-        self.sessions
-            .lock()
-            .expect("sessions lock")
-            .get(id)
-            .map(|s| s.carryover.lock().expect("carryover lock").clone())
+        let session = self.get_session(id).ok()?;
+        {
+            let state = session.process.lock().expect("process lock");
+            if !matches!(state.process, Process::Live(_)) {
+                return Some(state.slept.clone());
+            }
+        }
+        let carry = session.carryover.lock().expect("carryover lock").clone();
+        Some(carry)
     }
 
     pub fn list(&self) -> Vec<ChatInfo> {
