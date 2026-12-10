@@ -3,7 +3,7 @@
 > **Proposal, nothing built.** Written 2026-12-08 from a design conversation
 > with the maintainer; revision 2 the same day, after he described the shape
 > he had in mind (§2), revisions 3 and 4 after his limits on it (§6, §7), revision 5 on 2026-12-09
-> (connections are masters, §6). Section 10 lists the decisions, section 11 what has
+> (connections are masters, §6; all of it a plugin, §7 and §8). Section 10 lists the decisions, section 11 what has
 > not been checked. For what ships today see
 > [compute](../features/compute.md) and
 > [remote connections](../features/remote-connect.md); for the cluster model
@@ -90,7 +90,7 @@ app knows and the ones in the user's ssh configuration, or takes a name.
 Adding or connecting an HPC installs and starts nothing there. One row each:
 
 - its name and what it is (`Slurm cluster`, `server`);
-- `connected` while the app holds a signed-in connection to it;
+- `connected` while a signed-in connection to it is open (§6);
 - **Remove from this project** in its menu.
 
 Adding an HPC to a project means two things, said once in the picker
@@ -156,7 +156,7 @@ more tools, each of which only asks the user:
 | Tool | What it does |
 |---|---|
 | `hpc_add` | proposes adding an HPC to the project; the user sees the name and the one-line meaning of adding it, and accepts or declines |
-| `hpc_connect` | asks the user to open the connection to an HPC in the list; the user signs in themselves, in the app |
+| `hpc_connect` | asks the user to open the connection to an HPC in the list; the user signs in themselves |
 
 So "set up the GPU cluster for this project" in a chat becomes: the agent
 proposes it, the user accepts and signs in, the agent looks around from its
@@ -184,14 +184,15 @@ masters", through the UI so signing in is easy.
   Removing the HPC from one project leaves the master and the other project
   alone; disconnecting ends it for both.
 - **Connecting is the user's act.** **Connect** in the view, or an agent's
-  `hpc_connect`, which only asks. Any password or second-factor prompt shows
-  in the UI and is answered by the user; the agent never sees it.
+  `hpc_connect`, which only asks. A password or second-factor question is
+  answered by the user in a workspace terminal (§8); the agent never sees
+  the answer.
 - **The master is opened where the project runs,** because that is where its
   agents are.
-  - A project on the user's machine: the app opens it there, like the
-    connections it keeps for its own hosts.
-  - A project running on an HPC: the workspace opens it from that cluster to
-    the other one. Cluster to cluster is allowed (the maintainer,
+  - A project on the user's machine: it is opened there, and a master the
+    app or the user's own ssh setup already holds is used as it is.
+  - A project running on an HPC: it is opened from that cluster to the
+    other one. Cluster to cluster is allowed (the maintainer,
     2026-12-09). It is opened only by the user's Connect, belongs to the
     workspace's job and ends with it.
 - **Adding is the permission.** `hpc_list` gives agents the exact `ssh`
@@ -213,71 +214,69 @@ masters", through the UI so signing in is easy.
 
 ## 7. Where things are kept
 
-- **HPCs and "About this HPC"** belong to the user, kept by the app
-  beside its list of hosts. One copy, whichever project edits it.
-- **The project's list and "In this project"** belong to the workspace.
-- A workspace can live on another host than the app (inside a cluster job),
-  so the app hands that workspace the notes of its listed HPCs while
-  a window is open on it, and collects the lines agents added there. Lines
-  are dated and only ever appended by agents, so two projects adding to the
-  same HPC never conflict.
+- **The project's list and "In this project"** belong to the workspace: the
+  plugin's own folder for it, outside the repository.
+- **"About this HPC" lives on that HPC**, as one text file in the user's
+  home there (`~/.chimaera/hpc-about.md`). A project running on the HPC
+  reads it as a local file; a project anywhere else reads it over its
+  connection and keeps the last copy with its age. So every project that
+  uses an HPC sees the same page, whichever machine it runs on and whether
+  or not the app is in between.
+- Agents only ever append dated lines; a user's edit replaces the text. What
+  is written while not connected waits and is written at the next read. If
+  the file changed on the HPC meanwhile, both are kept: the HPC's text, then
+  ours below it.
 
-**A project that runs on the HPC itself** (a workspace inside a job there)
-sees the same shared page as a project on the user's machine that has that
-HPC added. There is one "About this HPC" per HPC, whichever kind of project
-is looking, because the app is the one place that sees both.
+This is the one thing the plugin leaves on an HPC: a notes file. It installs
+and runs nothing there.
 
-- **Project first, in both cases.** A project running on a cluster has that
-  cluster first in its list from the start, marked `this project runs
-  here`; it cannot be removed, and any others the user adds follow it. A
-  project on the user's own machine has the same list with nothing marked.
-  One view and one set of rules; the only difference is which row is first.
-- A cluster's existing **Rules for agents** is not copied or replaced. It
-  stays where it is edited today and shows at the top of that HPC's page, so
-  there is still one place for rules and one for notes.
+- **Project first.** A project running on a cluster has that cluster first
+  in its list from the start, marked `this project runs here`; it cannot be
+  removed, and any others the user adds follow it. A project on the user's
+  own machine has the same list with nothing marked.
+- A cluster's existing **Rules for agents** is untouched and stays where it
+  is edited today. The plugin cannot read it, so it is not shown in the HPC
+  view.
 
 This is the only layering: one shared page, one project page. There is no
 inheritance and nothing to configure.
 
 ## 8. How it is built
 
-A first-party workbench plugin in its own repository, curated in
-`plugins/plugins.lock`, plus three small host additions it cannot do
-without.
+All of it is one first-party workbench plugin in its own repository,
+curated in `plugins/plugins.lock`. **Nothing in the app or the daemon
+changes** (the maintainer, 2026-12-09: as much as possible as a plugin). A
+plugin runs in the daemon, and the daemon runs where the project runs, which
+is exactly where a master has to be opened (§6).
 
-| Piece | Where |
+| Piece | How |
 |---|---|
-| The HPC view, the three tools, the chat paragraph | the plugin |
-| The project's list and "In this project" | the plugin's output folder for the workspace |
-| The queue answer, kept 60 s; finished jobs' final records | the plugin's state |
-| Scheduler reads | plugin programs `squeue`, `sacct`, `scancel`, on the workspace's own compute node |
+| The HPC view, the tools, the chat line | the plugin (`ui/1`, agent tools, the `hook` event) |
+| The project's list, "In this project", cached answers | the plugin's output folder and state |
+| Scheduler reads | declared programs `squeue`, `sacct`, `scancel`, `scontrol` as jobs |
+| Masters and reads over them | the declared program `ssh` as a job |
+| "About this HPC" | a file on the HPC (§7) |
+| A request from an agent (`hpc_add`, `hpc_connect`) | recorded by the tool and shown in the view, opened beside the chat, with Accept and Decline |
 
-Host additions:
+Running programs makes the plugin privileged, so every release is reviewed
+at the lock's pin.
 
-1. **The known hosts and each HPC's connected state**, readable by the
-   plugin, and for stage 3 a queue read over a connected HPC's master.
-2. **"About this HPC" kept by the app** and passed to and from a
-   workspace's plugin (§7).
-3. **Masters for a project's HPCs** (§6): opened on the user's Connect,
-   with sign-in prompts shown in the UI, by the app for a project on the
-   user's machine and by the workspace for a project running on an HPC.
+**Signing in.** A plugin's jobs have no terminal, so a job can open a master
+only where no question is asked (keys, an ssh agent). For a host that asks
+for a password or a code, the view gives the exact command and the user
+runs it in a workspace terminal, answering there; an agent may run it in a
+terminal the user sees. A prompt drawn by the app itself would need a host
+addition and is left for later.
 
-The jobs part makes the plugin privileged (it runs programs). A plugin's
-file reads stop at the workspace folder, so **Log** opens a file inside the
-workspace and shows a path otherwise.
+**Existing masters count.** Before opening its own, the plugin looks for a
+live master from the user's own ssh configuration or from the app, and uses
+that.
 
 ## 9. Stages
 
-1. **The project's HPCs and both notes.** The list, the chat paragraph,
-   `hpc_list` and `hpc_note`. Host additions 1 and 2.
-2. **Connections.** Host addition 3: first for projects on the user's
-   machine, then cluster to cluster. Separate because it is the one step
-   that grants access, and deserves its own review.
-3. **Slurm jobs.** The jobs part of the view and `slurm_jobs`: first for
-   the HPC the project runs on (no host change), then for other connected
-   HPCs (the app's queue answer). Verified live on a real cluster.
-
-Stages 1 and 3 do not depend on each other and can ship in either order.
+One plugin release carries all three parts: the list and notes, the
+connections, and Slurm jobs. Verified on a local ssh server first, then live
+on a real cluster.
 
 ## 10. Decisions
 
@@ -313,27 +312,29 @@ The maintainer's, 2026-12-09:
 - **Sharing a connection is setting up a master,** through the UI so that
   passwords and second factors are easy to answer.
 - **Cluster to cluster is allowed** when the user wants it.
+- **As much as possible as a plugin,** so the rest of the app is not
+  affected.
 
 Proposed, not yet confirmed by him:
 
 - Adding an HPC to a project covers both "agents know about it" and
   "agents may use the connection" (§4, §6).
 - Two notes: one shared per HPC, one per project (§4, §7).
+- The shared note is a file in the user's home on the HPC (§7), replacing
+  the earlier plan of the app keeping it.
+- A host that asks for a password is signed in to from a terminal (§8).
 
 ## 11. To check
 
-- That the app's connect flow, and its way of showing ssh prompts in the
-  UI, work for a host Chimaera does not run on.
-- How a workspace inside a job opens a master to another cluster and gets
-  its sign-in prompts to the UI, and that the master ends with the job.
-- How the app passes shared notes to a workspace opened without the app (the
-  CLI, a browser).
+- That a master opened by a plugin job outlives the job, on macOS and on a
+  compute node, and ends with the Slurm job there.
 - Which field gives a job's output file, for running and finished jobs,
   across the Slurm versions in use.
-- Array jobs and job steps in the queue format: one row per array without
-  asking the scheduler again.
+- Array jobs and job steps: one row per array without asking the scheduler
+  again.
 - That a compute node can run `squeue`, `sacct` and `scancel`, and what
   Finished says where accounting is off.
+- The whole flow live on a real cluster.
 
 ## 12. What this is not
 
