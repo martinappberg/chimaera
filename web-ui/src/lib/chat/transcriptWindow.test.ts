@@ -279,12 +279,20 @@ describe("followAfterScroll", () => {
     });
   });
 
-  it("still holds follow on non-reader streaming shrinks and late WebKit echoes", () => {
+  it("still holds follow on non-reader streaming shrinks and late WebKit echoes, without trapping idle scrolls", () => {
     expect(
       followAfterScroll({ ...base, up: true, byReader: false, distanceFromEnd: 80 }),
     ).toEqual({
       atBottom: true,
       held: true,
+    });
+    // Idle non-reader upward scroll (e.g. long scrollbar drag or Shift+Tab
+    // focusing an earlier transcript button) is allowed to leave the bottom.
+    expect(
+      followAfterScroll({ ...base, running: false, up: true, byReader: false, distanceFromEnd: 120 }),
+    ).toEqual({
+      atBottom: false,
+      held: false,
     });
     expect(
       followAfterScroll({ ...base, moved: false, up: false, byReader: false, distanceFromEnd: 80 }),

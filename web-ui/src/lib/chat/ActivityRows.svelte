@@ -21,4 +21,13 @@
   .rows > :global(.activity + .activity) {
     margin-top: -2px;
   }
+  /* In compact timelines, thoughts and tool cards (or their Claude ModSite
+     wrappers) sit as direct siblings in one unified list, sharing the same
+     hairline divider as tool-to-tool. */
+  .rows > :global(.thought.compact + :is(.tool, .mod-site)),
+  .rows > :global(:is(.tool, .mod-site) + .thought.compact),
+  .rows > :global(.thought.compact + .thought.compact) {
+    margin-top: 0;
+    border-top: 1px solid color-mix(in srgb, var(--edge) 40%, transparent);
+  }
 </style>

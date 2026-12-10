@@ -73,7 +73,13 @@
   import AgentMessageCards from "./AgentMessageCards.svelte";
   import { isAgentOrigin, parseAgentText } from "./agentMessages";
   import ActivityFold from "./ActivityFold.svelte";
-  import { FINISHED_FOLD_MIN, foldSpans } from "./activityFold";
+  import CompactActivity from "./CompactActivity.svelte";
+  import {
+    compactActivitySpans,
+    FINISHED_FOLD_MIN,
+    foldSpans,
+    type CompactStep,
+  } from "./activityFold";
   import FinishedFold from "./FinishedFold.svelte";
   import { effortScale } from "./effortScale";
   import { backgroundKind } from "./backgroundKinds";
@@ -415,7 +421,7 @@
   // position instead of snapping to the bottom.
   // svelte-ignore state_referenced_locally
   let atBottom = $state(chatScroll(chatId).atBottom);
-  let menu = $state<"model" | "mode" | "effort" | "mcp" | "remote" | "options" | "usage" | null>(null);
+  let menu = $state<"model" | "mode" | "effort" | "mcp" | "remote" | "activity" | "options" | "usage" | null>(null);
 
   // --- bounded transcript DOM ------------------------------------------------
   // The reducer/socket always fold the complete bounded journal so background
@@ -703,9 +709,9 @@
     // Bounded by the live array: a reset or tail splice can shrink it before
     // the windowing effect repairs renderEnd.
     const end = Math.min(renderEnd, store.blocks.length);
-    // The window's trailing run is unfolded; every run before it has a row
-    // after it and renders as its fold's one line.
-    const settledEnd = unfoldedFrom(store.blocks, renderStart, end);
+    // The window's trailing run is unfolded in detailed mode; in compact mode
+    // live activity folds too, so only trailing finished lines remain unfolded.
+    const settledEnd = unfoldedFrom(store.blocks, renderStart, end, compactActivity);
     for (let i = renderStart; i < end; i++) {
       weight += weightAt(store.blocks, i, cpl, i < settledEnd);
     }
@@ -1145,6 +1151,11 @@
   const chatFontSize = $derived(getSetting("chat.fontSize"));
   const chatLineHeight = $derived(getSetting("chat.lineHeight"));
   const chatContentWidth = $derived(getSetting("chat.contentWidth"));
+  const activityView = $derived(getSetting("chat.activityView"));
+  const compactActivity = $derived(activityView !== "detailed");
+  function pickActivityView(view: "compact" | "summary" | "detailed") {
+    setSetting("chat.activityView", view);
+  }
   const chatFontFamily = $derived(
     getSetting("chat.fontFamily").trim() || "var(--ui-font)",
   );
@@ -1203,6 +1214,15 @@
     return () => el.removeEventListener("wheel", onWheel);
   });
 
+  const TURN_SETTLE_HOLD_MS = 600;
+  let scrollWasRunning = false;
+  let turnSettledUntil = 0;
+  $effect(() => {
+    const r = store.running;
+    if (scrollWasRunning && !r) turnSettledUntil = performance.now() + TURN_SETTLE_HOLD_MS;
+    scrollWasRunning = r;
+  });
+
   function onScroll() {
     const el = transcriptEl;
     if (el === null) return;
@@ -1236,7 +1256,7 @@
       moved,
       up,
       byReader,
-      running: store.running,
+      running: store.running || now < turnSettledUntil,
       hasEarlier: renderStart > 0,
     });
     const held = verdict.held;
@@ -3071,6 +3091,18 @@
         thoughts: number;
       }
     | {
+        /** A compact structured activity run (live or settled). */
+        t: "compact";
+        key: string;
+        index: number;
+        endIndex: number;
+        uid: number;
+        steps: CompactStep[];
+        toolBlocks: Map<string, Extract<ChatBlock, { kind: "tool" }>>;
+        tail: TurnTail | undefined;
+        trailing: boolean;
+      }
+    | {
         /** A settled run of finished-work lines (activityFold.ts). */
         t: "finished-fold";
         key: string;
@@ -3128,9 +3160,88 @@
         items.push({ t: "single", key: `b-${block.uid}`, index: originalIndex, block });
       }
     });
-    // Whatever follows a run settles it — a reply, a finished line, a
-    // permission decision, a message sent mid-turn. Only the trailing run
-    // is live work.
+    // Finished-work lines never join an activity fold, but a long settled
+    // run of them folds on its own. The two kinds of run never overlap.
+    const finishedSpans = foldSpans(items, isFinishedItem, FINISHED_FOLD_MIN);
+    if (compactActivity) {
+      const compactSpans = compactActivitySpans(items, isActivityRow);
+      if (compactSpans.length === 0 && finishedSpans.length === 0) return items;
+      const finishedAt = new Set(finishedSpans.map(([start]) => start));
+      const compactByStart = new Map(compactSpans.map((s) => [s.start, s]));
+      const allSpans: [number, number][] = [
+        ...compactSpans.map((s): [number, number] => [s.start, s.end]),
+        ...finishedSpans,
+      ].sort((a, b) => a[0] - b[0]);
+      const folded: RenderItem[] = [];
+      let at = 0;
+      for (const [start, end] of allSpans) {
+        folded.push(...items.slice(at, start));
+        if (finishedAt.has(start)) {
+          const run = items.slice(start, end).filter(isFinishedItem);
+          folded.push({
+            t: "finished-fold",
+            key: `ff-${items[end].key}`,
+            index: run[0].index,
+            endIndex: run[run.length - 1].index,
+            uid: run[0].block.uid,
+            items: run,
+          });
+          at = end;
+          continue;
+        }
+        const span = compactByStart.get(start)!;
+        const run = items.slice(start, end).filter(isActivityRow);
+        const first = run[0];
+        const last = run[run.length - 1];
+        const firstUid = first.t === "group" ? first.tools[0].uid : first.block.uid;
+        const steps: CompactStep[] = [];
+        const toolBlocks = new Map<string, Extract<ChatBlock, { kind: "tool" }>>();
+        for (const row of run) {
+          if (row.t === "single") {
+            steps.push({
+              kind: "thought",
+              uid: row.block.uid,
+              text: row.block.text,
+              startedAtMs: row.block.startedAtMs,
+              endedAtMs: row.block.endedAtMs,
+            });
+          } else {
+            for (const tool of row.tools) {
+              steps.push({ kind: "tool", uid: tool.uid, tool });
+              toolBlocks.set(tool.id, tool);
+            }
+          }
+        }
+        // Key by the run's first block uid so live → settled transitions stay
+        // one component instance (preserving open state). If a very long run's
+        // true start scrolled past the 192-block window (`start === 0 && renderStart > 0`),
+        // anchor to the closer (or `"c-tail"`) so advancing `renderStart` never
+        // remounts the block on every new step.
+        const clippedStart = start === 0 && renderStart > 0;
+        const key = clippedStart
+          ? span.trailing
+            ? "c-tail"
+            : `c-end-${items[end].key}`
+          : `c-${firstUid}`;
+        folded.push({
+          t: "compact",
+          key,
+          index: first.index,
+          endIndex: last.t === "group" ? last.endIndex : last.index,
+          uid: firstUid,
+          steps,
+          toolBlocks,
+          tail: run.reduce<TurnTail | undefined>((tail, item) => (item.t === "group" ? item.tail : tail), undefined),
+          trailing: span.trailing,
+        });
+        at = end;
+      }
+      folded.push(...items.slice(at));
+      return folded;
+    }
+    // Detailed mode: whatever follows a run settles it — a reply, a finished
+    // line, a permission decision, a message sent mid-turn. Only the trailing
+    // run is live work.
     const spans = foldSpans(items, isActivityRow).filter(([, end]) => {
       // A row can land while the run's last calls still run: a permission
       // decision (as its command starts), a message read mid-turn, a peer's
@@ -3145,9 +3256,6 @@
         closer.t !== "single" || closer.block.kind === "message" || closer.block.kind === "finished";
       return settles || !(last.t === "group" && last.tools.some(isLive));
     });
-    // Finished-work lines never join an activity fold, but a long settled
-    // run of them folds on its own. The two kinds of run never overlap.
-    const finishedSpans = foldSpans(items, isFinishedItem, FINISHED_FOLD_MIN);
     if (spans.length === 0 && finishedSpans.length === 0) return items;
     const finishedAt = new Set(finishedSpans.map(([start]) => start));
     const allSpans = [...spans, ...finishedSpans].sort((a, b) => a[0] - b[0]);
@@ -3210,6 +3318,12 @@
     }
     return false;
   });
+  /** A live compact activity block sits at the tail, in view. */
+  const liveCompactInView = $derived.by(() => {
+    if (!compactActivity || !tailInView || !store.running) return false;
+    const last = renderItems[renderItems.length - 1];
+    return last?.t === "compact" && last.trailing;
+  });
   /** The status row drops a phase word only where a row in view already
    *  says it (statusWord.ts); the word stays for the screen reader. */
   const activityShown = $derived(
@@ -3221,6 +3335,7 @@
       newest: store.blocks[store.blocks.length - 1],
       tailInView,
       liveToolLineInView,
+      liveCompactInView,
     }),
   );
 
@@ -3479,11 +3594,13 @@
     {hasUltracode}
     {hasThinking}
     thinking={thinkingOn}
+    {activityView}
     onPickModel={pickModel}
     onPickMode={pickMode}
     onPickEffort={pickEffort}
     onToggleUltracode={toggleUltracode}
     onToggleThinking={toggleThinking}
+    onPickActivityView={pickActivityView}
     onSetRemoteControl={setRemoteControl}
     onCompact={canCompact ? compactNow : undefined}
     autoCompact={autoCompactShown}
@@ -3600,6 +3717,9 @@
         <ThoughtRow
           text={item.block.text}
           live={store.running && item.block.uid === lastInlineUid}
+          startedAtMs={item.block.startedAtMs}
+          endedAtMs={item.block.endedAtMs}
+          clockSkewMs={store.clockSkewMs}
           {visible}
           onOpenPath={openProsePath}
           resolvePaths={prosePaths}
@@ -3628,7 +3748,35 @@
       />
     {/snippet}
     {#each renderItems as item (item.key)}
-      {#if item.t === "fold"}
+      {#if item.t === "compact"}
+        {@const liveTail = item.trailing && store.running && atLiveEdge && visible}
+        <CompactActivity
+          steps={item.steps}
+          toolBlocks={item.toolBlocks}
+          tail={item.tail}
+          live={liveTail}
+          {lastInlineUid}
+          activityLine={liveTail ? store.activityLine : null}
+          activityKind={liveTail ? (store.activity?.kind ?? null) : null}
+          activityDetail={liveTail ? (store.activity?.detail ?? null) : null}
+          whisperMode={activityView === "summary" ? "summary" : "strict"}
+          {visible}
+          clockSkewMs={store.clockSkewMs}
+          sourceIndex={item.index}
+          sourceEnd={item.endIndex}
+          sourceUid={item.uid}
+          onOpenPath={openProsePath}
+          resolvePaths={prosePaths}
+          embeds={proseEmbeds}
+          {hoverTargets}
+          onBackground={!readOnly && supports("background_tool") ? backgroundTool : undefined}
+          onStopTask={!readOnly && supports("stop_task") ? stopTask : undefined}
+          subagents={store.subagents}
+          {modelName}
+          {onOpenSubagent}
+          mods={agentKind === "claude" ? mods : undefined}
+        />
+      {:else if item.t === "fold"}
         <ActivityFold
           tools={item.tools}
           tail={item.tail}

@@ -160,6 +160,7 @@ export type SettingsMap = {
   "daemon.restoreSessions": boolean;
   "chat.remoteControlAtStart": boolean;
   "chat.toolSummaries": boolean;
+  "chat.activityView": "compact" | "summary" | "detailed";
   "chat.codexSteering": "agent" | "next_step" | "immediate";
   "chat.newSessionModel": "remember" | "agent";
   "chat.resumeAfterRestart": boolean;
@@ -984,6 +985,20 @@ const DEFS = {
     default: true,
     scope: "daemon",
     note: "Applies to chat sessions started after the change.",
+  },
+  "chat.activityView": {
+    title: "Activity & Thinking Display",
+    category: "Chat",
+    description:
+      "Compact folds live and settled thinking and tool calls into one steady line with live action status and structured headings or token progress while thinking (no raw thought text until expanded). Summary adds a paced one-line live thinking clause for providers without headings. Detailed shows each live thought preview and tool group inline.",
+    type: "enum",
+    default: "compact",
+    options: [
+      { value: "compact", label: "Compact" },
+      { value: "summary", label: "Summary" },
+      { value: "detailed", label: "Detailed" },
+    ],
+    scope: "client",
   },
   "chat.resumeAfterRestart": {
     title: "Pick Up Interrupted Work After a Restart",

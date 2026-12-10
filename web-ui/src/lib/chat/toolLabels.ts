@@ -18,6 +18,8 @@ export interface LabelledTool {
   summary: string | null;
   /** The row's title ("Agent: Measure file sizes") — names a lone agent. */
   title?: string;
+  /** The full shell command on execute rows, when carried separately. */
+  command?: string | null;
   /** The call's arguments where the driver reports them (claude) — where a
    *  call that says what it did finds its object. */
   nativeInput?: unknown;
@@ -541,6 +543,132 @@ export function toolSpanMs(tools: readonly TimedTool[], nowMs: number): number |
 export function spanLabel(ms: number | null): string | null {
   if (ms === null || ms < 1000) return null;
   return formatElapsedSeconds(Math.floor(ms / 1000));
+}
+
+/** A timed activity unit (a thought or tool row). */
+export interface TimedSpan {
+  startedAtMs?: number;
+  endedAtMs?: number;
+  live?: boolean;
+}
+
+/** Total elapsed across a mixed run of thoughts and tool rows. While `runLive`
+ *  or any item is live, measures from the earliest start to `nowMs`; once
+ *  settled, to the latest recorded end. */
+export function activitySpanMs(
+  items: readonly TimedSpan[],
+  nowMs: number,
+  runLive = false,
+): number | null {
+  let start = Infinity;
+  let end = -Infinity;
+  let live = runLive;
+  for (const item of items) {
+    if (item.startedAtMs !== undefined && item.startedAtMs > 0) start = Math.min(start, item.startedAtMs);
+    if (item.endedAtMs !== undefined && item.endedAtMs > 0) end = Math.max(end, item.endedAtMs);
+    if (item.live) live = true;
+  }
+  if (start === Infinity) return null;
+  if (live) return Math.max(0, nowMs - start);
+  return end === -Infinity ? null : Math.max(0, end - start);
+}
+
+const STEP_TARGET_MAX = 64;
+
+function clipTarget(s: string, max = STEP_TARGET_MAX): string {
+  const flat = s.replace(/\s+/g, " ").trim();
+  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+}
+
+/** Basename of a file path (forward or back slash), keeping a trailing slash
+ *  stripped so directories read cleanly too. */
+function shortPath(path: string): string {
+  const clean = path.trim().replace(/[\\/]+$/, "");
+  if (clean === "") return path.trim();
+  const slash = Math.max(clean.lastIndexOf("/"), clean.lastIndexOf("\\"));
+  return slash >= 0 ? clean.slice(slash + 1) : clean;
+}
+
+/** Strip a driver's tool-name prefix (`Read: `, `Grep: `, `Bash: `, etc.)
+ *  before inserting a target into a humanized verb phrase. */
+function stripPrefix(raw: string, re: RegExp): string {
+  return raw.replace(re, "").trim();
+}
+
+/** Strip a leading `cd "…" && ` shell wrapper so execute steps name the
+ *  command being run rather than the session's working directory. */
+function cleanCommand(raw: string): string {
+  return raw
+    .replace(/^(?:Bash|Shell|Run|Terminal|Command|run_command|execute)(?:\s*:\s*|$)/i, "")
+    .replace(/^cd\s+(?:"[^"]*"|'[^']*'|\S+)\s*&&\s*/i, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** One clean, provider-agnostic step phrase for a tool call — used by the
+ *  compact live timeline so Codex and ACP agents read with the same clarity
+ *  as Claude's described Bash calls. */
+export function stepLabel(tool: LabelledTool, live = isLive(tool)): string {
+  if (tool.tool === "other") {
+    const browser = browserCall(tool);
+    if (browser !== null) return browserTitle(browser, live);
+    const comms = tool.title !== undefined ? commsCall(tool.title) : null;
+    if (comms !== null) {
+      const phrases = commsPhrases([tool], live);
+      if (phrases.length > 0) return capitalize(phrases[0]);
+    }
+  }
+  const desc = toolDescription(tool);
+  if (desc !== null) return desc;
+  if (!live && tool.summary !== null && tool.summary !== "") return tool.summary;
+
+  const title = (tool.title ?? "").trim();
+  const locs = tool.locations.filter((l) => l.trim() !== "");
+
+  switch (tool.tool) {
+    case "read": {
+      if (locs.length > 0) {
+        const more = locs.length > 1 ? ` +${locs.length - 1}` : "";
+        return `${live ? "Reading" : "Read"} ${clipTarget(shortPath(locs[0]))}${more}`;
+      }
+      const target = stripPrefix(title, /^(?:Reading|Read|View|Open|read_file|view_file)(?:[:\s]\s*|$)/i);
+      return target !== "" ? `${live ? "Reading" : "Read"} ${clipTarget(target)}` : live ? "Reading a file" : "Read a file";
+    }
+    case "edit": {
+      if (locs.length > 0) {
+        const more = locs.length > 1 ? ` +${locs.length - 1}` : "";
+        return `${live ? "Editing" : "Edited"} ${clipTarget(shortPath(locs[0]))}${more}`;
+      }
+      const target = stripPrefix(
+        title,
+        /^(?:Editing|Edited|Edit|Write|Writing|Patch|Update|edit_file|write_file|apply_patch)(?:[:\s]\s*|$)/i,
+      );
+      return target !== "" ? `${live ? "Editing" : "Edited"} ${clipTarget(target)}` : live ? "Editing a file" : "Edited a file";
+    }
+    case "search": {
+      const target = stripPrefix(
+        title,
+        /^(?:Searching|Searched|Search|Grep|Glob|Find|grep_search|find_by_name|list_dir)(?:[:\s]\s*|$)/i,
+      );
+      return target !== "" ? `${live ? "Searching" : "Searched"} ${clipTarget(target)}` : live ? "Searching" : "Ran a search";
+    }
+    case "execute": {
+      const cmd = cleanCommand(title !== "" ? title : (tool.command ?? ""));
+      return cmd !== "" ? `${live ? "Running" : "Ran"} ${clipTarget(cmd)}` : live ? "Running a command" : "Ran a command";
+    }
+    case "agent": {
+      const name = stripPrefix(title, /^(?:Agent|Task)(?:\s*:\s*|$)/i);
+      return name !== "" ? `${live ? "Running" : "Ran"} agent “${clipTarget(name, 48)}”` : live ? "Running an agent" : "Ran an agent";
+    }
+    case "fetch": {
+      const target = stripPrefix(title, /^(?:Fetching|Fetched|WebFetch|WebSearch|Fetch)(?:[:\s]\s*|$)/i);
+      return target !== "" ? `${live ? "Fetching" : "Fetched"} ${clipTarget(target)}` : live ? "Fetching a page" : "Fetched a page";
+    }
+    default: {
+      if (title !== "") return clipTarget(readableToolTitle({ ...tool, title }), 72);
+      return capitalize(countPhrase([tool]));
+    }
+  }
 }
 
 /** A group's line. While calls run it says what the newest described one is

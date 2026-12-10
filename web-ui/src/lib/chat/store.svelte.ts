@@ -362,7 +362,16 @@ export type ChatBlock = BlockIdentity &
        *  it joined that turn instead of opening one. */
       midTurn?: true;
     }
-  | { kind: "thought"; text: string; turnId: string }
+  | {
+      kind: "thought";
+      text: string;
+      turnId: string;
+      /** Journal time the thought began (including an earlier `thinking_tokens`
+       *  phase signal, e.g. Codex reasoning before its summary arrives), and
+       *  the time its last chunk or the next step arrived. */
+      startedAtMs?: number;
+      endedAtMs?: number;
+    }
   | {
       /** A structured question, folded into history at the position it was
        *  asked. While pending it renders nothing here (the interactive card
@@ -1041,6 +1050,10 @@ export class ChatStore {
   /** Journal time of the running turn's `turn_started` — the lower bound of
    *  the "made this turn" window. */
   private turnStartedAt: number | null = null;
+  /** Journal time a `thinking_tokens` signal opened a reasoning pass whose
+   *  first `thought_chunk` has not landed yet (Codex reasoning summaries
+   *  arrive at the end of a reasoning item). Consumed by the next thought. */
+  private pendingThinkingStartMs: number | null = null;
 
   onReady(session: ChatSessionInfo, _replayFrom: number, head: number | undefined): void {
     this.connected = true;
@@ -1122,6 +1135,7 @@ export class ChatStore {
     this.nativeMessage = null;
     this.outputClip.clear();
     this.turnStartedAt = null;
+    this.pendingThinkingStartMs = null;
     this.activeAgents = [];
     this.subagents.clear();
     // Pending asks and sends belong to the journal being rebuilt; the fresh
@@ -1561,6 +1575,7 @@ export class ChatStore {
         this.turnStartedAt = entry.ts;
         // A record opened between turns (an old journal) carries over.
         this.openTurn ??= { start: this.openItems, closed: [], startedMs: entry.ts, known: this.openBaselineKnown };
+        this.pendingThinkingStartMs = null;
         this.running = true;
         this.planTouched = false;
         this.activity = { kind: "waiting", detail: "starting" };
@@ -1586,6 +1601,8 @@ export class ChatStore {
         break;
       }
       case "subagent_finished":
+        this.settleTrailingThought(entry.ts);
+        this.pendingThinkingStartMs = null;
         this.blocks.push(
           this.stamp({
             kind: "finished",
@@ -1630,6 +1647,8 @@ export class ChatStore {
         break;
       }
       case "message_chunk":
+        this.settleTrailingThought(entry.ts);
+        this.pendingThinkingStartMs = null;
         this.appendText("message", ev, entry.seq, entry.ts);
         this.activity = { kind: "writing", detail: "" };
         break;
@@ -1641,6 +1660,13 @@ export class ChatStore {
         // Fires even when no thought text streams (summarized display) —
         // the status row shows a live token estimate instead of "starting".
         // 0 is "thinking, no estimate" (codex at a reasoning item's start).
+        if (
+          this.pendingThinkingStartMs === null &&
+          entry.ts > 0 &&
+          this.blocks[this.blocks.length - 1]?.kind !== "thought"
+        ) {
+          this.pendingThinkingStartMs = entry.ts;
+        }
         const tokens = (ev.tokens as number) ?? 0;
         this.activity = {
           kind: "thinking",
@@ -1652,7 +1678,8 @@ export class ChatStore {
       case "tool_call": {
         // Drivers may re-emit a call to enrich it (e.g. an image's saved
         // path arrives at completion, an ACP update names the MCP tool a
-        // row opened without) — upsert by id, never duplicate.
+        // row opened without) — upsert by id, never duplicate. Only a brand-new
+        // tool row settles an open trailing thought.
         const existing = this.toolIndex.get(ev.id as string);
         const row = existing !== undefined ? this.blocks[existing] : undefined;
         if (row !== undefined && row.kind === "tool") {
@@ -1668,6 +1695,8 @@ export class ChatStore {
           if (ev.cross_turn === true) row.crossTurn = true;
           this.syncAgentRow(row);
         } else {
+          this.settleTrailingThought(entry.ts);
+          this.pendingThinkingStartMs = null;
           this.blocks.push(
             this.stamp({
               kind: "tool",
@@ -1884,6 +1913,8 @@ export class ChatStore {
         if (existing !== undefined && existing.kind === "question" && !existing.resolved) {
           existing.questions = questions;
         } else {
+          this.settleTrailingThought(entry.ts);
+          this.pendingThinkingStartMs = null;
           this.blocks.push(
             this.stamp({
               kind: "question",
@@ -2040,6 +2071,8 @@ export class ChatStore {
         this.notice(ev.text as string, "info");
         break;
       case "turn_completed": {
+        this.settleTrailingThought(entry.ts);
+        this.pendingThinkingStartMs = null;
         this.running = false;
         this.compacting = false;
         this.activity = null;
@@ -2082,6 +2115,8 @@ export class ChatStore {
         break;
       }
       case "turn_aborted": {
+        this.settleTrailingThought(entry.ts);
+        this.pendingThinkingStartMs = null;
         this.running = false;
         this.compacting = false;
         this.activity = null;
@@ -2332,6 +2367,7 @@ export class ChatStore {
     if (last !== undefined && last.kind === kind && last.turnId === turnId && (last.kind !== "message" || last.nativeMessageId === nativeMessageId)) {
       last.text += text;
       if (last.kind === "message") last.forkSeq = seq;
+      else if (timestampMs > 0) last.endedAtMs = Math.max(last.endedAtMs ?? 0, timestampMs);
       return;
     }
     // A driver-inserted block-boundary separator can arrive at the START of
@@ -2356,7 +2392,28 @@ export class ChatStore {
       );
       if (nativeMessageId !== undefined) this.nativeMessage!.hasProse = true;
     } else {
-      this.blocks.push(this.stamp({ kind, text: clean, turnId }));
+      const start = this.pendingThinkingStartMs ?? (timestampMs > 0 ? timestampMs : undefined);
+      this.pendingThinkingStartMs = null;
+      this.blocks.push(
+        this.stamp({
+          kind,
+          text: clean,
+          turnId,
+          ...(start !== undefined ? { startedAtMs: start } : {}),
+          ...(timestampMs > 0 ? { endedAtMs: timestampMs } : {}),
+        }),
+      );
+    }
+  }
+
+  /** Close an open trailing thought row's end time when the next phase
+   *  begins (tool call, prose, turn end), so single-chunk thoughts carry
+   *  their full span. */
+  private settleTrailingThought(timestampMs: number): void {
+    if (timestampMs <= 0) return;
+    const last = this.blocks[this.blocks.length - 1];
+    if (last?.kind === "thought") {
+      last.endedAtMs = Math.max(last.endedAtMs ?? 0, timestampMs);
     }
   }
 

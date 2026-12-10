@@ -453,7 +453,26 @@ unused week reads 0%); an
     "Continuing toward the goal", or "Resumed on its own" when nothing names it — unless a
     finished row already shows why. Loops and goals (their pinned Ahead card, the goal's own
     lines, the folded work strip) are their own page: [loops-and-goals.md](loops-and-goals.md).
-  - **Folded runs** — once anything follows them (a reply, a finished-work line, an answered question, a message sent mid-turn), two or more thought and
+  - **Activity & thinking display (`chat.activityView`: `compact` default, `summary`, `detailed`).**
+    By default (**Compact**), each contiguous run of thinking and tool calls across every provider
+    (Claude, Codex, Grok, Antigravity, Cursor) renders as one steady disclosure (`CompactActivity`)
+    with zero layout jumping between steps or on settle. While a turn runs and stays collapsed, the
+    single line updates in place to show what the agent is doing right now (explicit `ActivityLine`,
+    active tool's humanized `stepLabel` like `"Reading …"` / `"Editing …"` / `"Running …"`, or
+    `"Thinking"`), alongside quiet step count or subagent progress and `+N −M` change size, while
+    the bottom status row owns the live turn clock. During thinking spans, `"Thinking"` gently
+    breathes beside a paced (≥ 1.8 s) single-line indicator: in **Compact**, only explicit section
+    headings (`**Heading**`) or token progress (`~250 tokens` from wire `thinking_tokens` or
+    estimated from streamed thought chunks on ACP providers like Antigravity/Grok/Cursor — never
+    raw chain-of-thought prose); in **Summary**, a cleaned newest prose clause stripped of filler
+    and code blocks fills in when no heading exists. Once prose arrives or the turn finishes, it
+    settles in place to the concise summary and final duration (`"Thought, edited a file, read a
+    file +2 −1 6s ›"`). Expanding (eased with `motion.ts` `fold`) reveals a flat chronological
+    timeline of expandable `ThoughtRow`s and direct `ToolCallCard`s (a lone thought expands
+    straight to its sanitized Markdown in one click). Switch between **Compact**, **Summary**, and
+    **Detailed** (inline live thought previews + unfolded trailing tool groups) in Settings → Chat
+    → **Activity & Thinking Display** or Chat options (`…`) → **activity view**.
+  - **Folded runs (detailed mode)** — once anything follows them (a reply, a finished-work line, an answered question, a message sent mid-turn), two or more thought and
     tool lines in a row fold into one line — "Thought, ran 6 commands, read 2 files ›" — that
     expands to the original rows. The trailing run stays open while the agent works, so live
     progress is always in view, and so does a run whose last calls are still running when a
@@ -1827,3 +1846,11 @@ _Captured 2026-11-26 from the maintainer's own words in the session that built i
 - **Task list (verbatim):** "the TOOLing like the progress task list, is SO bad, like the agents really do not adhere to that for some reason ? it is kinda annoying. Especially on long running tasks. You want to see what is in progress and what it is working on." He showed Claude desktop's pinned task list (filled check, spinner, dashed ring) and said: "I also really like these cards".
 - **Antigravity sends (verbatim):** "Also AGY send now send later etc. is that working as expected ?"
 - _Settled vs. free-to-change, and what must not be "fixed": pending — not yet asked. Choices made without asking, open to change: a permission decision is recorded on its tool row instead of a transcript line; a lone single-choice question is answered by the pick itself; an arriving prompt does not take the keyboard from typing; Antigravity chat moves to `agy acp` only from agy 1.5.15._
+
+### Compact activity & thinking display across all providers — why it exists
+_Captured 2026-12-08 from the maintainer's own words in the session that built it; settled vs. free-to-change is still pending._
+
+- **Why (maintainer, verbatim):** "Should we implement a more compact thinking mode ? where you do not see all thinking and what it thinks at all times and a more structured output and how things are going with that. Like closer to what one would have on the claude desktop apps but I still want good and nice status on what is going on. Across all agent providers"
+- **Expandable & zero jumping (verbatim):** "I like when you can sort of expand it out ? in some sense. Like it should be something you can see but the UI / UX for this needs to be immaculate." When the first live-peek prototype expanded and collapsed mid-turn: "I do feel like potentially it is moving around and jumping too much ? and is not really a good and nice UX UI" — so the collapsed bar stays one steady line from step 1 through settle.
+- **Three-tier choice & Antigravity liveness (verbatim):** "this one is standard [compact] would be nice tho to have some indicator for Agy for instance where it is not clear if it is thinking and here you still see right when it is working with files ? then the other one is some mid thing ”summary” and the last one would be detailed" and "Like I still like when it is like ”thinking” ”checking” ”reading file” and like status updates." Hence **Compact** as default (live action labels + structured headings or token progress only, zero raw thought prose), **Summary** (adds the paced 1-line live thought clause), and **Detailed** (classic inline view).
+- _Settled vs. free-to-change, and what must not be "fixed": pending — not yet asked. Implementation details open to change: whisper hold duration (1.8 s), token estimate rounding thresholds, and exact menu hint copy._

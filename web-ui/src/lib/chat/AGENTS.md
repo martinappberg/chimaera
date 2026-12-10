@@ -36,7 +36,7 @@ daemon  ──WS /ws/chat/{id}──▶  chatWs.ts (ChatSocket)
 | `ToolCallCard`, `ToolGlyph`, `ToolGroup`, `ChangeSize`, `toolLabels.ts`, `toolArgs.ts` | Tool calls, their icons and one-line labels, a run's and an edit's change size, and what an opened row lists. |
 | `FailureRow`, `failureText.ts` | A failed turn or error line with a short headline and expandable details. `ChatView` gives Claude’s enterprise MCP startup error and Codex’s required Chimaera MCP failure a recovery card. Ordinary chats save the provider’s opt-out before retrying. A bound Mastermind needs the tools and shows recovery guidance. |
 | `DiffView`, `lineDiff.ts` | One file's change as changed lines; shared by edit rows and the approval card. |
-| `Activity*`, `activityFold.ts`, `FinishedFold`, `FinishedRow` | Folds of settled activity. |
+| `Activity*`, `CompactActivity`, `activityFold.ts`, `FinishedFold`, `FinishedRow` | Compact/summary live & settled activity timelines (default `compact`) and detailed settled folds (`chat.activityView`). |
 | `ThoughtRow`, `thoughtText.ts`, `HookRow`, `hookNotice.ts`, `statusWord.ts` | Thought and hook lines; status word. |
 | `AgentsTray`, `BackgroundTray`, `PlanCard`, `AheadCard`, `OpenCard`, `WorkStrip`, `workStrip.ts` | Pinned work cards; one shared inventory folds three or more kinds (tasks and open items among them) into a labelled strip; Running groups background agents and commands behind an activity icon. Idle tasks fold without adding a status label or refresh action; task tools own completion. A recurring job's "ends" date is the agent's own (`ahead.ts` `jobEndsAtMs`: `expires_at_ms`, else 7 days from creation). |
 | `subagent*.ts`, `SubagentBanner`, `SubagentChip`, `ModelChip` | A subagent as a read-only chat. |

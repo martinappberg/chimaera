@@ -67,13 +67,18 @@ function isActivity(block: ChatBlock | null): boolean {
 }
 
 /** Where the unfolded trailing run of `blocks[start, end)` begins (`end`
- *  when there is none): the finished lines that end the stretch, else the
- *  thought and tool rows that do. Any other row settles the run before it,
- *  so nothing earlier is unfolded — the rule `foldSpans` renders. */
-export function unfoldedFrom(blocks: readonly ChatBlock[], start: number, end: number): number {
+ *  when there is none): the finished lines that end the stretch, else (in
+ *  detailed mode) the thought and tool rows that do. In compact mode, live
+ *  activity folds too, so only trailing finished lines remain unfolded. */
+export function unfoldedFrom(
+  blocks: readonly ChatBlock[],
+  start: number,
+  end: number,
+  compact = false,
+): number {
   let at = end;
   while (at > start && blocks[at - 1].kind === "finished") at--;
-  if (at < end) return at;
+  if (at < end || compact) return at;
   while (at > start && isActivity(blocks[at - 1])) at--;
   return at;
 }
