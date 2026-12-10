@@ -1,6 +1,7 @@
 # HPC plugin — the compute a workspace can use, and what agents know about it
 
-> **Proposal, nothing built.** Written 2026-12-08 from a design conversation
+> **Built 2026-12-09, not released** (the plugin's repository:
+> `martinappberg/chimaera-plugin-hpc`). Written 2026-12-08 from a design conversation
 > with the maintainer; revision 2 the same day, after he described the shape
 > he had in mind (§2), revisions 3 and 4 after his limits on it (§6, §7), revision 5 on 2026-12-09
 > (connections are masters, §6; all of it a plugin, §7 and §8). Section 10 lists the decisions, section 11 what has
@@ -85,8 +86,9 @@ each; a project lists the ones it uses.**
 
 One view in the workspace, **HPC**. It lists only the HPCs added to this
 project, so hosts the user works on for other things never appear here. It
-starts empty, with one line and **Add an HPC…**, which offers the hosts the
-app knows and the ones in the user's ssh configuration, or takes a name.
+starts empty, with one line and **Add an HPC…**, which takes the host as
+the user would type it after `ssh` (a name from their ssh configuration
+works) and an optional name.
 Adding or connecting an HPC installs and starts nothing there. One row each:
 
 - its name and what it is (`Slurm cluster`, `server`);
