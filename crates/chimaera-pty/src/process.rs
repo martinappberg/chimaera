@@ -6,10 +6,10 @@
 //! `tokio::process::Command` a pty end as stdio: a ConPTY owns the child's
 //! creation, so there is no such end to hand.
 //!
-//! The same care as a session's spawn ([`crate::session`]): Ctrl+C is taken
-//! back before the spawn, the child tree is a Job Object that dies with the
-//! daemon, and the console's startup cursor query is answered (nobody else
-//! will: no client ever attaches here). Dropping it ends the program's
+//! The same care as a session's spawn, from one place ([`crate::console`]):
+//! Ctrl+C is taken back before the spawn, the child tree is a Job Object
+//! that dies with the daemon, and every cursor query is answered (nobody
+//! else will: no client ever attaches here). Dropping it ends the program's
 //! console programs but not a program with windows it opened: the browser a
 //! sign-in opens stays open, as it does on Unix. Output is one stream — a console
 //! merges stdout and stderr — read on its own thread into a bounded channel;
@@ -35,13 +35,9 @@ use crate::lock_unpoisoned;
 const OUTPUT_CHUNKS: usize = 64;
 /// Writes queued for the writer thread (lines of typed input).
 const INPUT_CHUNKS: usize = 8;
-
-/// A cursor position report request (DSR 6). ConPTY sends one before
-/// anything else and draws nothing until it is answered; a CLI may send its
-/// own later. A fresh console starts at the top left, and nothing here keeps
-/// a screen, so every one is answered with that.
-const CURSOR_QUERY: &[u8] = b"\x1b[6n";
-const CURSOR_REPLY: &[u8] = b"\x1b[1;1R";
+/// How a spawn names itself in the log.
+#[cfg(windows)]
+const OWNER: &str = "pty-process";
 
 /// A program running on its own pseudo-terminal. Dropping it ends the
 /// program and every console program in its tree, as `kill_on_drop` plus a
@@ -93,12 +89,8 @@ impl PtyProcess {
                 pixel_height: 0,
             })
             .map_err(io::Error::other)?;
-        // The daemon may have been started ignoring Ctrl+C; the program
-        // would inherit that (`crate::session` does the same).
         #[cfg(windows)]
-        if let Err(e) = chimaera_core::proc::take_ctrl_c() {
-            tracing::warn!(error = %e, "Ctrl+C may not reach the program");
-        }
+        crate::console::take_ctrl_c(OWNER);
         let mut child = pty
             .slave
             .spawn_command(builder(command))
@@ -107,23 +99,8 @@ impl PtyProcess {
         // on Unix (ConPTY: when the console is closed, below).
         drop(pty.slave);
         let pid = child.process_id();
-        // Straight after the spawn: a grandchild started before this is
-        // outside the job. Kill-on-close, so the tree never outlives the
-        // daemon, which a Unix pty's hangup would see to.
         #[cfg(windows)]
-        let tree = pid.and_then(|pid| {
-            let tree = chimaera_core::proc::ProcessTree::adopt(pid)
-                .map_err(|e| tracing::warn!(error = %e, "no job object for the program's tree"))
-                .ok()?;
-            if let Err(e) = tree.end_with_owner() {
-                tracing::warn!(error = %e, "the program's tree may outlive the daemon");
-            }
-            // As a terminal's job: only an explicit breakaway leaves.
-            if let Err(e) = tree.allow_breakaway() {
-                tracing::warn!(error = %e, "a daemon the program starts will die with it");
-            }
-            Some(tree)
-        });
+        let tree = crate::console::adopt_tree(pid, OWNER);
         let killer = child.clone_killer();
         let mut reader = pty.master.try_clone_reader().map_err(io::Error::other)?;
         let mut writer = pty.master.take_writer().map_err(io::Error::other)?;
@@ -161,11 +138,17 @@ impl PtyProcess {
                             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                             Err(_) => break,
                         };
-                        let chunk = answer_cursor_queries(&buf[..n], &replies);
+                        // Nothing here keeps a screen, so every query is
+                        // answered, a CLI's own later ones too.
+                        let stripped =
+                            crate::console::answer_cursor_queries(&buf[..n], &replies, false);
+                        let chunk = stripped.as_deref().unwrap_or(&buf[..n]);
                         // Once nobody reads, keep draining unkept: a console
                         // whose output pipe is full never finishes closing.
                         if let Some(tx) = &output {
-                            if !chunk.is_empty() && tx.blocking_send(Bytes::from(chunk)).is_err() {
+                            if !chunk.is_empty()
+                                && tx.blocking_send(Bytes::copy_from_slice(chunk)).is_err()
+                            {
                                 output = None;
                             }
                         }
@@ -338,40 +321,9 @@ fn builder(command: &std::process::Command) -> CommandBuilder {
     cmd
 }
 
-/// Answer each cursor query in `chunk` and return the chunk without them. A
-/// query split across two reads goes unanswered; ConPTY's own arrives whole,
-/// as its first output.
-fn answer_cursor_queries(chunk: &[u8], replies: &mpsc::Sender<Bytes>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(chunk.len());
-    let mut rest = chunk;
-    while let Some(at) = rest
-        .windows(CURSOR_QUERY.len())
-        .position(|w| w == CURSOR_QUERY)
-    {
-        out.extend_from_slice(&rest[..at]);
-        // A full input queue means the program reads nothing; a lost reply
-        // then costs nothing more.
-        let _ = replies.try_send(Bytes::from_static(CURSOR_REPLY));
-        rest = &rest[at + CURSOR_QUERY.len()..];
-    }
-    out.extend_from_slice(rest);
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn cursor_queries_are_answered_and_kept_off_the_output() {
-        let (tx, mut rx) = mpsc::channel(4);
-        let out = answer_cursor_queries(b"\x1b[6nhello\x1b[6n world", &tx);
-        assert_eq!(out, b"hello world");
-        assert_eq!(rx.try_recv().unwrap(), CURSOR_REPLY);
-        assert_eq!(rx.try_recv().unwrap(), CURSOR_REPLY);
-        assert!(rx.try_recv().is_err());
-        assert_eq!(answer_cursor_queries(b"plain", &tx), b"plain");
-    }
 
     const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -516,8 +468,10 @@ mod tests {
 
     /// A sign-in that opens a browser and is then dropped (it finished, or
     /// its job was cancelled): its console programs end, the browser stays.
-    /// `wscript.exe` sleeping stands in for the browser: a program with
-    /// windows that shows none.
+    /// `wscript.exe` showing a dialog stands in for the browser: a program
+    /// with a visible window, which is what the drop spares (a windowed
+    /// program that shows nothing is ended like a console one). The pids
+    /// are printed only once the window shows.
     #[cfg(windows)]
     #[tokio::test]
     async fn dropping_it_ends_its_console_programs_but_not_a_window_it_opened() {
@@ -525,7 +479,11 @@ mod tests {
             "chimaera-pty-process-gui-{}.vbs",
             std::process::id()
         ));
-        std::fs::write(&script, "WScript.Sleep 120000\r\n").unwrap();
+        std::fs::write(
+            &script,
+            "CreateObject(\"WScript.Shell\").Popup \"chimaera-pty test window\", 120\r\n",
+        )
+        .unwrap();
         let mut cmd = std::process::Command::new("powershell.exe");
         cmd.args([
             "-NoProfile",
@@ -533,6 +491,8 @@ mod tests {
             "-Command",
             &format!(
                 "$w = Start-Process -PassThru wscript.exe -ArgumentList '\"{}\"'; \
+                 $until = (Get-Date).AddSeconds(30); \
+                 while ($w.MainWindowHandle -eq 0 -and (Get-Date) -lt $until) {{ Start-Sleep -Milliseconds 50; $w.Refresh() }}; \
                  $p = Start-Process -PassThru -NoNewWindow ping -ArgumentList '-n','120','127.0.0.1'; \
                  [Console]::Out.WriteLine('pid=' + $p.Id + ' window=' + $w.Id + ' up'); \
                  [Console]::In.ReadLine()",

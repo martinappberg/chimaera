@@ -222,7 +222,6 @@ fn visible_cells<T>(term: &Term<T>) -> Vec<Vec<CellSnap>> {
         .collect()
 }
 
-#[cfg(unix)]
 fn visible_text<T>(term: &Term<T>) -> Vec<String> {
     visible_cells(term)
         .iter()

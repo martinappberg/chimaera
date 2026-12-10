@@ -19,6 +19,7 @@
     )
 )]
 
+mod console;
 pub mod exec;
 pub mod marks;
 mod process;

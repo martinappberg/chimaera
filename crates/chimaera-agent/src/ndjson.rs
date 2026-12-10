@@ -792,17 +792,25 @@ mod windows_tests {
 
     /// An agent that opened a program with windows (a browser for a sign-in,
     /// an editor on a file) leaves it open when it stops; its console
-    /// programs end with it. `wscript.exe` sleeping stands in for the
-    /// browser: a program with windows that shows none.
+    /// programs end with it. `wscript.exe` showing a dialog stands in for
+    /// the browser: a program with a visible window, which is what the stop
+    /// spares (a windowed program that shows nothing is ended like a console
+    /// one). The pids are reported only once the window shows.
     #[tokio::test]
     async fn shutdown_spares_a_window_the_agent_opened() {
         let script = chimaera_core::test_support::temp_path(format!(
             "chimaera-agent-gui-{}.vbs",
             std::process::id()
         ));
-        std::fs::write(&script, "WScript.Sleep 120000\r\n").unwrap();
+        std::fs::write(
+            &script,
+            "CreateObject(\"WScript.Shell\").Popup \"chimaera-agent test window\", 120\r\n",
+        )
+        .unwrap();
         let command = format!(
             "$w = Start-Process -PassThru wscript.exe -ArgumentList '\"{}\"'; \
+             $until = (Get-Date).AddSeconds(30); \
+             while ($w.MainWindowHandle -eq 0 -and (Get-Date) -lt $until) {{ Start-Sleep -Milliseconds 50; $w.Refresh() }}; \
              $g = Start-Process -PassThru -NoNewWindow -FilePath ping.exe -ArgumentList '-n','120','127.0.0.1'; \
              [Console]::Out.WriteLine('{{\"leader\":' + $w.Id + ',\"grandchild\":' + $g.Id + '}}'); \
              [Console]::Out.Flush(); [Console]::In.ReadToEnd() | Out-Null; Start-Sleep 120",
