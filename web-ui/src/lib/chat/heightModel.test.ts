@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { blockWeight, HistoryWeights, tailWeights, unfoldedFrom, weightAt } from "./heightModel";
 import type { ChatBlock } from "./store.svelte";
+import { USER_FOLD_LINES } from "./userFold";
 
 const message = (text: string, uid = 1): ChatBlock =>
   ({ uid, kind: "message", text, turnId: "t", sentAtMs: 0, forkSeq: 0, nativeTurnComplete: false }) as ChatBlock;
@@ -91,8 +92,25 @@ describe("block height model", () => {
     const withWords = `[context from "A" (s-1) — x]\n${quoted}\n[end of context]\n\nlook`;
     expect(blockWeight(user(withWords, "thread"), null, 100)).toBe(1 + blockWeight(user("look", null), null, 100));
     expect(blockWeight(user(`[context from "A" (s-1) — x]\n${quoted}\n[end of context: wait]`, "thread"), null, 100)).toBe(1);
-    // Only the daemon's own (origin `thread`) is read as a context block.
-    expect(blockWeight(user(withWords, null), null, 100)).toBeGreaterThan(20);
+    // Only the daemon's own (origin `thread`) is read as a context block:
+    // anywhere else its head, the quoted lines as one tag, its end, the words.
+    const plain = blockWeight(user(withWords, null), null, 100);
+    expect(plain).toBeGreaterThan(blockWeight(user(withWords, "thread"), null, 100));
+    expect(plain).toBeLessThan(10);
+  });
+
+  it("weighs a user message as its bubble draws it: a quote one tag, a long one folded", () => {
+    const user = (text: string): ChatBlock =>
+      ({ uid: 7, kind: "user", text, attachments: 0, attachmentPaths: [], checkpoint: null, id: null, origin: null, forkSeq: 0 }) as ChatBlock;
+    // A reply that quotes thirty lines is the tag and the words on one line.
+    const quoted = Array.from({ length: 30 }, (_, i) => `> quoted line ${i}`).join("\n");
+    expect(blockWeight(user(`${quoted}\n\nwhy?`), null, 100)).toBe(blockWeight(user("why?"), null, 100));
+    // Past the fold a message weighs the same however long it runs on.
+    const lines = (n: number) => Array.from({ length: n }, (_, i) => `line ${i}`).join("\n");
+    expect(blockWeight(user(lines(200)), null, 100)).toBe(blockWeight(user(lines(60)), null, 100));
+    expect(blockWeight(user(lines(60)), null, 100)).toBe(USER_FOLD_LINES + 3);
+    // Short of it, by its own length.
+    expect(blockWeight(user(lines(8)), null, 100)).toBeLessThan(blockWeight(user(lines(12)), null, 100));
   });
 });
 

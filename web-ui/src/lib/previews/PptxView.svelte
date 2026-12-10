@@ -1468,7 +1468,7 @@
   /** A `#slide=N&xywh=` reveal, outlined while its slide is on the stage. */
   let revealed = $state.raw<{ slide: number; region: Region & { percent?: boolean } } | null>(null);
   let boxEl = $state<HTMLDivElement | null>(null);
-  const CHIP_W = 170;
+  const CHIP_W = 200;
   const CHIP_H = 28;
 
   /** The current slide's shapes, read once per slide per deck. */

@@ -443,6 +443,7 @@ describe("events-bus: /ws/events frames through EventsSocket", () => {
       onBrowserOpen: (open) => seen.push({ kind: "browser_open", detail: open }),
       onBrowserRequest: (req) => seen.push({ kind: "browser_request", detail: req }),
       onPluginReveal: (reveal) => seen.push({ kind: "plugin_reveal", detail: reveal }),
+      onAssistantShow: (show) => seen.push({ kind: "assistant_show", detail: show }),
       onStatus: () => {},
       onFatal: (message) => seen.push({ kind: "fatal", detail: message }),
     };
@@ -498,6 +499,20 @@ describe("events-bus: /ws/events frames through EventsSocket", () => {
         {
           kind: "plugin_reveal",
           detail: expect.objectContaining({ plugin: "genomespy", view: "data", file: "reads/tp53.bam", args: {} }),
+        },
+      ]),
+    assistant_show_file: (seen) =>
+      expect(seen).toEqual([
+        {
+          kind: "assistant_show",
+          detail: { sessionId: "s-chat1", workspaceId: "w1", path: "/work/proj/src/align.py", line: 42, target: null },
+        },
+      ]),
+    assistant_show_session: (seen) =>
+      expect(seen).toEqual([
+        {
+          kind: "assistant_show",
+          detail: { sessionId: "s-chat1", workspaceId: "w1", path: null, line: null, target: "s-chat2" },
         },
       ]),
     plugin_view: (seen) => expect(seen).toEqual([{ kind: "platform", detail: "view" }]),

@@ -241,7 +241,7 @@
   let pickGen = 0;
   /** Crop raster long-side cap (past it a model downsamples anyway). */
   const CROP_CAP = 1568;
-  const CHIP_W = 170;
+  const CHIP_W = 200;
   const CHIP_H = 28;
 
   function viewportOrigin(): Point | null {

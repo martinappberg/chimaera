@@ -108,6 +108,8 @@
   import { EmbedResolver } from "./embeds";
   import { splitPageMessage } from "../shared/pageMessage";
   import { parseThreadContext } from "./threadContext";
+  import { askAssistant, assistantNear, assistantUi } from "../assistant/assistantState.svelte";
+  import { parseAssistantMessage } from "../assistant/context";
   import { HoverTargets } from "./hoverTargets";
   import { isMissing, rawUrl, resolveFile, resolveTargets } from "../shared/embed/embed";
   import { HoverPreviews } from "../previews/doc/hoverController.svelte";
@@ -150,6 +152,9 @@
   import { sameFile } from "../workspace/sameFile.svelte";
   import { activeSelection, clearSelection, setSelection } from "../shared/reference";
   import SelectionReply from "./SelectionReply.svelte";
+  import ReplyMarks from "./ReplyMarks.svelte";
+  import UserFold from "./UserFold.svelte";
+  import { findPassageBlock, publishQuotes, type DraftQuote } from "./replyMarks";
   import { insertReplyTags, openItemTag, quoteTag } from "./replyTags";
   import { get } from "svelte/store";
   import { skillBlocksForText, type ComposerCommand } from "./composer";
@@ -199,6 +204,9 @@
     /** Workspace terminals for @term: mention grants. */
     terminals?: TerminalOption[];
     onOpenTerminal?: (id: string) => void;
+    /** No header row (agent, model, mode, effort): the host shows the
+     *  conversation alone and offers those elsewhere (chi). */
+    bare?: boolean;
     /** What the pane shows of this session in the header: its
      *  links and its changed files (the layout owns both). */
     headerContext?: Snippet;
@@ -237,6 +245,7 @@
   let {
     session,
     focused,
+    bare = false,
     visible = true,
     terminals = [],
     onOpenTerminal,
@@ -1390,6 +1399,9 @@
   async function revealFindMessage(uid: number): Promise<HTMLElement | null> {
     const index = store.blocks.findIndex((block) => block.uid === uid);
     if (index < 0 || !visible || transcriptEl === null) return null;
+    // A folded message of the user's own opens: what is looked for may be
+    // under the fold.
+    if (store.blocks[index].kind === "user") unfoldedUsers.add(uid);
     atBottom = false;
     // A jump is newer intent than a follow still queued (a first mount's
     // land-at-bottom is forced, so it would ignore `atBottom` and undo this).
@@ -3421,6 +3433,14 @@
     /required MCP servers failed to initialize:\s*chimaera:/i.test(store.fatalError ?? ""));
   const mcpSetting = chimaeraMcpSettingId(agentKind);
   const mastermindNeedsMcp = $derived(isMastermind(session));
+  /** The reply box's side question: the passage and the words go to the
+   *  workspace assistant, this chat untouched. */
+  function askAside(passage: string, typed: string, from?: Element): void {
+    const name = displayName(session);
+    askAssistant(typed, { where: `agent ${name} (${session.id})`, text: passage, label: name });
+    const box = from?.getBoundingClientRect();
+    if (box !== undefined && !assistantUi.attached) assistantNear.at = { x: box.left, y: box.bottom + 8 };
+  }
   let mcpRetrying = $state(false);
   let mcpRetryError = $state<string | null>(null);
 
@@ -3457,9 +3477,67 @@
   }
   /** A reply typed at a selection: the passage's tag and the words, on a
    *  new line of this view's draft. */
-  function replyToPassage(passage: string, typed: string): void {
+  function replyToPassage(passage: string, typed: string, range: Range): void {
     const tag = quoteTag(passage);
-    if (tag !== null) insertReplyTags(session.id, [tag], { trailing: typed, view: quoteOwner });
+    if (tag === null) return;
+    marksApi?.add(tag.whole, range);
+    insertReplyTags(session.id, [{ ...tag, from: session.id }], { trailing: typed, view: quoteOwner });
+  }
+
+  // --- a reply's passages: marked while drafted, led back to once sent ----
+  let marksApi = $state<ReplyMarks>();
+  /** What the draft's quote tags stand for, as the composer tells it; null
+   *  until it has. */
+  let draftQuotes = $state.raw<DraftQuote[] | null>(null);
+  // Told to the window: each passage is marked in the transcript it was
+  // selected in, which for kai's docked composer is another chat's.
+  $effect(() => {
+    const quotes = composerDisabled ? null : draftQuotes;
+    if (quotes === null) return;
+    publishQuotes(quoteOwner, { session: session.id, quotes });
+    return () => publishQuotes(quoteOwner, null);
+  });
+  /** The user's own long messages the reader unfolded (`UserFold`), kept
+   *  here so a row the window unmounts comes back as it was left. */
+  const unfoldedUsers = new SvelteSet<number>();
+  function setUnfolded(uid: number, open: boolean): void {
+    if (open) {
+      unfoldedUsers.add(uid);
+      return;
+    }
+    // Folding from the end of a long message takes most of it away above
+    // the control just pressed: keep that control where it was on screen.
+    const control = () => columnEl?.querySelector<HTMLElement>(`[data-block-uid="${uid}"] .fold-toggle`) ?? null;
+    const was = control()?.getBoundingClientRect().top;
+    unfoldedUsers.delete(uid);
+    if (was === undefined) return;
+    void tick().then(() => {
+      const now = control()?.getBoundingClientRect().top;
+      if (now === undefined || transcriptEl === null || Math.abs(now - was) < 1) return;
+      transcriptEl.scrollTop += now - was;
+      pinReadingAnchor();
+    });
+  }
+
+  /** A sent quote tag's way back: bring the passage it quotes into view and
+   *  mark it for a moment. `before`: where the reply stands in the
+   *  conversation (the passage came earlier). A passage that is gone
+   *  (rewound, compacted) leaves the tag doing nothing. */
+  async function leadBack(passage: string, before: number): Promise<void> {
+    const words = passage.replace(/…\s*$/, "");
+    const uid = findPassageBlock(store.blocks, words, before);
+    if (uid === null) return;
+    const row = await revealFindMessage(uid);
+    if (row === null) return;
+    const range = marksApi?.flash(row, words) ?? null;
+    let last: DOMRect | null = null;
+    if (range !== null) for (const rect of range.getClientRects()) if (rect.width > 0) last = rect;
+    if (last === null || transcriptEl === null) return;
+    // Only when the passage sits outside the view the row's jump left.
+    const view = transcriptEl.getBoundingClientRect();
+    if (last.top >= view.top + 24 && last.bottom <= view.bottom - 24) return;
+    transcriptEl.scrollTop += last.top + last.height / 2 - (view.top + view.height / 2);
+    pinReadingAnchor();
   }
 </script>
 
@@ -3494,7 +3572,7 @@
     running={subagentState?.running ?? null}
     onOpenParent={subagent.onOpenParent}
   />
-  {:else}
+  {:else if !bare}
   <ChatHeader
     {store}
     {agentKind}
@@ -3740,7 +3818,10 @@
              daemon): the parent's lines behind one closed line, as plain
              text, then the user's own words, if any. -->
         {@const threadContext = block.origin === "thread" ? parseThreadContext(block.text) : null}
-        {@const shownText = pageSent?.body ?? threadContext?.body ?? block.text}
+        <!-- The assistant's own chat: what the window showed rides ahead of
+             every question (`assistant/context.ts`); show the words. -->
+        {@const asideSent = mastermindNeedsMcp ? parseAssistantMessage(block.text) : null}
+        {@const shownText = pageSent?.body ?? threadContext?.body ?? asideSent?.body ?? block.text}
         <div class="msg user" data-block-index={item.index} data-block-uid={block.uid}>
           {#if threadContext !== null}
             <details class="thread-context">
@@ -3753,6 +3834,9 @@
           {/if}
           {#if threadContext === null || threadContext.body !== ""}
           <div class="bubble-row">
+            <!-- chi is spun off with a brief (the assistant area), never
+                 forked or rewound: it is not a line of work of its own. -->
+            {#if !mastermindNeedsMcp}
             <button
               class="message-action fork-btn"
               title={threadsOn
@@ -3777,15 +3861,16 @@
                 ↺
               </button>
             {/if}
+            {/if}
             {#if pictureOnly}
               {@render sentImages(block.attachmentPaths)}
             {:else}
               <div class="bubble">
                 {#if agentKind === "claude" && block.checkpoint?.id}
                   <ModSite {mods} component="UserMessage" instanceId={block.checkpoint.id} active={visible && $pageVisible} props={{ text: shownText, origin: { kind: block.origin ? "unclassified" : "composer" }, isExpanded: true }}>
-                    {#snippet children(draw)}<UserText {terminals} {onOpenTerminal} text={typeof draw.text === "string" ? draw.text : shownText} onOpenPath={openProsePath} resolvePaths={prosePaths} openQuestions={store.openQuestions} />{/snippet}
+                    {#snippet children(draw)}<UserFold bind:open={() => unfoldedUsers.has(block.uid), (open) => setUnfolded(block.uid, open)}><UserText {terminals} {onOpenTerminal} text={typeof draw.text === "string" ? draw.text : shownText} onOpenPath={openProsePath} resolvePaths={prosePaths} openQuestions={store.openQuestions} onQuote={(passage) => void leadBack(passage, item.index)} /></UserFold>{/snippet}
                   </ModSite>
-                {:else}<UserText {terminals} {onOpenTerminal} text={shownText} onOpenPath={openProsePath} resolvePaths={prosePaths} openQuestions={store.openQuestions} />{/if}
+                {:else}<UserFold bind:open={() => unfoldedUsers.has(block.uid), (open) => setUnfolded(block.uid, open)}><UserText {terminals} {onOpenTerminal} text={shownText} onOpenPath={openProsePath} resolvePaths={prosePaths} openQuestions={store.openQuestions} onQuote={(passage) => void leadBack(passage, item.index)} /></UserFold>{/if}
               </div>
             {/if}
           </div>
@@ -3861,8 +3946,8 @@
             text={item.block.text}
             sentAtMs={item.block.sentAtMs}
             nowMs={messageTimeNowMs}
-            onFork={readOnly ? undefined : () => askFork(item.block, item.index)}
-            onRewind={readOnly || rewindTo === undefined ? undefined : () => askRewind(rewindTo, true)}
+            onFork={readOnly || mastermindNeedsMcp ? undefined : () => askFork(item.block, item.index)}
+            onRewind={readOnly || mastermindNeedsMcp || rewindTo === undefined ? undefined : () => askRewind(rewindTo, true)}
             rewindTitle={agentKind === "claude"
               ? "rewind to here (restores files; optionally forks the conversation)"
               : "rewind the conversation to here"}
@@ -4215,12 +4300,15 @@
                 {@render sentImages(send.attachmentPaths)}
               {:else}
                 <div class="bubble">
-                  <UserText {terminals} {onOpenTerminal}
-                    text={pendingText(send)}
-                    onOpenPath={openProsePath}
-                    resolvePaths={prosePaths}
-                    openQuestions={store.openQuestions}
-                  />
+                  <UserFold>
+                    <UserText {terminals} {onOpenTerminal}
+                      text={pendingText(send)}
+                      onOpenPath={openProsePath}
+                      resolvePaths={prosePaths}
+                      openQuestions={store.openQuestions}
+                      onQuote={(passage) => void leadBack(passage, store.blocks.length)}
+                    />
+                  </UserFold>
                 </div>
               {/if}
               {#if send.state === "queued" && !readOnly && supports("cancel_queued")}
@@ -4301,8 +4389,17 @@
 
   {#if visible && !composerDisabled}
     <!-- Floats on the chat root, never in .column (the reading anchor). -->
-    <SelectionReply column={columnEl} scroller={transcriptEl} host={chatEl} onSelection={publishQuote} onReply={replyToPassage} />
+    <SelectionReply column={columnEl} scroller={transcriptEl} host={chatEl} onSelection={publishQuote} onReply={replyToPassage} onSide={assistantUi.available && !mastermindNeedsMcp ? askAside : undefined} />
   {/if}
+
+  <!-- The draft's quoted passages, marked; a sent quote's brief mark. -->
+  <ReplyMarks
+    bind:this={marksApi}
+    sessionId={session.id}
+    column={columnEl}
+    ready={draftQuotes !== null}
+    blocks={() => store.blocks}
+  />
 
   {#snippet agentsTray(embedded: boolean, shown = true)}
     <AgentsTray
@@ -4522,13 +4619,14 @@
     slashCommands={composerCommands}
     workspaceId={session.workspace_id ?? null}
     {terminals}
-    context={session.git ? branchContext : undefined}
+    context={session.git && !mastermindNeedsMcp ? branchContext : undefined}
     contextEnd={sameFile.notesFor(session.id).length > 0 ? fileNotice : undefined}
     {focused}
     {visible}
     {onSubmit}
     {voiceTerms}
     onDraftState={(active) => (composerEngaged = active)}
+    onQuoteTags={(quotes) => (draftQuotes = quotes)}
     onInterrupt={interrupt}
     {stopConfirm}
     onCycleMode={cycleMode}

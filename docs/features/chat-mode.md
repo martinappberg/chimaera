@@ -635,7 +635,7 @@ unused week reads 0%); an
   click, and a block still streaming has no button (`chat/runCommand.ts`; App's `runOnce`).
 - **Quote part of a reply back to the agent.** Select any text in the transcript — a sentence of a
   reply, a few table rows, a line of tool output — and only a small round comment icon ("Reply to
-  this") appears at the selection's end, in the gutter when there is room
+  this") appears just under the selection's end, where the eye is
   (`SelectionReply.svelte`; it replaced the earlier "`>` quote in reply" chip). It covers nothing
   and changes nothing about the selection, so copying and Shift+arrows work as before. A click (or
   Enter / Space on it) opens a small reply box there: the passage, "Reply here" and the return
@@ -646,15 +646,55 @@ unused week reads 0%); an
   of cells; control characters become spaces, blank-line runs fold, capped at 8 KB
   (`composeChatQuote`). Never sent by itself, and never to another agent: a chat that can't take
   a message (exited, degraded, read-only) offers no icon. Escape, a press elsewhere or a new
-  selection removes it; Escape from the box gives the selection back. A sent message shows its
-  quoted lines (`>`-led) muted, markers kept, so the question stands apart. Copying a passage and
-  pasting it into a *terminal* agent tags it ` [from <chat> reply] ` (copy provenance). Where:
-  `SelectionReply.svelte` (floats on the chat root — not in the column, whose children the
-  reading anchor walks as a stack), `replyTags.ts` (the tag forms and their expansion on send),
+  selection removes it; Escape from the box gives the selection back. Copying a passage and
+  pasting it into a *terminal* agent tags it ` [from <chat> reply] ` (copy provenance).
+  - **The passage stays marked while its reply is being written.** For as long as a quote tag is
+    in the unsent draft, the passage it quotes stays highlighted in the transcript. Nothing
+    sits on the marked text (a × at its end was tried and taken out: Martin regretted it); the
+    passage is let go by deleting its tag in the draft. Sending, deleting the tag or clearing
+    the draft ends the mark, because the draft is the one owner: every chat
+    composer in the window says which passages its tags quote (`onQuoteTags` →
+    `replyMarks.ts` `publishQuotes`), and a mark exists only for one of those. Several tags each
+    keep their own mark. The mark follows the tag, not the composer: a tag remembers the chat
+    its passage came from (`from`, saved with the draft), and that chat's transcript marks it
+    wherever it is mounted, so a passage handed to kai's docked pane stays marked in the chat
+    it was selected in while the tag sits in kai's draft. A mark is a range painted by the CSS Custom
+    Highlight API, so the message's DOM is never touched; a range dies when the transcript's
+    window unmounts its row (or a streaming reply re-renders it), and is found again when the row
+    is back, by where it was made (block uid and offset) and its words, so the same sentence
+    twice in a transcript marks the one that was selected. After a reload, or for a tag the
+    reference chord made, there is no such memory and the mark is found by its words alone.
+  - **A sent reply looks like what was composed and leads back.** A sent message (waiting or
+    delivered) draws each quoted passage as the tag the composer showed, the words about it after
+    it on the same line, not as a block of `>` lines; the agent still got the quoted lines, and a
+    copy of the message gives them back. The whole passage is in the tag's tooltip. Activating a
+    tag scrolls to the passage it quotes and marks it for a moment: the nearest earlier message
+    that holds those words is found in the retained conversation (compared by letters and digits
+    only, since a selection reads rendered Markdown and the block holds its source), its page is
+    mounted, and the passage is marked there. A passage that is gone (rewound, compacted,
+    trimmed) or was quoted from a row that is not a message leaves the tag doing nothing. A
+    sent message cannot tell a tag's quote from a blockquote the user typed, so both draw as a
+    tag.
+
+  Where: `SelectionReply.svelte` (floats on the chat root — not in the column, whose children the
+  reading anchor walks as a stack), `ReplyMarks.svelte` (the draft's marks and the way
+  back's brief mark), `replyMarks.ts` / `replyMarksDom.ts` (finding a passage again: the pure
+  half and the DOM half), `replyTags.ts` (the tag forms, their expansion on send, and
+  `sentTagSegments`, which cuts a sent message back into tags and words),
   `ChatView.svelte` (publishes the selection), `quoteSelection.ts` (the DOM helpers),
   `shared/reference.ts` (`ChatSelection`, `composeChatQuote`, `quoteRuns`), `App.svelte`
   (`refTargetSession`, `referenceSelection`), `composerBus.ts` + `composer.ts`
   (`draftWithInsert`), `UserText.svelte`.
+- **A long message of your own folds.** A sent message of the user's that runs past 14 lines (as
+  it wraps in the pane) shows its first 10, the last of them fading out, with a quiet "Show
+  more" under them; "Show less" folds it again and stays where it was pressed, so the reader is
+  not thrown down the transcript. Nothing appears or moves on hover. The whole text stays in the
+  page while folded, so copying the transcript and find still reach it, and find opens the
+  message it lands in. What was unfolded is remembered for as long as the chat's view lives, so
+  a row the transcript's window unmounts comes back as it was left. Waiting messages fold the
+  same way. Agents' replies never fold. Where: `UserFold.svelte` (measures, before the first
+  paint), `userFold.ts` (the two numbers, shared with `heightModel.ts` so an unmounted message
+  weighs what its row will draw), `ChatView.svelte` (`unfoldedUsers`, `setUnfolded`).
 - **Hydration + history window.** A fresh attach folds replay into the reducer behind one quiet
   "loading recent conversation" state until the advertised journal `head` arrives; it then mounts
   the newest 64 blocks bottom-anchored in one paint, rather than visibly growing from the oldest
@@ -1007,7 +1047,9 @@ unused week reads 0%); an
     nothing and changes nothing about the selection. A click (or Enter / Space on it) opens a
     reply box there with the passage and "Reply here". Enter puts the passage as a quote tag
     (`“⟨first words⟩…`) and the typed words on a new line of this chat's draft; it never sends.
-    Escape, a click elsewhere or a new selection removes the icon.
+    Escape, a click elsewhere or a new selection removes the icon. The passage stays marked
+    while its tag is in the draft, and the sent tag leads back to it
+    ([quoting a reply](#the-transcript)).
   - **The links** scroll the transcript to the "Left open for you" block of the turn that raised
     the item ("asked at") or the newest block that lists it ("changed at"), and mark it for a
     moment, like Find (`openReveal.svelte.ts`). While that turn is still running there is no block
@@ -1436,7 +1478,9 @@ message lookup, and `ChatView.svelte::revealFindMessage` mounts the target's
 ordinary bounded transcript page by stable block uid. It never renders the whole
 history or changes the journal. Streaming refreshes results at a bounded cadence
 without moving the reader, and finding a reply at the live edge keeps that reply
-streaming. Closing or hiding the view clears marks and pending search work.
+streaming. Closing or hiding the view clears marks and pending search work. A
+long message of the user's own that is folded opens when find lands in it, so a
+match under the fold is shown.
 
 ---
 

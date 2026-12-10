@@ -37,6 +37,11 @@ export type ReplyTagKind = "open" | "quote";
 export interface ReplyTag {
   short: string;
   whole: string;
+  /** A quote tag's source: the session whose transcript the passage was
+   *  selected in, when that is known. The passage is kept marked there
+   *  while the tag is in a draft, whichever chat's draft it is
+   *  (`replyMarks.ts`). Never sent. */
+  from?: string;
 }
 
 /** Which kind of tag a short form is, by its mark; null for any other
@@ -124,7 +129,7 @@ export function insertReplyTags(
   // The composer builds the lines from the short forms it gives the tags
   // (`build`), so a renamed one never touches the words.
   insertIntoComposer(sessionId, tagLines(tags.map((t) => t.short), trailing), "line", opts.view, undefined, {
-    tags: tags.map((t) => ({ short: t.short, whole: t.whole })),
+    tags: tags.map((t) => (t.from !== undefined ? { short: t.short, whole: t.whole, from: t.from } : { short: t.short, whole: t.whole })),
     build: { trailing },
     caret: "firstLine",
   });
@@ -134,21 +139,29 @@ export function insertReplyTags(
  *  "you closed it"): never a blockquote the user wrote. */
 const SENT_TAG = /^> (.+?) \((?:you recommended: .+|you went with: .+|you closed it(?:; you had recommended: .+)?)\)$/;
 
-export type SentSegment = { text: string } | { tag: string; line: string };
+export type SentSegment =
+  | { text: string }
+  | { tag: string; line: string }
+  | { quote: string; short: string; line: string };
+
+/** A line of a quoted passage, as `composeChatQuote` writes them. */
+const QUOTED = /^>(?: |$)/;
 
 /**
- * A sent message cut at the open-item lines its tags produced, so the
- * bubble can draw each as the pill the composer showed (`tag`: the
- * question; `line`: what the agent got), with the user's words after it on
- * the same line. A tag expands to its line, a blank line (so Markdown never
- * reads the words as part of the quote), then the words; that blank line,
- * or the single break of a message sent before it existed, is dropped.
- * Everything else is text, as sent.
+ * A sent message cut at the lines its reply tags produced, so the bubble
+ * can draw each as the pill the composer showed, with the user's words
+ * after it on the same line: an open item's line (`tag`: the question), or
+ * a quoted passage (`quote`: its words; `short`: the tag's short form).
+ * `line` is what the agent got. A tag expands to its lines, a blank line
+ * (so Markdown never reads the words as part of the quote), then the words;
+ * that blank line, or the single break of a message sent before it existed,
+ * is dropped. Everything else is text, as sent.
  *
- * `known`: the questions of the open items this chat has had. A line is a
- * tag only when its question is one of them, so a blockquote the user
- * happened to write in the same shape stays text. Without it (no chat to
- * ask), the shape alone decides.
+ * `known`: the questions of the open items this chat has had. A line is an
+ * open item's only when its question is one of them (without it, no chat to
+ * ask, the shape alone decides); any other run of `>` lines is a quoted
+ * passage, the user's own blockquote included: a sent message cannot tell
+ * them apart, and both read as what they quote.
  */
 export function sentTagSegments(text: string, known?: ReadonlySet<string>): SentSegment[] {
   const out: SentSegment[] = [];
@@ -158,6 +171,7 @@ export function sentTagSegments(text: string, known?: ReadonlySet<string>): Sent
     const m = SENT_TAG.exec(line);
     return m !== null && (known === undefined || known.has(m[1])) ? m[1] : null;
   };
+  const quoted = (line: string | undefined): boolean => line !== undefined && QUOTED.test(line);
   let buf = "";
   const flush = () => {
     if (buf !== "") out.push({ text: buf });
@@ -165,22 +179,35 @@ export function sentTagSegments(text: string, known?: ReadonlySet<string>): Sent
   };
   for (let i = 0; i < lines.length; i++) {
     const tag = tagOf(lines[i]);
-    if (tag === null) {
-      buf += lines[i] + (i === lines.length - 1 ? "" : "\n");
+    // Where the unit that starts at this line ends (exclusive).
+    let end = i + 1;
+    let unit: SentSegment | null = null;
+    if (tag !== null) {
+      unit = { tag, line: lines[i] };
+    } else if (quoted(lines[i])) {
+      while (quoted(lines[end]) && tagOf(lines[end]) === null) end++;
+      const raw = lines.slice(i, end);
+      const passage = raw.map((l) => l.replace(/^> ?/, "")).join("\n");
+      const short = quoteTag(passage)?.short;
+      if (short !== undefined) unit = { quote: passage, short, line: raw.join("\n") };
+    }
+    if (unit === null) {
+      for (let k = i; k < end; k++) buf += lines[k] + (k === lines.length - 1 ? "" : "\n");
+      i = end - 1;
       continue;
     }
     flush();
-    out.push({ tag, line: lines[i] });
+    out.push(unit);
     // What follows: the words (after the expansion's blank line, or right
     // under it in an older message) join the pill's line; a next tag, a
     // real paragraph break or the end keep a break.
-    let j = i + 1;
+    let j = end;
     if (lines[j] === "" && lines[j + 1] !== undefined && lines[j + 1] !== "") j += 1;
     if (j >= lines.length) {
       i = j - 1;
       continue;
     }
-    if (tagOf(lines[j]) !== null) {
+    if (tagOf(lines[j]) !== null || quoted(lines[j])) {
       buf = "\n";
       i = j - 1;
     } else if (lines[j] === "") {
@@ -193,4 +220,13 @@ export function sentTagSegments(text: string, known?: ReadonlySet<string>): Sent
   }
   flush();
   return out;
+}
+
+/** A sent message as the bubble shows it, for weighing its height: each
+ *  quoted passage is one pill, whatever it quotes. */
+export function sentShownText(text: string): string {
+  if (!text.includes(">")) return text;
+  return sentTagSegments(text)
+    .map((s) => ("text" in s ? s.text : "tag" in s ? s.tag : s.short))
+    .join("");
 }

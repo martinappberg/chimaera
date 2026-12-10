@@ -760,7 +760,7 @@
   let published: FileSelection | null = null;
   /** Cmd+C's text rides along (copy provenance) only for modest blocks. */
   const PROVENANCE_MAX_CELLS = 5_000;
-  const CHIP_W = 170;
+  const CHIP_W = 200;
 
   /** RFC 7111 counts a header line as row 1: every spreadsheet grid and a
    *  delimited file unless its format has none (BED, SAM, GFF). */

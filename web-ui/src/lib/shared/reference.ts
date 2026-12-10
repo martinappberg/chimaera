@@ -128,6 +128,37 @@ export function setReferenceHandler(fn: ReferenceHandler | null): void {
   handler = fn;
 }
 
+/** Whether this window has the workspace assistant (chi) to take a
+ *  selection: every reference affordance draws a χ beside itself while it
+ *  does. The app keeps it and registers what the χ does. */
+export const chiAvailable = writable(false);
+/** Where the χ that was pressed is: chi opens by it. */
+export interface ChiAt {
+  x: number;
+  y: number;
+}
+/** `held`: the selection exists only for this call (a one-click spot), so
+ *  the handler must take it now rather than read it again later. */
+type ChiHandler = (at?: ChiAt, held?: boolean) => void;
+let chiHandler: ChiHandler | null = null;
+export function setChiHandler(fn: ChiHandler | null): void {
+  chiHandler = fn;
+}
+/** The χ beside a reference affordance: take the active selection to chi. */
+export function requestChi(from?: Element | null): void {
+  const box = from?.getBoundingClientRect();
+  chiHandler?.(box !== undefined ? { x: box.left, y: box.bottom + 8 } : undefined);
+}
+
+/** The χ beside a one-click affordance (a notebook cell, a slide): publish
+ *  `sel`, hand it to chi, and drop it again, as `referenceNow` does. */
+export function chiNow(owner: unknown, sel: SelectionSource, from?: Element | null): void {
+  const box = from?.getBoundingClientRect();
+  setSelection(owner, sel);
+  chiHandler?.(box !== undefined ? { x: box.left, y: box.bottom + 8 } : undefined, true);
+  clearSelection(owner);
+}
+
 /** Invoked by every affordance (buttons and the chord alike). */
 export function requestReference(): void {
   handler?.();
@@ -507,4 +538,17 @@ if (import.meta.env.DEV) {
   ]) {
     ok(!/[\r\n]/.test(composed), "composed references never contain newlines (never submit)");
   }
+}
+
+/** The passage a box hands to kai after the page's own selection is gone
+ *  (the chat's reply box has the keyboard by then): kai marks this range
+ *  instead of reading the selection. Taken once. */
+let handed: Range | null = null;
+export function handRange(range: Range | null): void {
+  handed = range;
+}
+export function takeHandedRange(): Range | null {
+  const r = handed;
+  handed = null;
+  return r;
 }

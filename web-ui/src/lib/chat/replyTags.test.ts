@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { draftWithInsert } from "./composer";
-import { adoptTags, openItemTag, quoteTag, replyTagKind, sentTagSegments, tagLines } from "./replyTags";
+import { adoptTags, openItemTag, quoteTag, replyTagKind, sentShownText, sentTagSegments, tagLines } from "./replyTags";
 import { expandUploadMentions, renameTags, settleEdit, snapRange, tagTypingTarget, tokenSpans, type UploadTokens } from "./uploadTokens";
 
 const batch = openItemTag({ question: "Which batch correction?", pick: "Harmony" });
@@ -195,7 +195,7 @@ describe("a sent message's tag lines", () => {
     ]);
   });
 
-  it("reads the settled forms, and never touches the user's own quote", () => {
+  it("reads the settled forms; a question this chat never had is a plain quote", () => {
     const went = openItemTag({ question: "Drop them?", pick: "yes", settled: "decided" }).whole;
     const closed = openItemTag({ question: "Min genes?", pick: "", settled: "dropped" }).whole;
     expect(sentTagSegments(`${went}\n\n${closed}`, known)).toEqual([
@@ -203,11 +203,41 @@ describe("a sent message's tag lines", () => {
       { text: "\n" },
       { tag: "Min genes?", line: closed },
     ]);
-    const own = "> a quote I wrote (with parentheses)\nmy words";
-    expect(sentTagSegments(own, known)).toEqual([{ text: own }]);
-    expect(sentTagSegments("> Keep it?", known)).toEqual([{ text: "> Keep it?" }]);
-    // The tag's shape, but a question this chat never had: the user's text.
+    // The tag's shape, but a question this chat never had: a quoted passage.
     const typed = "> Is it fine (you recommended: yes)\nreally";
-    expect(sentTagSegments(typed, known)).toEqual([{ text: typed }]);
+    expect(sentTagSegments(typed, known)).toEqual([
+      { quote: "Is it fine (you recommended: yes)", short: "“Is it fine (you recommended: yes)”", line: "> Is it fine (you recommended: yes)" },
+      { text: " really" },
+    ]);
+  });
+
+  it("draws a quoted passage as the tag the composer showed, its words on the same line", () => {
+    const two = quoteTag("line one\n\nline two")!;
+    const sent = expandUploadMentions(`${quote.short} why is that?\n${two.short} and this`, tokensWith(quote, two));
+    expect(sent).toBe(`${quote.whole}\n\nwhy is that?\n${two.whole}\n\nand this`);
+    expect(sentTagSegments(sent, known)).toEqual([
+      { quote: passage, short: quote.short, line: quote.whole },
+      { text: " why is that?\n" },
+      { quote: "line one\n\nline two", short: two.short, line: two.whole },
+      { text: " and this" },
+    ]);
+  });
+
+  it("quotes back to back, beside an open item, and a bare marker", () => {
+    const tokens = tokensWith(quote, batch);
+    expect(sentTagSegments(expandUploadMentions(`${quote.short} \n${batch.short} ok`, tokens), known)).toEqual([
+      { quote: passage, short: quote.short, line: quote.whole },
+      { text: "\n" },
+      { tag: "Which batch correction?", line: batch.whole },
+      { text: " ok" },
+    ]);
+    // Nothing quoted: the text as sent. A `>` that leads no quote stays too.
+    expect(sentTagSegments(">\nwords", known)).toEqual([{ text: ">\nwords" }]);
+    expect(sentTagSegments("a >b\n>c", known)).toEqual([{ text: "a >b\n>c" }]);
+  });
+
+  it("weighs a sent message as the bubble shows it", () => {
+    expect(sentShownText("plain words")).toBe("plain words");
+    expect(sentShownText(`${quote.whole}\n\nwhy?`)).toBe(`${quote.short} why?`);
   });
 });

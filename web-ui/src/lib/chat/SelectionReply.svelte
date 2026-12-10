@@ -1,6 +1,8 @@
 <script lang="ts">
+  import { handRange, requestChi } from "../shared/reference";
   import { tick } from "svelte";
   import { quotableRange } from "./quoteSelection";
+  import { markRange } from "./replyMarksDom";
 
   /**
    * Replying to a transcript selection, in two steps. After the selection, a
@@ -11,7 +13,9 @@
    * box: the passage (two lines at most, behind a rule), a one-line "Reply
    * here", the return-key hint. Enter puts the passage's quote tag and the
    * words typed on a new line of this chat's draft (`replyTags.ts`); Enter
-   * with nothing typed puts the tag alone.
+   * with nothing typed puts the tag alone. The passage stays marked while
+   * the box is open and, after it, while its tag is in the draft
+   * (`ReplyMarks.svelte`).
    *
    * Escape, a press elsewhere or a new selection removes the button; Escape
    * from the box gives the selection back. Both follow the selection as the
@@ -27,12 +31,17 @@
     host: HTMLElement | null;
     /** The selection changed: its text, or null once there is none. */
     onSelection: (text: string | null) => void;
-    /** Reply to the passage with what was typed ("" for the tag alone). */
-    onReply: (passage: string, typed: string) => void;
+    /** Reply to the passage with what was typed ("" for the tag alone);
+     *  `range`: where the passage is, for the mark the draft keeps on it. */
+    onReply: (passage: string, typed: string, range: Range) => void;
+    /** Ask the workspace assistant about the passage instead (⌘/Ctrl+Enter);
+     *  absent where there is no assistant to ask. */
+    onSide?: (passage: string, typed: string, from?: Element) => void;
   }
-  let { column, scroller, host, onSelection, onReply }: Props = $props();
+  let { column, scroller, host, onSelection, onReply, onSide }: Props = $props();
 
   const WIDTH = 400;
+  const sideChord = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘Enter" : "Ctrl+Enter";
   const GAP = 8;
   const ICON = 26;
 
@@ -43,7 +52,7 @@
   let pos = $state<{ x: number; y: number } | null>(null);
   let typed = $state("");
   let root = $state<HTMLElement | null>(null);
-  let input = $state<HTMLInputElement | null>(null);
+  let input = $state<HTMLTextAreaElement | null>(null);
   /** A press inside is under way: its focus change is no new selection. */
   let pressing = false;
   /** A drag selection is under way: the button waits for its end. */
@@ -57,23 +66,12 @@
   /** Typing into the box takes focus, and with it the page's selection: the
    *  passage stays marked by a highlight of its own while the box has it
    *  (the CSS Custom Highlight API; without it, nothing is marked). */
-  // One registry name for every chat view (the CSS names it statically);
-  // each view adds and removes only its own range, so two split panes never
-  // clear each other's mark.
-  const HIGHLIGHT = "chat-reply-passage";
-  type RangeSet = { add(r: Range): void; delete(r: Range): boolean; size: number };
+  // Once the reply is in the draft, the mark is `ReplyMarks.svelte`'s to
+  // keep (the same highlight, so nothing blinks between the two).
   $effect(() => {
     const range = open?.range;
-    const registry = typeof CSS !== "undefined" ? (CSS as { highlights?: Map<string, RangeSet> }).highlights : undefined;
-    const Highlight = (globalThis as { Highlight?: new (...ranges: Range[]) => RangeSet }).Highlight;
-    if (!expanded || range === undefined || registry === undefined || Highlight === undefined) return;
-    const shared = registry.get(HIGHLIGHT) ?? new Highlight();
-    shared.add(range);
-    registry.set(HIGHLIGHT, shared);
-    return () => {
-      shared.delete(range);
-      if (shared.size === 0 && registry.get(HIGHLIGHT) === shared) registry.delete(HIGHLIGHT);
-    };
+    if (!expanded || range === undefined) return;
+    return markRange(range);
   });
 
   function close(): void {
@@ -83,10 +81,9 @@
     typed = "";
   }
 
-  /** The button: off the text where the pane has room for it — in the
-   *  gutter right of the transcript's rows, level with the selection's last
-   *  line — else just past the selection's end, below-right of its last
-   *  line. The box: under the last line, as wide as fits, from where the
+  /** The button: just past the selection's end, below-right of its last
+   *  line (never out in the rows' gutter: that is far from where the user
+   *  is looking). The box: under the last line, as wide as fits, from where the
    *  selection ends unless that would run past the rows' right edge. Null
    *  while the selection is scrolled out of view. */
   function place(): void {
@@ -110,13 +107,12 @@
     const width = Math.min(WIDTH, rows.width);
     const height = expanded ? (root?.offsetHeight ?? 84) : ICON;
     const right = Math.min(rows.right, view.right - GAP);
-    const gutter = rows.right + 8 + ICON <= view.right - 4;
-    const x = expanded
-      ? clamp(last.right - ICON, rows.left, right - width)
-      : gutter
-        ? rows.right + 8
-        : clamp(last.right + 2, rows.left, right - ICON);
-    const top = !expanded && gutter ? last.top + (last.height - ICON) / 2 : last.bottom + 4;
+    // The χ (when chi takes side questions) sits beside the icon: one row.
+    const pair = onSide !== undefined ? ICON * 2 + 4 : ICON;
+    // Where the selection ends, as the file views' chip does: the eye is
+    // there, not at the far edge of the rows.
+    const x = expanded ? clamp(last.right - ICON, rows.left, right - width) : clamp(last.right + 2, rows.left, right - pair);
+    const top = last.bottom + 4;
     const y = clamp(top, view.top + GAP, view.bottom - GAP - height);
     const next = { x: x - frame.left, y: y - frame.top };
     if (pos === null || pos.x !== next.x || pos.y !== next.y) pos = next;
@@ -157,10 +153,13 @@
   function submit(): void {
     if (open === null) return;
     const passage = open.text;
+    const range = open.range;
     settled = passage;
     const words = typed.trim();
+    // Before the box closes: the draft's mark takes the passage over while
+    // the box's own is still on it.
+    onReply(passage, words, range);
     close();
-    onReply(passage, words);
   }
 
   /** Gone, and the selection as it was. */
@@ -178,9 +177,34 @@
     }
   }
 
+  /** The side question: the passage and the words go to the assistant, and
+   *  nothing lands in the composer. Needs words: a bare chord does nothing. */
+  function side(): void {
+    if (open === null || onSide === undefined) return;
+    const words = typed.trim();
+    if (words === "") return;
+    const passage = open.text;
+    settled = passage;
+    close();
+    onSide(passage, words);
+  }
+
+  // The field grows with what is typed, up to a few lines, then scrolls.
+  $effect(() => {
+    void typed;
+    const el = input;
+    if (el === null) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+    el.style.overflowY = el.scrollHeight > 160 ? "auto" : "hidden";
+  });
+
   function onInputKey(e: KeyboardEvent): void {
     if (e.isComposing) return;
-    if (e.key === "Enter" && !e.shiftKey) {
+    if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && onSide !== undefined) {
+      e.preventDefault();
+      side();
+    } else if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       submit();
     } else if (e.key === "Escape") {
@@ -276,6 +300,22 @@
       /></svg
     >
   </button>
+  {#if onSide !== undefined}
+    <!-- The same passage, taken to chi (the workspace assistant) instead:
+         a second small button beside the first. -->
+    <button
+      type="button"
+      class="reply-icon chi"
+      class:hidden={pos === null}
+      aria-label="Ask kai about this"
+      title="Ask kai about this"
+      data-chi-ask
+      style:left={pos !== null ? `${pos.x + ICON + 4}px` : undefined}
+      style:top={pos !== null ? `${pos.y}px` : undefined}
+      onpointerdown={(e) => e.preventDefault()}
+      onclick={(e) => requestChi(e.currentTarget)}><span aria-hidden="true">χ</span></button
+    >
+  {/if}
 {:else if open !== null}
   <div
     class="reply-pop"
@@ -289,10 +329,10 @@
   >
     <div class="passage">{open.text.trim()}</div>
     <label class="line">
-      <input
+      <textarea
         bind:this={input}
         bind:value={typed}
-        type="text"
+        rows="1"
         placeholder="Reply here"
         aria-label="Reply to the selected passage"
         autocomplete="off"
@@ -304,10 +344,41 @@
             if (open !== null && !focused() && !pressing) close();
           });
         }}
-      />
-      <span class="enter" title="Enter adds it to your reply" aria-hidden="true">
+      ></textarea>
+      <span
+        class="enter"
+        title={onSide !== undefined
+          ? `Enter adds it to your reply · ${sideChord} asks the assistant instead`
+          : "Enter adds it to your reply"}
+        aria-hidden="true"
+      >
         <svg viewBox="0 0 16 16" width="13" height="13"><path d="M12.5 4v4.5h-8M7 6L4.5 8.5 7 11" /></svg>
       </span>
+      {#if onSide !== undefined}
+        <!-- Reply is the default (Enter); chi is the other way out. -->
+        <button
+          type="button"
+          class="to-chi"
+          data-chi-ask
+          title={`Ask kai instead (${sideChord})`}
+          aria-label="Ask kai instead"
+          onpointerdown={(e) => e.preventDefault()}
+          onclick={(e) => {
+            const from = e.currentTarget;
+            // With or without words: chi takes the passage itself (the
+            // page's selection is already gone while this box has focus).
+            if (open === null || onSide === undefined) return;
+            const passage = open.text;
+            const words = typed.trim();
+            settled = passage;
+            // The box has the keyboard, so the page has no selection left
+            // for kai to mark: hand it the passage's own range.
+            handRange(open.range.cloneRange());
+            close();
+            onSide(passage, words, from);
+          }}><span aria-hidden="true">χ</span></button
+        >
+      {/if}
     </label>
   </div>
 {/if}
@@ -320,6 +391,13 @@
     visibility: hidden;
   }
   /* The quiet first step: a small round button with a comment glyph. */
+  .reply-icon.chi {
+    padding-bottom: 2px;
+    font-family: "STIX Two Math", "Cambria Math", "Times New Roman", Georgia, serif;
+    font-style: italic;
+    font-size: 15px;
+    line-height: 1;
+  }
   .reply-icon {
     position: absolute;
     z-index: 6;
@@ -385,10 +463,12 @@
   }
   .line {
     display: flex;
-    align-items: center;
+    align-items: flex-end;
     gap: 8px;
   }
-  input {
+  textarea {
+    display: block;
+    resize: none;
     flex: 1;
     min-width: 0;
     padding: 0;
@@ -400,15 +480,40 @@
     font-size: var(--text-md);
     line-height: 1.5;
   }
-  input::placeholder {
+  textarea::placeholder {
     color: var(--muted);
   }
   .reply-pop:focus-within {
     border-color: var(--focus-edge, var(--edge));
   }
+  .to-chi {
+    appearance: none;
+    flex: none;
+    width: 20px;
+    height: 20px;
+    margin: 0 -3px 1px -2px;
+    padding: 0 0 2px;
+    border: 0;
+    border-radius: 5px;
+    background: none;
+    color: var(--muted);
+    font-family: "STIX Two Math", "Cambria Math", "Times New Roman", Georgia, serif;
+    font-style: italic;
+    font-size: 15px;
+    line-height: 1;
+    cursor: pointer;
+  }
+  .to-chi:hover {
+    color: var(--accent-text);
+    background: var(--row-hover);
+  }
+  .to-chi:focus-visible {
+    outline: 2px solid var(--focus-ring);
+  }
   .enter {
     display: inline-flex;
     flex: none;
+    padding-bottom: 4px;
     color: var(--muted);
   }
   .enter path {

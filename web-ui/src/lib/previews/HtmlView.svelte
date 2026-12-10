@@ -279,7 +279,7 @@
   /** Crop raster long-side cap (past it a model downsamples anyway). */
   const CROP_CAP = 1568;
   /** Room the chip needs inside the stage (px). */
-  const CHIP_W = 170;
+  const CHIP_W = 200;
   const CHIP_H = 28;
 
   function publish(sel: FileSelection, kind: "text" | "area"): void {

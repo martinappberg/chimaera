@@ -915,15 +915,24 @@ async fn workers_message_the_mastermind_and_ask_mode_keeps_it_in_the_inbox() {
     }
 }
 
-/// `mastermind.enabled` defaults off, and off a bound Mastermind is retired
+/// `mastermind.enabled` is the feature's one switch (default on since the
+/// Mastermind became the workspace assistant): off, a bound Mastermind is retired
 /// for everything agents see: no tier listed or callable, no Mastermind
 /// paragraph, workers neither told of it nor able to reach it ("mastermind"
 /// answers as with none bound), and a message to everyone never reaches
 /// it. The binding and the wire flag stay; turning the setting on restores
 /// the tier.
 #[tokio::test]
-async fn by_default_a_bound_mastermind_is_retired_for_agents() {
+async fn switched_off_a_bound_mastermind_is_retired_for_agents() {
     let state = test_state();
+    let (status, body) = request(
+        &state,
+        Method::PUT,
+        "/api/v1/settings",
+        Some(serde_json::json!({"mastermind.enabled": false})),
+    )
+    .await;
+    assert!(status.is_success(), "{status} {body}");
     let ws = make_workspace(&state, "mm-off").await;
     let mm = inject_silent_agent(&state, "kmm-off");
     let worker = inject_agent(&state, "kw-off");
@@ -1101,6 +1110,7 @@ async fn by_default_a_bound_mastermind_is_retired_for_agents() {
 async fn a_retired_mastermind_waits_unspawned_and_follows_the_setting() {
     let data = test_dir("mm-dormant");
     let state = test_state_with_data_dir(0, data);
+    set_mastermind_enabled(&state, false).await;
     let ws = make_workspace(&state, "mm-dormant-ws").await;
     let root = lock(&state.workspaces).get(&ws).unwrap().root;
     preset_agent(
@@ -1217,6 +1227,8 @@ async fn bound_mastermind_boot(
     sid: &str,
 ) -> (Arc<AppState>, String, ledger::BootLedger) {
     let state = test_state_with_data_dir(0, test_dir(label));
+    // The setting defaults on; these tests start from a switched-off daemon.
+    set_mastermind_enabled(&state, false).await;
     let ws = make_workspace(&state, &format!("{label}-ws")).await;
     let root = lock(&state.workspaces).get(&ws).unwrap().root;
     preset_agent(

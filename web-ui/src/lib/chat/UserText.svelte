@@ -35,8 +35,10 @@
    * what the agent got. A path written without `@` stays as written. An
    * `@agent:` reference reads as that agent's chip (its glyph and name, the
    * id in the tooltip and in a copy) and opens it. A
-   * quoted passage (`>`-led lines, as the transcript's quote chip writes
-   * them) reads muted, markers kept, so the words about it stand apart.
+   * quoted passage (`>`-led lines, as a quote tag sends them) reads as the
+   * tag the composer showed, the words about it after it on the same line,
+   * and leads back: activating it shows the passage it quotes (`onQuote`).
+   * The whole passage is in its tooltip and in a copy.
    */
   const NO_QUESTIONS: ReadonlySet<string> = new Set();
 
@@ -49,9 +51,11 @@
     /** The questions of the open items this chat has had: a line its reply
      *  tags sent for one of them draws as the tag's pill. None: no pills. */
     openQuestions?: ReadonlySet<string>;
+    /** A quoted passage's tag was activated: lead back to the passage. */
+    onQuote?: (passage: string) => void;
   }
 
-  let { text, terminals = [], onOpenTerminal, onOpenPath, resolvePaths, openQuestions = NO_QUESTIONS }: Props = $props();
+  let { text, terminals = [], onOpenTerminal, onOpenPath, resolvePaths, openQuestions = NO_QUESTIONS, onQuote }: Props = $props();
 
   interface Token {
     /** Verbatim text: a plain run, or exactly the reference's span. */
@@ -67,6 +71,9 @@
     /** An open-item line a reply tag produced: its question, drawn as the
      *  pill the composer showed (`text` keeps the whole line). */
     tag?: string;
+    /** A quoted passage a reply tag sent: the tag's short form, as the
+     *  composer showed it, and the passage (`text` keeps the lines sent). */
+    quoted?: { short: string; passage: string };
   }
 
   function appendFiles(out: Token[], run: string, quote: boolean) {
@@ -109,6 +116,11 @@
     for (const segment of sentTagSegments(text, openQuestions)) {
       if ("tag" in segment) {
         out.push({ text: segment.line, tag: segment.tag, ref: null, mention: false, math: null, quote: false });
+        continue;
+      }
+      if ("quote" in segment) {
+        const quoted = { short: segment.short, passage: segment.quote };
+        out.push({ text: segment.line, quoted, ref: null, mention: false, math: null, quote: false });
         continue;
       }
       for (const passage of quoteRuns(segment.text)) {
@@ -235,7 +247,7 @@
      newline/indent between blocks would render as literal extra spacing. -->
 <!-- prettier-ignore -->
 <span class="usertext" bind:this={root} oncopy={onCopy}
-  >{#snippet chip(t: Token, label: string, res: Resolution | undefined)}{#if isDir(t, res)}<FolderIcon size={12} />{:else}<FileIcon path={t.ref?.path ?? label} size={12} />{/if}<span class="chip-name">{label}</span>{/snippet}{#each tokens as t, i (i)}{@const res = resFor(t)}{@const label = chipLabel(t)}{@const terminal = t.terminal === undefined ? undefined : mentionedTerminal(t.terminal, terminals)}{#if t.tag !== undefined}<span class="tag" title={t.text} data-full={t.text}><OpenGlyph size={11} /><span class="chip-name">{t.tag}</span></span>{:else if t.terminal !== undefined}{#if terminal && onOpenTerminal}<button class="chip" class:quote={t.quote} title={[terminal.cwd, t.text, "Open terminal"].filter(Boolean).join(" · ")} data-full={t.text} onclick={() => onOpenTerminal?.(terminal.id)}><TerminalIcon size={12} /><span class="chip-name">{terminalLabel(terminal, terminals)}</span></button>{:else}<span class="chip inert" class:quote={t.quote} title={terminal ? [terminal.cwd, t.text].filter(Boolean).join(" · ") : `${t.text} · terminal unavailable or ambiguous`} data-full={t.text}><TerminalIcon size={12} /><span class="chip-name">{terminal ? terminalLabel(terminal, terminals) : t.terminal}</span></span>{/if}{:else if t.agent !== undefined}{@const agent = mentionedAgent(t.agent, $mentionableAgents)}{#if agent}<button class="chip" class:quote={t.quote} title={[$agentStatus.get(agent.id), t.text, "Open agent"].filter(Boolean).join(" · ")} data-full={t.text} onclick={(e) => void openAgent(agent.id, e.currentTarget)}><SessionGlyph kind="agent" agentKind={agent.agentKind} size={12} /><span class="chip-name">{agentLabel(agent, $mentionableAgents)}</span></button>{:else}<span class="chip inert" class:quote={t.quote} title={`${t.text} · no such agent here`} data-full={t.text}><SessionGlyph kind="agent" size={12} /><span class="chip-name">{t.agent}</span></span>{/if}{:else if t.math !== null}<MathText source={t.math.source} display={t.math.display} />{:else if label !== null && res !== undefined}<button
+  >{#snippet chip(t: Token, label: string, res: Resolution | undefined)}{#if isDir(t, res)}<FolderIcon size={12} />{:else}<FileIcon path={t.ref?.path ?? label} size={12} />{/if}<span class="chip-name">{label}</span>{/snippet}{#each tokens as t, i (i)}{@const res = resFor(t)}{@const label = chipLabel(t)}{@const terminal = t.terminal === undefined ? undefined : mentionedTerminal(t.terminal, terminals)}{@const quoted = t.quoted}{#if t.tag !== undefined}<span class="tag" title={t.text} data-full={t.text}><OpenGlyph size={11} /><span class="chip-name">{t.tag}</span></span>{:else if quoted !== undefined}<button type="button" class="tag passage" title={quoted.passage} data-full={t.text} onclick={() => onQuote?.(quoted.passage)}><span class="chip-name">{quoted.short}</span></button>{:else if t.terminal !== undefined}{#if terminal && onOpenTerminal}<button class="chip" class:quote={t.quote} title={[terminal.cwd, t.text, "Open terminal"].filter(Boolean).join(" · ")} data-full={t.text} onclick={() => onOpenTerminal?.(terminal.id)}><TerminalIcon size={12} /><span class="chip-name">{terminalLabel(terminal, terminals)}</span></button>{:else}<span class="chip inert" class:quote={t.quote} title={terminal ? [terminal.cwd, t.text].filter(Boolean).join(" · ") : `${t.text} · terminal unavailable or ambiguous`} data-full={t.text}><TerminalIcon size={12} /><span class="chip-name">{terminal ? terminalLabel(terminal, terminals) : t.terminal}</span></span>{/if}{:else if t.agent !== undefined}{@const agent = mentionedAgent(t.agent, $mentionableAgents)}{#if agent}<button class="chip" class:quote={t.quote} title={[$agentStatus.get(agent.id), t.text, "Open agent"].filter(Boolean).join(" · ")} data-full={t.text} onclick={(e) => void openAgent(agent.id, e.currentTarget)}><SessionGlyph kind="agent" agentKind={agent.agentKind} size={12} /><span class="chip-name">{agentLabel(agent, $mentionableAgents)}</span></button>{:else}<span class="chip inert" class:quote={t.quote} title={`${t.text} · no such agent here`} data-full={t.text}><SessionGlyph kind="agent" size={12} /><span class="chip-name">{t.agent}</span></span>{/if}{:else if t.math !== null}<MathText source={t.math.source} display={t.math.display} />{:else if label !== null && res !== undefined}<button
         class="chip"
         class:quote={t.quote}
         class:ambiguous={res.state === "ambiguous"}
@@ -274,6 +286,25 @@
     border-radius: 6px;
     background: color-mix(in srgb, var(--accent) 14%, transparent);
     font-size: 0.96em;
+  }
+  /* A quoted passage: the composer's neutral tag, and the way back to what
+     it quotes. Hover changes its ink only. */
+  .tag.passage {
+    margin: 0;
+    border: none;
+    background: color-mix(in srgb, var(--fg) 9%, transparent);
+    color: inherit;
+    font: inherit;
+    font-size: 0.96em;
+    cursor: pointer;
+    transition: background-color 0.12s ease;
+  }
+  .tag.passage:hover {
+    background: color-mix(in srgb, var(--fg) 15%, transparent);
+  }
+  .tag.passage:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
   }
   .path {
     display: inline;

@@ -44,7 +44,7 @@
     tokenSpans,
     type UploadTokens,
   } from "./uploadTokens";
-  import { adoptTags, tagLines } from "./replyTags";
+  import { adoptTags, replyTagKind, tagLines } from "./replyTags";
   import {
     draftWithInsert,
     slashChoices as choicesForSlash,
@@ -110,6 +110,11 @@
     /** Non-empty draft/attachment state. The transcript uses this to suspend
      *  live-following while the user is actively composing. */
     onDraftState(active: boolean): void;
+    /** The quoted passages the draft's reply tags stand for (each tag's
+     *  whole text, and the session it was selected in when known), told on
+     *  mount and at every change: each stays marked in its transcript
+     *  while its tag is here (`ReplyMarks.svelte`). */
+    onQuoteTags?: (quotes: { whole: string; from?: string }[]) => void;
     /** Words dictation should favor (project and agent names). */
     voiceTerms?: string[];
     imageInput?: boolean;
@@ -141,6 +146,7 @@
     onCycleMode,
     onSlash,
     onDraftState,
+    onQuoteTags,
     voiceTerms = [],
     imageInput = true,
     onNativeEdit,
@@ -166,6 +172,17 @@
   const uploadTokens: UploadTokens = new Map();
   // A saved draft keeps its reply tags short, their pairs beside it.
   adoptTags(savedDraft.tags ?? [], uploadTokens);
+  /** Where each quoted passage was selected (a tag's whole text to its
+   *  source session), kept beside the tokens and saved with the draft. */
+  const tagSources = new Map<string, string>();
+  for (const tag of savedDraft.tags ?? []) if (tag.from !== undefined) tagSources.set(tag.whole, tag.from);
+  /** The draft's tags as they are saved: each pair, with its source. */
+  function savedTags(): { short: string; whole: string; from?: string }[] {
+    return draftTags(draft, uploadTokens).map((t) => {
+      const from = tagSources.get(t.whole);
+      return from !== undefined ? { ...t, from } : t;
+    });
+  }
   function collapseMentions(text: string, context = ""): string {
     const files = collapseUploadMentions(text, uploadTokens, context);
     const shells = collapseTerminalMentions(files, terminals, uploadTokens, context);
@@ -215,10 +232,23 @@
     const text = expandUploadMentions(draft, uploadTokens, true);
     const imgs = $state.snapshot(images);
     if (sessionId === null) return;
-    const tags = draftTags(draft, uploadTokens);
+    const tags = savedTags();
     if (immediate) saveDraft(sessionId, text, imgs, tags);
     else saveDraftLive(sessionId, text, imgs, tags);
   }
+  // The passages the draft quotes. A send, a deleted tag and a cleared draft
+  // all end here, so the transcript's marks never outlive their tags.
+  let toldQuotes: string | null = null;
+  $effect(() => {
+    if (onQuoteTags === undefined) return;
+    const quotes = savedTags()
+      .filter((t) => replyTagKind(t.short) === "quote")
+      .map((t) => (t.from !== undefined ? { whole: t.whole, from: t.from } : { whole: t.whole }));
+    const key = quotes.map((q) => `${q.from ?? ""}\u0001${q.whole}`).join("\u0000");
+    if (key === toldQuotes) return;
+    toldQuotes = key;
+    onQuoteTags(quotes);
+  });
   let el = $state<HTMLTextAreaElement | null>(null);
   /** The New thread card, open with the draft it was opened on. */
   let threadDraft = $state<string | null>(null);
@@ -542,6 +572,7 @@
           // Reply tags: the short forms this composer gives them; lines built
           // from those, or only the tag spans of a carried draft renamed.
           const tags = extra?.tags ?? [];
+          for (const tag of tags) if (tag.from !== undefined) tagSources.set(tag.whole, tag.from);
           const finals = adoptTags(tags, uploadTokens);
           const tagged = extra?.build !== undefined ? tagLines(finals, extra.build.trailing) : renameTags(inserted, tags, finals);
           const text = collapseMentions(tagged, draft);

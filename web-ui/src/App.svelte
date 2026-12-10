@@ -69,17 +69,26 @@
     isMastermind,
     needsAttention,
     scheduledWake,
+    putMastermind,
   } from "./lib/workspace/sessions";
   // Type-only: the panel (and the ChatView it embeds) loads on first open,
   // never in the always-loaded entry bundle.
-  import type MastermindPanel from "./lib/dashboard/MastermindPanel.svelte";
-  import type { MastermindContext } from "./lib/dashboard/mastermindPanelState.svelte";
+  import type AssistantSurface from "./lib/assistant/Assistant.svelte";
+  import type AssistantSidePanel from "./lib/assistant/AssistantPanel.svelte";
   import {
-    mastermindPanel,
-    setMastermindChrome,
-    setMastermindPanelOpen,
-    toggleMastermindPanel,
-  } from "./lib/dashboard/mastermindPanelState.svelte";
+    assistantUi,
+    setAssistantAvailable,
+    setAssistantContextProvider,
+    askAssistant,
+    assistantNear,
+    holdAssistantMark,
+    openAssistant,
+    setAssistantOpen,
+    summonAssistant,
+    type AssistantSnapshot,
+    AGENT_KEY as ASSISTANT_AGENT_KEY,
+  } from "./lib/assistant/assistantState.svelte";
+  import type { AssistantShow } from "./lib/net/browserWire";
   import { foldUnread, isUnread, markSeen } from "./lib/workspace/unread.svelte";
   import {
     agentRechecks,
@@ -102,6 +111,7 @@
   import { terminalInput } from "./lib/chat/runCommand";
   import { reconnectingSockets } from "./lib/net/reconnect";
   import { followToBottom, insertIntoComposer } from "./lib/chat/composerBus";
+  import { getAgentDefault } from "./lib/workspace/launcher";
   import { insertReplyTags, quoteTag } from "./lib/chat/replyTags";
   import { flushAllDrafts, volatileChatDrafts } from "./lib/chat/drafts";
   import { imageToAttachment, type ImageAttachment } from "./lib/chat/images";
@@ -128,6 +138,8 @@
     referenceTarget,
     composeProvenanceSuffix,
     setCommitReferenceHandler,
+    chiAvailable,
+    setChiHandler,
     setReferenceHandler,
     type CommitSelection,
     setSelection,
@@ -148,8 +160,8 @@
     defaultLayout,
     detachTab,
     dropTab,
+    allTabs,
     findPane,
-    topRightPane,
     focusPane,
     focusedFile as focusedFileOf,
     focusedSession as focusedSessionOf,
@@ -387,6 +399,7 @@
     getSetting,
     loadSettings,
     settingsLoaded,
+    resolvedTheme,
     threadsEnabled,
   } from "./lib/settings/store.svelte";
   import type { DashCtx } from "./lib/dashboard/dash";
@@ -1142,20 +1155,52 @@
     layout.zoomedPaneId !== null ? findPane(layout.root, layout.zoomedPaneId) : null,
   );
 
-  // --- the window's Mastermind panel ------------------------------------------
-  // One right-hand panel per window, on every view; its only entry points are
-  // the corner icon (in the pane touching the window's top-right), ⌘J and
-  // Quick Open. A workspace without a Mastermind shows no icon at all.
-  // `mastermind.enabled` (default off) gates every one of those ways in, and
-  // the panel itself; the remembered open state is left alone, so turning the
-  // setting back on restores the window as it was.
-  const mastermindOn = $derived(getSetting("mastermind.enabled"));
+  // --- kai, the workspace assistant (the workspace's Mastermind session) -----
+  // One per window: a floating card or a docked side pane, entered from the
+  // rail's χ, ⌘J, Quick Open and the χ beside a selection.
+  // `mastermind.enabled` (default on) gates every one of those ways in; the
+  // remembered open state is left alone, so turning the setting back on
+  // restores the window as it was.
+  // The assistant's tools are agent communication's coordinator tier, so
+  // with that off there is nothing for it to be: both switches gate it.
+  /** The agents kai can run on, of those this host has: only Claude Code
+   *  and Codex (the daemon refuses the others for it), installed and new
+   *  enough to chat, or one the login shell could not be asked about yet
+   *  (`unchecked`: the daemon marks it neither). */
+  const kaiAgents = $derived(
+    (launcher.agents ?? [])
+      .filter((a) => (a.id === "claude" || a.id === "codex") && ((a.installed && a.chatCapable) || a.unchecked !== null))
+      .map((a) => a.id as "claude" | "codex"),
+  );
+  /** kai is hidden only once the host is known to have neither agent: while
+   *  the catalog is still loading (or its read failed) and wherever the
+   *  workspace already has a kai, it stays. */
+  const mastermindOn = $derived(
+    getSetting("mastermind.enabled") &&
+      getSetting("agents.communication.enabled") &&
+      (launcher.agents === null || kaiAgents.length > 0 || (workspace?.mastermind ?? null) !== null),
+  );
+  /** kai answered by another agent: a new conversation on that one. */
+  async function useKaiAgent(agent: "claude" | "codex"): Promise<void> {
+    if (activeWsId === null) return;
+    // A failure is the caller's to show; the pick is remembered once it held.
+    await putMastermind(activeWsId, {
+      agent,
+      mode: "auto",
+      theme: resolvedTheme(),
+      ...(agent === "claude" ? { model: "sonnet" } : {}),
+    });
+    try {
+      localStorage.setItem(ASSISTANT_AGENT_KEY, agent);
+    } catch {
+      // unpersisted
+    }
+    await refreshWorkspaces();
+  }
   const mmCfg = $derived(workspace?.mastermind ?? null);
   const mmSession = $derived(
     mmCfg !== null ? (sessionsById.get(mmCfg.session_id) ?? null) : null,
   );
-  const mmCornerPaneId = $derived(zoomedPane?.id ?? topRightPane(layout.root).id);
-  let bodyWidth = $state(0);
   // The agent setup dialog opens rarely (a missing or signed-out CLI), so it
   // loads with its first request instead of riding the always-loaded entry.
   let AgentSetupDialogView = $state<typeof AgentSetupDialog | null>(null);
@@ -1261,69 +1306,161 @@
     }, 2500);
     return () => clearTimeout(idle);
   });
-  let MastermindPanelView = $state<typeof MastermindPanel | null>(null);
+  // The assistant floats over the window (`lib/assistant/`): the same bound
+  // chat the Mastermind panel showed, as a card and a side pane. Loaded once the
+  // window has a workspace and the setting is on; hidden costs nothing.
+  let AssistantView = $state<typeof AssistantSurface | null>(null);
+  let AssistantPanelView = $state<typeof AssistantSidePanel | null>(null);
+  let bodyWidth = $state(0);
   $effect(() => {
-    if (!mastermindOn || !mastermindPanel.open || MastermindPanelView !== null) return;
-    import("./lib/dashboard/MastermindPanel.svelte").then(
-      (m) => {
-        MastermindPanelView = m.default;
+    if (!mastermindOn || !assistantUi.open || AssistantView !== null) return;
+    if (activeWsId === null || !layoutReady) return;
+    Promise.all([import("./lib/assistant/Assistant.svelte"), import("./lib/assistant/AssistantPanel.svelte")]).then(
+      ([card, panel]) => {
+        AssistantView = card.default;
+        AssistantPanelView = panel.default;
       },
       (err: unknown) => {
-        // A chunk that can't load (stale assets after an update) must not
-        // leave an "open" panel nobody can see: close it so the corner icon
-        // and ⌘J work again.
-        console.error("Mastermind panel failed to load", err);
-        setMastermindPanelOpen(false);
+        // A chunk that can't load must not leave it "open" and unseen.
+        console.error("kai failed to load", err);
+        setAssistantOpen(false);
       },
     );
   });
-  $effect(() => {
-    setMastermindChrome({
-      available: mastermindOn && mmCfg !== null,
-      cornerPaneId: mmCornerPaneId,
-      attention:
-        mmSession !== null &&
-        mmSession.alive &&
-        (needsAttention(mmSession) || isUnread(mmSession.id)),
-    });
-  });
-  // A reply that lands while the panel is open was seen — it must not light
-  // the icon's dot the moment the panel closes.
+  /** Attached, and its chat is there to show: the side pane; else the card. */
+  const chiPane = $derived(
+    assistantUi.attached && mmSession !== null && mmSession.ui === "chat" ? mmSession : null,
+  );
+  const chiAttention = $derived(
+    mmSession !== null && mmSession.alive && (needsAttention(mmSession) || isUnread(mmSession.id)),
+  );
+  // A reply read in the open card was seen.
   $effect(() => {
     const id = mmSession?.id;
-    if (id !== undefined && mastermindOn && mastermindPanel.open && $pageVisible && isUnread(id)) markSeen(id);
+    if (id !== undefined && mastermindOn && assistantUi.open && $pageVisible && isUnread(id)) markSeen(id);
   });
-  /** What the focused tab IS, for the panel's one context question ("How's
-   *  <session> doing?", "What changed in <file>?") — null when the focused
-   *  tab isn't something the Mastermind can read about. */
-  const mmContext = $derived.by((): MastermindContext | null => {
-    const pane = findPane(layout.root, layout.focusedPaneId);
-    const tab = pane !== null ? pane.tabs[pane.active] : undefined;
-    if (tab === undefined) return null;
+
+  /** One open view, in the words the assistant reads. */
+  function describeTab(tab: Tab): string | null {
     const root = workspace?.root;
     const rel = (p: string) => (root !== undefined ? workspaceRelative(p, root) : p);
     switch (tab.surface) {
       case "file":
+        return `file ${rel(tab.path)}`;
       case "diff":
-        return { kind: "file", name: rel(tab.path).split("/").pop() ?? tab.path, ref: rel(tab.path) };
-      case "finder": {
-        const r = rel(tab.path);
-        // The root is "." — the chip names the workspace instead.
-        const name = r === "." ? (workspace?.name ?? "this workspace") : r.split("/").slice(-2).join("/");
-        return { kind: "folder", name, ref: r };
-      }
+        return `diff of ${rel(tab.path)}`;
+      case "finder":
+        return `folder ${rel(tab.path)}`;
       case "terminal":
       case "changes": {
         const s = sessionsById.get(tab.sessionId);
-        if (s === undefined) return null;
+        if (s === undefined || isMastermind(s)) return null;
         const name = displayNames.get(s.id) ?? s.name;
-        const kind = tab.surface === "changes" ? "changes" : s.kind === "agent" ? "session" : "terminal";
-        return { kind, name, ref: s.id };
+        if (tab.surface === "changes") return `changes of ${name} (${s.id})`;
+        return `${s.kind === "agent" ? "agent" : "terminal"} ${name} (${s.id})`;
       }
+      case "browser":
+        return "a browser pane";
       default:
-        return null;
+        return tab.surface;
     }
+  }
+  function agentStateWords(s: Session): string {
+    if (!s.alive) return "ended";
+    switch (s.agent_state) {
+      case "running":
+        return "working";
+      case "needs_permission":
+        return "waiting on the user's approval";
+      case "errored":
+        return "errored";
+      default:
+        return "idle";
+    }
+  }
+  /** What this window shows right now, for one question to the assistant. */
+  function assistantSnapshot(): AssistantSnapshot {
+    const pane = findPane(layout.root, layout.focusedPaneId);
+    const focusedTab = pane !== null ? pane.tabs[pane.active] : undefined;
+    const focused = focusedTab !== undefined ? describeTab(focusedTab) : null;
+    const open: string[] = [];
+    for (const tab of allTabs(layout)) {
+      const words = tab === focusedTab ? null : describeTab(tab);
+      if (words !== null && words !== focused && !open.includes(words)) open.push(words);
+    }
+    const root = workspace?.root;
+    const sel = get(activeSelection);
+    let selection: AssistantSnapshot["ctx"]["selection"] = null;
+    let image: Blob | null = null;
+    if (sel !== null) {
+      if (sel.kind === "file") {
+        const path = root !== undefined ? workspaceRelative(sel.path, root) : sel.path;
+        const at =
+          sel.label ??
+          (sel.startLine !== null
+            ? sel.endLine !== null && sel.endLine !== sel.startLine
+              ? `lines ${sel.startLine}-${sel.endLine}`
+              : `line ${sel.startLine}`
+            : null);
+        image = sel.crop ?? null;
+        selection = { where: at !== null ? `${path}, ${at}` : path, text: sel.text, image: image !== null };
+      } else {
+        const s = sessionsById.get(sel.sessionId);
+        // A selection in the assistant's own answer is not news to it.
+        if (s !== undefined && !isMastermind(s)) {
+          const name = displayNames.get(s.id) ?? s.name;
+          selection = { where: `${sel.kind === "chat" ? "agent" : "terminal"} ${name} (${s.id})`, text: sel.text, image: false };
+        }
+      }
+    }
+    const agents = agentSessions.map((s) => ({
+      id: s.id,
+      name: displayNames.get(s.id) ?? s.name,
+      state: agentStateWords(s),
+    }));
+    // The card's faint line: the name alone, no kind word, id or folders.
+    const short = (words: string | null) =>
+      words === null
+        ? ""
+        : (words
+            .replace(/^(file|diff of|folder|agent|terminal|changes of) /, "")
+            .replace(/ \(s-[0-9a-z-]+\)/, "")
+            .split("/")
+            .pop() ?? "");
+    const label = selection !== null ? `${short(selection.where)} · selection` : short(focused);
+    let focus: AssistantSnapshot["focus"] = null;
+    if (focusedTab !== undefined && focused !== null) {
+      if (focusedTab.surface === "file" || focusedTab.surface === "diff") focus = { kind: "file", path: focusedTab.path };
+      else if (focusedTab.surface === "finder") focus = { kind: "folder" };
+      else if (focusedTab.surface === "terminal" || focusedTab.surface === "changes") {
+        const s = sessionsById.get(focusedTab.sessionId);
+        focus = s !== undefined ? { kind: "session", session: s.kind, agentKind: s.agent_kind ?? null } : { kind: "other" };
+      } else focus = { kind: "other" };
+    }
+    return { ctx: { focused, open, selection, agents }, image, label, focus };
+  }
+  $effect(() => {
+    setAssistantContextProvider(assistantSnapshot);
+    return () => setAssistantContextProvider(null);
   });
+  $effect(() => {
+    const on = mastermindOn && activeWsId !== null && layoutReady && !detachedWindow;
+    setAssistantAvailable(on);
+    chiAvailable.set(on);
+  });
+
+  /** The assistant's `show` tool: open a file (at a line) or bring a session
+   *  forward, in the window that is on this workspace and visible. */
+  function onAssistantShow(show: AssistantShow): void {
+    // Every visible main window on the workspace acts, never a torn-off pane.
+    if (!layoutReady || activeWsId !== show.workspaceId || !mastermindOn || detachedWindow) return;
+    if (document.visibilityState !== "visible") return;
+    if (show.path !== null) {
+      openPath(show.path, "file", show.line !== null ? { reveal: { line: show.line } } : {});
+    } else if (show.target !== null && sessionsById.has(show.target)) {
+      openSess(show.target);
+    }
+  }
 
   /** Sessions in the active workspace blocked on the user's approval. */
   // A detached solo window badges only ITS OWN sessions: workspace-wide
@@ -1491,6 +1628,9 @@
       counts.set(base, n);
       names.set(s.id, n === 1 ? base : `${base} · ${n}`);
     }
+    // chi is out of the roster above; where it is named (a browser pane it
+    // opened), it is named as itself, not as the agent that runs it.
+    if (mmSession !== null) names.set(mmSession.id, "kai");
     return names;
   });
 
@@ -1743,7 +1883,8 @@
       if (sessionPaneId(layout, id) === null) layout = focusBeside(layout, from);
       openSess(id);
     });
-    setReferenceHandler(referenceSelection);
+    setReferenceHandler(() => referenceSelection());
+    setChiHandler(referenceInChi);
     setCommitReferenceHandler(referenceCommitNow);
     setGitOpener((tab) => openGitFromPane(layout.focusedPaneId, tab, false));
     setUploadPathInserter(insertUploadedPath);
@@ -1792,6 +1933,7 @@
       },
       onBrowserOpen: onAgentBrowserOpen,
       onPluginReveal,
+      onAssistantShow,
       onBrowserRequest: (req) => void agentBrowser.handle(req),
       // RTT reset + comms refetch on recovery, then eventsUp, then the
       // dead-link save retry (net/connection.svelte.ts). A drop also ends
@@ -1899,6 +2041,7 @@
       osDrag.end();
       stopChordHints();
       setReferenceHandler(null);
+      setChiHandler(null);
       setCommitReferenceHandler(null);
       setGitOpener(null);
       setUploadPathInserter(null);
@@ -1978,14 +2121,69 @@
     }
   }
 
+  /** chi continued in a new session: a new agent of the user's usual kind,
+   *  started on chi's brief at once (as a thread starts on its context).
+   *  Where it cannot be sent (a terminal agent, a chat that never
+   *  connects), the brief waits in the session's input instead. */
+  async function spinOffChi(brief: string, how: { agent?: string; model?: string; worktree?: boolean } = {}): Promise<void> {
+    const s = await spawnSession("agent", {
+      agent: how.agent ?? getAgentDefault().agent,
+      ...(how.model !== undefined ? { model: how.model } : {}),
+      ...(how.worktree === true ? { worktree: true } : {}),
+    });
+    if (s === null) return;
+    if (s.ui !== "chat") {
+      typeIntoSession(s.id, brief);
+      return;
+    }
+    // (Loaded on demand: the chat stack stays out of the entry bundle.)
+    const { acquireChat, releaseChat } = await import("./lib/chat/chatPool");
+    const chat = acquireChat(s.id);
+    const started = Date.now();
+    const timer = setInterval(() => {
+      const late = Date.now() - started > 20_000;
+      if (!chat.store.connected && !late) return;
+      clearInterval(timer);
+      const sent = chat.store.connected && chat.socket.send({ type: "send", blocks: [{ type: "text", text: brief }] });
+      if (!sent) typeIntoSession(s.id, brief);
+      releaseChat(s.id);
+    }, 150);
+  }
+
+  /** The χ beside a reference affordance: the selection goes to chi. A
+   *  floating chi opens with it quoted above its field; an attached one
+   *  gets it in its composer, as any agent would. */
+  function referenceInChi(at?: { x: number; y: number }, held = false): void {
+    if (!assistantUi.available) return;
+    if (assistantUi.attached && mmSession !== null && mmSession.alive && mmSession.ui === "chat") {
+      // Held for the card to take if kai is floated; a chat passage is
+      // painted by its tag in kai's draft instead (`holdAssistantMark`).
+      holdAssistantMark();
+      referenceSelection(mmSession);
+      setAssistantOpen(true);
+      return;
+    }
+    if (held) {
+      // A one-click spot is gone when this returns: hand it over as a
+      // passage the card holds (the reply box's χ does the same).
+      const snap = assistantSnapshot();
+      const sel = snap.ctx.selection;
+      if (sel === null) return;
+      if (at !== undefined) assistantNear.at = at;
+      askAssistant("", { where: sel.where, text: sel.text, label: snap.label.replace(/ · selection$/, "") });
+      return;
+    }
+    openAssistant(at);
+  }
+
   /**
    * The one reference entry point (chord, floating chips, pane-bar button —
    * parity principle): compose the active selection and type it into the
-   * target agent's input, never submitting.
+   * target agent's input, never submitting. `to` names chi's own session.
    */
-  function referenceSelection(): void {
+  function referenceSelection(to?: Session): void {
     const sel = get(activeSelection);
-    const target = refTargetSession;
+    const target = to ?? refTargetSession;
     if (sel === null || target === null) return;
     const targetId = target.id;
     if (sel.kind === "chat") {
@@ -1993,14 +2191,19 @@
       // on a new line of its draft (`chat/replyTags.ts`, the reply box's
       // own path): that chat is on screen (the selection is in it, maybe in
       // the Mastermind panel rather than a pane), so nothing is split open.
-      const tag = quoteTag(sel.text);
-      if (targetId === sel.sessionId && tag !== null) insertReplyTags(targetId, [tag], { view: sel.view });
+      // The tag names the chat it was selected in: the passage stays marked
+      // there while the tag is in a draft, kai's included.
+      const quoted = quoteTag(sel.text);
+      const tag = quoted !== null ? { ...quoted, from: sel.sessionId } : null;
+      if (to !== undefined && tag !== null) insertReplyTags(targetId, [tag]);
+      else if (targetId === sel.sessionId && tag !== null) insertReplyTags(targetId, [tag], { view: sel.view });
       return;
     }
     const kind = target.ui === "chat" ? "chat" : "terminal";
     // A reference never lands out of sight: surface the target agent first,
     // splitting beside the selection's own pane when it is not open anywhere.
-    if (sessionPaneId(layout, targetId) === null) {
+    // (chi is never a pane tab: it is shown where it lives.)
+    if (to === undefined && sessionPaneId(layout, targetId) === null) {
       const beside =
         (sel.kind === "terminal" ? sessionPaneId(layout, sel.sessionId) : null) ??
         layout.focusedPaneId;
@@ -3146,9 +3349,9 @@
         return;
       case "mastermind":
         // Off: the chord isn't ours, so it passes through untouched.
-        if (!mastermindOn) return;
+        if (!mastermindOn || activeWsId === null || !layoutReady || detachedWindow) return;
         intercept();
-        toggleMastermindPanel();
+        summonAssistant();
         return;
       case "cyclePrev":
         intercept();
@@ -3917,9 +4120,9 @@
       ? [
           {
             id: "mastermind",
-            label: "Mastermind",
-            hint: "the workspace's Mastermind panel",
-            run: () => setMastermindPanelOpen(true),
+            label: "kai",
+            hint: "ask about this workspace",
+            run: summonAssistant,
           },
         ]
       : []),
@@ -4940,12 +5143,11 @@
   /** Link mutations + reveal for the pane top bars (chips and the menu). */
   const linkCtrl: LinkCtrl = {
     reveal(sessionId, besidePaneId) {
-      // The Mastermind lives in its panel, never in a pane tab (a browser
-      // pane it opened names it as the opener).
+      // chi is never a pane tab: revealing it (a browser pane it opened
+      // names it as the opener) opens it where it lives.
       const s = sessionsById.get(sessionId);
       if (s !== undefined && isMastermind(s)) {
-        // Off: nothing to reveal (it never opens as a pane tab either).
-        if (mastermindOn) setMastermindPanelOpen(true);
+        if (mastermindOn) setAssistantOpen(true);
         return;
       }
       revealSession(sessionId, besidePaneId);
@@ -5951,7 +6153,7 @@
              ABOVE the daemon bar so neither crowds the other. -->
         <ComputeStrip self={$computeStatus.self} receivedAt={$computeStatus.received_at_ms} />
       {/if}
-      <div class="daemon" bind:this={daemonEl}>
+      <div class="daemon" data-chi-rail bind:this={daemonEl}>
         <!-- Two groups so the bar can WRAP: identity (dot, host, link RTT)
              and tools (git, slurm, settings). When both don't
              fit one row the tools drop to a second, instead of the host name
@@ -6140,9 +6342,28 @@
             {#if queued > 0}<span class="dc-count">{queued}</span>{/if}
           </span>
         {/if}
+        {#if assistantUi.available}
+          <!-- chi's one home: a glyph in the workspace's own strip, beside
+               settings. Its card rises from here; the dot is the only signal
+               it ever gives (a reply unseen, or it waits on you). -->
+          <button
+            class="daemon-chi"
+            class:on={assistantUi.open}
+            data-chi-home
+            title="kai, the workspace assistant ({keyHint("mastermind")})"
+            aria-label="kai, the workspace assistant"
+            aria-pressed={assistantUi.open}
+            onpointerdown={(e) => e.preventDefault()}
+            onclick={summonAssistant}
+          >
+            <span aria-hidden="true">χ</span>
+            {#if chiAttention && !assistantUi.open}<span class="chi-dot" aria-hidden="true"></span>{/if}
+          </button>
+        {/if}
         {#if activeWsId !== null}
           <button
             class="daemon-settings"
+            class:after-chi={assistantUi.available}
             title="settings ({keyHint("settings")})"
             aria-label="settings"
             onclick={openSettingsSurface}
@@ -6233,18 +6454,15 @@
         {/if}
       {/if}
     </main>
-    {#if mastermindOn && mastermindPanel.open && MastermindPanelView !== null && layoutReady && activeWsId !== null}
-      <MastermindPanelView
-        cfg={mmCfg}
-        session={mmSession}
-        wsId={activeWsId}
-        paneId={layout.focusedPaneId}
-        {ctrl}
-        refresh={refreshWorkspaces}
-        visible
-        context={mmContext}
+    {#if mastermindOn && assistantUi.open && chiPane !== null && AssistantPanelView !== null && layoutReady && activeWsId !== null && !detachedWindow}
+      <AssistantPanelView
+        session={chiPane}
         hostWidth={bodyWidth}
-        onOpenSettings={openSettingsAt}
+        onOpenFile={(path) => openFileFromPane(layout.focusedPaneId, path, false)}
+        onOpenPath={(path, kind, opts) => void openPath(path, kind, opts)}
+        onSpinOff={(brief, how) => void spinOffChi(brief, how)}
+        agents={kaiAgents}
+        onUseAgent={useKaiAgent}
       />
     {/if}
   </div>
@@ -6502,6 +6720,22 @@
 <!-- SSH auth prompt (password / 2FA), app-wide so a mid-session reconnect on
      the workbench can prompt just like the home screen. Self-gating. -->
 <AskpassModal hostAlias={isRemoteWindow ? hostAlias : null} />
+<!-- chi, the workspace assistant: the card floating over the workbench
+     (`lib/assistant/`). Off, hidden or outside a workspace it is not there. -->
+{#if mastermindOn && assistantUi.open && chiPane === null && AssistantView !== null && layoutReady && activeWsId !== null && !detachedWindow}
+  <!-- Keyed: a question on its way must never reach another workspace's assistant. -->
+  {#key activeWsId}
+    <AssistantView
+      wsId={activeWsId}
+      cfg={mmCfg}
+      session={mmSession}
+      refresh={refreshWorkspaces}
+      onOpenPath={(path, kind, opts) => void openPath(path, kind, opts)}
+      onSpinOff={(brief, how) => void spinOffChi(brief, how)}
+      agents={kaiAgents}
+    />
+  {/key}
+{/if}
 <!-- The right-click context-menu singleton (rail rows, file tree, Finder,
      pane tabs all open it via contextMenu.openAt). Self-gating. -->
 <ContextMenuHost />
@@ -8288,6 +8522,55 @@
   /* Settings gear: the always-there mouse path to ⌘, — quiet until hover.
      flex: none so a crowded tools row shrinks the branch label, never the
      buttons' hit targets. */
+  .daemon-chi {
+    position: relative;
+    flex: none;
+    appearance: none;
+    border: none;
+    background: none;
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 20px;
+    /* The χ's ink hangs below its line box's middle (a deep descender):
+       4px under it puts the ink's middle on the cog's, measured. */
+    padding: 0 0 4px;
+    border-radius: 5px;
+    color: var(--muted);
+    font-family: "STIX Two Math", "Cambria Math", "Times New Roman", Georgia, serif;
+    font-style: italic;
+    font-size: 16px;
+    line-height: 1;
+    cursor: pointer;
+    transition:
+      background-color 0.12s ease,
+      color 0.12s ease;
+  }
+  .daemon-chi:hover {
+    background: var(--row-hover);
+    color: var(--fg);
+  }
+  .daemon-chi.on {
+    color: var(--accent-text);
+  }
+  .daemon-chi:focus-visible {
+    outline: 2px solid var(--focus-ring);
+  }
+  .chi-dot {
+    position: absolute;
+    top: 1px;
+    right: 1px;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+    box-shadow: 0 0 0 1.5px var(--rail-bg, var(--bg));
+  }
+  .daemon-settings.after-chi {
+    margin-left: 2px;
+  }
   .daemon-settings {
     flex: none;
     appearance: none;

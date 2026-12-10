@@ -499,6 +499,30 @@
     },
     {
       "frame": {
+        "line": 42,
+        "path": "/work/proj/src/align.py",
+        "session_id": "s-chat1",
+        "target": null,
+        "type": "assistant_show",
+        "workspace_id": "w1"
+      },
+      "name": "assistant_show_file",
+      "note": "the workspace assistant opens a file for the user, at a line"
+    },
+    {
+      "frame": {
+        "line": null,
+        "path": null,
+        "session_id": "s-chat1",
+        "target": "s-chat2",
+        "type": "assistant_show",
+        "workspace_id": "w1"
+      },
+      "name": "assistant_show_session",
+      "note": "the workspace assistant brings a session's pane into view"
+    },
+    {
+      "frame": {
         "plugin": "latex",
         "type": "view",
         "view": "preview",
