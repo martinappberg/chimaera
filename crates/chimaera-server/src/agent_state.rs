@@ -587,7 +587,7 @@ impl AgentRecord {
                     self.main_calls.retain(|c| c.id != id);
                 }
             }
-            "Stop" | "StopFailure" | "SessionEnd" => {
+            "Stop" | "StopFailure" | "Interrupt" | "SessionEnd" => {
                 self.turn_started_ms = None;
                 self.main_calls.clear();
             }
@@ -822,7 +822,7 @@ pub(crate) fn now_line_update(event: &str, payload: &serde_json::Value) -> Optio
             line(format!("delegating to {label}"))
         }
         // A new prompt or a turn/session end: whatever the line said is over.
-        "UserPromptSubmit" | "Stop" | "StopFailure" | "SessionEnd" => Some(None),
+        "UserPromptSubmit" | "Stop" | "StopFailure" | "Interrupt" | "SessionEnd" => Some(None),
         _ => None,
     }
 }
@@ -889,7 +889,10 @@ pub(crate) fn statusline_usage(payload: &serde_json::Value) -> AgentUsage {
 /// work back is followed by the session's own tool hooks. Nor do
 /// `PreCompact` / `PostCompact`: a `/compact` on an idle session fires both
 /// and no `Stop` (neither is wired in `agents::HOOK_EVENTS` today; this keeps
-/// wiring them from bringing the stuck "running" back).
+/// wiring them from bringing the stuck "running" back). `Interrupt` is the
+/// turn end of a stopped turn, which fires no `Stop` or `StopFailure`
+/// (claude 2.1.341, Pass 76): a person's Stop is not a failure, so it reads
+/// `Finished`, as a chat's interrupted `TurnAborted` does.
 pub(crate) fn map_event(event: &str, payload: &serde_json::Value) -> Option<AgentState> {
     match event {
         "UserPromptSubmit" | "PreToolUse" | "PostToolUse" | "PostToolUseFailure"
@@ -911,7 +914,7 @@ pub(crate) fn map_event(event: &str, payload: &serde_json::Value) -> Option<Agen
                 None
             }
         }
-        "Stop" => Some(AgentState::Finished),
+        "Stop" | "Interrupt" => Some(AgentState::Finished),
         "StopFailure" => {
             let error_type = payload
                 .get("error_type")
@@ -1029,6 +1032,18 @@ mod tests {
         );
         assert_eq!(map_event("PreToolUse", &empty), Some(AgentState::Running));
         assert_eq!(map_event("Stop", &empty), Some(AgentState::Finished));
+        // The payloads live 2.1.341 posts for a terminal's Esc and a deny
+        // that stops the turn: every reason is a turn over (Pass 76).
+        for reason in ["stop", "permission_denied", "rewind"] {
+            let interrupt = json!({"hook_event_name": "Interrupt", "source": "user",
+                "reason": reason, "via": "terminal", "prompt_id": "p-1"});
+            assert_eq!(
+                map_event("Interrupt", &interrupt),
+                Some(AgentState::Finished),
+                "{reason}"
+            );
+        }
+        assert_eq!(map_event("Interrupt", &empty), Some(AgentState::Finished));
         assert_eq!(
             map_event("StopFailure", &json!({"error_type": "rate_limit"})),
             Some(AgentState::RateLimited)
@@ -1252,7 +1267,13 @@ mod tests {
             Some(Some("delegating to Explore".into()))
         );
         // Turn boundaries clear; everything else keeps the current line.
-        for boundary in ["UserPromptSubmit", "Stop", "StopFailure", "SessionEnd"] {
+        for boundary in [
+            "UserPromptSubmit",
+            "Stop",
+            "StopFailure",
+            "Interrupt",
+            "SessionEnd",
+        ] {
             assert_eq!(now_line_update(boundary, &json!({})), Some(None));
         }
         assert_eq!(now_line_update("Notification", &json!({})), None);

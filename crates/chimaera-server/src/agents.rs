@@ -439,6 +439,40 @@ const HOOK_EVENTS: [&str; 9] = [
     "SessionEnd",
 ];
 
+/// The hook an interrupted turn fires instead of `Stop` / `StopFailure`
+/// (Esc in the TUI, a chat's `interrupt`, a deny with `interrupt:true`;
+/// claude 2.1.341, Pass 76). Without it a stopped terminal reads "running"
+/// until its next prompt. Wired only from [`INTERRUPT_HOOK_MIN`]: an older
+/// CLI skips the unknown event but says so, on stderr under `-p` and as a
+/// "Settings Warning" dialog that holds a terminal at startup (2.1.333).
+const INTERRUPT_HOOK: &str = "Interrupt";
+
+/// The first Claude Code with the `Interrupt` hook event (changelog 2.1.335;
+/// 2.1.336 and 2.1.341 seen taking it live, 2.1.333 refusing it).
+const INTERRUPT_HOOK_MIN: (u64, u64, u64) = (2, 1, 335);
+
+/// Whether the probed `claude --version` line (`"2.1.341 (Claude Code)"`)
+/// names a build that knows the `Interrupt` hook. An unreadable or missing
+/// version does not: the warning an older CLI shows costs more than the
+/// stale "running" the hook fixes.
+pub(crate) fn claude_has_interrupt_hook(version: Option<&str>) -> bool {
+    version
+        .and_then(|v| v.split_whitespace().next())
+        .and_then(chimaera_core::parse_version)
+        .is_some_and(|v| v >= INTERRUPT_HOOK_MIN)
+}
+
+/// [`claude_has_interrupt_hook`] for the Claude Code a spawn is about to
+/// run. Every caller detected that binary just before: a cache hit.
+pub(crate) async fn claude_interrupt_hook_now(state: &AppState) -> bool {
+    claude_has_interrupt_hook(
+        crate::launcher::detect(state, AgentKind::Claude, false)
+            .await
+            .version
+            .as_deref(),
+    )
+}
+
 /// Path to a session's generated statusline wrapper script (see
 /// [`write_settings`]). Lives next to the settings file that references it,
 /// so the two are scrubbed and regenerated together.
@@ -517,11 +551,13 @@ pub(crate) fn write_settings(
     mastermind: Option<crate::workspaces::MastermindMode>,
     plugin_tools: Option<&[String]>,
     compaction: Compaction,
+    interrupt_hook: bool,
 ) -> anyhow::Result<PathBuf> {
     let url = format!("http://127.0.0.1:{port}/api/v1/agent-events/{session_id}?key={key}");
     let hook = json!({ "type": "http", "url": url, "timeout": 10 });
     let mut hooks = serde_json::Map::new();
-    for event in HOOK_EVENTS {
+    let interrupt = interrupt_hook.then_some(INTERRUPT_HOOK);
+    for event in HOOK_EVENTS.into_iter().chain(interrupt) {
         hooks.insert(event.to_string(), json!([{ "hooks": [hook] }]));
     }
     // The flag layer's hooks run beside the user's and the project's, never
@@ -629,6 +665,7 @@ pub(crate) async fn write_claude_launch_files(
         None
     };
     let theme = (!theme_set).then(|| theme.to_owned());
+    let interrupt_hook = claude_interrupt_hook_now(state).await;
     let runtime = state.runtime_dir();
     let (session_id, key, port) = (session_id.to_owned(), key.to_owned(), state.port);
     tokio::task::spawn_blocking(move || {
@@ -642,6 +679,7 @@ pub(crate) async fn write_claude_launch_files(
             mastermind,
             plugin_tools.as_deref(),
             compaction,
+            interrupt_hook,
         )?;
         let mcp = mcp_enabled
             .then(|| write_mcp_config(&runtime, &session_id, &key, port))
@@ -744,12 +782,17 @@ fn agy_conversation_id(payload: &serde_json::Value) -> Option<&str> {
 /// the conversation's latest pick, which a live toggle changed only in the
 /// running process; the threshold follows `agents.autoCompactAt` as it is
 /// now, written or removed, since a respawn is the session's next start.
+/// `interrupt_hook` is [`claude_has_interrupt_hook`] for the CLI installed
+/// now: the `Interrupt` hook is added or removed to match it, since the CLI
+/// may have been upgraded or downgraded since the file was written, and an
+/// older one shows a "Settings Warning" for the unknown event.
 /// Everything else in the file is kept as written. A change in MCP
 /// availability requires regenerating the settings and its permissions.
 pub(crate) fn refresh_settings_compaction(
     path: &std::path::Path,
     compaction: Compaction,
     mcp_enabled: bool,
+    interrupt_hook: bool,
 ) -> anyhow::Result<bool> {
     // The file sits in `<runtime>/agents/`: both stay private on reuse too.
     if let Some(runtime) = path.parent().and_then(|agents| agents.parent()) {
@@ -765,6 +808,21 @@ pub(crate) fn refresh_settings_compaction(
         return Ok(false);
     }
     let before = object.clone();
+    // The Interrupt entry is the same http hook as Stop's (one URL per
+    // session); a file without it is not one this writer made.
+    let Some(hooks) = object.get_mut("hooks").and_then(|h| h.as_object_mut()) else {
+        return Ok(false);
+    };
+    if interrupt_hook {
+        if !hooks.contains_key(INTERRUPT_HOOK) {
+            let Some(stop) = hooks.get("Stop").cloned() else {
+                return Ok(false);
+            };
+            hooks.insert(INTERRUPT_HOOK.into(), stop);
+        }
+    } else {
+        hooks.remove(INTERRUPT_HOOK);
+    }
     if let Some(enabled) = compaction.enabled {
         object.insert("autoCompactEnabled".into(), json!(enabled));
     }
@@ -1130,6 +1188,16 @@ pub(crate) async fn ingest(
         .get("hook_event_name")
         .and_then(|e| e.as_str())
         .unwrap_or("");
+    // A chat's turn ends are the protocol's (its interrupted `TurnAborted`),
+    // and `Interrupt` can land after a Send now's next turn has opened: for
+    // a session that is not a terminal it is no turn end at all, so it
+    // clears no state, subagents, waiting-on line or now-line and moves no
+    // git anchor of the turn that may be running.
+    let event = if event == "Interrupt" && state.sessions.get(&id).is_none() {
+        ""
+    } else {
+        event
+    };
     // A hook fired inside a subagent (`agent_id` set — verified claude
     // 2.1.289) speaks for the subagent, not the session: its `cwd` is the
     // subagent's folder, and what this answers lands in the subagent's
@@ -1219,7 +1287,7 @@ pub(crate) async fn ingest(
             },
             // A turn/session end means every live subagent is done — clear
             // stragglers whose SubagentStop never arrived.
-            "Stop" | "StopFailure" | "SessionEnd" if !record.subagents.is_empty() => {
+            "Stop" | "StopFailure" | "Interrupt" | "SessionEnd" if !record.subagents.is_empty() => {
                 record.subagents.clear();
                 changed = true;
             }
@@ -1267,7 +1335,7 @@ pub(crate) async fn ingest(
             changed |= state.git.sessions.note_hook_cwd(&id, cwd);
         }
     }
-    if event == "Stop" {
+    if matches!(event, "Stop" | "Interrupt") {
         crate::git::session_turn_end(&state, &id);
     }
 
@@ -1312,6 +1380,8 @@ pub(crate) async fn ingest(
                         .and_then(|m| m.as_str()),
                 ),
                 "StopFailure" => tui.stop(&id, now, "errored", None),
+                // A stopped turn fires `Interrupt` and no `Stop` (Pass 76).
+                "Interrupt" => tui.stop(&id, now, "interrupted", None),
                 "SessionEnd" => tui.stop(&id, now, "exited", None),
                 _ => None,
             }
@@ -1736,6 +1806,7 @@ mod tests {
                 enabled: Some(false),
                 at: Some(70),
             },
+            false,
         )
         .unwrap();
         let read = || -> serde_json::Value {
@@ -1757,6 +1828,7 @@ mod tests {
                 at: Some(85),
             },
             true,
+            false,
         )
         .unwrap();
         let after = read();
@@ -1766,12 +1838,92 @@ mod tests {
         assert_eq!(after["permissions"], before["permissions"]);
         // No pick keeps the session's own switch; Agent default drops the
         // threshold, and the `env` it leaves empty.
-        refresh_settings_compaction(&path, Compaction::default(), true).unwrap();
+        refresh_settings_compaction(&path, Compaction::default(), true, false).unwrap();
         let cleared = read();
         assert_eq!(cleared["autoCompactEnabled"], json!(true));
         assert!(cleared.get("env").is_none());
         std::fs::remove_file(&path).ok();
         std::fs::remove_file(statusline_script_path(&rt, &sid)).ok();
+    }
+
+    /// `Interrupt` rides the settings only for a CLI that knows it: 2.1.333
+    /// answers the unknown event with a "Settings Warning" dialog that holds
+    /// a terminal at startup (live, Pass 76).
+    #[test]
+    fn interrupt_hook_is_gated_on_the_cli_version() {
+        assert!(claude_has_interrupt_hook(Some("2.1.341 (Claude Code)")));
+        assert!(claude_has_interrupt_hook(Some("2.1.335")));
+        assert!(claude_has_interrupt_hook(Some("2.2.0 (Claude Code)")));
+        assert!(!claude_has_interrupt_hook(Some("2.1.333 (Claude Code)")));
+        assert!(!claude_has_interrupt_hook(Some(
+            "2.1.335-beta (Claude Code)"
+        )));
+        assert!(!claude_has_interrupt_hook(Some("Claude Code")));
+        assert!(!claude_has_interrupt_hook(None));
+
+        let rt = run_dir();
+        for wired in [true, false] {
+            let sid = fresh_session_id();
+            let key = fresh_agent_key();
+            let path = write_settings(
+                &rt,
+                &sid,
+                &key,
+                43999,
+                None,
+                None,
+                None,
+                Some(&[]),
+                Compaction::default(),
+                wired,
+            )
+            .unwrap();
+            let value: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            let url = format!("http://127.0.0.1:43999/api/v1/agent-events/{sid}?key={key}");
+            if wired {
+                // An http hook, like Stop: live 2.1.341 posts it to the
+                // ingest route from both a terminal's Esc and a chat's
+                // `interrupt`.
+                assert_eq!(value["hooks"]["Interrupt"][0]["hooks"][0]["type"], "http");
+                assert_eq!(
+                    value["hooks"]["Interrupt"][0]["hooks"][0]["url"],
+                    json!(url)
+                );
+            } else {
+                assert!(value["hooks"].get("Interrupt").is_none());
+            }
+            assert_eq!(value["hooks"]["Stop"][0]["hooks"][0]["url"], json!(url));
+            // A respawn that reuses the file follows the CLI installed now:
+            // an upgrade adds the hook (Stop's own entry, the same URL), a
+            // downgrade below 2.1.335 takes it out, and nothing else moves.
+            let read = || -> serde_json::Value {
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap()
+            };
+            for now in [!wired, wired] {
+                assert!(
+                    refresh_settings_compaction(&path, Compaction::default(), true, now).unwrap()
+                );
+                let reused = read();
+                let mut expected = value["hooks"].clone();
+                if now {
+                    expected["Interrupt"] = value["hooks"]["Stop"].clone();
+                } else {
+                    expected.as_object_mut().unwrap().remove("Interrupt");
+                }
+                assert_eq!(reused["hooks"], expected, "interrupt hook {now}");
+                assert_eq!(reused["permissions"], value["permissions"]);
+            }
+            // A file with no hooks block is not one this writer made: it is
+            // regenerated, never patched.
+            std::fs::write(&path, b"{\"permissions\": {}}").unwrap();
+            assert!(
+                !refresh_settings_compaction(&path, Compaction::default(), true, true).unwrap()
+            );
+            for file in session_file_paths(&rt, &sid) {
+                std::fs::remove_file(file).ok();
+            }
+        }
     }
 
     #[test]
@@ -1789,6 +1941,7 @@ mod tests {
             None,
             Some(&[]),
             Compaction::default(),
+            false,
         )
         .unwrap();
         let contents = std::fs::read_to_string(&path).unwrap();
@@ -1928,6 +2081,7 @@ mod tests {
             None,
             Some(&[]),
             Compaction::default(),
+            false,
         )
         .unwrap();
         write_mcp_config(&rt, "s-2", "k2", 9).unwrap();
@@ -1949,6 +2103,7 @@ mod tests {
                 at: None,
             },
             true,
+            false,
         )
         .unwrap();
         assert_eq!(mode(&agents), 0o700);
@@ -1998,6 +2153,7 @@ mod tests {
             None,
             Some(&[]),
             Compaction::default(),
+            false,
         )
         .unwrap();
         let value: serde_json::Value =
@@ -2032,6 +2188,7 @@ mod tests {
             Some(MastermindMode::Ask),
             Some(&[]),
             Compaction::default(),
+            false,
         )
         .unwrap();
         let value: serde_json::Value =
@@ -2084,6 +2241,7 @@ mod tests {
             Some(MastermindMode::Ask),
             Some(&extras),
             Compaction::default(),
+            false,
         )
         .unwrap();
         let value: serde_json::Value =
@@ -2110,6 +2268,7 @@ mod tests {
             Some(MastermindMode::Auto),
             Some(&[]),
             Compaction::default(),
+            false,
         )
         .unwrap();
         let value: serde_json::Value =
@@ -2266,6 +2425,7 @@ mod tests {
             None,
             Some(&[]),
             Compaction::default(),
+            false,
         )
         .unwrap();
         let value: serde_json::Value =
@@ -2333,6 +2493,7 @@ mod tests {
             None,
             Some(&[]),
             Compaction::default(),
+            false,
         )
         .unwrap();
         let value: serde_json::Value =
@@ -2374,6 +2535,7 @@ mod tests {
                 None,
                 Some(&[]),
                 Compaction::default(),
+                false,
             )
             .unwrap();
             let value: serde_json::Value =

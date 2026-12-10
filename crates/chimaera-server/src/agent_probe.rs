@@ -1162,6 +1162,23 @@ fn hook_command(source_path: &str, key: &str) -> Option<String> {
     Some(command_summary(command))
 }
 
+/// A codex hook's "what it runs" line: the hook list's own `command` (on
+/// `handlerType: "command"` rows since 0.164.0, and the only source for a
+/// hook declared in a `plugin.json` or inline in `config.toml`, which have no
+/// hooks.json to read), else the hooks.json read. Bounded either way: the
+/// list is the agent's output.
+fn codex_hook_command(hook: &Value, source_path: &str, key: &str) -> Option<String> {
+    let summary = match hook
+        .get("command")
+        .and_then(Value::as_str)
+        .filter(|c| !c.trim().is_empty())
+    {
+        Some(command) => command_summary(command),
+        None => hook_command(source_path, key)?,
+    };
+    Some(crate::timeline::cap(&summary, 80))
+}
+
 fn command_summary(command: &str) -> String {
     let words: Vec<&str> = command
         .split(|c: char| c.is_whitespace() || c == ';')
@@ -1174,13 +1191,84 @@ fn command_summary(command: &str) -> String {
         return match words.get(i + 1) {
             // A dispatcher handing off to the real handler: name the handler.
             Some(next) if is_script(next) => base(next),
-            Some(arg) if arg.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') => {
+            Some(arg)
+                if !may_be_secret(arg)
+                    && arg.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') =>
+            {
                 format!("{} {arg}", base(words[i]))
             }
             _ => base(words[i]),
         };
     }
-    crate::timeline::cap(command, 80)
+    // Not a script: the program and its arguments up to the first one that
+    // may carry a credential, without leading `KEY=value` assignments (a hook
+    // inline in config.toml is often `TOKEN=… curl -H "Authorization: …"`).
+    // The program word itself is always shown: a name such as
+    // `update-token` is what runs, not a credential.
+    let mut rest = words.iter().skip_while(|w| is_assignment(w));
+    let Some(program) = rest.next() else {
+        return "command".into();
+    };
+    let mut shown = vec![*program];
+    for word in rest {
+        if may_be_secret(word) {
+            break;
+        }
+        shown.push(word);
+    }
+    crate::timeline::cap(&shown.join(" "), 80)
+}
+
+/// A key-shaped stretch: 20 or more letters and digits in a row, with
+/// both, and no separator inside (hex digests, base64 and `sk_live_…`
+/// bodies have one; hyphenated names and dates do not).
+fn has_opaque_run(word: &str) -> bool {
+    word.split(|c: char| !c.is_ascii_alphanumeric()).any(|run| {
+        run.len() >= 20
+            && run.chars().any(|c| c.is_ascii_digit())
+            && run.chars().any(|c| c.is_ascii_alphabetic())
+    })
+}
+
+/// A shell `NAME=value` word (an environment assignment before a command).
+fn is_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty()
+            && !name.starts_with(|c: char| c.is_ascii_digit())
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+/// A word a hook's summary must not show, nor anything after it: a flag that
+/// takes credentials, a word naming one, a URL with a user part, an
+/// assignment, or a long opaque string (a key or token pasted inline).
+fn may_be_secret(word: &str) -> bool {
+    const FLAGS: [&str; 7] = [
+        "-H",
+        "--header",
+        "-u",
+        "--user",
+        "--password",
+        "--token",
+        "--auth",
+    ];
+    const NAMES: [&str; 8] = [
+        "token",
+        "secret",
+        "passw",
+        "authorization",
+        "bearer",
+        "apikey",
+        "api_key",
+        "api-key",
+    ];
+    let lower = word.to_ascii_lowercase();
+    let flag = word.split('=').next().unwrap_or(word);
+    FLAGS.contains(&flag)
+        || NAMES.iter().any(|n| lower.contains(n))
+        || (word.contains("://") && word.contains('@'))
+        || is_assignment(word)
+        || (!word.starts_with(['/', '.', '~', '$']) && has_opaque_run(word))
 }
 
 fn codex_hooks(raw: &Value) -> Vec<Value> {
@@ -1209,7 +1297,7 @@ fn codex_hooks(raw: &Value) -> Vec<Value> {
                         "source": h.get("source"),
                         "trust": h.get("trustStatus"),
                         "hash": h.get("currentHash"),
-                        "command": hook_command(source, key),
+                        "command": codex_hook_command(h, source, key),
                     });
                     // No matcher = fires always; absent, never a JSON null.
                     if let Some(m) = h.get("matcher").and_then(Value::as_str) {
@@ -2526,7 +2614,92 @@ mod tests {
             "a dispatcher names its handler"
         );
         assert_eq!(command_summary("echo hi"), "echo hi");
+    }
+
+    /// A hook's line never shows what may be a credential (from a
+    /// hooks.json or inline in config.toml alike): leading assignments go,
+    /// and the words stop at a credential flag, name, user URL or opaque
+    /// key; with nothing left, only "command".
+    #[test]
+    fn hook_commands_never_show_credentials() {
+        let cases = [
+            (
+                r#"TOKEN=abc123 curl -H "Authorization: Bearer x" https://h/x"#,
+                "curl",
+            ),
+            (
+                "curl -s https://example.org/hook -u alice:pw",
+                "curl -s https://example.org/hook",
+            ),
+            ("curl https://bob:pw@example.org/x", "curl"),
+            ("notify --token=abc", "notify"),
+            ("send sk_live_1234567890abcdefGHIJ now", "send"),
+            ("A=1 B=2 logger done", "logger done"),
+            ("SECRET=x", "command"),
+            ("run.sh 0123456789abcdef0123456789abcdef", "run.sh"),
+        ];
+        for (command, shown) in cases {
+            assert_eq!(command_summary(command), shown, "{command}");
+        }
+        assert_eq!(command_summary("make lint"), "make lint");
+        // Ordinary commands keep their words: a program named after a
+        // credential word is still the program, `-p` is not a credential
+        // flag, and hyphenated names and dates are not keys.
+        for shown in [
+            "mkdir -p dir",
+            "update-token --check",
+            "~/bin/tokenizer run",
+            "apikey-check",
+            "deploy release-2024-12-10-build",
+        ] {
+            assert_eq!(command_summary(shown), shown);
+        }
+        assert_eq!(
+            command_summary("deploy https://h/x?key=0123456789abcdefABCDEF01"),
+            "deploy",
+            "a key in a URL is still hidden"
+        );
+        assert_eq!(
+            command_summary("/usr/local/bin/python3.12 -m tool2024x"),
+            "/usr/local/bin/python3.12 -m tool2024x",
+            "a path is not a key"
+        );
         assert_eq!(pascal("post_tool_use"), "PostToolUse");
+    }
+
+    /// A hook declared inline in config.toml (or in a plugin.json) has no
+    /// hooks.json behind its key; the list's own `command` names it (codex
+    /// 0.176.0, `handlerType: "command"`). Without one, the file read stays.
+    #[test]
+    fn codex_hooks_take_the_listed_command_first() {
+        let raw = json!({"hooks": {"hooks": [
+            {
+                "key": "/nowhere/config.toml:user_prompt_submit:0:0",
+                "eventName": "userPromptSubmit",
+                "handlerType": "command",
+                "command": "\"$HOME/hooks/guard.sh\" check",
+                "sourcePath": "/nowhere/config.toml",
+                "source": "user",
+            },
+            {
+                "key": "/nowhere/hooks.json:stop:0:0",
+                "eventName": "stop",
+                "handlerType": "mcpTool",
+                "sourcePath": "/nowhere/hooks.json",
+            },
+            {
+                "key": "/nowhere/config.toml:stop:0:1",
+                "eventName": "stop",
+                "handlerType": "command",
+                "command": "x".repeat(4096),
+                "sourcePath": "/nowhere/config.toml",
+            },
+        ]}});
+        let hooks = codex_hooks(&raw);
+        assert_eq!(hooks[0]["command"], "guard.sh check");
+        assert_eq!(hooks[0]["event"], "UserPromptSubmit");
+        assert_eq!(hooks[1]["command"], Value::Null, "no command, no file");
+        assert!(hooks[2]["command"].as_str().unwrap().len() <= 80);
     }
 
     #[test]
