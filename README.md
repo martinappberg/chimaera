@@ -62,24 +62,52 @@ The app counts active installs with one anonymous ping a day (its version, opera
 
 ## Inside the workspace
 
-### Use the agents and accounts you already have
+### Run your agents in one project
 
 Chimaera runs your own agent CLIs with the skills and connections you already
 set up, and you can install or sign in to one from the app. All five run as a
-chat, and Claude Code and Codex can switch a live conversation to their own
-terminal interface and back. Usage limits and billing stay with each provider.
+chat, and Claude Code, Codex, and Antigravity can switch a conversation to
+their own terminal interface and back. Every chat agent has a Full access mode
+that runs without approval prompts, confirmed the first time you pick it. Usage
+limits and billing stay with each provider.
 
 Your agents can see and message each other in a workspace, and any prompt can
-reference another agent by name. Chat shows the agent's plan, its loops and
+reference another agent by name. Start a thread under an agent for a side task:
+it nests under its parent, can open with the parent's context, and can send
+its answer back up. Chat shows the agent's plan, its loops and
 goals where the agent has them, and context and plan usage where the provider
 reports it.
 
-[Agents](docs/features/agents.md) · [Coordination](docs/features/agent-communication.md) ·
+[Agents](docs/features/agents.md) · [Chat](docs/features/chat-mode.md) · [Coordination](docs/features/agent-communication.md) ·
 [Loops and goals](docs/features/loops-and-goals.md)
 
-### Open project files in place and point at any part of them
+### The project is the context
 
-Inspect Markdown (with live editing, linked notes, callouts, math, and
+Every chat starts in the project folder, with the project instructions, skills,
+and connections on that host. Session history keeps a record of each agent
+session and what it changed, with or without Git, alongside a workspace
+Timeline of activity. With the Mycelium extension your agents record findings
+and decisions as they work and search them later.
+
+Persistent terminals reconnect after network drops, and you can grant an agent
+access to a specific terminal where its commands stay visible to you. Git views
+show status, diffs, commit history, and worktrees, and the launcher can start a
+chat on its own branch and worktree. Agents can see and drive web pages to
+check their own work.
+
+kai is a small assistant that knows what is running, what is open, and what you
+have selected. It answers in a few sentences, opens the file or session an
+answer is about, and hands real work to an agent. The dashboard lists what
+waits on you, and the app notifies you, with its own sounds, when an agent
+finishes or needs you.
+
+[Session history](docs/features/session-history.md) · [Timeline and Knowledge](docs/features/timeline-and-knowledge.md) ·
+[Git](docs/features/git.md) · [kai](docs/features/assistant.md) · [Dashboard](docs/features/dashboard.md) ·
+[Notifications](docs/features/notifications.md)
+
+### Point at exactly what you want changed
+
+What an agent makes opens beside the chat as the real file. Inspect Markdown (with live editing, linked notes, callouts, math, and
 diagrams), PDF, Word, PowerPoint, spreadsheets, CSV and TSV, Parquet, Jupyter
 notebooks, images, video, audio, HTML reports, code in common and research
 formats, and diagram boards without copying files off the host. Text and
@@ -100,9 +128,9 @@ and its shapes to attach a reference chip straight to your message.
 
 [Files and previews](docs/features/files-and-previews.md)
 
-### Rich, agent-first extensions you can customize
+### Extend it for your field
 
-Each extension pairs an interactive view for you with native tools for your
+Rich, agent-first extensions you can customize: each pairs an interactive view for you with native tools for your
 agents on the same files. It is a WebAssembly component that runs in a sandbox,
 is installed per host, and is switched on per workspace after it shows what it
 can access. Curated extensions install on a click:
@@ -148,20 +176,6 @@ server stays up, or until a cluster job's allocation ends.
 
 [SSH connections](docs/features/remote-connect.md) · [Slurm workspaces](docs/features/compute.md) ·
 [Browser panes](docs/features/browser-pane.md)
-
-### Terminals, Git review, and workspace history
-
-Persistent terminals reconnect after network drops, and you can grant an agent
-access to a specific terminal where its commands stay visible to you. Git views
-show status, diffs, commit history, and worktrees, and the launcher can start a
-chat on its own branch and worktree.
-
-Session history keeps a record of each agent session and what it changed, with
-or without Git, alongside a workspace Timeline of activity. Agents can see and
-drive web pages to check their own work.
-
-[Git](docs/features/git.md) · [Timeline and Knowledge](docs/features/timeline-and-knowledge.md) ·
-[Session history](docs/features/session-history.md) · [Dashboard](docs/features/dashboard.md)
 
 ## Run from the command line
 

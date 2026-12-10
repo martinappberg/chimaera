@@ -1506,3 +1506,35 @@ kbd {
     display: none;
   }
 }
+
+/* --- Top bar shared by both pages: GitHub with its star count ----------------- */
+.nav__stars {
+  padding-left: 8px;
+  margin-left: 2px;
+  border-left: 1px solid var(--edge);
+  font-variant-numeric: tabular-nums;
+  color: var(--fg);
+}
+
+.nav__stars[hidden] {
+  display: none;
+}
+
+/* The count reads as stars: a small filled star before the number. */
+.nav__stars::before {
+  content: "";
+  display: inline-block;
+  width: 11px;
+  height: 11px;
+  margin-right: 5px;
+  vertical-align: -1px;
+  background: currentColor;
+  opacity: 0.62;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M12 2.5l2.9 6.2 6.6.8-4.9 4.6 1.3 6.6L12 17.4l-5.9 3.3 1.3-6.6L2.5 9.5l6.6-.8z'/%3E%3C/svg%3E") center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M12 2.5l2.9 6.2 6.6.8-4.9 4.6 1.3 6.6L12 17.4l-5.9 3.3 1.3-6.6L2.5 9.5l6.6-.8z'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+
+/* --- Top bar: links never wrap; the GitHub button carries the star count ----- */
+.nav__links a {
+  white-space: nowrap;
+}

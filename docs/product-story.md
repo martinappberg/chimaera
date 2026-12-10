@@ -112,7 +112,8 @@ homepage, because agents driving a browser is common.
 
 ## Fact sheet
 
-Every claim here was checked against the feature catalog on main on 2026-11-29.
+Every claim here was checked against the feature catalog on main on 2026-11-29,
+and the features shipped since were added on 2026-12-10.
 Write from this list and the linked pages, not from older public copy.
 
 **Agents** ([agents](features/agents.md), [chat](features/chat-mode.md),
@@ -121,8 +122,12 @@ Write from this list and the linked pages, not from older public copy.
 - Runs the person's own Claude Code, Codex, Antigravity, Grok Build and Cursor CLI,
   with the accounts, skills and connections on the workspace host. Chimaera
   provides no model and resells nothing. Sign-in and install are offered in the app.
-- All five have structured chat. Claude Code and Codex can switch one conversation
-  between chat and their real terminal interface.
+- All five have structured chat. Claude Code, Codex and Antigravity can switch one
+  conversation between chat and their real terminal interface. Every chat agent
+  has a Full access mode that runs without approval prompts.
+- A thread is a conversation started under an agent for a side task. It nests
+  under its parent, can open with the parent's context, and can send its answer
+  back up.
 - Agents in a workspace can see and message each other. A message can reference
   another agent.
 - Chat shows the agent's plan, its loops and goals where the agent has them, and
@@ -200,6 +205,9 @@ Write from this list and the linked pages, not from older public copy.
 - A record of each agent session and what it changed, with or without Git, and a
   Timeline of activity in the workspace.
 - Agents can see and drive web pages to check their own work.
+- System notifications, with Chimaera's own sounds, when an agent finishes, waits
+  on the person, stops on an error or a limit, or sends a message
+  ([notifications](features/notifications.md)).
 - kai, a small workspace assistant that knows what is running, what is open and
   what is selected, and hands real work to an agent ([assistant](features/assistant.md)).
 - Open source under AGPL-3.0. One Rust binary serves the same interface locally,
