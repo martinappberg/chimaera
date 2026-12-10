@@ -321,8 +321,8 @@ official `@xterm/addon-search`; shared routing is described in
   Ctrl+V on Windows, which pastes there. A paste chord is the browser's own paste
   (`terminal/terminalKeys.ts` `pasteChord`: the key handler stops xterm from sending ^V and leaves
   the default alone), so it goes through xterm's paste path (bracketed paste when the program asked
-  for it), the image-paste upload and the copy-provenance listener; before this, Ctrl+V on Windows
-  sent ^V, which only PowerShell's PSReadLine turned into a paste. The chord follows the client,
+  for it), the image-paste upload and the copy-provenance listener; sending ^V instead would
+  paste only in PowerShell, through PSReadLine. The chord follows the client,
   not the host: on a Windows client Ctrl+V pastes in every terminal, sessions on remote Linux/HPC
   hosts included, as in Windows Terminal and VS Code. That is intended; the trade-off is that vim's
   visual-block mode and readline's quoted-insert lose ^V there. The Windows menu's Edit → Paste
@@ -466,3 +466,9 @@ _Captured 2026-07-09 — drafted from docs/design/README.md + code, confirmed li
 - **Do not change:** server-side terminal state and the vanish-on-exit semantic.
 - **Incidental (not intent).** The bell being ignored is an implementation detail, not a decision —
   don't treat it as a promise either way.
+
+### Why a Windows terminal chooses its shell, and what a closed tab ends — _Intent pending_
+
+Shipped with the native Windows daemon (2026-12). The maintainer's reasons for the shell choice
+(PowerShell first, Git Bash and cmd as options) and for what closing a tab ends have not been
+captured yet: run **capture-feature-intent** with them before treating any of it as settled.

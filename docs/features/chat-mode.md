@@ -318,7 +318,8 @@ providers' native boundaries are verified. See [integration design](../agent-gui
   Codex exposes Read only / Auto / Auto review / Full access / Plan; every switch sends a complete
   settings tuple so a prior reviewer, sandbox, approval policy, or collaboration mode cannot stay
   invisibly active. Antigravity's own modes are the ones agy lists. On `agy acp` that includes Auto
-  only where agy's terminal sandbox runs (Linux, macOS, Windows 11 24H2 and later). On Windows
+  only where agy's terminal sandbox runs (Linux, macOS, and Windows 11 24H2/25H2 with the
+  August 2026 update or later, see [Windows sandboxes](agents.md#command-sandboxes-on-windows)). On Windows
   Server or an older Windows, agy offers Default, Accept edits and Plan; both Default and Accept
   edits ask before each shell command (PROTOCOL.md Pass 78). Every chat agent offers a consistent
   **Full access** no-prompt mode (#527):
@@ -336,15 +337,13 @@ providers' native boundaries are verified. See [integration design](../agent-gui
   the account and is not offered.
   New and resumed Codex chats default to **Auto review** at thread open — workspace writes remain
   sandboxed and escalation remains on-request, while `auto_review` assesses approval requests.
-  **On Windows the sandbox needs a one-time setup that Chimaera does not run yet.** Codex
-  0.174.0's app-server answers `windowsSandbox/readiness` with `notConfigured` until
-  `windowsSandbox/setupStart` (`mode`: `elevated`, which provisions sandbox accounts and needs an
-  administrator, or `unelevated`) has run, and Chimaera calls neither. Checked live: in an Auto
-  review chat every shell command, a read included, went to the reviewer first ("approved · risk
-  low") and then ran as the user, unsandboxed; the turn worked and wrote its file. So on Windows
-  Auto review means "each command reviewed", not "writes confined to the workspace" (Auto,
-  where the user approves, presumably asks about every command; not checked). Setting the sandbox up from Chimaera (readiness on the
-  Codex row, a consented setup) is a follow-up.
+  **On Windows the sandbox needs a one-time setup**, which Settings → Agents runs (readiness
+  on the Codex row, a consented administrator setup; see
+  [Windows sandboxes](agents.md#command-sandboxes-on-windows)). Codex 0.174.0's app-server answers
+  `windowsSandbox/readiness` with `notConfigured` until `windowsSandbox/setupStart` has run. Without
+  it, in an Auto review chat every shell command, a read included, goes to the reviewer first
+  ("approved · risk low") and then runs as the user, unsandboxed. So until the setup has run,
+  Auto review on Windows means "each command reviewed", not "writes confined to the workspace".
   The header reflects that state from the first `Init`; `/mode auto-review` switches it explicitly,
   and the common `/model auto-review` slip is recovered as a mode switch with a corrective notice.
   The model chosen when a Codex chat is created rides `thread/start` (and resume), rather than
@@ -1478,7 +1477,7 @@ Stopping an agent (closing a chat, a view switch, a rewind, the daemon's exit)
 asks it to stop first. On Unix that is SIGTERM. On Windows, Claude gets
 Ctrl+Break in its own hidden console (`Driver::stops_on_ctrl_break`), which it
 handles the same way: it ends its background shells and exits 0, in 0.4–0.7 s
-live (Pass 80). Before, it sat out the 3 s grace and was ended by its Job Object.
+live (Pass 80), without waiting out the 3 s grace for the Job Object to end it.
 Codex and the ACP agents get no break, since a break kills Codex outright; they
 exit on the stdin close within tens of milliseconds.
 

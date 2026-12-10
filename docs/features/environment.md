@@ -67,21 +67,19 @@ has no shell to source it in.
   makes no sense outside a terminal (`if ($env:CHIMAERA_PROFILE_CAPTURE) { return }` at its
   top skips it entirely). There is no setting to turn the profile off, as Unix has none for
   the rc files; that variable is the way out. Unit-tested with fake profiles (a variable, a
-  PATH entry, a function the prelude calls, output, a throw, a prompt, `exit`), and checked
-  live on Windows PowerShell 5.1 with a real `$PROFILE` (2026-12-06): a terminal and a chat
-  agent got the same variables, the prelude called the profile's function and its value won
-  over the profile's, a profile alone still reached the agent, an edit was picked up by the
-  next spawn, and a profile that threw kept what it set before and was logged by path.
+  PATH entry, a function the prelude calls, output, a throw, a prompt, `exit`). A terminal and a
+  chat agent get the same variables; the prelude can call the profile's function and its value
+  wins over the profile's; a profile alone still reaches the agent; an edit is picked up by the
+  next spawn; and a profile that throws keeps what it set before and is logged by path.
 - **Conda and other tools.** Nothing tool-specific: a user who ran `conda init powershell` has
   `conda` from the profile, in terminals and in the capture. Without `conda init`, run it once,
   or put the hook in the prelude itself:
   `(& "$env:USERPROFILE\miniconda3\Scripts\conda.exe" shell.powershell hook) | Out-String | Invoke-Expression`
-  then `conda activate env`. (Until this change the daemon pre-defined a lazy `conda`
-  function for any conda it found; that special case is gone.)
+  then `conda activate env`. The daemon defines no `conda` function of its own.
 - **Variables set in Windows settings while the daemon runs.** A process gets its environment
   once, from whoever started it (Explorer for the app's daemon), so a daemon running for days
   missed a PATH entry or variable the user added in Settings, with `setx`, or by an installer.
-  The daemon now follows the registry (`environment/registry.rs`): a thread waits on change
+  The daemon follows the registry (`environment/registry.rs`): a thread waits on change
   notifications for `HKCU\Environment` and the machine's
   `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`, composes them as
   Explorer does (the user's values win; PATH is the machine's then the user's, `REG_EXPAND_SZ`
@@ -91,9 +89,9 @@ has no shell to source it in.
   and what the launcher put in front stays in front. Every spawn after it sees the change, and
   so do the daemon's own PATH lookups (which PowerShell a terminal gets, where an agent is
   installed). Values are never logged, only how many changed. Unit-tested (`merge`,
-  `compose`) and checked live (2026-12-06): a user variable and a user PATH entry set with
-  `[Environment]::SetEnvironmentVariable(…, 'User')` under a running daemon reached the next
-  terminal and agent within a second, and their removal did too.
+  `compose`). A user variable or user PATH entry set with
+  `[Environment]::SetEnvironmentVariable(…, 'User')` under a running daemon reaches the next
+  terminal and agent within a second, and so does its removal.
 - **Which PowerShell.** The one a terminal starts (`chimaera_core::login_shell`): `pwsh.exe` on
   PATH, else Windows PowerShell 5.1, with `-NoProfile -NonInteractive -ExecutionPolicy Bypass`
   (process scope only, and it covers the profiles; a policy pinned by Group Policy still wins

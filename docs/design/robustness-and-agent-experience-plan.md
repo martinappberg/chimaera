@@ -4,6 +4,9 @@ Inventory date: 2026-10-15. Code baseline: `d8a99391`.
 
 Status: Phases 0–5 and Phase 7 landed between 2026-10-15 and 2026-10-16, each in one pull request, and Phase 8's integrated verification of `main` at `15e2d013` is recorded (see the execution records at the end of §9). Phase 6 (remote, compute, native and plugin hardening) is in progress on its own branch; a second Phase 8 record follows once it lands.
 
+Superseded in part: this plan is a dated record. Where it names WSL (the WSL smoke lane, WSL startup
+and WSL paths), the WSL2 engine has since been replaced by a native Windows daemon (issue #282).
+
 Chimaera needs clearer ownership boundaries, stronger integration checks, and
 smaller agent entry documents. Preserve its daemon ownership model and existing
 feature behavior. Fix demonstrated defects before large structural changes.

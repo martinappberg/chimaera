@@ -10,6 +10,10 @@ they land, not just unit-tested.** Terminal state, reconnect semantics, resize,
 and agent integrations have repeatedly had bugs that pass tests but break against
 the real thing. Your PR should say what you ran and what you observed.
 
+**On Windows**, the isolated daemon and `scripts/worktree-gc` need `bash`; see the
+**develop** skill's preflight for what to run without it. The checks below that use `just`,
+`cargo`, `npm` and `node` work in PowerShell.
+
 ## 1. Tests + lints first (necessary, not sufficient)
 
 ```sh
