@@ -2386,3 +2386,14 @@ The trigger: a Claude chat ran a `run_in_background` command, the daemon restart
 - After the second review's fixes, live in the app on Claude 2.1.341: a message sent 30 ms after a sleep was asked for was held through the stop and answered by the woken process; a view switch asked for during a wake was refused (409) while the message went through; a sleeping chat switched to a terminal and back, then answered.
 - `just chat-smoke-acp`: 4 of 4 passed (`agy acp` 1.5.26 twice, Grok Build, Cursor CLI).
 
+## Pass 76 — 2026-12-10 — Antigravity cuts a long prompt off the end
+
+### Findings
+
+- A Claude chat forked to `agy acp` 1.5.28 answered that the copied conversation was cut and it could not see the user's message. agy's own transcript log of the first prompt holds `<USER_REQUEST>\n` and the text cut at exactly 192,000 bytes, then `<truncated 32180 bytes>`: the daemon's handoff (head 32 KiB + tail 184 KiB of rows, plus the host frame) went first, so the cut took the newest rows and the user's words ([acp.md](acp.md#turns-queue-and-cancellation)).
+- The same fork showed eight "This agent does not support that chat control" notices before its first message: the web UI pushed `set_thinking` while it replayed the copied Claude history, whose `capabilities` listed the switch, and the Antigravity driver answered each. Not a wire fact; fixed in the web UI (a setting is pushed only once replay reaches the head).
+
+### Adopted
+
+- `AcpAdapter::prompt_text_cap` (192,000 for both Antigravity servers) and `model::fit_fork_context`: the copy is fitted beside the user's text when the prompt is sent; the whole copy stays held for a retry.
+

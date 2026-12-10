@@ -2373,6 +2373,68 @@ fn cap_preview_leaves(value: &serde_json::Value) -> serde_json::Value {
     }
 }
 
+/// The lines that open and close the transcript inside a portable fork's
+/// handoff (`portable_context`): one JSON row per line between them.
+pub const FORK_TRANSCRIPT_BEGIN: &str = "BEGIN CHIMAERA FORK TRANSCRIPT JSONL\n";
+pub const FORK_TRANSCRIPT_END: &str = "\nEND CHIMAERA FORK TRANSCRIPT JSONL";
+/// The row standing where transcript rows were left out of a handoff.
+pub const FORK_OMISSION_ROW: &str =
+    r#"{"role":"omission","content":"middle transcript rows omitted from the model handoff"}"#;
+
+/// Fit a portable fork handoff into `budget` bytes by leaving out whole
+/// transcript rows: the oldest of the recent rows first, then the latest of
+/// the opening ones, so the start of the conversation and its newest rows
+/// stay. Every kept row is whole, and one omission row marks the gap.
+/// `None` when even the frame without any row is over the budget.
+pub fn fit_fork_context(context: &str, budget: usize) -> Option<std::borrow::Cow<'_, str>> {
+    if context.len() <= budget {
+        return Some(std::borrow::Cow::Borrowed(context));
+    }
+    let start = context.find(FORK_TRANSCRIPT_BEGIN)? + FORK_TRANSCRIPT_BEGIN.len();
+    let end = start + context[start..].rfind(FORK_TRANSCRIPT_END)?;
+    let (prefix, body, suffix) = (&context[..start], &context[start..end], &context[end..]);
+    let mut rows: Vec<&str> = body.split('\n').collect();
+    // The gap goes where the daemon already left one, else after the
+    // opening row (the task the conversation started with).
+    let gap = match rows.iter().position(|row| *row == FORK_OMISSION_ROW) {
+        Some(index) => {
+            rows.remove(index);
+            index
+        }
+        None => rows.len().min(1),
+    };
+    // Each kept row costs its bytes and one newline beside the omission row.
+    let mut size = prefix.len()
+        + FORK_OMISSION_ROW.len()
+        + suffix.len()
+        + rows.iter().map(|row| row.len() + 1).sum::<usize>();
+    let (mut head_end, mut tail_start) = (gap, gap);
+    while size > budget {
+        if tail_start < rows.len() {
+            size -= rows[tail_start].len() + 1;
+            tail_start += 1;
+        } else if head_end > 0 {
+            head_end -= 1;
+            size -= rows[head_end].len() + 1;
+        } else {
+            return None;
+        }
+    }
+    let mut out = String::with_capacity(size);
+    out.push_str(prefix);
+    for row in &rows[..head_end] {
+        out.push_str(row);
+        out.push('\n');
+    }
+    out.push_str(FORK_OMISSION_ROW);
+    for row in &rows[tail_start..] {
+        out.push('\n');
+        out.push_str(row);
+    }
+    out.push_str(suffix);
+    Some(std::borrow::Cow::Owned(out))
+}
+
 pub fn cap_head_tail(text: &str, head: usize, tail: usize) -> (String, bool) {
     if text.len() <= head + tail {
         return (text.to_string(), false);
@@ -3189,5 +3251,91 @@ mod plan_note_tests {
             note.contains("1. pending: 00x") && note.contains("more steps)"),
             "{note}"
         );
+    }
+}
+
+#[cfg(test)]
+mod fork_context_tests {
+    use super::*;
+
+    fn handoff(rows: &[&str]) -> String {
+        format!(
+            "host words\n\n{FORK_TRANSCRIPT_BEGIN}{}{FORK_TRANSCRIPT_END}",
+            rows.join("\n")
+        )
+    }
+
+    fn rows_of(context: &str) -> Vec<String> {
+        let start = context.find(FORK_TRANSCRIPT_BEGIN).unwrap() + FORK_TRANSCRIPT_BEGIN.len();
+        let end = context.rfind(FORK_TRANSCRIPT_END).unwrap();
+        context[start..end].split('\n').map(String::from).collect()
+    }
+
+    #[test]
+    fn a_handoff_that_fits_is_unchanged() {
+        let context = handoff(&[r#"{"role":"user","content":"a"}"#]);
+        assert!(matches!(
+            fit_fork_context(&context, context.len()),
+            Some(std::borrow::Cow::Borrowed(_))
+        ));
+    }
+
+    #[test]
+    fn the_opening_and_newest_rows_stay() {
+        let row = |n: usize| format!(r#"{{"role":"user","content":"{n}{}"}}"#, "x".repeat(100));
+        let all: Vec<String> = (0..20).map(row).collect();
+        let refs: Vec<&str> = all.iter().map(String::as_str).collect();
+        let context = handoff(&refs);
+        let budget = context.len() / 2;
+        let fitted = fit_fork_context(&context, budget).unwrap();
+        assert!(fitted.len() <= budget);
+        let kept = rows_of(&fitted);
+        assert_eq!(kept[0], all[0], "the opening row stays");
+        assert_eq!(kept[1], FORK_OMISSION_ROW);
+        assert_eq!(
+            kept.last().unwrap(),
+            all.last().unwrap(),
+            "the newest row stays"
+        );
+        let tail = &kept[2..];
+        assert_eq!(
+            tail,
+            &all[all.len() - tail.len()..],
+            "the kept tail is contiguous"
+        );
+        assert!(fitted.ends_with(FORK_TRANSCRIPT_END));
+        assert!(fitted.starts_with("host words\n\n"));
+    }
+
+    #[test]
+    fn an_existing_gap_is_reused_and_recent_rows_go_first() {
+        let context = handoff(&[
+            r#"{"role":"user","content":"head one"}"#,
+            r#"{"role":"assistant","content":"head two"}"#,
+            FORK_OMISSION_ROW,
+            r#"{"role":"user","content":"old recent"}"#,
+            r#"{"role":"user","content":"newest"}"#,
+        ]);
+        let budget = context.len() - 10;
+        let kept = rows_of(&fit_fork_context(&context, budget).unwrap());
+        assert_eq!(
+            kept,
+            [
+                r#"{"role":"user","content":"head one"}"#,
+                r#"{"role":"assistant","content":"head two"}"#,
+                FORK_OMISSION_ROW,
+                r#"{"role":"user","content":"newest"}"#,
+            ]
+        );
+        assert_eq!(kept.iter().filter(|r| *r == FORK_OMISSION_ROW).count(), 1);
+    }
+
+    #[test]
+    fn nothing_fits_below_the_bare_frame() {
+        let row = format!(r#"{{"role":"user","content":"{}"}}"#, "a".repeat(200));
+        let context = handoff(&[&row]);
+        assert!(fit_fork_context(&context, 10).is_none());
+        let bare = fit_fork_context(&context, context.len() - 1).unwrap();
+        assert_eq!(rows_of(&bare), [FORK_OMISSION_ROW]);
     }
 }

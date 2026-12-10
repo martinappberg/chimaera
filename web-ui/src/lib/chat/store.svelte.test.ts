@@ -967,6 +967,42 @@ describe("ChatStore pending-send ordering", () => {
     expect(store.liveEpoch).toBe(before + 2);
   });
 
+  it("is not caught up while a fork's copied history replays", () => {
+    // The copied prefix carries the source agent's controls and init; a
+    // setting pushed on their word mid-replay reached an Antigravity fork
+    // as "This agent does not support that chat control".
+    const session = {
+      id: "s1",
+      agent: "antigravity",
+      alive: true,
+      exit_status: null,
+      native_session_id: null,
+      model: null,
+      current_mode: null,
+      pending_permission: false,
+    };
+    const store = new ChatStore();
+    expect(store.caughtUp).toBe(false);
+    store.onReady(session, 0, 3);
+    store.apply({ seq: 1, ts: 1, ev: { type: "init", model: "claude-x" } } as SeqEvent);
+    store.apply({
+      seq: 2,
+      ts: 2,
+      ev: { type: "capabilities", capabilities: { commands: ["send", "set_thinking"] } },
+    } as SeqEvent);
+    expect(store.capabilities?.commands).toContain("set_thinking");
+    expect(store.caughtUp).toBe(false);
+    store.apply({
+      seq: 3,
+      ts: 3,
+      ev: { type: "forked", source_agent: "claude", source_seq: 2, native: false },
+    } as SeqEvent);
+    expect(store.caughtUp).toBe(true);
+    expect(store.capabilities).toBeNull();
+    store.onDisconnected();
+    expect(store.caughtUp).toBe(false);
+  });
+
   it("re-arms the thinking push on a fresh driver init", () => {
     // The pooled thinking preference must be re-pushed to each new driver
     // process (a fresh CLI defaults thinking off) — `init` resets the flag.

@@ -183,7 +183,7 @@ The `RemoteControl` event is latest-wins and a fresh `Init` resets it.
 
 Portable branch context is spawn initialization, never a synthetic `Send`:
 Claude reads the runtime prompt file from argv; Codex carries top-level
-`developerInstructions` on thread open. Opening a branch must stay idle. ACP has no system-context field: it holds the copy until the first real user prompt; the server recovers an undelivered copy from the fork marker after restart.
+`developerInstructions` on thread open. Opening a branch must stay idle. ACP has no system-context field: it holds the copy until the first real user prompt; the server recovers an undelivered copy from the fork marker after restart. Where the agent cuts long prompts off the end (`AcpAdapter::prompt_text_cap`, Antigravity), the copy is fitted beside the user's words at send time by leaving out whole rows (`model::fit_fork_context`), so the cut never takes the message itself.
 
 ### Dead ProtocolError sessions
 

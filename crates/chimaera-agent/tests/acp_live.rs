@@ -834,3 +834,70 @@ async fn antigravity_session_allow_covers_later_mcp_calls() {
     assert!(n >= 2, "the probe tool ran {n} time(s)");
     manager.kill("acp");
 }
+
+/// agy cuts a prompt's text off the end at 192,000 bytes. A fork copy far
+/// over that, with the newest row and the user's words both carrying a code
+/// word, must reach the agent with both intact (Pass 76).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "live: needs Antigravity login and bills one long-context turn"]
+async fn antigravity_long_fork_copy_keeps_the_users_words() {
+    use chimaera_agent::model::{FORK_TRANSCRIPT_BEGIN, FORK_TRANSCRIPT_END};
+    let bin = std::env::var("CHIMAERA_TEST_AGY_ACP").expect("set CHIMAERA_TEST_AGY_ACP");
+    assert!(
+        !is_agy_standalone_server(std::path::Path::new(&bin)),
+        "measured on `agy acp`"
+    );
+    std::env::set_var("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+    let dir = tempfile::tempdir().unwrap();
+    let manager = Arc::new(ChatManager::new(
+        dir.path().join("journal"),
+        Box::new(|_, _| {}),
+        Box::new(|_, _| {}),
+    ));
+    let mut rows: Vec<String> = (0..300)
+        .map(|n| {
+            format!(
+                r#"{{"role":"assistant","content":"Note {n}: {}"}}"#,
+                "the archive lists routine inventory. ".repeat(24)
+            )
+        })
+        .collect();
+    rows.push(r#"{"role":"user","content":"Remember the second word: lantern."}"#.into());
+    let context = format!(
+        "Historical conversation copied from another agent, context only.\n\n\
+{FORK_TRANSCRIPT_BEGIN}{}{FORK_TRANSCRIPT_END}",
+        rows.join("\n")
+    );
+    assert!(context.len() > 250_000);
+    let mut spec = SpawnSpec::new("acp", vec![bin, "acp".into()], dir.path().to_path_buf());
+    spec.handshake_timeout = Duration::from_secs(60);
+    spec.portable_context = Some(context);
+    manager.spawn(&ANTIGRAVITY_CLI, spec).unwrap();
+    let mut rx = tokio::task::block_in_place(|| manager.attach("acp", 0))
+        .unwrap()
+        .live;
+    until(&mut rx, |e| matches!(e, AgentEvent::Capabilities { .. })).await;
+    send(
+        &manager,
+        "The first word is harbor. Reply with the first word, then the second word I asked you to remember, separated by one space. Do not use tools.",
+    )
+    .await;
+    let mut reply = String::new();
+    while let AgentEvent::MessageChunk { text, .. } = until(&mut rx, |e| {
+        matches!(
+            e,
+            AgentEvent::MessageChunk { .. } | AgentEvent::TurnCompleted { .. }
+        )
+    })
+    .await
+    {
+        reply.push_str(&text);
+    }
+    let reply = reply.to_lowercase();
+    assert!(
+        reply.contains("harbor"),
+        "the user's words arrived: {reply}"
+    );
+    assert!(reply.contains("lantern"), "the newest row arrived: {reply}");
+    manager.kill("acp");
+}
