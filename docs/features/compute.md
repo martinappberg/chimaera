@@ -176,7 +176,7 @@ Nothing site-specific is ever coded.
   once it runs, its job-host stops the old job (once, by the Slurm id in its record, and only when the queue shows that id under the old job's name); each
   workspace's chimaera waits for the old lease to go, then resumes its chats idle. The
   old windows say "moving" and reopen in the new job. Nothing restarts on its own: a
-  person starts every job. An attached job can't continue (the app holds it); its window
+  person starts every job. An attached job can't continue (the app holds it; over the relay it runs on a pty stream, so it is hung up when the app or the relay goes, even when the relay is killed outright); its window
   says when it ends without offering to (job-host sets `CHIMAERA_JOB_ATTACHED` on its
   workspaces' chimaeras, and their `/compute` `self` block carries `attached`).
 - **Update in this job.** A job window whose chimaera is older than the app updates in

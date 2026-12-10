@@ -28,7 +28,7 @@ Wire: `/api/v1/uploads` (begin, `PUT` a piece, `GET`
 the offset, `finish`, `DELETE`); the one-request `POST /api/v1/sessions/{id}/upload?name=` and
 `POST /api/v1/fs/upload` stay for scripts. Reuses `web-ui/src/lib/shared/reference.ts`
 (`composeAgentPathReference`/`composeShellPathReference`) — the same path-composition as terminal
-selection references (see [terminals.md](terminals.md)).
+selection references (see [terminals.md](terminals.md)): a path dropped on a terminal is quoted for the shell the terminal row says it runs, and a path cmd.exe cannot quote is refused with a flash rather than typed. Uploads check the room on the target's volume with `fs::free_bytes`.
 
 ## Move and copy between folders
 
@@ -307,7 +307,7 @@ selection references (see [terminals.md](terminals.md)).
   Windows it disables WebView2's external drop and replaces the page's drop target, so the page
   would get no drop at all. On Linux the same handler (tauri's, the only one it exposes) consumes
   the GTK drop as well, so Linux reports nothing and uploads. `dropped_paths` reports each entry's
-  path, name, size and kind, at most 32. An entry
+  path (in the daemon's wire form, `C:/Users/me/x.pdf`, so the page compares it with the daemon's own paths), name, size and kind, at most 32. An entry
   the app cannot open is not reported (a file in Downloads, Desktop or Documents before macOS
   was told the app may read that folder: the open is what makes macOS ask), so it uploads
   instead of becoming a reference the agent cannot read.

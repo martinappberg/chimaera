@@ -83,7 +83,7 @@ has no shell to source it in.
   notifications for `HKCU\Environment` and the machine's
   `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`, composes them as
   Explorer does (the user's values win; PATH is the machine's then the user's, `REG_EXPAND_SZ`
-  expanded) and lays what changed **since the daemon started** over its own environment. A
+  expanded against the registry's own new values first, then the daemon's, in any order they are stored, so an installer that adds `JAVA_HOME` and a `%JAVA_HOME%\bin` PATH entry in one change gets the entry resolved) and lays what changed **since the daemon started** over its own environment. A
   value the daemon's launcher set its own way stays unless that same variable changes in the
   registry; PATH entries added there join the end of the daemon's PATH, removed ones leave it,
   and what the launcher put in front stays in front. Every spawn after it sees the change, and
@@ -115,7 +115,7 @@ has no shell to source it in.
   dump is base64 between nonce lines). An ordinary error (a missing command, a failed cmdlet)
   prints to a stderr nobody reads and the next line runs, though a mistyped command costs Windows
   PowerShell a module search of several seconds; a `throw` never reaches the second dump, so the
-  prelude applies nothing; `exit` leaves only the dot-sourced prelude, so what ran before it
+  prelude applies nothing of its own while what the profiles set still applies (a terminal has it too); `exit` leaves only the dot-sourced prelude, so what ran before it
   applies. A failed prelude is logged with its reason and exit code only, never its output, and
   the spawn starts without it; spawns go on without it for a minute after a quick failure, five
   minutes after a hang (which costs its 30 seconds each try). A plugin job whose prelude failed

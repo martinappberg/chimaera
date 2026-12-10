@@ -44,8 +44,9 @@
 //! the program runs directly in a Job Object that carries the limits
 //! (memory per process, the job's CPU time, below-normal priority; no
 //! per-file size or I/O priority limit exists there), the environment is
-//! the daemon's own, and a stop has no SIGTERM: the grace passes, then the
-//! job is killed. A job's processes can't leave it.
+//! the daemon's own, and a stop has no SIGTERM, so the job is killed at
+//! once: a grace nothing was told about would only delay it. A job's
+//! processes can't leave it.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};

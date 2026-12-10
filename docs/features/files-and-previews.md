@@ -114,7 +114,7 @@ viewer (`DiffView.svelte`) is shared with git — see [git.md](git.md).
   the delete. Download streams a single file as-is (forced via the
   anchor `download` attribute so it never navigates the native webview), a folder as
   `<name>.zip`; it is **hidden on local workspaces** (the file already lives on this machine)
-  and shown only on remote ones, where the window's origin *is* the ssh tunnel.
+  and shown only on remote ones, where the window's origin *is* the ssh tunnel. On Windows a OneDrive online-only or deduplicated file downloads (and previews) with its real content, not as its empty stub: a reparse point that is not a link is reopened through its filter.
 - **Symlinks.** A symlinked file/dir renders with an italic name and a small alias-arrow badge,
   its `→ target` on hover; navigation still resolves the target (a symlinked dir opens it). A
   **broken (dangling) symlink** is now visible — err-tinted, refuses to open — so it can be
@@ -219,7 +219,7 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   `X-File-Size`/`X-Truncated`/`X-Mtime` headers, plus `X-Content-Hash` (SHA-256) when the body is
   the whole raw file; `.gz`/`.bgz` files are decompressed transparently (offsets address
   decompressed bytes). `PUT /api/v1/fs/file?path=&expect_hash=` (or `expect_mtime=` against a
-  daemon that never sent a hash) writes atomically. Cmd/Ctrl+S saves; Mod-f searches (every
+  daemon that never sent a hash) writes atomically: a temp file renamed over the target (on Windows `ReplaceFileW`, so the file keeps its attributes, permissions and alternate data streams), except that a file with other hard links is rewritten in place on every platform, so its other names see the change. Cmd/Ctrl+S saves; Mod-f searches (every
   editor, read-only ones too); the **Autosave** setting (`editor.autosave` off | after a delay,
   `editor.autosaveDelay`) saves after idle typing and on blur / tab switch. **Word Wrap**
   (`editor.wordWrap`, on by default) wraps long lines to the pane in every CodeMirror surface (the

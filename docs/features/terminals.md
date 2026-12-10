@@ -19,8 +19,10 @@ PATH, else Windows PowerShell, else `%COMSPEC%`; [Settings → Terminal → Shel
 picks another. PowerShell gets shell integration
 (`shellint/integration.ps1`: OSC 133, 633;E, OSC 7), so command marks and integrated exec work;
 PowerShell loads the user's profiles as usual, and the integration script then puts the shim dir
-back in front of PATH and dot-sources the [Environment](environment.md#windows-powershell-preludes)
-prelude, as a Unix terminal does after the rc files; a program stopped
+back in front of PATH and loads the [Environment](environment.md#windows-powershell-preludes)
+prelude, as a Unix terminal does after the rc files. Both scripts are read as text and run as script
+blocks, which the execution policy does not gate, so a Group Policy `AllSigned` cannot leave a tab with
+no marks, shims or prelude (`-ExecutionPolicy Bypass` stays only for the user's own `$PROFILE`); a program stopped
 with Ctrl+C reports exit 130 there, as in a POSIX shell, so it is not listed as a failed command;
 `cmd.exe` has no command marks and uses the sentinel exec mode, but its `PROMPT` starts with an
 OSC 7 (`$E]7;file://localhost/$P$E\`, ahead of the user's own `PROMPT` or the default `$P$G`),
@@ -69,7 +71,7 @@ where no shell sources a startup text; no UI offers it otherwise.
   `wsl.exe` without one). Integration per shell:
   - bash, zsh, fish (macOS, Linux) and PowerShell (Windows): marks, integrated exec, OSC 7 cwd,
     shim dir and prelude, as before.
-  - Git Bash (any MSYS2 or Cygwin `bash.exe` outside the Windows directory): its own init file
+  - Git Bash (the one Claude Code itself would use is listed first, then any other; any MSYS2 or Cygwin `bash.exe` outside the Windows directory): its own init file
     (`bash-init-msys.sh`: the login files, the integration, the shim dir back first through
     `cygpath`). The cwd report is the Windows path: `integration.bash` turns `/c/x` into `/c:/x`
     and asks `cygpath -m` for any other folder. The prelude arrives as the captured environment,
@@ -77,12 +79,17 @@ where no shell sources a startup text; no UI offers it otherwise.
     past Git's `bin\bash.exe` launcher to the `usr\bin\bash.exe` it starts, and ignores the
     `UCRT64:/c/…` title Git Bash's prompt sets).
   - cmd.exe: no marks, sentinel exec; its folder follows `cd` through the OSC 7 in its `PROMPT`
-    (above). Its console title (`…\cmd.exe - <command>`, which ConPTY never reports going back) is
+    (above; its share form `file://localhost/\\srv\s` is read as `//srv/s`). Its console title (`…\cmd.exe - <command>`, which ConPTY never reports going back) is
     not used as the name.
   - WSL (`wsl.exe`, or WSL's `bash.exe` in the Windows directory) and any other shell: plain. No
     marks and no cwd tracking; exec uses the sentinel mode. A WSL shell's own startup is the
     distribution's.
   - pwsh on macOS or Linux: plain (no integration there yet).
+  - **A reported folder is vetted.** Any program's output can print an OSC 7, so a printed folder
+    becomes the cwd only when `chimaera_core::paths::may_touch` allows it against the session's
+    trusted folders (`Marks::trust`: the spawn folder and the workspace root, at most four); one
+    naming another machine's share, in any spelling, is ignored and the previous cwd stays, since
+    looking it up would sign in to that server.
 - **How to extend it.** Teach `Flavor::of` the new shell and give `shell_launch_for` its launch;
   add its install folders to `detect` in `terminal_shell.rs`.
 - **Acceptance checks.** `cargo test -p chimaera-core shellint` (`flavor_per_shell_and_os`,
@@ -292,8 +299,8 @@ official `@xterm/addon-search`; shared routing is described in
   `C:/x/a.rs`, `.\src\a.rs`, `src\a.rs`). Three more shapes link there, and only there:
   - **UNC paths.** `\\server\share\x.txt` and WSL's `\\wsl.localhost\Ubuntu\…` link. A device path
     (`\\.\pipe\x`, `\\?\…`) is never a candidate. The daemon checks a UNC path only on a server
-    the session's own folders (cwd, spawn folder, workspace root) stand on, on this machine or
-    on WSL (`fs.rs` `ladder_may_touch` → `chimaera_core::paths::may_touch`). Checking a share on any other server would make Windows
+    the session's own folders (cwd, spawn folder, workspace root) stand on, on this machine (a folder share, never a `pipe` or `mailslot` one;
+    WSL's server counts only when one of the folders is on it too) (`chimaera_core::paths::may_touch`). Checking a share on any other server would make Windows
     sign in to whatever server the printed text names. So `\\fs\share\x` printed in a terminal
     whose folders are all on `C:` stays plain text.
   - **Paths with spaces, where the line marks where the path ends.** That is PowerShell's
@@ -317,8 +324,17 @@ official `@xterm/addon-search`; shared routing is described in
   target agent.
 - **Where it lives.** `termPoolRuntime.ts` (`registerTerminalClipboard`), `web-ui/src/lib/shared/reference.ts`,
   `PaneTabs.svelte`.
+- **Copy and typed paths.** On a Windows client bare Ctrl+C also copies, but only while the terminal
+  has a selection (`terminalKeys.ts` `copyChord`, as in Windows Terminal); the selection is then
+  cleared, so the next Ctrl+C interrupts, and with none it stays ^C, remote Linux shells included.
+  A path typed into a terminal (a drag, an upload) is quoted for the shell the row says it runs
+  (`shell_flavor`; `shared/reference.ts` `composeShellPathReference`): PowerShell's verbatim
+  string in native form, cmd.exe's double quotes (a path holding `"`, `%` or `!` is refused with a
+  flash, nothing typed), fish's quotes, POSIX single quotes for bash, zsh, sh and Git Bash. With no
+  known shell it is typed unquoted, minus control characters, since a guess could let a crafted
+  name run commands on Enter.
 - **Key behaviors.** Bare Ctrl is never intercepted — it stays SIGINT/tmux/EOF for the PTY — except
-  Ctrl+V on Windows, which pastes there. A paste chord is the browser's own paste
+  Ctrl+V on Windows, which pastes there, and Ctrl+C with a selection (above). A paste chord is the browser's own paste
   (`terminal/terminalKeys.ts` `pasteChord`: the key handler stops xterm from sending ^V and leaves
   the default alone), so it goes through xterm's paste path (bracketed paste when the program asked
   for it), the image-paste upload and the copy-provenance listener; sending ^V instead would

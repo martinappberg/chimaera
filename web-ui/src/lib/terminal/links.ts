@@ -25,7 +25,7 @@
  * host three more shapes link:
  *   - a UNC path, `\\srv\share\x.txt` (`//srv/share/x.txt` on the wire). The
  *     daemon stats one only on a server the session's own folders stand on,
- *     this machine or WSL (`fs.rs` `ladder_may_touch`): a stat of any other
+ *     this machine (`chimaera_core::paths::may_touch`): a stat of any other
  *     share would sign in to the server the text names. A device path
  *     (`\\.\pipe\x`, `\\?\…`) never is a candidate.
  *   - a drive or UNC path with spaces where the line delimits it: the whole

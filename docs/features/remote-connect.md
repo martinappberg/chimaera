@@ -248,7 +248,7 @@ before sign-in with "Corrupted MAC on input". Every ssh and scp Chimaera starts 
 option: the host's own effective list (a `MACs` line in your ssh config included) without those two.
 
 **On Windows**, askpass uses the app exe itself as `SSH_ASKPASS` (`SSH_ASKPASS_REQUIRE=force`)
-over a token-gated loopback relay (the askpass helper's, unrelated to the ssh relay above). The
+over a token-gated loopback relay (the askpass helper's, unrelated to the ssh relay above), the token compared in constant time (`chimaera_core::tokens_equal`, as every other token check) and the helper's wait for the reply capped at about 3 min 20 s, past the relay's own 3 minute prompt timeout, after which ssh ends as a cancel. The
 "one ControlMaster per host" behavior below describes the ControlMaster transport.
 
 **On Windows**, a sign-in refused with `publickey` among its methods says why when this machine's

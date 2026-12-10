@@ -264,7 +264,7 @@ repos,branches,log,show,compare}`, `GET/POST/DELETE /api/v1/git/worktrees`,
   too-old/missing git offers a `git.path` setting input naming how the path was resolved. On a
   Windows daemon (the diagnostic's `windows`) git is found on the daemon's PATH, then in Git for
   Windows' install folder (`install-folder`), and the advice is to install Git for Windows, not
-  `module load git`. The diagnostic's `install` block (`git/install.rs`, present only when git
+  `module load git`. A git that is missing is not looked for on every poll: callers arriving together share one lookup (single-flight), and the next one waits a retry interval, 30 s on Windows (a PATH scan and two stats) and, since a Unix lookup runs the user's interactive login shell, 2 minutes doubling to 1 hour; the panel's refresh button (`GET /git/repos?refresh=true`) looks again at once. The diagnostic's `install` block (`git/install.rs`, present only when git
   can't drive the service) says how to get git on the daemon's host, never the client's, and the
   panel shows it as a command to copy plus a git-scm.com link; Chimaera never installs git (it
   works without one) and a git already there always wins:

@@ -178,7 +178,7 @@ app-build` (never the root `cargo`).
   keeps its size across scales and only ever shrinks to fit; a window maximized on a monitor that is
   still there goes back to it, a frame from a monitor that is gone lands on the primary one, one from
   a larger monitor shrinks, a window stretched across two monitors comes back on the one it overlaps
-  most, and the first window fits a small screen. macOS and Linux save every frame as before: their
+  most, and the first window fits a small screen. F11 full screen is saved too (`fullscreen` in `windows.json`) and keeps the frame and `maximized` from before, so leaving it returns to them; a restore places and maximizes the window first and enters full screen last, so that return still works. macOS and Linux save every frame as before: their
   window managers keep a new window on screen, and Linux still reopens a maximized window as a
   screen-sized normal one. A `windows.json` that repeats an id loads the
   first record only. Removing a host forgets its saved windows; launch restore skips hosts no
@@ -454,7 +454,7 @@ app-build` (never the root `cargo`).
   - **Uninstall** (Apps & features) asks one question in the same window, "Remove chimaera from
     this PC?", with an "Also delete its web view data" box (`%LOCALAPPDATA%\dev.chimaera.app`, the
     WebView2 profile; `~/.chimaera` always stays) and Uninstall / Cancel. It then shows
-    "Removing…", says it is done, and closes. `/P` skips the question.
+    "Removing…", says it is done, and closes. `/P` skips the question. Uninstall also removes `~\.chimaera\builds`, the daemon's pinned copies of its own executable, which are program files (not on an update); the rest of `~/.chimaera` stays.
   - **A running daemon.** The daemon is the same `chimaera.exe` (`--daemon`), so before install or
     uninstall touches the folder, the installer finds chimaera running from it: any process Restart
     Manager sees using the exe, or a daemon its manifest names (`~/.chimaera/manifest.json`,
@@ -465,7 +465,7 @@ app-build` (never the root `cargo`).
     over to the next start), from a hidden PowerShell that reads the manifest itself, so the token
     is never on a command line or in output. A daemon still alive 10 s later is terminated, and
     upstream's Restart Manager close ends whatever is left (an app window). Daemons from other
-    folders, dev checkouts among them, are never touched. With nothing running, no PowerShell starts.
+    folders, dev checkouts among them, are never touched. With nothing running, no PowerShell starts. The stop runs as an encoded command (`-EncodedCommand`), so a process-scope `Restricted` or `AllSigned` policy does not refuse it. Because a daemon's pinned build is a hard link to `chimaera.exe`, the installer renames the old exe aside (`chimaera.exe.old-<tick>`) before writing the new one instead of overwriting it, which would hand the pin the new bytes or fail while the image runs; leftovers are swept on the next install or uninstall.
   - **The fork's upkeep.** `update.rs`'s tests fail when `package-lock.json` moves to another
     `@tauri-apps/cli` than the one the fork's header names, and when the fork stops reading an
     updater flag. To merge a new upstream, `node scripts/nsis-upstream.mjs` prints the template
