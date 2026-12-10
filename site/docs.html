@@ -10,7 +10,7 @@
       content="Install Chimaera, start your first workspace, connect remote hosts over SSH, and use agents, file viewers, extensions, and Slurm jobs."
     />
     <link rel="icon" href="assets/img/favicon.svg" type="image/svg+xml" />
-    <link rel="stylesheet" href="assets/css/styles.css?v=20261210i" />
+    <link rel="stylesheet" href="assets/css/styles.css?v=20261210m" />
     <link rel="canonical" href="https://chimaera.sh/docs.html" />
     <link rel="sitemap" type="application/xml" href="sitemap.xml" />
     <meta property="og:type" content="website" />
@@ -314,7 +314,7 @@
         <h2 id="agents">Agents</h2>
         <p>Chimaera launches the agent’s own runtime in your workspace, using that host’s account, environment, project instructions, skills, and configured connections. A local workspace uses your local setup; an SSH workspace uses your setup on the remote host. The launcher detects installed agent CLIs and offers managed install and update flows from their official sources. Choose <strong>Sign in</strong> in the launcher or Settings → Agents, or type <code>/login</code> in chat to open the provider’s sign-in card.</p>
         <ul>
-          <li><strong>Claude Code</strong>, <strong>Codex</strong>, and <strong>Antigravity</strong>: structured chat and real terminal sessions, with conversation switching between those views.</li>
+          <li><strong>Claude Code</strong>, <strong>Codex</strong>, and <strong>Antigravity</strong>: structured chat and real terminal sessions, with conversation switching between those views. Antigravity switches when its chat runs the CLI’s own <code>agy acp</code>.</li>
           <li><strong>Grok Build</strong> and <strong>Cursor CLI</strong>: structured chat through ACP, plus their CLI launch paths. Use chat for Chimaera’s workspace messaging integration.</li>
           <li><strong>Plain shells</strong>: workspace terminals for running commands directly or linking to an agent.</li>
         </ul>
@@ -519,7 +519,7 @@
       </div>
     </footer>
 
-    <script src="assets/js/site.js?v=20261210i" defer></script>
+    <script src="assets/js/site.js?v=20261210m" defer></script>
     <script>
       // Highlight the docs section currently in view.
       (function () {

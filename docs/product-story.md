@@ -122,8 +122,9 @@ Write from this list and the linked pages, not from older public copy.
 - Runs the person's own Claude Code, Codex, Antigravity, Grok Build and Cursor CLI,
   with the accounts, skills and connections on the workspace host. Chimaera
   provides no model and resells nothing. Sign-in and install are offered in the app.
-- All five have structured chat. Claude Code, Codex and Antigravity can switch one
-  conversation between chat and their real terminal interface. Every chat agent
+- All five have structured chat. Claude Code, Codex and Antigravity (when its chat
+  runs the CLI's own `agy acp`) can switch one conversation between chat and their
+  real terminal interface. Every chat agent
   has a Full access mode that runs without approval prompts.
 - A thread is a conversation started under an agent for a side task. It nests
   under its parent, can open with the parent's context, and can send its answer
@@ -229,8 +230,8 @@ the docs page explains setup and use.
    in a row with one line of facts (free and open source, version, platform).
    Below them a scripted workspace plays one scene per highlighted word, and the
    word being shown is marked. Clicking a word jumps to its scene. The scenes: an
-   agent runs a cluster job in a terminal; an agent answers from the project
-   notes; a boxed figure panel becomes a reference; a marked genome region
+   agent runs a cluster job in a terminal; an agent says who is working on what
+   and messages another agent; a boxed figure panel becomes a reference; a marked genome region
    becomes a reference; a notebook running in the job opens as a pane.
 2. **One section per word**, all in one shape, with a short claim on the left and
    a picture on the right: run, context, point, extend, where it runs. Context
@@ -253,7 +254,9 @@ Decisions the maintainer made while it was built, so the next pass keeps them:
 - Every picture of the app on the homepage is drawn in the scripted workspace's
   style. Real captures were tried in the hero and in the sections and rejected
   as dense and messy.
-- The hero demo has one scene per highlighted word and no more.
+- The hero demo has one scene per highlighted word and no more. The context scene
+  shows agents knowing who is working on what and messaging each other; a notes
+  file being read was rejected as something every tool does.
 - The top bar has an outlined Download that appears once the hero's own button
   has scrolled away, and a GitHub button that shows the live star count. One
   solid download button is visible at a time, in a neutral colour.

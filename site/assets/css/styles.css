@@ -57,7 +57,7 @@
   --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial,
     sans-serif;
 
-  --maxw: 1080px;
+  --maxw: 1200px;
   --focus-ring: color-mix(in srgb, var(--accent) 70%, transparent);
 }
 

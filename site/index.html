@@ -10,9 +10,9 @@
       content="Open-source agentic workspace. Run Claude Code, Codex, and your other agents inside your project, and open what they make locally, over SSH, or in Slurm jobs."
     />
     <link rel="icon" href="assets/img/favicon.svg" type="image/svg+xml" />
-    <link rel="stylesheet" href="assets/css/styles.css?v=20261210i" />
-    <link rel="stylesheet" href="assets/css/asks.css?v=20261210i" />
-    <link rel="stylesheet" href="assets/css/home.css?v=20261210i" />
+    <link rel="stylesheet" href="assets/css/styles.css?v=20261210m" />
+    <link rel="stylesheet" href="assets/css/asks.css?v=20261210m" />
+    <link rel="stylesheet" href="assets/css/home.css?v=20261210m" />
     <link rel="canonical" href="https://chimaera.sh/" />
     <link rel="sitemap" type="application/xml" href="sitemap.xml" />
 
@@ -157,7 +157,6 @@
         <a href="#run" data-close>Workspace</a>
         <a href="#extensions" data-close>Extensions</a>
         <a href="#how" data-close>Where it runs</a>
-        <a href="#download" data-close>Download</a>
         <a href="docs.html" data-close>Docs</a>
         <a class="btn btn--primary" href="#download" data-close>Download</a>
       </div>
@@ -168,7 +167,7 @@
         <div class="wrap">
           <div class="hero__head hero__head--lead">
             <h1>The agentic workspace <span class="dim">for your whole project.</span></h1>
-            <p class="hero__lead hero__lead--verbs"><a href="#run" data-verb="run">Run</a> your agents with full project <a href="#context" data-verb="context">context</a>, <a href="#point" data-verb="point">point</a> at exactly what to change, <a href="#extend" data-verb="extend">extend</a> it for your field, and work <a href="#how" data-verb="anywhere">anywhere</a>.</p>
+            <p class="hero__lead hero__lead--verbs"><button type="button" data-verb="run" aria-pressed="false">Run</button> your agents with full project <button type="button" data-verb="context" aria-pressed="false">context</button>, <button type="button" data-verb="point" aria-pressed="false">point</button> at exactly what to change, <button type="button" data-verb="extend" aria-pressed="false">extend</button> it for your field, and work <button type="button" data-verb="anywhere" aria-pressed="false">anywhere</button>.</p>
             <div class="hero__actions">
             <div class="hero__cta">
               <a class="btn btn--ink" id="hero-dl" href="#download"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M5 20h14"/></svg><span id="hero-dl-label">Download</span></a>
@@ -206,7 +205,7 @@
                 <div class="ask-pane__bar">
                   <div class="ask-pane__tabs" role="group" aria-label="Sample files">
                     <button type="button" data-scene="term" aria-pressed="true">terminal</button>
-                    <button type="button" data-scene="context" aria-pressed="false">notes.md</button>
+                    <button type="button" data-scene="context" aria-pressed="false">dashboard</button>
                     <button type="button" data-scene="figure" aria-pressed="false">yield.png</button>
                     <button type="button" data-scene="genome" aria-pressed="false">chr3H</button>
                     <button type="button" data-scene="nb" aria-pressed="false">notebook</button>
@@ -214,7 +213,7 @@
                 </div>
                 <div class="ask-pane__body">
 
-                  <div class="ask-scene is-shown is-on" data-scene="term" role="img" aria-label="A terminal on a server in which the agent has submitted a job and it has finished">
+                  <div class="ask-scene is-shown is-on is-done" data-scene="term" role="img" aria-label="A terminal on a server in which the agent has submitted a job and it has finished">
                     <div class="ask-notes ask-term">
                       <div><span class="ask-notes__h">lab-server · ~/barley-drought-trial</span></div>
                       <div><span><i>$</i> module load R/4.4</span></div>
@@ -242,20 +241,20 @@
                     </div>
                   </div>
 
-                  <div class="ask-scene" data-scene="context" role="img" aria-label="Project notes in which the agent has found an earlier decision" hidden>
-                    <div class="ask-notes ask-ctx">
-                      <div><b>1</b><span class="ask-notes__h">## decisions</span></div>
-                      <div><b>2</b><span>- fit yield per site, soil as a covariate</span></div>
-                      <div class="ask-found"><b>3</b><span>- drop site 4: irrigated plot flooded twice</span></div>
-                      <div><b>4</b><span>- report loss as percent of irrigated yield</span></div>
-                      <div><b>5</b><span class="ask-notes__h">## open</span></div>
-                      <div><b>6</b><span>- why are sandy sites so much worse?</span></div>
+                  <div class="ask-scene" data-scene="context" role="img" aria-label="The workspace dashboard listing each agent and what it is working on" hidden>
+                    <div class="ask-dash">
+                      <div class="ask-dash__label">In progress</div>
+                      <div class="ask-dash__row"><i></i><b>Claude Code</b><span>answering you</span></div>
+                      <div class="ask-dash__row ask-found"><i></i><b>Codex</b><span>redrawing <code>figures/yield.png</code></span></div>
+                      <div class="ask-dash__row"><i></i><b>Antigravity</b><span>drafting <code>manuscript/results.typ</code></span></div>
+                      <div class="ask-dash__label">Recent</div>
+                      <div class="ask-dash__row is-past"><i></i><b>Claude Code</b><span>fitted the drought model · <code>results.csv</code></span></div>
                     </div>
                   </div>
 
                   <div class="ask-scene" data-scene="nb" role="img" aria-label="A notebook served from a cluster node, open as a pane" hidden>
                     <div class="ask-nb">
-                      <div class="ask-nb__bar"><i></i><span>cn-114:8888/lab</span><small>Slurm job 48211</small></div>
+                      <div class="ask-nb__bar"><i></i><span>cn-114:8888/lab</span><small>Slurm job 48305</small></div>
                       <div class="ask-out ask-nb__cell"><b>[1]</b><code>df = pd.read_csv("results.csv")</code></div>
                       <div class="ask-out ask-nb__cell"><b>[2]</b><code>df.groupby("soil").loss_pct.mean().plot.bar()</code></div>
                       <div class="ask-out ask-nb__plot"><svg viewBox="0 0 260 90" aria-hidden="true"><path d="M30 8v66h220" fill="none" stroke="#c9c9cf"/><g fill="#3a7fc4"><rect x="58" y="50" width="34" height="24"/><rect x="128" y="40" width="34" height="34"/><rect x="198" y="16" width="34" height="58"/></g><g fill="#6c6c74" font-size="8" font-family="system-ui, sans-serif"><text x="66" y="86">clay</text><text x="134" y="86">loam</text><text x="204" y="86">sand</text></g></svg></div>
@@ -265,7 +264,7 @@
                 </div>
               </div>
             </div>
-            <figcaption id="hero-ask-then">Your agents run in terminals you can watch, on your computer, a server, or a cluster.</figcaption>
+            <figcaption id="hero-ask-then">Your agents run in terminals you can watch, and what they produce lands in the project.</figcaption>
           </figure>
         </div>
       </section>
@@ -500,7 +499,7 @@
         <div class="wrap">
           <div class="section-head section-head--wide">
             <h2>One app in place of five. <span class="dim">Your agents are in the same notes, code, terminals, and files as you.</span></h2>
-            <p>Chimaera takes over from the chat app of each agent, your notes app, your code editor, and your terminal multiplexer.</p>
+            <p>Chimaera takes over from the chat app of each agent, your notes app, your document viewers, your code editor, and your terminal multiplexer.</p>
           </div>
           <div class="pillars">
             <a class="pillar" href="docs.html#agents">
@@ -712,7 +711,7 @@
       </div>
     </footer>
 
-    <script src="assets/js/site.js?v=20261210i" defer></script>
-    <script src="assets/js/asks.js?v=20261210i" defer></script>
+    <script src="assets/js/site.js?v=20261210m" defer></script>
+    <script src="assets/js/asks.js?v=20261210m" defer></script>
   </body>
 </html>

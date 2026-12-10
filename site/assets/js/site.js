@@ -80,7 +80,7 @@
     });
   }
 
-  /* ---- Footer year -------------------------------------------------------- */
+  /* ---- Top bar download ---------------------------------------------------- */
   // One download button on screen at a time: the top bar's waits until the
   // hero's has scrolled out of view.
   var heroCta = document.getElementById("hero-dl");
@@ -90,6 +90,7 @@
     }).observe(heroCta);
   }
 
+  /* ---- Footer year -------------------------------------------------------- */
   var year = document.getElementById("year");
   if (year) year.textContent = String(new Date().getFullYear());
 
@@ -114,7 +115,7 @@
     if (el && url) el.setAttribute("href", url);
   }
 
-  /* ---- Star count, shown beside the Star button when GitHub answers -------- */
+  /* ---- Star count, shown in the GitHub button when GitHub answers -------- */
   var starEls = document.querySelectorAll("[data-stars]");
   if (starEls.length) {
     fetch("https://api.github.com/repos/" + REPO, { headers: { Accept: "application/vnd.github+json" } })
@@ -125,8 +126,10 @@
         var label = n >= 1000 ? (n / 1000).toFixed(1).replace(/\.0$/, "") + "k" : String(n);
         Array.prototype.forEach.call(starEls, function (el) {
           el.textContent = label;
-          el.setAttribute("aria-label", label + (n === 1 ? " star" : " stars"));
           el.hidden = false;
+          // The link has its own name, which would hide the count from a screen reader.
+          var link = el.closest("a");
+          if (link) link.setAttribute("aria-label", "Chimaera on GitHub, " + label + (n === 1 ? " star" : " stars"));
         });
       })
       .catch(function () {});

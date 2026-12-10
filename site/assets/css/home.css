@@ -1,11 +1,10 @@
 /* ============================================================================
-   Homepage sections under the hero: the capture tour, the agent list, the
-   file wall, the extension cards and the three hosts. One claim, one picture,
-   two lines at most.
+   The homepage: the hero and its scripted workspace, one section per
+   highlighted word, the extension cards and the summary cards. One claim, one
+   picture, two lines at most.
    ============================================================================ */
 
-.section-head h2,
-.split__copy h2 {
+.section-head h2 {
   font-size: clamp(25px, 3.1vw, 34px);
   line-height: 1.14;
   letter-spacing: -0.026em;
@@ -22,213 +21,8 @@
   font-size: 14px;
 }
 
-/* A capture belongs to one theme; the other one is not loaded into layout. */
-:root[data-theme="dark"] .only-light,
-:root:not([data-theme="dark"]) .only-dark {
-  display: none;
-}
-
-/* --- Tour: four kinds of work, one capture of the whole app ------------------ */
-.tour__tabs {
-  display: flex;
-  gap: 6px;
-  overflow-x: auto;
-  scrollbar-width: none;
-  padding: 2px;
-  margin: -2px;
-}
-.tour__tabs::-webkit-scrollbar {
-  display: none;
-}
-.tour__tabs button {
-  appearance: none;
-  flex: none;
-  cursor: pointer;
-  border: 0;
-  border-radius: 8px;
-  background: none;
-  padding: 10px 14px;
-  font: 500 14.5px/1 var(--sans);
-  color: var(--muted);
-  white-space: nowrap;
-  box-shadow: 0 0 0 1px var(--edge);
-  transition: background-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
-}
-.tour__tabs button:hover {
-  color: var(--fg);
-}
-.tour__tabs button[aria-selected="true"] {
-  color: var(--fg);
-  background: var(--overlay-bg);
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 55%, var(--edge));
-}
-.tour__tabs button:focus-visible {
-  outline: 2px solid var(--focus-ring);
-  outline-offset: 2px;
-}
-.tour__panels {
-  margin-top: 18px;
-}
-.tour__panel {
-  margin: 0;
-}
-.tour__shot {
-  border: 1px solid var(--edge);
-  border-radius: 12px;
-  overflow: hidden;
-  background: var(--overlay-bg);
-  box-shadow: var(--shadow);
-}
-.tour__shot img {
-  display: block;
-  width: 100%;
-  height: auto;
-}
-/* The capture's line, in the hero caption's voice. Two lines are reserved so
-   the page below never moves. */
-.tour__panel figcaption {
-  margin: 20px auto 0;
-  max-width: 640px;
-  min-height: 2.9em;
-  text-align: center;
-  font-size: 16px;
-  line-height: 1.45;
-  color: var(--muted);
-  text-wrap: balance;
-}
-/* Without JS every capture shows, one under the other. With it they share
-   one place and cross-fade. */
-.tour__panel + .tour__panel {
-  margin-top: 32px;
-}
-.tour--js .tour__panels {
-  display: grid;
-}
-.tour--js .tour__panel {
-  grid-area: 1 / 1;
-  margin-top: 0;
-  opacity: 0;
-  visibility: hidden;
-  transition: opacity 0.25s ease, visibility 0s linear 0.25s;
-}
-.tour--js .tour__panel.is-active {
-  opacity: 1;
-  visibility: visible;
-  transition: opacity 0.25s ease;
-}
-@media (max-width: 700px) {
-  .tour__panel figcaption {
-    font-size: 15px;
-    min-height: 4.4em;
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .tour--js .tour__panel,
-  .tour--js .tour__panel.is-active {
-    transition: none;
-  }
-}
-
-/* --- Split: copy beside a quiet visual --------------------------------------- */
-.split {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  gap: clamp(32px, 6vw, 72px);
-  align-items: center;
-}
-.split--flip .split__copy {
-  order: 1;
-}
-.split__copy h2,
 .section-head h2 {
   margin-top: 0;
-}
-.split__copy > p {
-  margin-top: 14px;
-  font-size: 16px;
-  color: var(--muted);
-  max-width: 460px;
-  text-wrap: pretty;
-}
-.split__copy > a {
-  display: inline-block;
-  margin-top: 22px;
-  font-size: 14px;
-}
-.points {
-  list-style: none;
-  padding: 0;
-  margin: 18px 0 0;
-  display: grid;
-  gap: 10px;
-  max-width: 460px;
-  font-size: 14.5px;
-  color: var(--muted);
-}
-.points li {
-  position: relative;
-  padding-left: 18px;
-}
-.points li::before {
-  content: "";
-  position: absolute;
-  left: 2px;
-  top: 0.62em;
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: var(--accent);
-}
-
-.agent-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  border: 1px solid var(--edge);
-  border-radius: 12px;
-  background: var(--overlay-bg);
-  overflow: hidden;
-}
-.agent-list li {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 15px 18px;
-  font-size: 15px;
-  font-weight: 500;
-}
-.agent-list li + li {
-  border-top: 1px solid var(--edge);
-}
-.agent-list .glyph {
-  width: 16px;
-  height: 16px;
-  color: var(--accent);
-}
-.agent-list small {
-  margin-left: auto;
-  font-size: 13px;
-  font-weight: 400;
-  color: var(--faint);
-  white-space: nowrap;
-}
-
-.file-wall {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 8px;
-}
-.file-wall li {
-  border: 1px solid var(--edge);
-  border-radius: 8px;
-  background: var(--overlay-bg);
-  padding: 15px 4px;
-  text-align: center;
-  font: 500 13px/1 var(--mono);
-  color: var(--muted);
 }
 
 /* --- Hosts ------------------------------------------------------------------- */
@@ -253,10 +47,6 @@
   display: flex;
   flex-direction: column;
 }
-.hosts .workspace-host__detail {
-  margin-top: auto;
-  padding-top: 16px;
-}
 
 @media (max-width: 900px) {
   .hosts {
@@ -264,20 +54,6 @@
   }
   .hosts .workspace-host {
     flex-direction: row;
-  }
-}
-@media (max-width: 760px) {
-  .split {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .split--flip .split__copy {
-    order: 0;
-  }
-  .file-wall {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-  }
-  .agent-list small {
-    display: none;
   }
 }
 
@@ -292,39 +68,49 @@
   max-width: 660px;
 }
 
-/* --- Hero: the claim, one sentence of what the app is, the download ---------- */
+/* --- Hero on the page edge: the headline as the large type, the sentence
+   under it, and the download beside its note. Everything starts at the same
+   left edge as the top bar and the window under it. */
 .hero .hero__head--lead {
   display: block;
   max-width: none;
-  margin-inline: auto;
-  text-align: center;
+  margin: 0;
+  text-align: left;
 }
 .hero .hero__head--lead h1 {
-  font-size: clamp(32px, 4.5vw, 54px);
+  font-size: clamp(34px, 4.6vw, 58px);
   line-height: 1.05;
   letter-spacing: -0.035em;
+  margin: 0;
 }
-.hero .hero__head--lead h1 .dim {
-  display: block;
-}
-.hero__lead {
-  margin: 22px auto 0;
-  max-width: 640px;
-  font-size: clamp(16px, 1.7vw, 19px);
-  line-height: 1.5;
+.hero .hero__head--lead .hero__lead--verbs {
+  margin: 22px 0 0;
+  max-width: 900px;
+  font-size: clamp(18px, 1.75vw, 23px);
+  line-height: 1.45;
+  letter-spacing: -0.01em;
   color: var(--muted);
   text-wrap: pretty;
 }
 .hero .hero__head--lead .hero__actions {
   order: 0;
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 14px 20px;
   margin-top: 30px;
   padding: 0;
 }
 .hero .hero__head--lead .hero__cta {
-  justify-content: center;
+  justify-content: flex-start;
+  margin: 0;
 }
 .hero .hero__head--lead .hero__note {
-  text-align: center;
+  margin: 0;
+  text-align: left;
+  color: var(--muted);
 }
 .hero .ask-stage {
   margin-top: clamp(36px, 4.6vw, 56px);
@@ -406,7 +192,6 @@
   stroke-linejoin: round;
 }
 
-.art-doc,
 .art-code {
   width: 100%;
   max-width: 290px;
@@ -420,15 +205,7 @@
   line-height: 1.4;
   color: var(--muted);
 }
-.art-doc b {
-  font-size: 13.5px;
-  color: var(--fg);
-}
-.art-doc u {
-  text-decoration: none;
-  color: var(--accent);
-}
-.art-doc span,
+
 .art-code code,
 .art-code span {
   white-space: nowrap;
@@ -522,9 +299,6 @@
   .pillars {
     grid-template-columns: minmax(0, 1fr);
   }
-  .hero .hero__head--lead h1 .dim {
-    display: inline;
-  }
 }
 
 /* --- Quiet actions: one ink button in the hero, outlines in the top bar ------ */
@@ -538,26 +312,6 @@
   background: color-mix(in srgb, var(--fg) 86%, var(--bg));
   border-color: color-mix(in srgb, var(--fg) 86%, var(--bg));
   color: var(--bg);
-}
-.hero .hero__head--lead .hero__note {
-  color: var(--muted);
-}
-.ask-steps {
-  flex-wrap: nowrap;
-}
-
-.features--4 {
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-}
-@media (max-width: 900px) {
-  .features--4 {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-@media (max-width: 520px) {
-  .features--4 {
-    grid-template-columns: minmax(0, 1fr);
-  }
 }
 
 .art-tree {
@@ -597,28 +351,26 @@
   stroke: var(--accent);
 }
 
-/* --- Hero sentence: four verbs, each the heading of a section below ---------- */
-.hero__lead--verbs {
-  max-width: 720px;
-  font-size: clamp(17px, 2vw, 22px);
-  line-height: 1.45;
-}
-.hero__lead--verbs a {
+/* --- Hero sentence: five words, each with a section below and a scene ------- */
+.hero__lead--verbs button {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  letter-spacing: inherit;
+  cursor: pointer;
   font-weight: 600;
   color: var(--fg);
   text-decoration: none;
   transition: color 0.2s ease;
 }
-.hero__lead--verbs a:hover,
-.hero__lead--verbs a[aria-current="true"] {
+.hero__lead--verbs button:hover,
+.hero__lead--verbs button[aria-pressed="true"] {
   color: var(--accent);
   text-decoration: none;
 }
 
 /* --- Show: one verb, a few words, and the app doing it ----------------------- */
-.wrap--wide {
-  max-width: 1280px;
-}
 .show {
   display: grid;
   grid-template-columns: minmax(0, 0.42fr) minmax(0, 1fr);
@@ -647,39 +399,10 @@
 .show__shot {
   margin: 0;
 }
-@media (max-width: 900px) {
-  .show {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
 
 /* The top bar's Download appears once the hero's own button has scrolled away. */
 .nav--hero-cta .nav__get {
   display: none;
-}
-
-/* --- Hero captures: the real app, one capture per verb in the sentence ------- */
-.hero-tour {
-  margin-top: clamp(36px, 4.6vw, 56px);
-}
-.hero-tour .wrap {
-  max-width: 1240px;
-}
-.hero-tour .tour__panels {
-  margin-top: 0;
-}
-.hero-tour .tour__shot {
-  border-radius: 14px;
-}
-.show--stack {
-  grid-template-columns: minmax(0, 1fr);
-  gap: 36px;
-}
-.show--stack .show__copy {
-  max-width: 620px;
-}
-.show--stack .ask-stage {
-  margin: 0;
 }
 
 /* --- Verb sections whose picture is a set of cards ---------------------------- */
@@ -709,16 +432,18 @@
 }
 
 /* --- One page width: every section, the top bar and the demo share an edge --- */
-:root {
-  --maxw: 1200px;
-}
 .wrap--wide {
   max-width: var(--maxw);
 }
-.hero .ask-win {
-  height: clamp(390px, 40vw, 500px);
+/* The whole window fits under the headline on a laptop screen. */
+@media (min-width: 981px) {
+  .hero {
+    padding-top: clamp(36px, 4.4vw, 60px);
+  }
+  .hero .ask-win {
+    height: clamp(340px, calc(100svh - 400px), 500px);
+  }
 }
-
 
 /* --- Drawn windows in the verb sections: the hero demo's parts, held still --- */
 @media (min-width: 981px) {
@@ -748,47 +473,3 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
-
-/* --- Hero on the page edge: a short name line, then the sentence as the large
-   type, with the download beside its note. Everything starts at the same left
-   edge as the top bar and the window under it. */
-.hero .hero__head--lead {
-  text-align: left;
-  margin: 0;
-}
-.hero .hero__head--lead h1 {
-  font-size: clamp(34px, 4.6vw, 58px);
-  line-height: 1.05;
-  letter-spacing: -0.035em;
-  margin: 0;
-}
-.hero .hero__head--lead h1 .dim {
-  display: inline;
-}
-.hero .hero__head--lead .hero__lead--verbs {
-  margin: 22px 0 0;
-  max-width: 900px;
-  font-size: clamp(18px, 1.75vw, 23px);
-  line-height: 1.45;
-  letter-spacing: -0.01em;
-  color: var(--muted);
-  text-wrap: pretty;
-}
-.hero .hero__head--lead .hero__actions {
-  display: flex;
-  flex-direction: row;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-start;
-  gap: 14px 20px;
-  margin-top: 30px;
-}
-.hero .hero__head--lead .hero__cta {
-  justify-content: flex-start;
-  margin: 0;
-}
-.hero .hero__head--lead .hero__note {
-  margin: 0;
-  text-align: left;
-}
-

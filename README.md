@@ -66,8 +66,9 @@ The app counts active installs with one anonymous ping a day (its version, opera
 
 Chimaera runs your own agent CLIs with the skills and connections you already
 set up, and you can install or sign in to one from the app. All five run as a
-chat, and Claude Code, Codex, and Antigravity can switch a conversation to
-their own terminal interface and back. Every chat agent has a Full access mode
+chat, and Claude Code, Codex, and Antigravity (when its chat runs the CLI's
+own `agy acp`) can switch a conversation to their own terminal interface and
+back. Every chat agent has a Full access mode
 that runs without approval prompts, confirmed the first time you pick it. Usage
 limits and billing stay with each provider.
 
