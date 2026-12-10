@@ -13,7 +13,8 @@
    */
   import DOMPurify from "dompurify";
   import { Marked } from "marked";
-  import { basename, dirname, fsValidate, isImagePath, rawTicketUrl, resolveDocPath, safeDecodeUri } from "../files";
+  import { fsValidate, isImagePath, rawTicketUrl, resolveDocPath, safeDecodeUri } from "../files";
+  import { basename, dirname } from "../../shared/paths";
   import { isRoot, isUnder } from "../../shared/paths";
   import { openPath, pathPaneFrom } from "../../shared/openPath";
   import { activateUrl } from "../../shared/urlOpen";

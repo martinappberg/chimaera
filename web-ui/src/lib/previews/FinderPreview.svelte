@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { dirname, formatMtime, humanSize, type FsEntry } from "./files";
+  import { formatMtime, humanSize, type FsEntry } from "./files";
+  import { dirname } from "../shared/paths";
   import FileIcon from "../shared/FileIcon.svelte";
   import EmbedCard from "../shared/embed/EmbedCard.svelte";
   import { pathTarget, resolveTargets, type TargetResult } from "../shared/embed/embed";

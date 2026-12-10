@@ -10,7 +10,8 @@
    * every column with its logical type, and the bar says how much of the file
    * has crossed the network so far.
    */
-  import { basename, fsDownload, humanSize, type TablePage } from "./files";
+  import { fsDownload, humanSize, type TablePage } from "./files";
+  import { basename } from "../shared/paths";
   import { isRemoteHost } from "../net/api";
   import { formatCell, pageBounds } from "./parquetGrid";
   import { describeType, ParquetError, ParquetSource } from "./parquet";

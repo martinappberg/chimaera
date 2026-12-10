@@ -64,7 +64,6 @@
   import type { Extension } from "@codemirror/state";
   import type { EditorView } from "@codemirror/view";
   import {
-    basename,
     EDIT_MAX_BYTES,
     fsFile,
     lastRawTicketUrl,
@@ -74,6 +73,7 @@
     safeDecodeUri,
     type FileChunk,
   } from "./files";
+  import { basename } from "../shared/paths";
   import { retain, release, type FileEntry } from "./fileStore.svelte";
   import { openBuffer, releaseBuffer } from "./buffers.svelte";
   import { clearSelection, setSelection } from "../shared/reference";

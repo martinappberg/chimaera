@@ -25,7 +25,8 @@
    * view goes to an agent through the reference bridge.
   */
   import { tick, untrack, type Component } from "svelte";
-  import { basename, EDIT_MAX_BYTES, type FileChunk } from "./files";
+  import { EDIT_MAX_BYTES, type FileChunk } from "./files";
+  import { basename } from "../shared/paths";
   import { retain, release, type FileEntry } from "./fileStore.svelte";
   import SplitEditPreview from "./SplitEditPreview.svelte";
   import Spinner from "./Spinner.svelte";

@@ -39,6 +39,7 @@
         "rank": null,
         "renamed": false,
         "rows": 40,
+        "shell_flavor": "zsh",
         "stalled": null,
         "subagents": null,
         "title": "vim lib.rs",
@@ -48,7 +49,7 @@
         "workspace_id": "w1"
       },
       "name": "shell_at_prompt",
-      "note": "a live shell at its prompt in a repository, polled name + cwd, no agent"
+      "note": "a live zsh at its prompt in a repository, polled name + cwd, no agent"
     },
     {
       "frame": {
@@ -81,6 +82,7 @@
         "rank": null,
         "renamed": false,
         "rows": 40,
+        "shell_flavor": "bash",
         "stalled": null,
         "subagents": null,
         "title": "vim lib.rs",
@@ -90,7 +92,7 @@
         "workspace_id": "w1"
       },
       "name": "shell_exec_queued",
-      "note": "a shell with an agent exec waiting for its prompt, outside any repository"
+      "note": "a bash with an agent exec waiting for its prompt, outside any repository"
     },
     {
       "frame": {
@@ -123,6 +125,7 @@
         "rank": null,
         "renamed": true,
         "rows": 40,
+        "shell_flavor": null,
         "stalled": null,
         "subagents": null,
         "title": "vim lib.rs",
@@ -173,6 +176,7 @@
         "rank": null,
         "renamed": false,
         "rows": 40,
+        "shell_flavor": null,
         "stalled": false,
         "subagents": [
           {
@@ -233,6 +237,7 @@
         "rank": null,
         "renamed": false,
         "rows": 40,
+        "shell_flavor": null,
         "stalled": true,
         "subagents": [
           {
@@ -291,6 +296,7 @@
         "rank": null,
         "renamed": false,
         "rows": 40,
+        "shell_flavor": null,
         "stalled": null,
         "subagents": null,
         "title": "vim lib.rs",
@@ -339,6 +345,7 @@
         "rank": null,
         "renamed": false,
         "rows": 40,
+        "shell_flavor": null,
         "stalled": null,
         "subagents": null,
         "title": "vim lib.rs",
@@ -381,6 +388,7 @@
         "rank": null,
         "renamed": false,
         "rows": 40,
+        "shell_flavor": null,
         "stalled": null,
         "subagents": null,
         "title": "vim lib.rs",
@@ -423,6 +431,7 @@
         "rank": null,
         "renamed": false,
         "rows": 40,
+        "shell_flavor": null,
         "stalled": null,
         "subagents": null,
         "title": "vim lib.rs",

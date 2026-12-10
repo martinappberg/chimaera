@@ -8,6 +8,7 @@
    * the hint says.
    */
   import { CUSTOM, getTerminalShells, selectedEntry, type ShellsReport } from "./terminalShells";
+  import { isWindowsHost } from "../shared/paths";
 
   interface Props {
     value: string;
@@ -86,7 +87,7 @@
     <input
       class="textbox"
       type="text"
-      placeholder={report?.automatic.path.includes(":/") ? "C:/path/to/shell.exe" : "/path/to/shell"}
+      placeholder={isWindowsHost((report?.automatic.path ?? "").replace(/\\/g, "/")) ? "C:/path/to/shell.exe" : "/path/to/shell"}
       value={customOpen ? "" : value}
       aria-label="{title} path"
       onchange={(e) => commitCustom(e.currentTarget.value)}

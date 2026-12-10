@@ -7,14 +7,13 @@
    * so an app on this computer can open it.
    */
   import {
-    basename,
-    dirname,
     formatMtime,
     fsDownload,
     fsList,
     humanSize,
     type FsEntry,
   } from "./files";
+  import { basename, dirname } from "../shared/paths";
   import { isRemoteHost } from "../net/api";
 
   interface Props {

@@ -44,3 +44,23 @@ export function pasteChord(
   const v = /^[a-z]$/i.test(event.key) ? event.key.toLowerCase() === "v" : event.code === "KeyV";
   return v && (event.shiftKey || platform === "windows");
 }
+
+/** Whether `event` copies the terminal's selection on `platform`; the caller
+ * acts only when there is one, so with none the keys reach the shell.
+ *
+ * macOS: Cmd+C. Elsewhere: Ctrl+Shift+C. Windows also takes bare Ctrl+C, as
+ * Windows Terminal does: with a selection it copies (the caller then clears
+ * the selection, so the next Ctrl+C interrupts); with none it stays ^C. A
+ * selection is never the shell's, so no interrupt is lost to it. The letter
+ * typed decides, else the key's place, as for paste. */
+export function copyChord(
+  event: Pick<KeyboardEvent, "type" | "key" | "code" | "altKey" | "ctrlKey" | "metaKey" | "shiftKey" | "isComposing">,
+  platform: TerminalPlatform,
+): boolean {
+  if (event.type !== "keydown" || event.isComposing || event.altKey) return false;
+  const c = /^[a-z]$/i.test(event.key) ? event.key.toLowerCase() === "c" : event.code === "KeyC";
+  if (!c) return false;
+  if (platform === "mac") return event.metaKey && !event.ctrlKey;
+  if (event.metaKey || !event.ctrlKey) return false;
+  return event.shiftKey || platform === "windows";
+}

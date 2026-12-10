@@ -2,7 +2,7 @@
   import { customModelSelection, modelChoice } from "./modelPicker";
   import { agentProductName } from "../shared/agentNames";
   import { onDestroy, setContext, tick, untrack, type Snippet } from "svelte";
-  import { runCommandKey, runShellAt, type RunTarget } from "./runCommand";
+  import { runCommandKey, type RunShell, type RunTarget } from "./runCommand";
   import {
     closeThreadSuggestion,
     displayName,
@@ -226,6 +226,9 @@
     /** Type a shell block from the transcript into this chat's terminal
      *  and run it (the block's Run button; `runCommand.ts`). */
     onRunCommand?: (command: string) => void;
+    /** The shell that Run types into, null when not known: which fences get
+     *  a Run button (`runCommand.ts` `isShellFence`). */
+    runShell?: () => RunShell;
     /** Start a thread of this chat (a conversation under it): a suggestion
      *  card's Start thread, or the composer's New thread. */
     onStartThread?: (first: ThreadStart) => void;
@@ -246,6 +249,7 @@
     subagent,
     onOpenSubagent,
     onRunCommand,
+    runShell,
     onStartThread,
     onOpenThread,
   }: Props = $props();
@@ -255,7 +259,7 @@
   if (untrack(() => onRunCommand) !== undefined) {
     setContext<RunTarget>(runCommandKey, {
       run: (command) => onRunCommand?.(command),
-      shell: () => runShellAt(session.cwd),
+      shell: () => runShell?.() ?? null,
     });
   }
 
@@ -343,7 +347,7 @@
   // The agent's command sandbox on this host. Only a Windows daemon reports
   // one; elsewhere every value below is empty and nothing is drawn.
   const sandboxRow = $derived(sandboxFor($agentSandbox, agentKind));
-  const sandboxNote = $derived(modeSandboxNote(agentKind, sandboxRow));
+  const sandboxNote = $derived(modeSandboxNote(agentKind, sandboxRow, $agentSandbox?.os === "windows"));
   let sandboxNoticeDismissed = $state(false);
   let sandboxAsk = $state(false);
   const sandboxNotice = $derived(

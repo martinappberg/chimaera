@@ -11,7 +11,7 @@ import {
 } from "./links";
 
 const raws = (s: string) => extractCandidates(s).map((c) => c.raw);
-const bareRaws = (s: string) => extractCandidates(s, true).map((c) => c.raw);
+const bareRaws = (s: string) => extractCandidates(s, { bare: true }).map((c) => c.raw);
 
 describe("extractCandidates", () => {
   it("finds the path shapes terminals print", () => {
@@ -122,7 +122,7 @@ describe("hard-wrapped paths", () => {
 });
 
 describe("Windows shells", () => {
-  const winRaws = (s: string) => extractCandidates(s, false, true).map((c) => c.raw);
+  const winRaws = (s: string) => extractCandidates(nativeToWire(s), { unc: true }).map((c) => c.raw);
 
   it("knows a Windows host by its directories' root", () => {
     expect(windowsHost({ cwd: "C:/Users/me/proj", root: "C:/Users/me/proj", workspaceId: null })).toBe(true);
@@ -140,7 +140,7 @@ describe("Windows shells", () => {
   });
 
   it("links PowerShell's native paths in wire form", () => {
-    const [c] = extractCandidates("error at C:\\Users\\me\\proj\\src\\a.rs:12 here", false, true);
+    const [c] = extractCandidates(nativeToWire("error at C:\\Users\\me\\proj\\src\\a.rs:12 here"), { unc: true });
     expect(c.raw).toBe("C:/Users/me/proj/src/a.rs");
     expect(c.line).toBe(12);
     expect(c.start).toBe("error at ".length);
@@ -157,7 +157,7 @@ describe("Windows shells", () => {
   });
 
   it("links UNC paths on a Windows host only", () => {
-    const [c] = extractCandidates("open \\\\fs\\share\\proj\\a.rs:3 now", false, true);
+    const [c] = extractCandidates(nativeToWire("open \\\\fs\\share\\proj\\a.rs:3 now"), { unc: true });
     expect(c.raw).toBe("//fs/share/proj/a.rs");
     expect(c.line).toBe(3);
     expect(c.start).toBe("open ".length);

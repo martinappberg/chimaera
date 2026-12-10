@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { ClusterHostInfo, HostStatus } from "../net/native";
-import { isSchedulerRow, splitHosts, splitWorkspaces, type LiveCount } from "./homeGroups";
+import { isSchedulerRow, splitHosts, splitWorkspaces, tildify, type LiveCount } from "./homeGroups";
 
 describe("splitWorkspaces", () => {
   const ws = ["a", "b", "c", "d"].map((id) => ({ id }));
@@ -76,5 +76,23 @@ describe("splitHosts", () => {
   it("treats a bare cluster status as a scheduler row", () => {
     expect(isSchedulerRow(host("x", "cluster"))).toBe(true);
     expect(isSchedulerRow(host("x", "disconnected"))).toBe(false);
+  });
+});
+
+describe("tildify", () => {
+  it("shortens only under the daemon's own home when it is known", () => {
+    expect(tildify("C:/Users/me/src/app", "C:/Users/me")).toBe("~/src/app");
+    expect(tildify("c:/users/ME", "C:/Users/me")).toBe("~");
+    expect(tildify("C:/Users/Public/proj", "C:/Users/me")).toBe("C:/Users/Public/proj");
+    expect(tildify("/home/other/x", "/home/me")).toBe("/home/other/x");
+    expect(tildify("/home/me/x", "/home/me")).toBe("~/x");
+  });
+  it("guesses a profile folder without a home, never a shared one", () => {
+    expect(tildify("/home/me/x")).toBe("~/x");
+    expect(tildify("/Users/me")).toBe("~");
+    expect(tildify("C:/Users/me/x")).toBe("~/x");
+    expect(tildify("C:/Users/Public")).toBe("C:/Users/Public");
+    expect(tildify("C:/Users/Default/x")).toBe("C:/Users/Default/x");
+    expect(tildify("/srv/data")).toBe("/srv/data");
   });
 });

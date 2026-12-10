@@ -12,7 +12,8 @@
  */
 
 import { writable } from "svelte/store";
-import { dirname, fsMarkdown, fsValidate, resolveDocPath, viewKindFor } from "./files";
+import { fsMarkdown, fsValidate, resolveDocPath, viewKindFor } from "./files";
+import { dirname } from "../shared/paths";
 import { isRoot, trimSlash } from "../shared/paths";
 import { openPath } from "../shared/openPath";
 import { parseLocator } from "../shared/locator";

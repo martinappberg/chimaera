@@ -892,16 +892,13 @@ export async function fsProbe(path: string): Promise<"ok" | "dead" | "unknown"> 
 
 // --- pure path/display helpers ----------------------------------------------
 
-export function basename(path: string): string {
-  return paths.basename(path);
-}
-
 /** A directory as a drop-destination label: `src/`, and the root itself
  *  (`/`, `C:/`) for a root (never `//`). One helper so every "upload into …"
- *  chip agrees. */
+ *  chip agrees. Path syntax (`basename`, `dirname`, `joinPath`,
+ *  `parentName`) lives in `shared/paths.ts`. */
 export function dirLabel(path: string): string {
   if (paths.isRoot(path)) return paths.rootOf(path);
-  const name = basename(path);
+  const name = paths.basename(path);
   return name === "" ? "/" : `${name}/`;
 }
 
@@ -914,38 +911,6 @@ export function midTruncate(s: string, max: number): string {
   const tail = Math.floor((max - 1) / 2);
   const head = max - 1 - tail;
   return `${s.slice(0, head)}…${s.slice(s.length - tail)}`;
-}
-
-/** A drive or UNC root: the daemon runs on Windows. */
-function foreignRoot(path: string): string {
-  const root = paths.rootOf(path);
-  return root === "/" ? "" : root;
-}
-
-/** Name of the containing directory ("/" for root-level paths; the drive or
- *  share root, e.g. `C:/`, for a root-level path on a Windows host). */
-export function parentName(path: string): string {
-  if (foreignRoot(path) !== "") {
-    const parent = paths.dirname(path);
-    return paths.isRoot(parent) ? paths.rootOf(parent) : paths.basename(parent);
-  }
-  const i = path.lastIndexOf("/");
-  if (i <= 0) return "/";
-  return basename(path.slice(0, i));
-}
-
-/** Absolute path of the containing directory ("/" at the top; a root's
- *  parent is the root itself). */
-export function dirname(path: string): string {
-  if (foreignRoot(path) !== "") return paths.dirname(path);
-  const trimmed = path.endsWith("/") ? path.slice(0, -1) : path;
-  const i = trimmed.lastIndexOf("/");
-  return i > 0 ? trimmed.slice(0, i) : "/";
-}
-
-/** Join a directory and a leaf into an absolute path. */
-export function joinPath(dir: string, leaf: string): string {
-  return dir === "" ? `/${leaf}` : paths.joinPath(dir, leaf);
 }
 
 /**
@@ -974,7 +939,7 @@ export function resolveDocPath(docPath: string, rel: string): string {
   let root = docRoot === "" ? "/" : docRoot;
   let rest: string;
   const relRoot = paths.rootOf(rel);
-  if (foreignRoot(docPath) !== "" && relRoot !== "" && relRoot !== "/") {
+  if (paths.isWindowsHost(docPath) && paths.isWindowsHost(rel)) {
     root = relRoot;
     rest = rel.slice(relRoot.length);
   } else if (rel.startsWith("/")) {
@@ -994,7 +959,7 @@ export function resolveDocPath(docPath: string, rel: string): string {
 }
 
 export function extension(path: string): string {
-  const name = basename(path).toLowerCase();
+  const name = paths.basename(path).toLowerCase();
   const i = name.lastIndexOf(".");
   return i > 0 ? name.slice(i + 1) : "";
 }
@@ -1015,7 +980,7 @@ export function isGzipped(path: string): boolean {
 export function innerExtension(path: string): string {
   const ext = extension(path);
   if (!GZIP_EXTS.has(ext)) return ext;
-  const stem = basename(path).toLowerCase().slice(0, -(ext.length + 1));
+  const stem = paths.basename(path).toLowerCase().slice(0, -(ext.length + 1));
   const i = stem.lastIndexOf(".");
   return i > 0 ? stem.slice(i + 1) : ext;
 }
@@ -1120,7 +1085,7 @@ export function viewKindFor(path: string): FileViewKind {
   if (MERMAID_EXTS.has(ext)) return "mermaid";
   if (DOCX_EXTS.has(ext)) return "docx";
   if (PPTX_EXTS.has(ext)) return "pptx";
-  if (BOARD_EXTS.has(ext) || basename(path).toLowerCase().endsWith(".excalidraw.json")) return "board";
+  if (BOARD_EXTS.has(ext) || paths.basename(path).toLowerCase().endsWith(".excalidraw.json")) return "board";
   if (PARQUET_EXTS.has(ext)) return "parquet";
   if (BINARY_EXTS.has(ext)) return "binary";
   return "text";
@@ -1137,7 +1102,7 @@ export const EDIT_MAX_BYTES = 1024 * 1024;
  * fall back to a quiet generic-file glyph.
  */
 export function iconFor(path: string): Glyph | null {
-  const name = basename(path).toLowerCase();
+  const name = paths.basename(path).toLowerCase();
   const byName = NAME_GLYPH[name];
   if (byName !== undefined) return GLYPHS[byName] ?? null;
   const ext = innerExtension(path);
@@ -1179,10 +1144,10 @@ export function formatMtime(mtime: number): string {
  * Tab titles for the open file tabs: basename, disambiguated by the parent
  * directory when two open files share a basename ("api.ts · lib").
  */
-export function fileTabTitles(paths: readonly string[]): Map<string, string> {
+export function fileTabTitles(open: readonly string[]): Map<string, string> {
   const byBase = new Map<string, string[]>();
-  for (const p of paths) {
-    const base = basename(p);
+  for (const p of open) {
+    const base = paths.basename(p);
     const list = byBase.get(base);
     if (list === undefined) byBase.set(base, [p]);
     else list.push(p);
@@ -1192,7 +1157,7 @@ export function fileTabTitles(paths: readonly string[]): Map<string, string> {
     if (ps.length === 1) {
       titles.set(ps[0], base);
     } else {
-      for (const p of ps) titles.set(p, `${base} · ${parentName(p)}`);
+      for (const p of ps) titles.set(p, `${base} · ${paths.parentName(p)}`);
     }
   }
   return titles;

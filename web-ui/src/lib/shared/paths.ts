@@ -19,6 +19,17 @@ export function rootOf(path: string): string {
   return path.startsWith("/") ? "/" : "";
 }
 
+/**
+ * Whether `path` says its daemon runs on Windows: it has a drive or UNC root
+ * (`C:/`, `//server/share/`). A POSIX or relative path says no. The one
+ * place the UI reads the host family off a path; which shell a terminal runs
+ * is a different question, answered by its row (`shell.ts`).
+ */
+export function isWindowsHost(path: string): boolean {
+  const root = rootOf(path);
+  return root !== "" && root !== "/";
+}
+
 /** Whether `path` is absolute on the daemon's host. */
 export function isAbsolute(path: string): boolean {
   return rootOf(path) !== "";
@@ -56,6 +67,18 @@ export function dirname(path: string): string {
   return i < root.length ? root : trimmed.slice(0, i);
 }
 
+/**
+ * The containing directory's name, for a label beside a file name: its last
+ * segment, or the root itself (`/`, `C:/`, `//srv/share/`) for a file at a
+ * root. A relative name with no folder (a workspace-relative `a.rs` in quick
+ * open) sits at its base's top, shown as `/` too.
+ */
+export function parentName(path: string): string {
+  const parent = dirname(path);
+  if (parent === ".") return "/";
+  return isRoot(parent) ? rootOf(parent) : basename(parent);
+}
+
 /** Join a directory and a relative leaf with exactly one `/`. */
 export function joinPath(dir: string, leaf: string): string {
   if (dir === "") return leaf;
@@ -81,14 +104,16 @@ function foldCase(s: string): string {
  * compare. A drive or UNC root is a Windows path, where names match
  * regardless of case: a cwd typed `c:\users\me` reaches the UI as
  * `C:/users/me` (wire_path upper-cases only the drive letter), and must still
- * contain `C:/Users/me/x`. A POSIX path compares exactly.
+ * contain `C:/Users/me/x`. A POSIX path compares exactly. A root is spelled
+ * one way (`C:` and `C:/`, `//srv/share` and `//srv/share/` are the same
+ * folder: the daemon sends both).
  */
 function containment(path: string, dir: string) {
-  const d = trimSlash(dir);
-  const p = trimSlash(path);
+  const norm = (x: string) => (isRoot(x) ? rootOf(x) : trimSlash(x));
+  const d = norm(dir);
+  const p = norm(path);
   const prefix = d.endsWith("/") ? d : `${d}/`;
-  const root = rootOf(d);
-  if (root === "" || root === "/") return { p, d, prefix, cmpP: p, cmpD: d, cmpPrefix: prefix };
+  if (!isWindowsHost(d)) return { p, d, prefix, cmpP: p, cmpD: d, cmpPrefix: prefix };
   return { p, d, prefix, cmpP: foldCase(p), cmpD: foldCase(d), cmpPrefix: foldCase(prefix) };
 }
 

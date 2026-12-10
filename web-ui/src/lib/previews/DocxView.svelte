@@ -13,7 +13,8 @@
    * navigates. A disk change re-renders in place, keeping the reading spot.
    */
   import { untrack } from "svelte";
-  import { basename, fsDownload } from "./files";
+  import { fsDownload } from "./files";
+  import { basename } from "../shared/paths";
   import { onDiskVersion, paneVisibility, useFileEntry } from "./viewLifecycle.svelte";
   import { fetchRawBytes, TooLargeError } from "./rawBytes";
   import { sanitizeRendered } from "./officeSafety";

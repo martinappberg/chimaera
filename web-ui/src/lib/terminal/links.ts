@@ -48,7 +48,7 @@ import {
   type LinkContext,
 } from "../shared/fileRef";
 import type { PathKind } from "../shared/openPath";
-import { isAbsolute, joinPath, rootOf } from "../shared/paths";
+import { isAbsolute, isWindowsHost, joinPath } from "../shared/paths";
 import { workspaceRelative } from "../shared/reference";
 import type { Reveal } from "../shared/reveal";
 
@@ -80,9 +80,7 @@ export interface Candidate {
  *  root, never `/`. */
 export function windowsHost(ctx: LinkContext): boolean {
   for (const dir of [ctx.cwd, ctx.spawnCwd, ctx.root]) {
-    if (dir == null) continue;
-    const root = rootOf(dir);
-    if (root !== "") return root !== "/";
+    if (dir != null && isAbsolute(dir)) return isWindowsHost(dir);
   }
   return false;
 }
@@ -97,17 +95,25 @@ export function nativeToWire(text: string): string {
   return text.replace(/([A-Za-z]):\\/g, (_m, d: string) => `${d.toUpperCase()}:/`).replace(/\\/g, "/");
 }
 
+/** How [`extractCandidates`] reads a line. */
+export interface ScanOptions {
+  /** Also emit single-segment names (bare directories / extensionless files
+   *  like `crates`, `justfile`): the on-hover path only, never the prefetch,
+   *  so agent/terminal prose is never mass-validated on the daemon (it lives
+   *  on shared login nodes). Whether such a name actually becomes a link is
+   *  then decided per line by [`bareLinkable`]. */
+  bare?: boolean;
+  /** A Windows host's line: UNC paths are candidates too (the module header). */
+  unc?: boolean;
+}
+
 /**
- * Scan `text` for path-like candidates (indexes into that string). With
- * `bare`, also emit single-segment names (bare directories / extensionless
- * files like `crates`, `justfile`) — reserved for the on-hover path, never
- * the prefetch, so agent/terminal prose is never mass-validated on the
- * daemon (it lives on shared login nodes). Whether such a name actually
- * becomes a link is then decided per line by [`bareLinkable`]. `windows`
- * reads native Windows paths (see the module header).
+ * Scan `text` for path-like candidates (indexes into that string). A Windows
+ * host's line arrives already in wire form (the caller's `nativeToWire`,
+ * index for index), so it is converted once.
  */
-export function extractCandidates(text: string, bare = false, windows = false): Candidate[] {
-  return extractFileRefs(windows ? nativeToWire(text) : text, { bare, native: false, unc: windows }).map(
+export function extractCandidates(text: string, { bare = false, unc = false }: ScanOptions = {}): Candidate[] {
+  return extractFileRefs(text, { bare, native: false, unc }).map(
     (f) => ({
       raw: f.ref.path,
       start: f.start,
@@ -586,8 +592,8 @@ class PathLinkProvider implements ILinkProvider {
     const scan = windows ? nativeToWire(text) : text;
     // Hover path: one line group at a time, so bare directory names are worth
     // resolving here (the prefetch below never does this over whole screens).
-    const candidates = extractCandidates(scan, true, windows);
-    const strict = new Set(extractCandidates(scan, false, windows).map((c) => c.start));
+    const candidates = extractCandidates(scan, { bare: true, unc: windows });
+    const strict = new Set(extractCandidates(scan, { unc: windows }).map((c) => c.start));
     // A Windows shell's spaced paths and `Get-ChildItem` entries: whole
     // names, which win over the words inside them.
     const whole = windows ? spacedPaths(scan) : [];
@@ -755,7 +761,7 @@ export function registerPathLinks(term: Terminal, sessionId: string, host: LinkH
     const texts = windows ? lines.map((t) => nativeToWire(t)) : lines;
     const raws: string[] = [];
     for (const t of texts) {
-      for (const c of extractCandidates(t, false, windows)) raws.push(c.raw);
+      for (const c of extractCandidates(t, { unc: windows })) raws.push(c.raw);
     }
     // Spaced Windows paths are absolute: cheap to check ahead. Listing
     // entries wait for a hover, like bare names.

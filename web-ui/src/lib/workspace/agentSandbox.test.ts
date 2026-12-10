@@ -46,39 +46,79 @@ describe("parseSandboxReport", () => {
 });
 
 describe("modeSandboxNote", () => {
-  it("says nothing without a Windows row or when the row couldn't be read", () => {
-    expect(modeSandboxNote("claude", null).footer).toBeNull();
-    expect(modeSandboxNote("claude", null).unsandboxed.size).toBe(0);
-    expect(modeSandboxNote("codex", row({ id: "codex", state: "unknown" })).footer).toBeNull();
+  /** Every mode id any agent offers, no-prompt ones included. */
+  const MODES = [
+    "default", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions",
+    "read-only", "auto-review", "full-access", "bypass-permissions", "always-approve", "ask",
+  ];
+  const marked = (n: ReturnType<typeof modeSandboxNote>) => MODES.filter((m) => n.unsandboxed(m)).sort();
+
+  it("says nothing off a Windows daemon, whatever the row", () => {
+    for (const agent of ["claude", "codex", "cursor", "agy", "grok"]) {
+      const n = modeSandboxNote(agent, null, false);
+      expect(n.footer).toBeNull();
+      expect(marked(n)).toEqual([]);
+    }
+    expect(marked(modeSandboxNote("codex", row({ id: "codex", state: "not_set_up" }), false))).toEqual([]);
+  });
+
+  it("marks only no-prompt modes, with no footer, where the row couldn't be read", () => {
+    const n = modeSandboxNote("codex", row({ id: "codex", state: "unknown" }), true);
+    expect(n.footer).toBeNull();
+    expect(marked(n)).toEqual(["always-approve", "bypass-permissions", "bypassPermissions", "full-access"]);
   });
 
   it("marks Claude's unasked modes on Windows", () => {
-    const note = modeSandboxNote("claude", row({ id: "claude", state: "not_offered" }));
-    expect([...note.unsandboxed].sort()).toEqual(["auto", "bypassPermissions", "dontAsk"]);
-    expect(note.unsandboxed.has("default")).toBe(false);
+    const note = modeSandboxNote("claude", row({ id: "claude", state: "not_offered" }), true);
+    expect(note.unsandboxed("auto")).toBe(true);
+    expect(note.unsandboxed("dontAsk")).toBe(true);
+    expect(note.unsandboxed("bypassPermissions")).toBe(true);
+    expect(note.unsandboxed("default")).toBe(false);
+    expect(note.unsandboxed("plan")).toBe(false);
     expect(note.footer).toMatch(/without a sandbox/);
     expect(note.offerSetup).toBe(false);
   });
 
   it("adds Auto review to Codex's unsandboxed modes until the sandbox is set up", () => {
     const setup = { mode: "elevated", admin: true, running: false, error: null, finishedAtMs: null };
-    const missing = modeSandboxNote("codex", row({ id: "codex", state: "not_set_up", setup }));
-    expect([...missing.unsandboxed].sort()).toEqual(["auto-review", "full-access"]);
+    const missing = modeSandboxNote("codex", row({ id: "codex", state: "not_set_up", setup }), true);
+    expect(missing.unsandboxed("auto-review")).toBe(true);
+    expect(missing.unsandboxed("full-access")).toBe(true);
+    expect(missing.unsandboxed("read-only")).toBe(false);
     expect(missing.offerSetup).toBe(true);
     expect(missing.footer).toMatch(/isn't set up/);
 
-    const on = modeSandboxNote("codex", row({ id: "codex", state: "on", backend: "elevated" }));
-    expect([...on.unsandboxed]).toEqual(["full-access"]);
+    const on = modeSandboxNote("codex", row({ id: "codex", state: "on", backend: "elevated" }), true);
+    expect(marked(on)).toEqual(["full-access"]);
     expect(on.footer).toBeNull();
 
-    const unelevated = modeSandboxNote("codex", row({ id: "codex", state: "on", backend: "unelevated", warning: "w", setup }));
+    const unelevated = modeSandboxNote("codex", row({ id: "codex", state: "on", backend: "unelevated", warning: "w", setup }), true);
     expect(unelevated.footer).toMatch(/non-admin/);
     expect(unelevated.offerSetup).toBe(true);
   });
 
-  it("says agy has no sandbox only where Windows lacks it", () => {
-    expect(modeSandboxNote("agy", row({ id: "agy", state: "unavailable" })).footer).toMatch(/this Windows version/);
-    expect(modeSandboxNote("agy", row({ id: "agy", state: "on" })).footer).toBeNull();
+  it("marks Cursor's Full access, which runs commands unasked and unsandboxed", () => {
+    const n = modeSandboxNote("cursor", row({ id: "cursor", state: "not_offered" }), true);
+    expect(n.unsandboxed("bypass-permissions")).toBe(true);
+    expect(n.unsandboxed("default")).toBe(false);
+    expect(n.footer).toMatch(/Cursor runs commands without a sandbox/);
+  });
+
+  it("marks agy's Full access only where Windows lacks its sandbox", () => {
+    const off = modeSandboxNote("agy", row({ id: "agy", state: "unavailable" }), true);
+    expect(off.footer).toMatch(/this Windows version/);
+    expect(off.unsandboxed("bypass-permissions")).toBe(true);
+    expect(off.unsandboxed("default")).toBe(false);
+    const on = modeSandboxNote("agy", row({ id: "agy", state: "on" }), true);
+    expect(on.footer).toBeNull();
+    expect(marked(on)).toEqual([]);
+  });
+
+  it("marks Grok's Always approve though the daemon has no row for it", () => {
+    const n = modeSandboxNote("grok", null, true);
+    expect(n.unsandboxed("always-approve")).toBe(true);
+    expect(n.unsandboxed("default")).toBe(false);
+    expect(n.footer).toBeNull();
   });
 });
 

@@ -256,10 +256,14 @@ describe("primary-modifier labels", () => {
   }
 
   it("say ⌘ on macOS and Ctrl elsewhere", async () => {
-    expect((await on("MacIntel")).keys.PRIMARY).toEqual({ enter: "⌘↵", click: "⌘-click" });
+    expect((await on("MacIntel")).keys.PRIMARY).toEqual({
+      enter: "⌘↵", click: "⌘-click", save: "⌘S", undo: "⌘Z", redo: "⇧⌘Z",
+    });
     for (const platform of ["Win32", "Linux x86_64"]) {
       const { keys, schema } = await on(platform);
-      expect(keys.PRIMARY).toEqual({ enter: "Ctrl+↵", click: "Ctrl-click" });
+      expect(keys.PRIMARY).toEqual({
+        enter: "Ctrl+↵", click: "Ctrl-click", save: "Ctrl+S", undo: "Ctrl+Z", redo: "Ctrl+Y",
+      });
       const all = schema.SETTINGS.map((d) => `${d.title} ${d.description}`).join("\n");
       expect(all, platform).not.toContain("⌘+");
       expect(all, platform).not.toContain("⌘P");

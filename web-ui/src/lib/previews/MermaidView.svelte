@@ -9,7 +9,8 @@
    * drawn, or a PNG at twice its size.
    */
   import type { Snippet } from "svelte";
-  import { basename, type FileChunk } from "./files";
+  import { type FileChunk } from "./files";
+  import { basename } from "../shared/paths";
   import { MERMAID_MAX_SOURCE, MermaidError, renderMermaid } from "../shared/mermaid";
   import { activeTheme } from "../settings/store.svelte";
   import Spinner from "./Spinner.svelte";

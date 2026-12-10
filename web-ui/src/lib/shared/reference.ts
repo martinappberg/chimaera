@@ -15,7 +15,8 @@
  */
 
 import { writable } from "svelte/store";
-import { relativeTo, rootOf, trimSlash } from "./paths";
+import { isWindowsHost, relativeTo, trimSlash } from "./paths";
+import type { ShellFlavor } from "./shell";
 
 // --- selection + target coordination -----------------------------------------
 
@@ -201,8 +202,7 @@ export function workspaceRelative(path: string, root: string): string {
   if (r === "/") return path.startsWith("/") ? path.slice(1) : path;
   // A drive or UNC root (Windows): `relativeTo` matches names regardless of
   // case, as the host does.
-  const rr = rootOf(r);
-  if (rr !== "" && rr !== "/") return relativeTo(path, r) ?? path;
+  if (isWindowsHost(r)) return relativeTo(path, r) ?? path;
   if (path === r) return ".";
   return path.startsWith(`${r}/`) ? path.slice(r.length + 1) : path;
 }
@@ -429,16 +429,79 @@ export function composeProvenanceSuffix(
 }
 
 /**
- * A shell-ready path for a plain terminal (drag-to-reference): escaped,
- * relative to the session's current cwd when under it, else absolute. A
- * session on a Windows host (its cwd has a drive or UNC root) runs
- * PowerShell, so the path is quoted its way, in native form.
+ * fish's single quotes take `\'` and `\\` as escapes (and nothing else), so
+ * both are escaped there; POSIX `'\''` would also work for the quote, but a
+ * name holding `\\` would lose a backslash.
  */
-export function composeShellPathReference(path: string, cwd: string): string {
+export function fishEscapePath(path: string): string {
+  if (path.length > 0 && SHELL_SAFE.test(path)) return path;
+  return `'${path.replace(/[\\']/g, "\\$&")}'`;
+}
+
+/** What cmd.exe expands or reads specially even inside double quotes: `"`
+ *  ends the quote, `%` expands a variable, `!` does under delayed expansion.
+ *  Control characters can't be typed into it as part of a name. */
+// eslint-disable-next-line no-control-regex
+const CMD_UNQUOTABLE = /["%!\u0000-\u001f\u007f]/;
+
+/**
+ * A wire path as cmd.exe takes it: native backslashes, bare when safe, else
+ * double-quoted (inside which `&|<>^()` are plain characters). cmd.exe has
+ * no quoting for `"`, `%` or `!`, so a path holding one is refused: null.
+ * Single quotes are not quotes to cmd.exe, so the PowerShell form would let
+ * `x&calc&.txt` run `calc` on Enter.
+ */
+export function cmdEscapePath(path: string): string | null {
+  const native = path.replace(/\//g, "\\");
+  if (CMD_UNQUOTABLE.test(native)) return null;
+  if (native.length > 0 && POWERSHELL_SAFE.test(native)) return native;
+  return `"${native}"`;
+}
+
+/** A path typed into a terminal, or why it was not. */
+export type ShellPathReference = { ok: true; text: string } | { ok: false; reason: string };
+
+/**
+ * A shell-ready path for a plain terminal (drag-to-reference, an upload):
+ * relative to the session's current cwd when under it, else absolute, then
+ * quoted for the shell the terminal runs (`shared/shell.ts`): PowerShell's
+ * verbatim string in native form, cmd.exe's double quotes (refused for a
+ * path it cannot quote), fish's quotes, or POSIX single quotes for the rest
+ * (Git Bash included, which takes the wire form's forward slashes). With no
+ * known shell the path is typed as it is, quoted for nobody: a guess could
+ * let a crafted name run its own commands on Enter. Trailing space, never a
+ * newline.
+ */
+export function composeShellPathReference(path: string, cwd: string, flavor: ShellFlavor | null): ShellPathReference {
   const rel = relativeToCwd(path, cwd);
-  const root = rootOf(cwd);
-  const windows = root !== "" && root !== "/";
-  return `${windows ? powershellEscapePath(rel) : shellEscapePath(rel)} `;
+  let text: string;
+  switch (flavor) {
+    case "powershell":
+      text = powershellEscapePath(rel);
+      break;
+    case "cmd": {
+      const quoted = cmdEscapePath(rel);
+      if (quoted === null) {
+        return { ok: false, reason: 'cmd.exe cannot quote a path holding ", % or !, so it was not typed' };
+      }
+      text = quoted;
+      break;
+    }
+    case "fish":
+      text = fishEscapePath(rel);
+      break;
+    case "bash":
+    case "zsh":
+    case "sh":
+      text = shellEscapePath(rel);
+      break;
+    case null:
+      // A control character (a newline would press Enter) never goes in.
+      // eslint-disable-next-line no-control-regex
+      text = rel.replace(/[\u0000-\u001f\u007f]/g, "");
+      break;
+  }
+  return { ok: true, text: `${text} ` };
 }
 
 // --- dev-only self-checks ---------------------------------------------------
@@ -513,19 +576,17 @@ if (import.meta.env.DEV) {
     ),
     "provenance suffix never contains newlines",
   );
-  ok(
-    composeShellPathReference("/w/my file.tsv", "/w") === "'my file.tsv' ",
-    "shell drop: relative + escaped",
-  );
-  ok(
-    composeShellPathReference("/elsewhere/f.txt", "/w") === "/elsewhere/f.txt ",
-    "shell drop: absolute outside cwd",
-  );
+  const shellText = (path: string, cwd: string, flavor: ShellFlavor | null) => {
+    const r = composeShellPathReference(path, cwd, flavor);
+    return r.ok ? r.text : "";
+  };
+  ok(shellText("/w/my file.tsv", "/w", "zsh") === "'my file.tsv' ", "shell drop: relative + escaped");
+  ok(shellText("/elsewhere/f.txt", "/w", "bash") === "/elsewhere/f.txt ", "shell drop: absolute outside cwd");
   for (const composed of [
     composeFileReference("a", 1, 2, "s\nx"),
     composeTerminalReference("n", "s\r\n"),
     composeAgentPathReference("a"),
-    composeShellPathReference("/w/a", "/w"),
+    shellText("/w/a\nb", "/w", null),
   ]) {
     ok(!/[\r\n]/.test(composed), "composed references never contain newlines (never submit)");
   }

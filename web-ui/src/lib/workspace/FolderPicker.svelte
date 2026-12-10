@@ -5,7 +5,7 @@
   import { validateEntryName } from "../shared/fsNames";
   import { isMac } from "../shared/keys";
   import { modalFocus } from "../shared/modalFocus";
-  import { ancestors, basename, isAbsolute, isRoot, joinPath, rootOf } from "../shared/paths";
+  import { ancestors, basename, isAbsolute, isRoot, isWindowsHost, joinPath } from "../shared/paths";
   import {
     createWorkspace,
     fsDirs,
@@ -56,7 +56,7 @@
   /** The daemon's host names its roots by drive (`C:/`, a Windows host):
    *  its top level `/` is the list of drives, not a folder. */
   const driveHost = $derived(
-    listing !== null && (rootOf(listing.path) !== "/" || listing.dirs.some((d) => rootOf(d.path) !== "/")),
+    listing !== null && (isWindowsHost(listing.path) || listing.dirs.some((d) => isWindowsHost(d.path))),
   );
   /** An absolute (or ~) path typed into the filter: the footer's Open acts on
    *  IT, not on the breadcrumb directory. On a drive host a typed `C:\Users`
@@ -130,7 +130,21 @@
     const { dir, tail } = splitTyped(typedPath);
     if (pathBase !== dir) return false; // parent listing not settled yet
     if (tail === "") return !pathBaseExists; // "…/": the dir itself is the target
-    return !pathDirs.some((d) => d.name === tail);
+    return typedEntry === null;
+  });
+
+  /** The listed folder the typed path's last segment names, once its parent
+   *  listing settled. On a drive host names match regardless of case, as
+   *  Windows matches them: `c:\users` is the listed `Users`, so it opens under
+   *  the folder's own spelling instead of offering to create it. */
+  const typedEntry = $derived.by((): DirEntry | null => {
+    if (typedPath === null) return null;
+    const { dir, tail } = splitTyped(typedPath);
+    if (tail === "" || pathBase !== dir) return null;
+    const exact = pathDirs.find((d) => d.name === tail);
+    if (exact !== undefined || !driveHost) return exact ?? null;
+    const folded = tail.toLowerCase();
+    return pathDirs.find((d) => d.name.toLowerCase() === folded) ?? null;
   });
 
   /** The active directory was capped by the daemon (very large folder). */
@@ -224,7 +238,9 @@
 
   /** What the footer's Open acts on: the typed path, else the browsed folder
    *  (nothing on a drive host's drive list, which is not a folder). */
-  const target = $derived(driveList ? null : (typedPath ?? listing?.path ?? null));
+  const target = $derived(
+    driveList ? null : ((driveHost ? typedEntry?.path : undefined) ?? typedPath ?? listing?.path ?? null),
+  );
 
   /** The footer's primary action (also Cmd/Ctrl+Enter, and Enter when no row
    *  is highlighted): open the target, creating it first when it doesn't exist. */

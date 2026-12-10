@@ -21,7 +21,7 @@
   import { codeHighlight, makeCodeTheme } from "./cm";
   import { codeWrap } from "./wrap";
   import { fetchGitDiff, gitRepoStatuses, gitStatus, type DiffMode, type GitDiff } from "../workspace/git";
-  import { basename } from "./files";
+  import { basename } from "../shared/paths";
   import { getSetting } from "../settings/store.svelte";
   import { clearSelection, setSelection } from "../shared/reference";
   import ReferenceChip from "../shared/ReferenceChip.svelte";
