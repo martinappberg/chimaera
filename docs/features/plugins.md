@@ -1503,4 +1503,4 @@ _Captured 2026-12-09 from the maintainer's instructions while the
 - **Decisions:** it is called HPC; cluster to cluster is allowed ("you should be allowed to do
   cluster to cluster if you want"); notes start collapsed and expand ("to not make this so
   messy"); the left-bar icon is the server rack.
-- **How settled it is / do not change:** _pending capture._
+- **How settled it is / do not change:** "not settled this at all, could change completely" (2026-12-10).
