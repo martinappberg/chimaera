@@ -3629,6 +3629,9 @@ async fn a_send_during_the_stop_is_held_and_asks_for_a_wake() {
     let info = fx.manager.get("s-race").expect("registered");
     assert!(info.alive && info.asleep && !info.has_process());
     assert!(fx.manager.carryover("s-race").is_some());
+    // A wake that gives up while the stop runs ends nothing.
+    assert!(!fx.manager.fail_wake("s-race", "too slow".into()).await);
+    assert!(fx.manager.get("s-race").is_some_and(|info| info.alive));
     send_text(&fx, "s-race", "right away").await;
     assert_eq!(wakes.recv().await.as_deref(), Some("s-race"));
 
@@ -3645,6 +3648,40 @@ async fn a_send_during_the_stop_is_held_and_asks_for_a_wake() {
     )
     .await;
     assert!(fx.manager.kill("s-race"));
+}
+
+/// A sleeping session replaced under its id (a view switch, a rewind) gives
+/// up what it held, once, for the successor; a failed wake ends it.
+#[tokio::test]
+async fn a_sleeping_session_hands_over_what_it_held() {
+    let mut fx = fixture();
+    fx.manager.on_wake(Box::new(|_| {}));
+    fx.manager
+        .spawn(&ClaudeAdapter, spec("s-held", &fx.cwd, "normal"))
+        .expect("spawn");
+    let att = fx.manager.attach("s-held", 0).expect("attach");
+    let (mut seen, mut rx) = (att.replay.clone(), att.live);
+    if !seen.iter().any(|e| matches!(e.ev, AgentEvent::Init { .. })) {
+        wait_for(&mut rx, &mut seen, "Init", |ev| {
+            matches!(ev, AgentEvent::Init { .. })
+        })
+        .await;
+    }
+    assert!(fx.manager.take_held("s-held").is_empty(), "a live session");
+    fx.manager.sleep("s-held").await.expect("sleep");
+    assert_eq!(fx.exits.recv().await.as_deref(), Some("s-held:Slept"));
+    send_text(&fx, "s-held", "for the next one").await;
+    let held = fx.manager.take_held("s-held");
+    assert!(
+        matches!(held.as_slice(), [AgentCommand::Send { .. }]),
+        "held: {held:?}"
+    );
+    assert!(fx.manager.take_held("s-held").is_empty());
+    assert!(fx.manager.annotations_settled("s-held"));
+
+    assert!(fx.manager.fail_wake("s-held", "no binary".into()).await);
+    assert!(fx.manager.get("s-held").is_some_and(|info| !info.alive));
+    assert!(!fx.manager.fail_wake("s-held", "again".into()).await);
 }
 
 /// A session that will resume itself is never put to sleep: a job fires

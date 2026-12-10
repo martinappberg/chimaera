@@ -167,7 +167,9 @@ new kind of pending work belongs there. Commands for a sleeping session are
 held, never refused, and `AgentCommand::while_asleep` (an exhaustive match)
 says which of them start a process. `asleep` is set when the stop is asked
 for, so the same holds while the old process is still going
-(`is_stopping`). The whole contract:
+(`is_stopping`). A sleeping session replaced under its id gives up what
+it held through `take_held`, for the successor; `fail_wake` ends a sleeping
+session once and says whether it did. The whole contract:
 [cross-agent.md](protocol/cross-agent.md#sleep-and-wake).
 
 ### Remote Control is process-owned

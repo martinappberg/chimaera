@@ -1346,6 +1346,10 @@ impl Drop for ChatSwitchGuard {
         if switching.get(&self.id) == Some(&self.target) {
             switching.remove(&self.id);
         }
+        drop(switching);
+        // Held commands no chat successor took (the chat became a terminal,
+        // or the respawn failed) have nowhere to go.
+        crate::lock(&self.state.chat_held_over).remove(&self.id);
     }
 }
 
@@ -1390,10 +1394,16 @@ async fn stop_for_respawn(
             // A sleep's stop may still be running: the successor waits for
             // the old process to be gone, as after a kill.
             wait_until_freed(
-                || !state.chat.is_stopping(id),
+                || !state.chat.is_stopping(id) && state.chat.annotations_settled(id),
                 "chat driver did not stop in time",
             )
             .await?;
+            // What the sleeping chat held for its next process (a message
+            // sent during this switch) goes to the chat that replaces it.
+            let held = state.chat.take_held(id);
+            if !held.is_empty() {
+                crate::lock(&state.chat_held_over).insert(id.to_string(), held);
+            }
             state.chat.remove(id);
             Ok(())
         }
@@ -4141,9 +4151,8 @@ pub(crate) async fn spawn_chat_session(
         && (agy_cli || recipe.kind == AgentKind::Cursor)
         && initial_mode.as_deref() == Some(chimaera_agent::model::ACP_BYPASS_MODE);
     // Legacy recovery and the prune can yield while a concurrent retire
-    // removes the shared identity. From here through ChatManager::spawn there
-    // are no awaits, so this closes that race without resurrecting an
-    // untracked billing process.
+    // removes the shared identity: stop before building anything for it.
+    // The check is made again after the last await, ahead of the spawn.
     if crate::lock(&state.agents).get(&id).is_none() {
         anyhow::bail!("chat session retired before spawn");
     }
@@ -4449,6 +4458,13 @@ pub(crate) async fn spawn_chat_session(
     }
     let entered_launch_bypass = launch_bypass
         && recipe.mode_override.as_deref() == Some(chimaera_agent::model::ACP_BYPASS_MODE);
+    // The awaits above can yield while a close retires the identity (a
+    // sleeping chat closed during its wake). From here through
+    // ChatManager::spawn there are none, so this closes that race without
+    // starting an untracked billing process.
+    if crate::lock(&state.agents).get(&id).is_none() {
+        anyhow::bail!("chat session retired before spawn");
+    }
     crate::lock(&state.chat_recipes).insert(
         id.clone(),
         ChatRecipe {
@@ -4476,6 +4492,14 @@ pub(crate) async fn spawn_chat_session(
                     text: "Full access on — permissions are skipped for this chat.".into(),
                 },
             );
+        }
+        // A sleeping chat this spawn replaced under its id held these for
+        // its next process (`stop_for_respawn`).
+        let held = crate::lock(&state.chat_held_over).remove(&id);
+        for cmd in held.into_iter().flatten() {
+            if let Err(err) = state.chat.command(&id, cmd).await {
+                tracing::warn!(%id, %err, "a held command did not reach the new process");
+            }
         }
         crate::runtime_retention::watch(state.clone(), id, usage);
     }
@@ -4837,7 +4861,8 @@ pub(crate) async fn stop_all_for_exit(state: &Arc<AppState>) {
         .chat
         .list()
         .into_iter()
-        .filter(|c| c.has_process())
+        // A sleep's stop still running counts: its process is going too.
+        .filter(|c| c.has_process() || state.chat.is_stopping(&c.id))
         .map(|c| c.id)
         .collect();
     if live.is_empty() {
@@ -4849,8 +4874,9 @@ pub(crate) async fn stop_all_for_exit(state: &Arc<AppState>) {
     // Each driver bounds its own stop (SIGKILL after `KILL_GRACE`), so this
     // wait only outlasts a stalled pump.
     let stopped = || {
-        live.iter()
-            .all(|id| !state.chat.get(id).is_some_and(|c| c.has_process()))
+        live.iter().all(|id| {
+            !state.chat.get(id).is_some_and(|c| c.has_process()) && !state.chat.is_stopping(id)
+        })
     };
     match wait_until_freed(stopped, "chat agents still stopping at exit").await {
         Ok(()) => tracing::info!(

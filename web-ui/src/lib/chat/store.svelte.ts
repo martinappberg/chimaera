@@ -824,6 +824,15 @@ export class ChatStore {
     if (!this.asleep && !rowAsleep) return;
     this.sleepSends = [...this.sleepSends, { key: this.sleepSendKey++, text, attachments, dropped: false }];
   }
+  /** The daemon refused a command. A send held for a sleeping chat has no
+   *  echo to wait for then, so the newest one reads as not delivered
+   *  instead of standing as sent (a refusal while one is held is that send's:
+   *  everything else for a sleeping chat is held, not refused). */
+  refuseSleepSend(): void {
+    const i = this.sleepSends.findLastIndex((s) => !s.dropped);
+    if (i < 0) return;
+    this.sleepSends = this.sleepSends.map((s, n) => (n === i ? { ...s, dropped: true } : s));
+  }
   degraded = $state(false);
   connected = $state(false);
   fatalError = $state<string | null>(null);

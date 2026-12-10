@@ -2370,6 +2370,7 @@ The trigger: a Claude chat ran a `run_in_background` command, the daemon restart
 - Codex 0.164.0 and gpt-6-luna, live in the app: a command answered `acceptForSession` is asked for again by the resumed process, and with the session's grant handed back the same command runs unasked after a sleep. `agy acp` 1.5.26: `session/resume` works for a session no turn ran in, and a woken chat answers from the earlier turn.
 - `agy acp` 1.5.26 and Gemini 4 Neon, live in the app: a command it was told not to wait for (`sleep 600`) is an `execute` tool call still `in_progress` when the turn ends (`in_progress`, `pending`, `in_progress`, then the turn's end with no final status), running as a direct child of `agy acp` in a process group of its own. The same check as for Codex therefore covers it: the chat refused to sleep while the command ran.
 - Claude 2.1.337, live in the app under a one-minute idle setting: a turn whose only activity was one silent 150 s command stayed awake throughout, a pending permission ask refused a sleep ("it is working"), and a `run_in_background` task refused it ("it has work running in the background") until the task ended.
+- Claude 2.1.337 with a project `SessionStart` / `Stop` / `SessionEnd` hook and a project stdio MCP server, live in the app: a sleep fires `SessionEnd` (reason `other`) and ends the server's process; a wake fires `SessionStart` with source `resume` and starts the server anew, so state it kept in memory is gone (a counter was back at 1). The permission mode picked in the header (Auto) held across the sleep and the server's tool ran with no ask.
 - Codex 0.164.0: `thread/resume` of a thread no turn ran in fails, "no rollout found" ([codex.md](codex.md)).
 
 ### Adopted
@@ -2382,5 +2383,6 @@ The trigger: a Claude chat ran a `run_in_background` command, the daemon restart
 
 - `just chat-smoke` on Claude 2.1.337: every Claude test passed (36 of 44 in the run). The 8 that failed were the Codex tests that use the default model, on Codex 0.164.0, whose turns the service refused (`model_not_found`: that CLI version did not know the account's default model); `codex exec` failed the same way outside Chimaera.
 - The Codex tests again on Codex 0.176.0: 15 of 16 passed. `driver_codex_developer_note_reaches_fresh_and_resumed_threads` failed on the test's own question: the default model answered "I can’t share hidden developer instructions." in place of the code word. Left to the next drift pass, which owns the move to 0.176.0.
+- After the second review's fixes, live in the app on Claude 2.1.341: a message sent 30 ms after a sleep was asked for was held through the stop and answered by the woken process; a view switch asked for during a wake was refused (409) while the message went through; a sleeping chat switched to a terminal and back, then answered.
 - `just chat-smoke-acp`: 4 of 4 passed (`agy acp` 1.5.26 twice, Grok Build, Cursor CLI).
 

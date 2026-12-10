@@ -80,6 +80,12 @@ pub(crate) struct AppState {
     /// Sleeping chats whose process is being started again (`chat::sleep`):
     /// one wake per chat at a time.
     pub(crate) chat_waking: Mutex<std::collections::HashSet<String>>,
+    /// Commands a sleeping chat held when a view switch, rewind or relaunch
+    /// replaced it under its id (`chat::stop_for_respawn`): its chat
+    /// successor is handed them, and the switch's guard drops what is left.
+    /// At most the engine's command queue per id.
+    pub(crate) chat_held_over:
+        Mutex<std::collections::HashMap<String, Vec<chimaera_agent::model::AgentCommand>>>,
     /// The wake hook and the idle sweep are running (`chat::sleep::start`).
     pub(crate) chat_sleep_started: std::sync::atomic::AtomicBool,
     /// Chats opened before their worktree is checked out (id -> the gate
@@ -374,6 +380,7 @@ impl AppState {
             chat_recipes: Mutex::new(HashMap::new()),
             chat_switching: Mutex::new(HashMap::new()),
             chat_waking: Mutex::new(std::collections::HashSet::new()),
+            chat_held_over: Mutex::new(std::collections::HashMap::new()),
             chat_sleep_started: std::sync::atomic::AtomicBool::new(false),
             worktree_setups: Mutex::new(HashMap::new()),
             mastermind_switching: Mutex::new(std::collections::HashSet::new()),

@@ -50,7 +50,10 @@ function makeSocket(sessionId: string, store: ChatStore): ChatTransport {
     onError: (message: string) => store.onFatalError(message),
     // A refused command is a notice, not a dead pane — the socket keeps
     // reconnecting and the user keeps their transcript.
-    onCommandFailed: (message: string) => store.notice(message, "error"),
+    onCommandFailed: (message: string) => {
+      store.refuseSleepSend();
+      store.notice(message, "error");
+    },
     onDisconnected: () => store.onDisconnected(),
     lastSeq: () => store.lastSeq,
   });

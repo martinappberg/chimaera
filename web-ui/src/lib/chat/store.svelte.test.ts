@@ -2682,6 +2682,19 @@ describe("a sleeping chat", () => {
     expect(store.sleepSends).toEqual([]);
   });
 
+  it("marks the newest held send not delivered when the daemon refuses a command", () => {
+    const store = fold(HISTORY);
+    store.refuseSleepSend();
+    expect(store.sleepSends).toEqual([]);
+    store.holdSleepSend("first", 0, true);
+    store.holdSleepSend("second", 0, true);
+    store.refuseSleepSend();
+    expect(store.sleepSends.map((s) => [s.text, s.dropped])).toEqual([
+      ["first", false],
+      ["second", true],
+    ]);
+  });
+
   it("takes the ready frame's asleep, and its absence as awake", () => {
     const store = fold(HISTORY);
     store.onReady({ ...session, asleep: true }, 5, 5);

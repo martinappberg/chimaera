@@ -27,6 +27,12 @@ use super::{ChatRecipe, RemoteControlAtStart};
 use crate::agent_state::{AgentKind, AgentState};
 use crate::state::AppState;
 
+/// How long a wake waits for a view switch, rewind or fork to finish.
+const SWITCH_WAIT: Duration = Duration::from_secs(60);
+/// How long a wake waits for the sleep's own stop to finish.
+const STOP_WAIT: Duration = Duration::from_secs(60);
+const STOP_WAIT_POLL: Duration = Duration::from_millis(50);
+
 /// How often idle chats are looked at.
 const SWEEP_EVERY: Duration = Duration::from_secs(60);
 
@@ -247,12 +253,17 @@ pub(crate) async fn wake(state: &Arc<AppState>, id: &str) {
     crate::lock(&state.chat_waking).remove(id);
     if let Err(err) = result {
         tracing::warn!(%id, %err, "a sleeping chat could not be started");
-        state
+        // Only a chat that was ended here is in error: one that is gone, or
+        // whose stop outlasted the wait, keeps what it holds for the next
+        // command's wake.
+        let ended = state
             .chat
             .fail_wake(id, format!("The agent could not be started again: {err}"))
             .await;
-        if let Some(record) = crate::lock(&state.agents).get_mut(id) {
-            record.state = AgentState::Errored;
+        if ended {
+            if let Some(record) = crate::lock(&state.agents).get_mut(id) {
+                record.state = AgentState::Errored;
+            }
         }
     }
     state.changes.notify_waiters();
@@ -265,19 +276,29 @@ async fn wake_inner(state: &Arc<AppState>, id: &str) -> Result<(), String> {
     if !info.asleep || state.stopping.load(std::sync::atomic::Ordering::Relaxed) {
         return Ok(());
     }
-    // A view switch, rewind or fork owns the chat's process for now and
-    // starts its own. It refuses while a wake is marked (`ChatSwitchGuard`),
-    // and the mark is set before this look, so one of the two gives way.
-    if crate::lock(&state.chat_switching).contains_key(id) {
-        return Ok(());
+    // A view switch, rewind or fork owns the chat's lifecycle while its
+    // guard is held: wait for it. `ChatSwitchGuard::acquire` refuses while
+    // this wake is marked, and the mark was set before this look, so of a
+    // switch and a wake that start together exactly one goes on. A switch
+    // that replaced the chat took what it held (`stop_for_respawn`).
+    let deadline = tokio::time::Instant::now() + SWITCH_WAIT;
+    while crate::lock(&state.chat_switching).contains_key(id) {
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(());
+        }
+        tokio::time::sleep(STOP_WAIT_POLL).await;
     }
     // The sleep's stop may still be running: the session takes a new
-    // process only once the old one is gone.
-    super::wait_until_freed(
-        || state.chat.is_asleep(id) || !state.chat.contains(id),
-        "the agent did not stop in time",
-    )
-    .await?;
+    // process only once the old one is gone. The driver bounds its own stop
+    // (SIGKILL after its grace), then the journal is flushed, which a slow
+    // filesystem can stretch.
+    let deadline = tokio::time::Instant::now() + STOP_WAIT;
+    while state.chat.is_stopping(id) {
+        if tokio::time::Instant::now() >= deadline {
+            return Err("the agent did not stop in time".into());
+        }
+        tokio::time::sleep(STOP_WAIT_POLL).await;
+    }
     if !state.chat.is_asleep(id) {
         return Ok(());
     }

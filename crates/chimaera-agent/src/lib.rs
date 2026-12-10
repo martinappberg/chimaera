@@ -901,6 +901,10 @@ struct ProcessState {
     /// (thinking, an MCP server switched off): the last of each, given to
     /// every later process of the session. At most [`CMD_QUEUE`].
     sticky: Vec<AgentCommand>,
+    /// Whether the running sleep's `Asleep` event is in the journal yet:
+    /// the stopped process's `Exited` becomes it, and a driver that ended
+    /// without one (a panic) has it written by the pump.
+    sleep_journaled: bool,
 }
 
 impl ProcessState {
@@ -1479,6 +1483,7 @@ impl ChatManager {
                         held: VecDeque::new(),
                         slept: Carryover::default(),
                         sticky: Vec::new(),
+                        sleep_journaled: false,
                     }),
                     grants,
                     absorb_order: tokio::sync::Mutex::new(()),
@@ -1530,18 +1535,18 @@ impl ChatManager {
                 Ok(exit) => exit,
                 Err(err) => DriverExit::ProtocolError(format!("driver task panicked: {err}")),
             };
-            let slept = {
+            let (slept, journaled) = {
                 let mut state = session.process.lock().expect("process lock");
                 let stopping = matches!(state.process, Process::Stopping(_));
                 if stopping {
                     state.process = Process::Asleep;
                 }
-                stopping
+                (stopping, state.sleep_journaled)
             };
             if slept {
                 // A driver that ended without its `Exited` (a panic) left
                 // nothing for `absorb` to turn into the sleep's own event.
-                if !session.is_asleep() {
+                if !journaled {
                     manager.absorb(&id, &session, AgentEvent::Asleep).await;
                     session.journal.sync_async().await;
                 }
@@ -1573,6 +1578,13 @@ impl ChatManager {
         // journaled as the sleep it was.
         if matches!(ev, AgentEvent::Exited { .. }) && session.stopping() {
             ev = AgentEvent::Asleep;
+        }
+        if matches!(ev, AgentEvent::Asleep) {
+            session
+                .process
+                .lock()
+                .expect("process lock")
+                .sleep_journaled = true;
         }
         match &ev {
             AgentEvent::ToolCall {
@@ -2069,15 +2081,22 @@ impl ChatManager {
     /// caller reports.
     pub fn annotate(self: &Arc<Self>, id: &str, ev: AgentEvent) -> Result<()> {
         let session = self.get_session(id)?;
+        // Events queued while the session slept go first: a woken session
+        // keeps queuing until they are journaled.
+        let queued = !session
+            .annotations
+            .lock()
+            .expect("annotations lock")
+            .is_empty();
         match session.link(|link| link.annotate_tx.clone()) {
-            Some(tx) => tx
+            Some(tx) if !queued => tx
                 .upgrade()
                 .context("driver gone")?
                 .try_send(ev)
                 .map_err(|err| anyhow::anyhow!("event queue unavailable: {err}")),
             // A sleeping session has no pump: journal it directly. `absorb`
             // serializes per session, so it still takes its seq in order.
-            None if session.is_asleep() || session.stopping() => {
+            link if link.is_some() || session.is_asleep() || session.stopping() => {
                 {
                     let mut waiting = session.annotations.lock().expect("annotations lock");
                     anyhow::ensure!(waiting.len() < EVENT_QUEUE, "event queue unavailable");
@@ -2101,7 +2120,7 @@ impl ChatManager {
                 });
                 Ok(())
             }
-            None => anyhow::bail!("driver gone"),
+            _ => anyhow::bail!("driver gone"),
         }
     }
 
@@ -2166,6 +2185,7 @@ impl ChatManager {
             return Err(Busy("it is not running"));
         }
         state.slept = carry;
+        state.sleep_journaled = false;
         state.process = Process::Stopping(link);
         // Asleep from here on, for every reader: a wake asked for during
         // the stop waits for it, and a close or a respawn does not take the
@@ -2281,6 +2301,7 @@ impl ChatManager {
                 held: VecDeque::new(),
                 slept: seed.carryover,
                 sticky: Vec::new(),
+                sleep_journaled: false,
             }),
             grants: driver::SessionGrants::default(),
             absorb_order: tokio::sync::Mutex::new(()),
@@ -2315,15 +2336,19 @@ impl ChatManager {
     /// A sleeping session's process could not be started. The session ends
     /// here, visibly: the reason is journaled as a fatal error, what was
     /// held for the process is dropped, and the entry stays in the registry
-    /// dead, like any session whose driver broke.
-    pub async fn fail_wake(&self, id: &str, message: String) {
+    /// dead, like any session whose driver broke. `false` when there was
+    /// no sleeping session to end (it is gone, awake, or still stopping).
+    pub async fn fail_wake(&self, id: &str, message: String) -> bool {
         let Ok(session) = self.get_session(id) else {
-            return;
+            return false;
         };
         {
             let mut state = session.process.lock().expect("process lock");
-            if !matches!(state.process, Process::Asleep) {
-                return;
+            // Once only: a session a failed wake ended stays asleep-shaped
+            // (no process) and dead.
+            let alive = session.info.lock().expect("info lock").alive;
+            if !alive || !matches!(state.process, Process::Asleep) {
+                return false;
             }
             state.held.clear();
         }
@@ -2340,6 +2365,33 @@ impl ChatManager {
         // `Exited` clears the Send budget and marks the info dead.
         self.absorb(id, &session, AgentEvent::Exited { status: None })
             .await;
+        true
+    }
+
+    /// Take what a session without a process holds for its next one: a
+    /// session about to be replaced under its id hands these to the
+    /// successor. Empty for a session with a process.
+    pub fn take_held(&self, id: &str) -> Vec<AgentCommand> {
+        let Ok(session) = self.get_session(id) else {
+            return Vec::new();
+        };
+        let mut state = session.process.lock().expect("process lock");
+        if matches!(state.process, Process::Live(_)) {
+            return Vec::new();
+        }
+        state.held.drain(..).collect()
+    }
+
+    /// Whether daemon events handed to a sleeping session are all in its
+    /// journal ([`Self::annotate`]): a successor's journal waits for this.
+    pub fn annotations_settled(&self, id: &str) -> bool {
+        self.get_session(id).is_ok_and(|session| {
+            session
+                .annotations
+                .lock()
+                .expect("annotations lock")
+                .is_empty()
+        }) || !self.contains(id)
     }
 
     /// Drop a (dead) session from the registry. The journal file stays — it
