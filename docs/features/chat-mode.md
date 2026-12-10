@@ -94,11 +94,9 @@ providers' native boundaries are verified. See [integration design](../agent-gui
   visible stop button's tooltip). ACP providers queue both send forms for the next turn, with one
   exception: an Antigravity chat served by the CLI's own server (`agy acp`) reads a message sent
   mid-turn inside the running turn (a second prompt steers it; one sent while an approval or
-  question is open waits for the turn to end, since agy refuses a prompt then). A Grok chat reads a
-  text message sent mid-turn at the running turn's next model call (`_x.ai/interject`; Grok's echo
-  only says it queued the text, so the bubble stays queued until a model call that began after it,
-  and a message Grok took is never sent again: after a Stop, Grok hands it to the next prompt); one
-  with an image, or sent while an approval is open, waits for the turn to end. Cursor and Antigravity's standalone server have no mid-turn input. `socket.send` returns `false` when the socket isn't OPEN, so the
+  question is open waits for the turn to end, since agy refuses a prompt then). Grok, Cursor and
+  Antigravity's standalone server have no mid-turn input (Grok's `_x.ai/interject` is built in the
+  driver and stays off until its unprobed cases run live). `socket.send` returns `false` when the socket isn't OPEN, so the
   draft is only cleared on an accepted send — a message during a reconnect window is preserved, not
   lost; reconnect replays the daemon-owned state.
 - **Delivery honesty + pending stack.** A waiting message is not a history block yet — it sits in a

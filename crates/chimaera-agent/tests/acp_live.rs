@@ -169,7 +169,7 @@ async fn exercise(adapter: AcpAdapter, env: &str, args: &[&str]) {
         exercise_steer(&manager, &mut rx, false).await;
     }
     if adapter.kind == GROK.kind {
-        exercise_grok_always_approve(&manager, &mut rx).await;
+        exercise_grok_always_approve(&manager, &mut rx, adapter.interjects).await;
     }
     manager.kill("acp");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -416,11 +416,13 @@ async fn exercise_steer(
 
 /// Grok's always-approve rides `session/resume {_meta.yoloMode}` (Pass 76):
 /// switched on between turns, a shell command runs with no card; a message
-/// sent mid-turn is interjected; switched off mid-turn, the same turn's next
-/// command asks again.
+/// sent mid-turn is interjected (only with `AcpAdapter::interjects`, off
+/// until its unprobed cases run live); switched off mid-turn, the same
+/// turn's next command asks again.
 async fn exercise_grok_always_approve(
     manager: &ChatManager,
     rx: &mut tokio::sync::broadcast::Receiver<Arc<SeqEvent>>,
+    interjects: bool,
 ) {
     let set_mode = |mode: &'static str| async move {
         manager
@@ -466,7 +468,9 @@ async fn exercise_grok_always_approve(
         "always-approve still asked: {ended:?}"
     );
 
-    exercise_steer(manager, rx, true).await;
+    if interjects {
+        exercise_steer(manager, rx, true).await;
+    }
 
     send(
         manager,

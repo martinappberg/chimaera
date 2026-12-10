@@ -70,8 +70,8 @@ pub struct AcpAdapter {
     /// under the new request.
     pub steers: bool,
     /// A message sent while a turn runs goes to `_x.ai/interject {sessionId,
-    /// text}` (Grok, Pass 76): the running turn reads it at its next model
-    /// call. Text only — Grok refuses content blocks (`-32602 missing field
+    /// text}` (Grok, Pass 76): a later model call of the running turn reads
+    /// it. Text only — Grok refuses content blocks (`-32602 missing field
     /// text`) — so a message with an image keeps the queue.
     pub interjects: bool,
     /// The server supports a launch-gated no-prompt flag (`agy acp
@@ -91,7 +91,11 @@ pub const GROK: AcpAdapter = AcpAdapter {
     sign_in: false,
     elicitation: false,
     steers: false,
-    interjects: true,
+    // Built, and off: an interjection taken while the final reply streams,
+    // one taken and then stopped, and one Grok carries into the next turn
+    // wait on a live run (Pass 76). Until then a mid-turn message waits for
+    // the turn's end, as live-verified.
+    interjects: false,
     launch_bypass: false,
 };
 /// Google's standalone `agy-acp-server` (`agy_acp_server.par`). Deprecated: it serves a chat
@@ -491,7 +495,13 @@ struct Held {
     /// Taken while a model call was streaming: that call does not read it,
     /// so a read counts only after its `response_completed`.
     boundary: bool,
+    /// Held on its `queued` answer, its echo not yet seen: that echo is
+    /// this message's, never a later one's with the same text.
+    echo_owed: bool,
 }
+/// How long a turn's end waits for Grok to answer an interject still out
+/// before treating the message as taken (it is never sent again).
+const INTERJECT_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// One `agy acp` form question: `q<N>` with its option consts, parallel to
 /// the [`Question`]'s options, and whether `q<N>_other` takes free text.
 struct FormQuestion {
@@ -624,6 +634,8 @@ pub struct AcpMapper {
     /// A Grok model call is streaming (a chunk came, its
     /// `response_completed` did not yet).
     grok_sampling: bool,
+    /// When the turn ended with an interject's answer still out.
+    interject_wait: Option<std::time::Instant>,
     /// Open questions by request id (Antigravity only).
     questions: HashMap<String, AskedQuestion>,
     /// Open non-question forms (`agy acp`): request id → (wire id, form).
@@ -994,6 +1006,7 @@ impl AcpMapper {
             steer: None,
             grok_held: Vec::new(),
             grok_sampling: false,
+            interject_wait: None,
             questions: HashMap::new(),
             forms: HashMap::new(),
             launch_bypass_offered: false,
@@ -1184,6 +1197,7 @@ impl AcpMapper {
         let Some(steer) = self.steer.take() else {
             return;
         };
+        self.interject_wait = None;
         if steer.if_running {
             step.events.push(AgentEvent::UserMessageUpdate {
                 id: steer.item.id,
@@ -1228,13 +1242,42 @@ impl AcpMapper {
     /// The in-flight interjection is Grok's now: it leaves the steer slot
     /// (so the next message can interject) and waits, `queued`, for a
     /// model call that reads it.
-    fn hold_steer(&mut self) {
+    /// With no turn open, the next prompt may go now.
+    fn hold_steer(&mut self, echo_owed: bool, step: &mut DriverStep) {
         if let Some(steer) = self.steer.take_if(|s| s.interject) {
             self.grok_held.push(Held {
                 item: steer.item,
                 boundary: self.grok_sampling,
+                echo_owed,
             });
+            self.interject_wait = None;
+            if self.turn.is_none() {
+                self.resume(step);
+            }
         }
+    }
+    /// The turn ended and Grok has not answered the interject within
+    /// `INTERJECT_ANSWER_WAIT`: it is treated as taken (sending it again
+    /// could deliver it twice), and the queue moves on. A late answer then
+    /// finds no request and changes nothing.
+    fn interject_watchdog(&mut self, now: std::time::Instant) -> DriverStep {
+        let mut step = DriverStep::default();
+        if self
+            .interject_wait
+            .is_some_and(|since| now.duration_since(since) >= INTERJECT_ANSWER_WAIT)
+        {
+            self.interject_wait = None;
+            if let Some(wire_id) = self
+                .steer
+                .as_ref()
+                .filter(|s| s.interject)
+                .map(|s| s.wire_id)
+            {
+                self.pending.remove(&wire_id);
+                self.hold_steer(false, &mut step);
+            }
+        }
+        step
     }
     /// A Grok model call that began after these interjections were taken
     /// is under way or done: it read them.
@@ -2017,8 +2060,11 @@ impl AcpMapper {
         // still holds before completing the turn, and a stopped turn keeps
         // it for the next prompt (Pass 76). One whose answer is still out
         // stays in flight, holding the next prompt until that answer says
-        // whether Grok took it.
+        // whether Grok took it, for `INTERJECT_ANSWER_WAIT` at most.
         self.grok_sampling = false;
+        if self.steer.as_ref().is_some_and(|s| s.interject) {
+            self.interject_wait = Some(std::time::Instant::now());
+        }
         for held in &mut self.grok_held {
             held.boundary = false;
         }
@@ -2340,6 +2386,9 @@ impl Mapper for AcpMapper {
     fn flush(&mut self) -> Option<AgentEvent> {
         self.coalescer.flush()
     }
+    fn tick(&mut self) -> DriverStep {
+        self.interject_watchdog(std::time::Instant::now())
+    }
     fn on_command(&mut self, cmd: AgentCommand) -> DriverStep {
         let mut step = DriverStep::default();
         let after_turn = matches!(cmd, AgentCommand::SendAfterTurn { .. });
@@ -2597,12 +2646,9 @@ impl Mapper for AcpMapper {
                         self.unsteer(&mut step);
                         self.resume(&mut step);
                     } else if ours {
-                        self.hold_steer();
-                        // Answered after its turn ended: Grok holds it for
-                        // the next prompt, which may now go.
-                        if self.turn.is_none() {
-                            self.resume(&mut step);
-                        }
+                        // Answered after its turn ended too: Grok holds it
+                        // for the next prompt, which may now go.
+                        self.hold_steer(true, &mut step);
                     }
                 }
                 Pending::Prompt(turn_id) => self.end_turn(turn_id, frame, error, &mut step),
@@ -2745,12 +2791,24 @@ impl Mapper for AcpMapper {
         // began after it. Only our own text is ours: another client of the
         // session can interject too.
         if frame["method"] == "_x.ai/session/interjection" && frame.get("id").is_none() {
-            if params["sessionId"] == self.native
-                && self.steer.as_ref().is_some_and(|s| {
-                    s.interject && params["text"].as_str() == Some(&blocks_text(&s.item.blocks))
-                })
+            let text = params["text"].as_str();
+            if params["sessionId"] != self.native {
+                return step;
+            }
+            // A held message whose echo is still owed takes it first: the
+            // next message may carry the same text.
+            if let Some(held) = self
+                .grok_held
+                .iter_mut()
+                .find(|h| h.echo_owed && text == Some(&blocks_text(&h.item.blocks)))
             {
-                self.hold_steer();
+                held.echo_owed = false;
+            } else if self
+                .steer
+                .as_ref()
+                .is_some_and(|s| s.interject && text == Some(&blocks_text(&s.item.blocks)))
+            {
+                self.hold_steer(false, &mut step);
             }
             return step;
         }
@@ -3314,6 +3372,7 @@ impl Mapper for AcpMapper {
         if let Some(steer) = self.steer.take() {
             self.queue.push_front(steer.item);
         }
+        self.interject_wait = None;
         // Grok's held interjections die with its process unread.
         for held in self.grok_held.drain(..).rev() {
             self.queue.push_front(held.item);
@@ -5958,9 +6017,15 @@ mod tests {
         assert!(m.modes.iter().any(|mode| mode.id == ACP_BYPASS_MODE));
     }
 
+    /// Grok with its interject switch on, as it ships once the unprobed
+    /// cases have run live (Pass 76).
+    const GROK_INTERJECTS: AcpAdapter = AcpAdapter {
+        interjects: true,
+        ..GROK
+    };
     /// A Grok 1.0.106 session as the handshake leaves it: `session/resume`
     /// advertised, the always-approve command listed, opened in `/work/ws`
-    /// with one MCP server.
+    /// with one MCP server, interjecting.
     fn grok() -> AcpMapper {
         let init = json!({"agentCapabilities":{"loadSession":true,
             "promptCapabilities":{"image":true,"audio":false,"embeddedContext":true},
@@ -5969,10 +6034,93 @@ mod tests {
         m.cwd = "/work/ws".into();
         m.mcp_servers =
             json!([{"type":"http","name":"chimaera","url":"http://127.0.0.1:1/mcp","headers":[]}]);
-        m.adopt(&GROK);
+        m.adopt(&GROK_INTERJECTS);
         m.offer_grok_modes(GROK.kind);
         commands(&mut m, &["compact", "always-approve"]);
         m
+    }
+    /// The shipped Grok does not interject yet: a mid-turn message waits
+    /// for the turn's end, and agents' messages are not offered mid-turn.
+    #[test]
+    fn shipped_grok_queues_mid_turn_messages() {
+        let mut m = AcpMapper::new("session".into(), &json!({}), &json!({}), GROK.kind);
+        m.adopt(&GROK);
+        assert!(!m.caps.commands.contains(&"send_if_running".into()));
+        let turn = send(&mut m, "job");
+        let later = send(&mut m, "later");
+        assert!(later.outbound.is_empty());
+        let ended =
+            m.on_frame(&json!({"id":turn.outbound[0]["id"],"result":{"stopReason":"end_turn"}}));
+        let next = ended
+            .outbound
+            .iter()
+            .find(|f| f["method"] == "session/prompt")
+            .expect("the message goes as the next prompt");
+        assert_eq!(next["params"]["prompt"][0]["text"], "later");
+    }
+    /// The interject's echo and answer can both come after the turn ended
+    /// (live order: turn end, echo, answer): the message is Grok's, and what
+    /// queued behind it goes at once. An answer that never comes is waited
+    /// for a bounded time; two messages with one text keep their own echoes.
+    #[test]
+    fn grok_interject_answered_after_the_turn_never_stalls_the_queue() {
+        let mut m = grok();
+        let turn = send(&mut m, "job");
+        let steer = send(&mut m, "first");
+        let behind = send(&mut m, "second");
+        assert!(behind.outbound.is_empty());
+        let ended =
+            m.on_frame(&json!({"id":turn.outbound[0]["id"],"result":{"stopReason":"end_turn"}}));
+        assert!(ended
+            .outbound
+            .iter()
+            .all(|f| f["method"] != "session/prompt"));
+        let echoed = m.on_frame(&interjection("first"));
+        let next = echoed
+            .outbound
+            .iter()
+            .find(|f| f["method"] == "session/prompt")
+            .expect("the queue moves on the echo");
+        assert_eq!(next["params"]["prompt"][0]["text"], "second");
+        assert_eq!(next["params"]["prompt"].as_array().unwrap().len(), 1);
+        let answered = m.on_frame(
+            &json!({"id":steer.outbound[0]["id"],"result":{"result":{"status":"queued"}}}),
+        );
+        assert!(answered.outbound.is_empty() && answered.events.is_empty());
+
+        // No answer at all: after the bounded wait it is held, never re-sent.
+        let mut m = grok();
+        let turn = send(&mut m, "job");
+        let steer = send(&mut m, "first");
+        send(&mut m, "second");
+        m.on_frame(&json!({"id":turn.outbound[0]["id"],"result":{"stopReason":"end_turn"}}));
+        let since = m.interject_wait.expect("waiting for the answer");
+        assert!(m.interject_watchdog(since).outbound.is_empty());
+        let moved = m.interject_watchdog(since + INTERJECT_ANSWER_WAIT);
+        let next = moved
+            .outbound
+            .iter()
+            .find(|f| f["method"] == "session/prompt")
+            .expect("the queue moves on");
+        assert_eq!(next["params"]["prompt"][0]["text"], "second");
+        assert!(m.steer.is_none() && m.grok_held.len() == 1);
+        let late = m.on_frame(
+            &json!({"id":steer.outbound[0]["id"],"result":{"result":{"status":"queued"}}}),
+        );
+        assert!(late.outbound.is_empty() && late.events.is_empty());
+
+        // The same text twice: the first's echo after its own answer is its
+        // own, and leaves the second in flight.
+        let mut m = grok();
+        send(&mut m, "job");
+        let one = send(&mut m, "again");
+        m.on_frame(&json!({"id":one.outbound[0]["id"],"result":{"result":{"status":"queued"}}}));
+        let two = send(&mut m, "again");
+        assert_eq!(two.outbound[0]["method"], "_x.ai/interject");
+        m.on_frame(&interjection("again"));
+        assert!(m.steer.is_some() && m.grok_held.len() == 1);
+        m.on_frame(&interjection("again"));
+        assert!(m.steer.is_none() && m.grok_held.len() == 2);
     }
     fn interjection(text: &str) -> Value {
         json!({"jsonrpc":"2.0","method":"_x.ai/session/interjection","params":{"sessionId":"session","text":text}})

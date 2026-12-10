@@ -1203,17 +1203,31 @@ fn command_summary(command: &str) -> String {
     // Not a script: the program and its arguments up to the first one that
     // may carry a credential, without leading `KEY=value` assignments (a hook
     // inline in config.toml is often `TOKEN=… curl -H "Authorization: …"`).
-    let mut shown: Vec<&str> = Vec::new();
-    for word in words.iter().skip_while(|w| is_assignment(w)) {
+    // The program word itself is always shown: a name such as
+    // `update-token` is what runs, not a credential.
+    let mut rest = words.iter().skip_while(|w| is_assignment(w));
+    let Some(program) = rest.next() else {
+        return "command".into();
+    };
+    let mut shown = vec![*program];
+    for word in rest {
         if may_be_secret(word) {
             break;
         }
         shown.push(word);
     }
-    if shown.is_empty() {
-        return "command".into();
-    }
     crate::timeline::cap(&shown.join(" "), 80)
+}
+
+/// A key-shaped stretch: 20 or more letters and digits in a row, with
+/// both, and no separator inside (hex digests, base64 and `sk_live_…`
+/// bodies have one; hyphenated names and dates do not).
+fn has_opaque_run(word: &str) -> bool {
+    word.split(|c: char| !c.is_ascii_alphanumeric()).any(|run| {
+        run.len() >= 20
+            && run.chars().any(|c| c.is_ascii_digit())
+            && run.chars().any(|c| c.is_ascii_alphabetic())
+    })
 }
 
 /// A shell `NAME=value` word (an environment assignment before a command).
@@ -1229,7 +1243,7 @@ fn is_assignment(word: &str) -> bool {
 /// takes credentials, a word naming one, a URL with a user part, an
 /// assignment, or a long opaque string (a key or token pasted inline).
 fn may_be_secret(word: &str) -> bool {
-    const FLAGS: [&str; 8] = [
+    const FLAGS: [&str; 7] = [
         "-H",
         "--header",
         "-u",
@@ -1237,7 +1251,6 @@ fn may_be_secret(word: &str) -> bool {
         "--password",
         "--token",
         "--auth",
-        "-p",
     ];
     const NAMES: [&str; 8] = [
         "token",
@@ -1255,14 +1268,7 @@ fn may_be_secret(word: &str) -> bool {
         || NAMES.iter().any(|n| lower.contains(n))
         || (word.contains("://") && word.contains('@'))
         || is_assignment(word)
-        || (word.len() >= 20
-            && !word.starts_with(['/', '.', '~', '$'])
-            && !word.contains("://")
-            && word.chars().any(|c| c.is_ascii_digit())
-            && word.chars().any(|c| c.is_ascii_alphabetic())
-            && word
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "_-+/=.".contains(c)))
+        || (!word.starts_with(['/', '.', '~', '$']) && has_opaque_run(word))
 }
 
 fn codex_hooks(raw: &Value) -> Vec<Value> {
@@ -2636,6 +2642,23 @@ mod tests {
             assert_eq!(command_summary(command), shown, "{command}");
         }
         assert_eq!(command_summary("make lint"), "make lint");
+        // Ordinary commands keep their words: a program named after a
+        // credential word is still the program, `-p` is not a credential
+        // flag, and hyphenated names and dates are not keys.
+        for shown in [
+            "mkdir -p dir",
+            "update-token --check",
+            "~/bin/tokenizer run",
+            "apikey-check",
+            "deploy release-2024-12-10-build",
+        ] {
+            assert_eq!(command_summary(shown), shown);
+        }
+        assert_eq!(
+            command_summary("deploy https://h/x?key=0123456789abcdefABCDEF01"),
+            "deploy",
+            "a key in a URL is still hidden"
+        );
         assert_eq!(
             command_summary("/usr/local/bin/python3.12 -m tool2024x"),
             "/usr/local/bin/python3.12 -m tool2024x",
