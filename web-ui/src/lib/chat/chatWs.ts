@@ -102,10 +102,15 @@ export class ChatSocket {
       switch (delivery.kind) {
         case "ready":
           this.handlers.onReady(delivery.session, delivery.replayFrom, delivery.head);
-          if (this.ws?.readyState === WebSocket.OPEN && this.healthy) this.nativeUi.connected();
+          // A sleeping chat has no process for Mods to attach to.
+          if (delivery.session.asleep === true) this.nativeUi.suspend();
+          else if (this.ws?.readyState === WebSocket.OPEN && this.healthy) this.nativeUi.connected();
           break;
         case "event":
           this.handlers.onEvent(delivery.entry, delivery.live);
+          // Live only: `ready` already said where the process stands, and a
+          // replay's sleeps and wakes are history.
+          if (delivery.live === true) this.followProcess(delivery.entry.ev.type);
           break;
         case "degraded":
           this.handlers.onDegraded();
@@ -258,6 +263,15 @@ export class ChatSocket {
    */
   get healthy(): boolean {
     return !this.closed && !this.fatal && !this.ended;
+  }
+
+  /** Mods talk to the process: gone while the chat sleeps, attached again
+   *  once a woken process is up. */
+  private followProcess(type: string): void {
+    if (type === "asleep") this.nativeUi.suspend();
+    else if (type === "init" && !this.nativeUi.ready && this.ws?.readyState === WebSocket.OPEN && this.healthy) {
+      this.nativeUi.connected();
+    }
   }
 
   /** Send an AgentCommand frame; false when the socket is not open. */

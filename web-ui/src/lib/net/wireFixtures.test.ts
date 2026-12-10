@@ -331,6 +331,28 @@ describe("chat-socket: /ws/chat frames through ChatSocket", () => {
   it("has an expectation for every fixture case and vice versa", () => {
     expect(Object.keys(expectations).sort()).toEqual(chatSocket.cases.map((c) => c.name).sort());
   });
+  it("keeps Mods off a sleeping chat, and attaches them to the woken process", () => {
+    const frameOf = (name: string) => chatSocket.cases.find((c) => c.name === name)!.frame as Record<string, unknown>;
+    const ready = frameOf("ready");
+    const live = (seq: number, type: string) => ({ ...frameOf("ev"), seq, ev: { type } });
+    const { socket, ws } = attach(118);
+    const notices: string[] = [];
+    socket.nativeUi.subscribe((n) => notices.push(n.type));
+    ws.receive({ ...ready, session: { ...(ready.session as object), asleep: true } });
+    vi.runAllTimers();
+    expect(socket.nativeUi.ready).toBe(false);
+    ws.receive(live(119, "startup_progress"));
+    vi.runAllTimers();
+    expect(socket.nativeUi.ready).toBe(false);
+    ws.receive(live(120, "init"));
+    vi.runAllTimers();
+    expect(socket.nativeUi.ready).toBe(true);
+    ws.receive(live(121, "asleep"));
+    vi.runAllTimers();
+    expect(socket.nativeUi.ready).toBe(false);
+    expect(notices).toEqual(["suspended", "ready", "suspended"]);
+    socket.close();
+  });
   for (const c of chatSocket.cases) {
     for (const [label, frame] of variants(c.frame)) {
       it(`${c.name} (${label})`, () => {

@@ -145,13 +145,18 @@ pub(crate) async fn sleep(state: &Arc<AppState>, id: &str) -> Result<(), String>
     Ok(())
 }
 
-/// Whether `id`'s agent has a child process that a tool call may have left
-/// running: one started after the process's first tool call. Older ones
-/// are the agent's own (the MCP servers it launched at start). Unknown
-/// counts as yes: a chat that stays awake loses nothing.
+/// Whether a command the agent started is still running: Codex and the ACP
+/// agents report no background work, and stopping the process ends it. The
+/// sign is a command row that started and never settled (the engine's
+/// `open_command_since`), confirmed against the process table so a row the
+/// agent forgot to close does not keep a chat awake for good: some
+/// descendant of the agent must be as young as that row. The agent's own
+/// helpers and MCP servers are older than any command still open, except
+/// one started with the very command that is, which is busy either way. An
+/// unreadable table counts as running.
 async fn leaves_processes(state: &Arc<AppState>, id: &str) -> bool {
-    let Some(first_tool_ms) = state.chat.first_tool_ms(id) else {
-        return false; // no tool has run, so nothing was started
+    let Some(since_ms) = state.chat.open_command_since(id) else {
+        return false;
     };
     let Some(root) = state.chat.process_group(id) else {
         return false;
@@ -161,7 +166,7 @@ async fn leaves_processes(state: &Arc<AppState>, id: &str) -> bool {
     };
     let now = crate::session_view::now_ms();
     // `etime` is whole seconds: a second of slack, on the careful side.
-    started_since(&table, root, now, first_tool_ms.saturating_sub(1000))
+    started_since(&table, root, now, since_ms.saturating_sub(1000))
 }
 
 /// One row of the process table: pid, parent pid, seconds since it started.
@@ -332,7 +337,7 @@ async fn wake_inner(state: &Arc<AppState>, id: &str) -> Result<(), String> {
         .map_err(|err| format!("{err:#}"))
 }
 
-/// POST /api/v1/sessions/{id}/sleep — the rail's "Put to sleep". 204, or
+/// POST /api/v1/sessions/{id}/sleep — the rail's "Sleep". 204, or
 /// 409 with why the chat stays awake.
 pub(crate) async fn sleep_route(
     State(state): State<Arc<AppState>>,

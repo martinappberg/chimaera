@@ -943,11 +943,14 @@ struct ChatSession {
     /// an idle timeout counts from. Events an idle agent keeps reporting
     /// (usage, limits) do not move it.
     last_activity_ms: AtomicU64,
-    /// When the running process made its first tool call (epoch ms, 0
-    /// before one): a child process older than this is the agent's own (an
-    /// MCP server it launched), a younger one may be something a tool left
-    /// running.
-    first_tool_ms: AtomicU64,
+    /// The running process's commands that have started and not settled,
+    /// by tool-call id, with when each started (epoch ms). An agent that
+    /// reports no background work (Codex, the ACP agents) still leaves a
+    /// command it did not wait for as such a row: the one sign that
+    /// stopping the process would end something. At most
+    /// `OPEN_COMMANDS_MAX`; past it the oldest stay, which is the careful
+    /// side.
+    open_commands: Mutex<HashMap<String, u64>>,
     process: Mutex<ProcessState>,
     /// What the user allowed "for this session", across its processes.
     grants: driver::SessionGrants,
@@ -968,7 +971,38 @@ struct ChatSession {
     command_budget: Mutex<CommandBudget>,
 }
 
+/// Bound on `ChatSession::open_commands`.
+const OPEN_COMMANDS_MAX: usize = 64;
+
+/// Fold one tool row's status into a session's open commands. Only a
+/// command's own row (`opens`) adds one; an update settles a row that is
+/// there and never adds, since updates carry no tool kind.
+fn fold_command(
+    open: &mut HashMap<String, u64>,
+    id: &str,
+    status: model::ToolStatus,
+    opens: bool,
+    now_ms: u64,
+) {
+    use model::ToolStatus::{Completed, Failed, InProgress, Pending};
+    match status {
+        Completed | Failed => {
+            open.remove(id);
+        }
+        Pending | InProgress => {
+            if opens && (open.contains_key(id) || open.len() < OPEN_COMMANDS_MAX) {
+                open.entry(id.to_string()).or_insert(now_ms);
+            }
+        }
+    }
+}
+
 impl ChatSession {
+    fn track_command(&self, id: &str, status: model::ToolStatus, opens: bool) {
+        let mut open = self.open_commands.lock().expect("open commands lock");
+        fold_command(&mut open, id, status, opens, now_ms());
+    }
+
     fn is_asleep(&self) -> bool {
         self.info.lock().expect("info lock").asleep
     }
@@ -1412,7 +1446,11 @@ impl ChatManager {
                     state.process = Process::Live(link);
                 }
                 session.initialized.store(false, Ordering::Relaxed);
-                session.first_tool_ms.store(0, Ordering::Relaxed);
+                session
+                    .open_commands
+                    .lock()
+                    .expect("open commands lock")
+                    .clear();
                 session.last_activity_ms.store(now_ms(), Ordering::Relaxed);
                 let info = {
                     let mut info = session.info.lock().expect("info lock");
@@ -1426,7 +1464,7 @@ impl ChatManager {
                     unused_startup: AtomicBool::new(journal.last_seq() == 0),
                     initialized: AtomicBool::new(false),
                     last_activity_ms: AtomicU64::new(now_ms()),
-                    first_tool_ms: AtomicU64::new(0),
+                    open_commands: Mutex::new(HashMap::new()),
                     process: Mutex::new(ProcessState {
                         process: Process::Live(link),
                         held: VecDeque::new(),
@@ -1527,13 +1565,17 @@ impl ChatManager {
         if matches!(ev, AgentEvent::Exited { .. }) && session.stopping() {
             ev = AgentEvent::Asleep;
         }
-        if matches!(ev, AgentEvent::ToolCall { .. }) {
-            let _ = session.first_tool_ms.compare_exchange(
-                0,
-                now_ms(),
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            );
+        match &ev {
+            AgentEvent::ToolCall {
+                id,
+                kind: model::ToolKind::Execute,
+                status,
+                ..
+            } => session.track_command(id, *status, true),
+            AgentEvent::ToolCallUpdate { id, status, .. } => {
+                session.track_command(id, *status, false)
+            }
+            _ => {}
         }
         if matches!(ev, AgentEvent::Init { .. }) {
             session.initialized.store(true, Ordering::Relaxed);
@@ -2109,13 +2151,14 @@ impl ChatManager {
         (pid != 0).then_some(pid)
     }
 
-    /// When the running process made its first tool call (epoch ms); `None`
-    /// before one, and for a session without a process.
-    pub fn first_tool_ms(&self, id: &str) -> Option<u64> {
+    /// When the oldest command the running process started and has not
+    /// settled began (epoch ms); `None` when every command settled, and for
+    /// a session without a process.
+    pub fn open_command_since(&self, id: &str) -> Option<u64> {
         let session = self.get_session(id).ok()?;
         session.link(|_| ())?;
-        let at = session.first_tool_ms.load(Ordering::Relaxed);
-        (at != 0).then_some(at)
+        let open = session.open_commands.lock().expect("open commands lock");
+        open.values().copied().min()
     }
 
     /// Whether the session is asleep with its process gone: what a wake
@@ -2185,7 +2228,7 @@ impl ChatManager {
             unused_startup: AtomicBool::new(false),
             initialized: AtomicBool::new(false),
             last_activity_ms: AtomicU64::new(now_ms()),
-            first_tool_ms: AtomicU64::new(0),
+            open_commands: Mutex::new(HashMap::new()),
             process: Mutex::new(ProcessState {
                 process: Process::Asleep,
                 held: VecDeque::new(),
@@ -2384,6 +2427,27 @@ pub(crate) fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_commands_hold_what_started_and_did_not_settle() {
+        use model::ToolStatus::{Completed, Failed, InProgress};
+        let mut open = HashMap::new();
+        fold_command(&mut open, "a", InProgress, true, 10);
+        fold_command(&mut open, "b", InProgress, true, 20);
+        // A repeat keeps the first start; another tool's update adds nothing.
+        fold_command(&mut open, "a", InProgress, true, 30);
+        fold_command(&mut open, "read-1", InProgress, false, 40);
+        assert_eq!(open.values().copied().min(), Some(10));
+        assert_eq!(open.len(), 2);
+        fold_command(&mut open, "a", Completed, false, 50);
+        assert_eq!(open.values().copied().min(), Some(20));
+        fold_command(&mut open, "b", Failed, false, 60);
+        assert!(open.is_empty());
+        for n in 0..OPEN_COMMANDS_MAX + 5 {
+            fold_command(&mut open, &format!("c{n}"), InProgress, true, n as u64);
+        }
+        assert_eq!(open.len(), OPEN_COMMANDS_MAX);
+    }
 
     fn chat_info_with_metadata(model: Option<&str>, mode: Option<&str>) -> ChatInfo {
         ChatInfo {

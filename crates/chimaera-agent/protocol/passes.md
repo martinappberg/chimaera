@@ -2366,7 +2366,9 @@ The trigger: a Claude chat ran a `run_in_background` command, the daemon restart
 - Start-to-ready times for a resumed process, per agent, and the cache read of a resumed 498k-token Claude conversation: [cross-agent.md](cross-agent.md#sleep-and-wake).
 - Claude 2.1.337: a `destination: "session"` permission rule is gone after `--resume`; `apply_flag_settings {settings: {permissions}}` restores rules and additional directories, merged over the `--settings` file ([claude-code.md](claude-code.md#models-effort-ultracode-and-fallbacks)). `SessionStart` hooks fire on every resume.
 - One Codex app-server can hold several threads and unloads an unsubscribed one after about a minute (four threads: about 630 MB loaded, about 190 MB after 70 s), and one `agy acp` process can hold several sessions. Not adopted: a process per chat keeps a crash to one chat, and stopping it frees everything.
-- Neither Codex nor the ACP agents report work a tool left running, and stopping the process ends it.
+- Neither Codex nor the ACP agents report work a tool left running, and stopping the process ends it. Codex 0.164.0 does leave the sign in its items: a command it was told not to wait for (`sleep 600`) is a `commandExecution` that started and has no completion when the turn ends, a direct child of the app-server in its own process group. Its `codex-code-mode-host` helper starts with the first command and stays, and the MCP servers it launches are its children too, so a child's age alone says nothing.
+- Codex 0.164.0 and gpt-6-luna, live in the app: a command answered `acceptForSession` is asked for again by the resumed process, and with the session's grant handed back the same command runs unasked after a sleep. `agy acp` 1.5.26: `session/resume` works for a session no turn ran in, and a woken chat answers from the earlier turn.
+- Codex 0.164.0: `thread/resume` of a thread no turn ran in fails, "no rollout found" ([codex.md](codex.md)).
 
 ### Adopted
 

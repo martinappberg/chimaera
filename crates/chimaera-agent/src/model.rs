@@ -1446,9 +1446,9 @@ fn check_command_len(field: &str, actual: usize, max: usize) -> Result<(), Comma
 pub enum WhileAsleep {
     /// It needs the agent: held, and a process is started for it.
     Wake,
-    /// A setting: held for the next process without starting one. A client
-    /// re-sends its settings whenever it connects, and that must not wake
-    /// every sleeping chat a window shows.
+    /// The thinking switch: held for the next process without starting
+    /// one. A client sends it by itself whenever it connects, and that must
+    /// not wake every sleeping chat a window shows.
     Hold,
     /// It answers or steers something only a running process has.
     Drop,
@@ -1469,14 +1469,16 @@ impl AgentCommand {
             | Self::SetGoal { .. }
             | Self::PauseGoal
             | Self::ResumeGoal
-            | Self::ClearGoal => WhileAsleep::Wake,
-            Self::SetMode { .. }
+            | Self::ClearGoal
+            // A pick the user made in the header: its chip follows the
+            // agent's acknowledgement, so it must not wait for a message.
+            | Self::SetMode { .. }
             | Self::SetModel { .. }
             | Self::SetEffort { .. }
-            | Self::SetThinking { .. }
             | Self::SetUltracode { .. }
             | Self::SetAutoCompact { .. }
-            | Self::SetMcpEnabled { .. } => WhileAsleep::Hold,
+            | Self::SetMcpEnabled { .. } => WhileAsleep::Wake,
+            Self::SetThinking { .. } => WhileAsleep::Hold,
             Self::Permission { .. }
             | Self::Elicitation { .. }
             | Self::Interrupt

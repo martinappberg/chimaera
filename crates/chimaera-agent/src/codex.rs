@@ -551,7 +551,27 @@ async fn codex_handshake(
     if sink.send(&open).await.is_err() {
         return Err("thread open write failed".into());
     }
-    let result = await_rpc_result(stream, &mut side, open_id).await?;
+    let mut next_id = 3u64;
+    let mut resumed = spec.pinned_native_id.is_some();
+    let result = match await_rpc_result(stream, &mut side, open_id).await {
+        // A thread no turn ever ran in has no rollout, so there is nothing
+        // to resume (live 0.164.0: -32600 "no rollout found for thread id
+        // …", Pass 75): a chat opened and never used, coming back after a
+        // sleep or a daemon restart. It starts as the new thread it is.
+        Err(err) if resumed && spec.fork_at.is_none() && err.contains("no rollout found") => {
+            resumed = false;
+            let mut fresh = spec.clone();
+            fresh.pinned_native_id = None;
+            let id = next_id;
+            next_id += 1;
+            let open = thread_open_request(&fresh, id, opening_effort.as_deref());
+            if sink.send(&open).await.is_err() {
+                return Err("thread open write failed".into());
+            }
+            await_rpc_result(stream, &mut side, id).await?
+        }
+        other => other?,
+    };
     let thread_id = result["thread"]["id"]
         .as_str()
         .map(String::from)
@@ -567,7 +587,6 @@ async fn codex_handshake(
         .as_str()
         .map(String::from)
         .or(opening_effort);
-    let mut next_id = 3u64;
 
     // Conversation rewind: drop the trailing turns right after the resume,
     // while the exchange is still lock-step. The modern RPC is `thread/revert
@@ -579,7 +598,7 @@ async fn codex_handshake(
     // after thread/resume; an overcount clamps silently, so the count must be
     // exact — the server derives both from the journal).
     let mut rollback_error = None;
-    if spec.pinned_native_id.is_some() {
+    if resumed {
         let mut settled = false;
         if let Some(before) = spec.revert_before_turn.clone() {
             let id = next_id;

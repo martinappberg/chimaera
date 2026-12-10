@@ -4589,8 +4589,8 @@
     }
   }
 
-  /** The rail's "Put to sleep": the daemon says why a chat stays awake. */
-  function putToSleep(id: string): void {
+  /** The rail's "Sleep": the daemon says why a chat stays awake. */
+  function sleepChat(id: string): void {
     sleepSession(id).catch((err) => showFlash(err instanceof Error ? err.message : String(err)));
   }
 
@@ -5530,7 +5530,7 @@
                     ? [{ label: "Open worktree in new window", onSelect: () => void keptWorktree.openWindow(wt) }]
                     : []),
                   ...(s.ui === "chat" && s.alive && s.asleep !== true
-                    ? [{ label: "Put to sleep", onSelect: () => putToSleep(s.id) }]
+                    ? [{ label: "Sleep", onSelect: () => sleepChat(s.id) }]
                     : []),
                   { label: "Kill session", onSelect: () => requestKill(s) },
                 ]);

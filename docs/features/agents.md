@@ -508,7 +508,7 @@ which the free plans still have. Once available, the host's account-specific cat
   (**Kill session**). An agent with running threads takes them with it, so that kill always asks:
   the row reads "kill all 3?" and the threads that go are tinted (the group opens if it was
   folded). Ended threads are not touched. The context menu also holds **Rename…**, for an agent in a managed
-  worktree, **Open worktree in new window**, and for a running chat **Put to sleep** (its agent
+  worktree, **Open worktree in new window**, and for a running chat **Sleep** (its agent
   process stops and the chat stays open, as an idle chat sleeps on its own after
   `agents.sleepAfterMinutes`; a chat that is working says why it stays awake). An agent in a worktree shows a branch glyph after its
   name, with the branch and folder in its tooltip.
