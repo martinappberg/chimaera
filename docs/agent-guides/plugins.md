@@ -917,7 +917,7 @@ daemon log).
 | Node | Props (required in bold) |
 |---|---|
 | `stack`, `row`, `grid`, `card` | `children`; `gap`; row `align` (`center`, `end`, `between`); grid `columns` (1–6); card `title` |
-| `card` with a head | any of `subtitle` (quiet, after the title), `badges` `[{text, tone?}]`, `status` `{text, state?}` (its words, after the app's state dot when it has a `state`: `ok`/`busy` the accent dot, `warn`, `bad`, `idle` a hollow ring), `actions` (buttons in the head, small unless they say a `size`), `menu` `[{label, action, payload?, tone?}]` (a "…" button with the app's menu; `tone: "bad"` marks a destructive row), `collapsible` (a chevron and the title open and close it), `collapsed` (start closed; the user's toggle holds while you keep sending the same value, a different one wins) — one thing you manage: a host, a connection, a dataset. Without them a card stays the plain titled box |
+| `card` with a head | any of `subtitle` (quiet, after the title), `badges` `[{text, tone?}]`, `status` `{text, state?}` (its words, after the app's state dot when it has a `state`: `ok`/`busy` the accent dot, `warn`, `bad`, `idle` a hollow ring), `actions` (buttons in the head, small unless they say a `size`), `menu` `[{label, action, payload?, tone?}]` (a "…" button with the app's menu; `tone: "bad"` marks a destructive row), `collapsible` (a chevron and the title open and close it), `collapsed` (start closed; the user's toggle holds while you keep sending the same value, a different one wins) — one thing you manage: a host, a connection, a dataset. The head stays one line while the title, cut short, keeps room for about seven characters (its kind and badges drop first); past that its state and buttons take a line of their own. Without them a card stays the plain titled box |
 | `split` | **`children`** (two); `ratio` (0.1–0.9) — stacked in a narrow window |
 | `tabs` | **`tabs`**: `[{title, children}]` |
 | `section` | **`title`**, `children`, `collapsed`; `level: 2` draws it as a quiet line with a chevron after it ("and 31 more ›") |
@@ -943,8 +943,8 @@ daemon log).
 | `toggle` | **`label`**, **`name`**, `value`, `action` (sends `{value}` beside the payload) |
 | `select` | **`label`**, **`name`**, **`options`** (`[{value, label}]` or strings), `value`, `action` |
 | `segmented` | **`name`**, **`options`** (`[{value, label, icon?, title?}]` or strings), `value`, `action` (sends `{value}` beside the payload), `label` — the app's own switch (Split · Source · PDF) |
-| `textfield` | **`label`**, **`name`**, `value`, `placeholder`, `multiline` |
-| `form` | **`action`**, `children` (its fields), `submit`; sends `{form: {name: value}}` beside the payload. A field the user changed keeps their text when the view draws again (by `name`) while the tree's `value` for it stays the same; a different `value` (a Reset or Fill button, a pushed update) wins, as does any action run from inside the form, and a kept `select` choice you no longer offer is dropped |
+| `textfield` | **`label`**, **`name`**, `value`, `placeholder`, `multiline` (takes the full width and grows with its text up to a cap, then scrolls) |
+| `form` | **`action`**, `children` (its fields), `submit`, `cancel` `{label, action, payload?}` (a quiet button beside the submit that runs its own action and sends no field values: Cancel, Discard); sends `{form: {name: value}}` beside the payload. A field the user changed keeps their text when the view draws again (by `name`) while the tree's `value` for it stays the same; a different `value` (a Reset or Fill button, a pushed update) wins, as does any action run from inside the form, and a kept `select` choice you no longer offer is dropped |
 | `editor` | **`path`** — the file in the app's own editor (saves, merges) |
 | `pdf` | **`src`** — the app's PDF viewer |
 | `log` | **`src`** — the app's viewer for that file (a `.log` streams from its tail) |
@@ -958,7 +958,7 @@ know is ignored, by the daemon's check and by the window alike: an older
 chimaera draws a `card` with a head as the plain titled box with all its
 children (no head buttons, no menu, never folded), a labelled `markdown`
 as plain text, a `list` without its marks, meta and label, a minor
-`section` as a plain one. Set `[requires] chimaera` to the release that
+`section` as a plain one, a `form` without its `cancel`. Set `[requires] chimaera` to the release that
 added a prop your view can't do without. Actions a plugin names
 but never handles (the app carries them out): `open-file {file, line?}`,
 `open-view {view}`, `open-url {url}`, `copy {text}`, `save-to-workspace {from,

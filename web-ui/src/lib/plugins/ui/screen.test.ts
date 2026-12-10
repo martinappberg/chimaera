@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { cardStatus, stateDot, diffLines, disclosureOpen, menuRows, nodes, optionValues, richCard, rowMark, seedField, str, tone, type FormCtx } from "./screen";
+import { cardStatus, formSecondary, stateDot, diffLines, disclosureOpen, menuRows, nodes, optionValues, richCard, rowMark, seedField, str, tone, type FormCtx } from "./screen";
 
 describe("a screen's small rules", () => {
   it("reads tones and nodes defensively", () => {
@@ -142,5 +142,20 @@ describe("cards, rows and menus", () => {
     // the plugin changed its mind: its value wins
     expect(disclosureOpen(true, false, true)).toBe(false);
     expect(disclosureOpen(false, true, false)).toBe(true);
+  });
+});
+
+describe("a form's way out", () => {
+  it("reads `cancel` as {label, action, payload}, or nothing", () => {
+    expect(formSecondary({ label: "Cancel", action: "stop", payload: { id: 2 } })).toEqual({
+      label: "Cancel",
+      action: "stop",
+      payload: { id: 2 },
+    });
+    expect(formSecondary({ label: "Cancel", action: "stop" })).toEqual({ label: "Cancel", action: "stop", payload: null });
+    expect(formSecondary({ label: "Cancel" })).toBeNull();
+    expect(formSecondary({ action: "stop" })).toBeNull();
+    expect(formSecondary("Cancel")).toBeNull();
+    expect(formSecondary(undefined)).toBeNull();
   });
 });

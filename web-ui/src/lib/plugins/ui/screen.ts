@@ -174,6 +174,16 @@ export function menuRows(v: unknown): MenuRow[] {
   });
 }
 
+/** A form's secondary action (`cancel`: `{label, action, payload?}`), or
+ *  null when it has no label or no action. */
+export function formSecondary(v: unknown): { label: string; action: string; payload: unknown } | null {
+  if (typeof v !== "object" || v === null) return null;
+  const r = v as Record<string, unknown>;
+  const label = str(r.label);
+  const action = str(r.action);
+  return label === "" || action === "" ? null : { label, action, payload: r.payload ?? null };
+}
+
 /** Whether a `card` draws as a header with a body (any of the props that
  *  need one); without them it keeps the plain titled box. */
 export function richCard(node: Record<string, unknown>): boolean {

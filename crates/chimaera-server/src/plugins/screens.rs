@@ -256,6 +256,23 @@ impl Walk {
                 }
             }
         }
+        // A form's way out beside its submit: a label and an action.
+        if kind == "form" {
+            if let Some(cancel) = fields.get("cancel") {
+                let cat = format!("{at}.cancel");
+                if cancel
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .is_none_or(|l| l.trim().is_empty())
+                {
+                    self.problem(&cat, "a form's cancel has a label");
+                }
+                match cancel.get("action").and_then(Value::as_str) {
+                    Some(_) => self.action(&format!("{cat}.action"), cancel.get("action")),
+                    None => self.problem(&cat, "a form's cancel has an action"),
+                }
+            }
+        }
         // A card's head: its buttons, and its "…" menu's rows (each a label
         // and an action the plugin may use).
         if kind == "card" {
@@ -917,6 +934,39 @@ mod tests {
             .collect();
         let long = json!({"ui": "1", "root": {"type": "list", "items": rows}});
         assert!(check_tree(&long.to_string()).is_err());
+    }
+
+    #[test]
+    fn a_forms_cancel_is_checked() {
+        let ok = json!({"ui": "1", "root": {"type": "form", "action": "save", "submit": "Save",
+            "cancel": {"label": "Cancel", "action": "stop_edit", "payload": {"note": "about"}},
+            "children": [{"type": "textfield", "label": "About", "name": "about", "multiline": true}]}});
+        check_tree(&ok.to_string()).unwrap();
+        for (cancel, want) in [
+            (
+                json!({"action": "x"}),
+                "root.cancel: a form's cancel has a label",
+            ),
+            (
+                json!({"label": "Cancel"}),
+                "root.cancel: a form's cancel has an action",
+            ),
+            (json!("Cancel"), "root.cancel: a form's cancel has a label"),
+        ] {
+            let bad =
+                json!({"ui": "1", "root": {"type": "form", "action": "save", "cancel": cancel}});
+            let problems = check_tree(&bad.to_string()).unwrap_err();
+            assert!(problems.iter().any(|p| p == want), "{problems:?}");
+        }
+        let bad = json!({"ui": "1", "root": {"type": "form", "action": "save",
+            "cancel": {"label": "Cancel", "action": "no spaces"}}});
+        let problems = check_tree(&bad.to_string()).unwrap_err();
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.starts_with("root.cancel.action:")),
+            "{problems:?}"
+        );
     }
 
     #[test]

@@ -42,6 +42,7 @@
     cardStatus,
     diffLines,
     disclosureOpen,
+    formSecondary,
     menuRows,
     richCard,
     rowMark,
@@ -220,6 +221,7 @@
     open = next;
   }
   const rich = $derived(kind === "card" && richCard(node));
+  const formCancel = $derived(kind === "form" ? formSecondary(node.cancel) : null);
   const headStatus = $derived(cardStatus(node.status));
   const menu = $derived(kind === "card" ? menuRows(node.menu) : []);
   /** Buttons in a card's head: small unless the plugin says otherwise. */
@@ -438,12 +440,11 @@
           <button type="button" class="xtoggle" aria-expanded={open} onclick={() => setOpen(!open)}>
             <Chevron {open} size={12} />
             <span class="xtitle">{str(node.title)}</span>
-            {#if typeof node.subtitle === "string"}<span class="xsub"><span aria-hidden="true">·</span> {node.subtitle}</span>{/if}
           </button>
         {:else}
           <span class="xtitle">{str(node.title)}</span>
-          {#if typeof node.subtitle === "string"}<span class="xsub"><span aria-hidden="true">·</span> {node.subtitle}</span>{/if}
         {/if}
+        {#if typeof node.subtitle === "string"}<span class="xsub"><span aria-hidden="true">·</span> {node.subtitle}</span>{/if}
         {#each Array.isArray(node.badges) ? (node.badges as Record<string, unknown>[]) : [] as b, j (j)}
           <Badge text={str(b?.text)} tone={tone(b?.tone)} />
         {/each}
@@ -708,7 +709,7 @@
     <span class="field-label">{str(node.label)}</span>
     {#if node.multiline === true}
       <textarea
-        rows="4"
+        rows="5"
         placeholder={str(node.placeholder)}
         value={str(inputValue)}
         oninput={(e) => form !== undefined && setInput((e.currentTarget as HTMLTextAreaElement).value)}
@@ -737,6 +738,19 @@
     {@render kids(children)}
     <div class="row gap-s">
       <button class="opt primary small" type="submit" disabled={screen.busy}>{str(node.submit, "Submit")}</button>
+      {#if formCancel !== null}
+        <!-- The form's way out (Cancel, Discard): quiet, beside the submit;
+             it runs its own action and sends no field values. -->
+        <button
+          class="opt quiet small"
+          type="button"
+          disabled={screen.busy}
+          onclick={() => {
+            formCtx.dirty = {};
+            void screen.act(formCancel.action, formCancel.payload);
+          }}>{formCancel.label}</button
+        >
+      {/if}
     </div>
   </form>
 {:else if kind === "editor" || kind === "pdf" || kind === "log"}
@@ -929,12 +943,34 @@
     padding: 9px 12px;
     min-height: 26px;
   }
+  /* The name takes what the state and buttons leave: the title cut short
+     with an ellipsis, the kind and tags dropped whole (they wrap onto a
+     second line this box hides) rather than cut. Only when not even seven
+     characters' room is left does the right side go to a line of its own. The 4px padding,
+     taken back by the margin, keeps the toggle's focus ring unclipped. */
   .xname {
     display: flex;
-    align-items: baseline;
-    gap: 8px;
-    flex: 1 1 14em;
+    flex-wrap: wrap;
+    align-items: center;
+    /* past the 4px focus-ring room, so a dropped line never peeks in */
+    gap: 12px 8px;
+    flex: 1 1 0;
+    min-width: min(calc(var(--text-md) * 7), 100%);
+    box-sizing: content-box;
+    height: calc(var(--text-md) * 1.5);
+    padding: 4px;
+    margin: -4px;
+    overflow: hidden;
+    line-height: 1.5;
+  }
+  .xname > .xtoggle,
+  .xname > .xtitle {
+    flex: 0 1 auto;
     min-width: 0;
+  }
+  .xname > .xsub,
+  .xname > :global(.badge) {
+    flex: none;
   }
   .xtoggle {
     appearance: none;
@@ -945,7 +981,7 @@
     font: inherit;
     color: inherit;
     display: inline-flex;
-    align-items: baseline;
+    align-items: center;
     gap: 8px;
     min-width: 0;
     text-align: left;
@@ -956,9 +992,6 @@
     text-decoration: underline;
     text-decoration-color: color-mix(in srgb, var(--fg) 30%, transparent);
     text-underline-offset: 3px;
-  }
-  .xtoggle :global(.chev) {
-    align-self: center;
   }
   .xtoggle:hover :global(.chev) {
     color: var(--fg);
@@ -979,13 +1012,12 @@
     font-size: var(--text-sm);
     color: var(--muted);
     white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    min-width: 0;
   }
+  /* As tall as its small buttons, so heads with and without them match. */
   .xside {
     display: flex;
     align-items: center;
+    min-height: 24px;
     gap: 6px;
     flex: none;
     margin-left: auto;
@@ -1573,8 +1605,18 @@
     min-width: 0;
     max-width: 420px;
   }
+  /* A multiline field takes the width it is given and grows with its text
+     (where the engine can size a field to its content) up to a cap, then
+     scrolls; a single-line one keeps its 420px cap. */
   .field textarea {
     resize: vertical;
+    max-width: none;
+    width: 100%;
+    box-sizing: border-box;
+    line-height: 1.5;
+    min-height: calc(5lh + 10px);
+    max-height: 24em;
+    field-sizing: content;
   }
   .field input:focus-visible,
   .field select:focus-visible,
