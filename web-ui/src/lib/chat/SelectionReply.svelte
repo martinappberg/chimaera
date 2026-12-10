@@ -2,6 +2,7 @@
   import { handRange, requestChi } from "../shared/reference";
   import { tick } from "svelte";
   import { quotableRange } from "./quoteSelection";
+  import { markRange } from "./replyMarksDom";
 
   /**
    * Replying to a transcript selection, in two steps. After the selection, a
@@ -12,7 +13,9 @@
    * box: the passage (two lines at most, behind a rule), a one-line "Reply
    * here", the return-key hint. Enter puts the passage's quote tag and the
    * words typed on a new line of this chat's draft (`replyTags.ts`); Enter
-   * with nothing typed puts the tag alone.
+   * with nothing typed puts the tag alone. The passage stays marked while
+   * the box is open and, after it, while its tag is in the draft
+   * (`ReplyMarks.svelte`).
    *
    * Escape, a press elsewhere or a new selection removes the button; Escape
    * from the box gives the selection back. Both follow the selection as the
@@ -28,8 +31,9 @@
     host: HTMLElement | null;
     /** The selection changed: its text, or null once there is none. */
     onSelection: (text: string | null) => void;
-    /** Reply to the passage with what was typed ("" for the tag alone). */
-    onReply: (passage: string, typed: string) => void;
+    /** Reply to the passage with what was typed ("" for the tag alone);
+     *  `range`: where the passage is, for the mark the draft keeps on it. */
+    onReply: (passage: string, typed: string, range: Range) => void;
     /** Ask the workspace assistant about the passage instead (⌘/Ctrl+Enter);
      *  absent where there is no assistant to ask. */
     onSide?: (passage: string, typed: string, from?: Element) => void;
@@ -62,23 +66,12 @@
   /** Typing into the box takes focus, and with it the page's selection: the
    *  passage stays marked by a highlight of its own while the box has it
    *  (the CSS Custom Highlight API; without it, nothing is marked). */
-  // One registry name for every chat view (the CSS names it statically);
-  // each view adds and removes only its own range, so two split panes never
-  // clear each other's mark.
-  const HIGHLIGHT = "chat-reply-passage";
-  type RangeSet = { add(r: Range): void; delete(r: Range): boolean; size: number };
+  // Once the reply is in the draft, the mark is `ReplyMarks.svelte`'s to
+  // keep (the same highlight, so nothing blinks between the two).
   $effect(() => {
     const range = open?.range;
-    const registry = typeof CSS !== "undefined" ? (CSS as { highlights?: Map<string, RangeSet> }).highlights : undefined;
-    const Highlight = (globalThis as { Highlight?: new (...ranges: Range[]) => RangeSet }).Highlight;
-    if (!expanded || range === undefined || registry === undefined || Highlight === undefined) return;
-    const shared = registry.get(HIGHLIGHT) ?? new Highlight();
-    shared.add(range);
-    registry.set(HIGHLIGHT, shared);
-    return () => {
-      shared.delete(range);
-      if (shared.size === 0 && registry.get(HIGHLIGHT) === shared) registry.delete(HIGHLIGHT);
-    };
+    if (!expanded || range === undefined) return;
+    return markRange(range);
   });
 
   function close(): void {
@@ -160,10 +153,13 @@
   function submit(): void {
     if (open === null) return;
     const passage = open.text;
+    const range = open.range;
     settled = passage;
     const words = typed.trim();
+    // Before the box closes: the draft's mark takes the passage over while
+    // the box's own is still on it.
+    onReply(passage, words, range);
     close();
-    onReply(passage, words);
   }
 
   /** Gone, and the selection as it was. */

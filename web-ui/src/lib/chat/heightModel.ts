@@ -2,7 +2,9 @@ import { FINISHED_FOLD_MIN } from "./activityFold";
 import { failureLines } from "./failureText";
 import { hookNotice } from "./hookNotice";
 import type { ChatBlock } from "./store.svelte";
+import { sentShownText } from "./replyTags";
 import { parseThreadContext } from "./threadContext";
+import { foldedLines } from "./userFold";
 import { parseAssistantMessage } from "../assistant/context";
 
 /**
@@ -97,12 +99,15 @@ export function blockWeight(
       // picture tiles (AttachmentStrip, 112px) sits above one with images.
       // A thread's context block draws as one closed line above the bubble
       // (none when the thread started without words of its own).
+      // A quoted passage is one pill whatever it quotes (`UserText`), and a
+      // long message shows only its first lines (`UserFold`).
       const context = block.origin === "thread" ? parseThreadContext(block.text) : null;
+      const words = (text: string) => foldedLines(textLines(sentShownText(text), charsPerLine * 0.75)) + 1.5;
       const bubble =
         context === null
           ? // The assistant's chat shows the words after its context block.
-            textLines(parseAssistantMessage(block.text)?.body ?? block.text, charsPerLine * 0.75) + 1.5
-          : 1 + (context.body !== "" ? textLines(context.body, charsPerLine * 0.75) + 1.5 : 0);
+            words(parseAssistantMessage(block.text)?.body ?? block.text)
+          : 1 + (context.body !== "" ? words(context.body) : 0);
       return bubble + (block.attachmentPaths.length > 0 ? 5.5 : 0);
     }
     case "agent_message":

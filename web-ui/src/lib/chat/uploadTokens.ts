@@ -421,3 +421,28 @@ export function renameTags(text: string, tags: readonly { short: string; whole: 
   }
   return out + text.slice(last);
 }
+
+/**
+ * `text` without the reply tag that stands for `whole`: each of its spans
+ * goes with the space after it, and the line with it when nothing else was
+ * on it. The words that answered it stay: letting a passage go takes the
+ * quote back, not what the user wrote.
+ */
+export function withoutTag(text: string, tokens: UploadTokens, whole: string): string {
+  const spans = tokenSpans(text, tokens).filter((s) => replyTagKind(s.token) !== null && tokens.get(s.token) === whole);
+  let out = text;
+  for (const span of [...spans].reverse()) {
+    const end = out.charAt(span.end) === " " ? span.end + 1 : span.end;
+    const lineStart = out.lastIndexOf("\n", span.start - 1) + 1;
+    const nextBreak = out.indexOf("\n", end);
+    const lineEnd = nextBreak === -1 ? out.length : nextBreak;
+    if (out.slice(lineStart, span.start).trim() !== "" || out.slice(end, lineEnd).trim() !== "") {
+      out = out.slice(0, span.start) + out.slice(end);
+    } else if (nextBreak !== -1) {
+      out = out.slice(0, lineStart) + out.slice(nextBreak + 1);
+    } else {
+      out = out.slice(0, Math.max(0, lineStart - 1));
+    }
+  }
+  return out;
+}

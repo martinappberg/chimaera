@@ -42,9 +42,10 @@
     expandUploadMentions,
     renameTags,
     tokenSpans,
+    withoutTag,
     type UploadTokens,
   } from "./uploadTokens";
-  import { adoptTags, tagLines } from "./replyTags";
+  import { adoptTags, replyTagKind, tagLines } from "./replyTags";
   import {
     draftWithInsert,
     slashChoices as choicesForSlash,
@@ -110,6 +111,10 @@
     /** Non-empty draft/attachment state. The transcript uses this to suspend
      *  live-following while the user is actively composing. */
     onDraftState(active: boolean): void;
+    /** The quoted passages the draft's reply tags stand for, each tag's
+     *  whole text, told on mount and at every change: the transcript keeps
+     *  each one marked while its tag is here (`ReplyMarks.svelte`). */
+    onQuoteTags?: (wholes: string[]) => void;
     /** Words dictation should favor (project and agent names). */
     voiceTerms?: string[];
     imageInput?: boolean;
@@ -141,6 +146,7 @@
     onCycleMode,
     onSlash,
     onDraftState,
+    onQuoteTags,
     voiceTerms = [],
     imageInput = true,
     onNativeEdit,
@@ -218,6 +224,28 @@
     const tags = draftTags(draft, uploadTokens);
     if (immediate) saveDraft(sessionId, text, imgs, tags);
     else saveDraftLive(sessionId, text, imgs, tags);
+  }
+  // The passages the draft quotes. A send, a deleted tag and a cleared draft
+  // all end here, so the transcript's marks never outlive their tags.
+  let toldQuotes: string | null = null;
+  $effect(() => {
+    if (onQuoteTags === undefined) return;
+    const wholes = draftTags(draft, uploadTokens)
+      .filter((t) => replyTagKind(t.short) === "quote")
+      .map((t) => t.whole);
+    const key = wholes.join("\u0000");
+    if (key === toldQuotes) return;
+    toldQuotes = key;
+    onQuoteTags(wholes);
+  });
+  /** Let a reply tag go from the draft (the × at its marked passage); the
+   *  words that answered it stay. */
+  export function dropTag(whole: string): void {
+    const next = withoutTag(draft, uploadTokens, whole);
+    if (next === draft) return;
+    draft = next;
+    caret = Math.min(caret, draft.length);
+    persistDraft();
   }
   let el = $state<HTMLTextAreaElement | null>(null);
   /** The New thread card, open with the draft it was opened on. */
