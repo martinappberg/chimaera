@@ -4,6 +4,7 @@
   import { dismiss, type DismissReason } from "../shared/dismiss";
   import Chevron from "../shared/Chevron.svelte";
   import { focusOnMount } from "../shared/focusOnMount";
+  import { isMac } from "../shared/keys";
   import SessionGlyph from "../shared/SessionGlyph.svelte";
   import { agentCatalog, listAgents } from "../workspace/launcher";
   import ThreadOptions from "./ThreadOptions.svelte";
@@ -37,12 +38,16 @@
     /** The conversation's current model, as it labels it, when known: what
      *  the folded line shows for a thread that keeps the model. */
     chatModel?: string | null;
+    /** What Start is called where it is not a thread (chi's hand-off). */
+    startLabel?: string;
+    /** What the choice opens on, over the plain defaults. */
+    initial?: Partial<ThreadChoice>;
   }
-  let { draft, chatAgent, onStart, onClose, host, anchor, chatModel = null }: Props = $props();
+  let { draft, chatAgent, onStart, onClose, host, anchor, chatModel = null, startLabel = "Start thread", initial: opening = {} }: Props = $props();
 
   const initial = untrack(() => draft);
   let prompt = $state(initial);
-  let choice = $state<ThreadChoice>(untrack(() => ({ agent: chatAgent, model: null, worktree: false, context: false })));
+  let choice = $state<ThreadChoice>(untrack(() => ({ agent: chatAgent, model: null, worktree: false, context: false, ...opening })));
   let root = $state<HTMLElement | null>(null);
   /** The option rows are folded until asked for. */
   let expanded = $state(false);
@@ -51,7 +56,6 @@
   const agents = $derived(threadAgents($agentCatalog));
   const agentName = $derived(agents.find((a) => a.id === choice.agent)?.name ?? choice.agent);
   const line = $derived(threadChoiceLine(choice, chatAgent, agents, chatModel));
-  const mac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
 
   function start(): void {
     onStart(threadStart(choice, chatAgent, prompt), initial.trim() !== "");
@@ -164,8 +168,8 @@
     <ThreadOptions {choice} {chatAgent} onChange={(next) => (choice = next)} />
   {/if}
   <div class="actions">
-    <button type="button" class="opt primary" title="Start thread ({mac ? "⌘" : "Ctrl+"}Enter)" onclick={start}>
-      Start thread<kbd>{mac ? "⌘↩" : "Ctrl+↩"}</kbd>
+    <button type="button" class="opt primary" title="{startLabel} ({isMac ? "⌘" : "Ctrl+"}Enter)" onclick={start}>
+      {startLabel}<kbd>{isMac ? "⌘↩" : "Ctrl+↩"}</kbd>
     </button>
   </div>
 </div>

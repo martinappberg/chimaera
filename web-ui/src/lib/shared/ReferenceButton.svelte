@@ -6,7 +6,7 @@
    * chord and the floating chip (parity principle). Disabled, with the
    * reason in its tooltip, when the workspace has no agent to receive it.
    */
-  import { referenceNow, referenceTarget, type FileSelection } from "./reference";
+  import { chiAvailable, chiNow, referenceNow, referenceTarget, type FileSelection } from "./reference";
   import { PINNED } from "./keys";
 
   interface Props {
@@ -43,6 +43,21 @@
   <span class="at" aria-hidden="true">@</span>
   {#if text !== undefined}<span class="txt">{text}</span>{/if}
 </button>
+{#if $chiAvailable}
+  <!-- The same spot, taken to kai (the workspace assistant) instead. -->
+  <button
+    class="ref-btn icon chi {cls}"
+    aria-label="ask kai about {label}"
+    title="ask kai about {label}"
+    data-chi-ask
+    onpointerdown={(e) => e.stopPropagation()}
+    onclick={(e) => {
+      e.stopPropagation();
+      const sel = pick();
+      if (sel !== null) chiNow(owner, sel, e.currentTarget);
+    }}><span class="chi-glyph" aria-hidden="true">χ</span></button
+  >
+{/if}
 
 <style>
   .ref-btn {
@@ -71,6 +86,17 @@
 
   .ref-btn.icon {
     padding: 3px 5px;
+  }
+
+  .ref-btn.chi {
+    margin-left: 3px;
+  }
+  .chi-glyph {
+    font-family: "STIX Two Math", "Cambria Math", "Times New Roman", Georgia, serif;
+    font-style: italic;
+    font-size: 13px;
+    line-height: 0.8;
+    color: var(--accent-text);
   }
 
   .ref-btn:hover:enabled {

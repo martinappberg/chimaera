@@ -240,6 +240,28 @@ pub(crate) fn plugin_reveal(
     })
 }
 
+/// The workspace assistant (the Mastermind) shows the user something
+/// (`mcp::show`): a file opened at `line`, or a session's pane brought into
+/// view. Exactly one of `path` (absolute, on the daemon's host) and
+/// `target` (a session id) is set. Every window gets it; a window on the
+/// workspace acts (as for `browser_open`).
+pub(crate) fn assistant_show(
+    session_id: &str,
+    workspace_id: &str,
+    path: Option<&str>,
+    line: Option<u64>,
+    target: Option<&str>,
+) -> Value {
+    json!({
+        "type": "assistant_show",
+        "session_id": session_id,
+        "workspace_id": workspace_id,
+        "path": path,
+        "line": line,
+        "target": target,
+    })
+}
+
 /// The agent browser asks ONE window to act on a pane view (CONTRACTS §2):
 /// `op` is `open|drive|nav|close|handover|state`, or `web_call` (a plugin's
 /// call to the page of a web node the window shows, `plugins::web_calls`:

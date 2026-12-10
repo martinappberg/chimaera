@@ -29,6 +29,20 @@ describe("titleBarPanes", () => {
     expect([...panes.top].sort()).toEqual(["l", "rt"]);
     expect(panes.corner).toBe("rt");
   });
+
+  it("a docked side panel holds the corner: every top pane stays in the row, none under the buttons", () => {
+    const panes = titleBarPanes(split("row", pane("l"), split("col", pane("rt"), pane("rb"))), true);
+    expect([...panes.top].sort()).toEqual(["l", "rt"]);
+    expect(panes.corner).toBe("");
+    expect(titleBarRole(panes, "rt")).toBe("top");
+    expect(titleBarRole(panes, "l")).toBe("top");
+  });
+
+  it("one pane beside a docked side panel: in the row, not the corner", () => {
+    const panes = titleBarPanes(pane("p1"), true);
+    expect([...panes.top]).toEqual(["p1"]);
+    expect(titleBarRole(panes, "p1")).toBe("top");
+  });
 });
 
 describe("titleBarRole", () => {

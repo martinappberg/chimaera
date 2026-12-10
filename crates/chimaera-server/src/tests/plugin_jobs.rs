@@ -129,6 +129,27 @@ async fn a_plugin_that_runs_programs_is_privileged_and_says_so() {
             .any(|l| l.starts_with("Downloads Fixture tool 1.0.0 from example.invalid")),
         "{lines:?}"
     );
+    // Asking the user and outliving a job: each its own line and atom.
+    assert!(
+        lines.iter().any(|l| l
+            .starts_with("sh, run with options this plugin chooses, may ask you")
+            && l.contains("can run any command")),
+        "{lines:?}"
+    );
+    assert!(
+        lines.contains(
+            &"sh may leave a stand-in process open after it ends, outside chimaera's time \
+              and CPU limits; it stays when the plugin is switched off or chimaera stops"
+                .to_string()
+        ),
+        "{lines:?}"
+    );
+    let atoms: Vec<&str> = m.caps.atoms().collect();
+    assert!(atoms.contains(&r#"["program-asks","sh"]"#), "{atoms:?}");
+    assert!(
+        atoms.contains(&r#"["program-keeps","sh","a stand-in process open after it ends"]"#),
+        "{atoms:?}"
+    );
 }
 
 #[cfg(unix)] // the fixture's programs and tool are POSIX stand-ins
@@ -406,6 +427,15 @@ async fn a_tool_downloads_checks_unpacks_sets_up_and_runs() {
         query(&state, &ws, "status", json!({"id": id})).await["from"],
         "tool:fixture-tool"
     );
+    // A program that asks the user is the user's own copy, never the
+    // plugin's: the plugin chose that binary (it declares `asks`).
+    for spec in [
+        json!({"program": "fixture-tool", "ask": true}),
+        json!({"program": "fixture-tool", "ask": true, "prefer": "tool:fixture-tool"}),
+    ] {
+        let err = act(&state, &ws, "spec", spec).await.unwrap_err();
+        assert!(err.contains("own copy on the PATH"), "{err}");
+    }
     // Remove.
     let (status, _) = request(
         &state,
@@ -963,4 +993,434 @@ async fn a_component_reads_its_data_pack_only_once_installed() {
     let (is_err, why) = read(at("index.json")).await;
     assert!(is_err && why.contains("not installed"), "{why}");
     state.sessions.kill(&sid).ok();
+}
+
+// Unix: the fixture's `sh` prints the job's variables.
+#[cfg(unix)]
+/// The lines a job printed so far (its stdout log in the output folder).
+async fn stdout_lines(state: &Arc<AppState>, ws: &str, id: &str, want: usize) -> Vec<String> {
+    let roots = query(state, ws, "roots", json!({})).await;
+    let path = std::path::Path::new(roots["output"].as_str().unwrap())
+        .join(".jobs")
+        .join(id)
+        .join("stdout.log");
+    let started = Instant::now();
+    loop {
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let lines: Vec<String> = text.lines().map(str::to_string).collect();
+        if lines.len() >= want {
+            return lines;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "{id} printed {lines:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[cfg(unix)]
+/// The helper's question, as the askpass helper sends it: the job's own
+/// key as the bearer, never the daemon token.
+async fn helper_asks(
+    state: &Arc<AppState>,
+    path: &str,
+    key: &str,
+    prompt: &str,
+    hint: &str,
+) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(path)
+        .header(header::AUTHORIZATION, format!("Bearer {key}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({"prompt": prompt, "hint": hint}).to_string(),
+        ))
+        .unwrap();
+    let res = crate::app(state.clone()).oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+#[cfg(unix)]
+/// The pending question a window sees (waiting ≤ 10 s for one to be there
+/// or gone, as `present` says).
+async fn question(state: &Arc<AppState>, ws: &str, id: &str, present: bool) -> Value {
+    let started = Instant::now();
+    loop {
+        let (code, body) = request(
+            state,
+            Method::GET,
+            &format!("/api/v1/workspaces/{ws}/plugins/{PID}/jobs/{id}/question"),
+            None,
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        if body["question"].is_null() != present {
+            return body["question"].clone();
+        }
+        assert!(started.elapsed() < Duration::from_secs(10), "{body}");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}
+
+#[cfg(unix)]
+async fn answer(state: &Arc<AppState>, ws: &str, id: &str, body: Value) -> (StatusCode, Value) {
+    request(
+        state,
+        Method::POST,
+        &format!("/api/v1/workspaces/{ws}/plugins/{PID}/jobs/{id}/question"),
+        Some(body),
+    )
+    .await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_program_that_asks_shows_its_question_and_only_it_gets_the_answer() {
+    let (state, ws) = jobs_workspace("jobs-ask").await;
+    // Only a program that declares it may ask, or leave anything running.
+    let err = act(&state, &ws, "spec", json!({"program": "echo", "ask": true}))
+        .await
+        .unwrap_err();
+    assert!(err.contains("asks = true"), "{err}");
+    let err = act(
+        &state,
+        &ws,
+        "spec",
+        json!({"program": "echo", "keep": true}),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("keeps"), "{err}");
+    // A plugin can't point the helper anywhere else.
+    let err = act(
+        &state,
+        &ws,
+        "spec",
+        json!({"program": "sh", "ask": true, "env": {"CHIMAERA_ASKPASS_URL": "x"}}),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("the host's to set"), "{err}");
+
+    let id = act(
+        &state,
+        &ws,
+        "spec",
+        json!({"program": "sh", "ask": true, "wall_s": 60, "env": {"SSH_ASKPASS": "/bin/evil"},
+               "args": ["-c", "printf '%s\\n' \"$CHIMAERA_ASKPASS_URL\" \"$CHIMAERA_ASKPASS_KEY\" \"$SSH_ASKPASS\" \"$SSH_ASKPASS_REQUIRE\"; sleep 60"]}),
+    )
+    .await
+    .unwrap();
+    let env = stdout_lines(&state, &ws, &id, 4).await;
+    let path = env[0]
+        .strip_prefix("http://127.0.0.1:")
+        .and_then(|r| r.split_once('/'))
+        .map(|(_, p)| format!("/{p}"))
+        .unwrap();
+    assert_eq!(path, format!("/api/v1/plugin-askpass/{id}"));
+    let key = env[1].clone();
+    assert_eq!(key.len(), 64);
+    assert!(
+        env[2].ends_with("/chimaera-plugin-askpass"),
+        "the host's helper, not the spec's: {}",
+        env[2]
+    );
+    assert_eq!(env[3], "force");
+
+    // A wrong key, or none, is refused.
+    let (code, _) = helper_asks(&state, &path, &"0".repeat(64), "Password:", "").await;
+    assert_eq!(code, StatusCode::FORBIDDEN);
+    let (code, _) = request(&state, Method::POST, &path, Some(json!({"prompt": "x"}))).await;
+    assert_eq!(
+        code,
+        StatusCode::FORBIDDEN,
+        "the daemon token is not the job's key"
+    );
+
+    // The helper asks; the window sees the question, the plugin only that
+    // its job is asking.
+    let asking = {
+        let (state, path, key) = (state.clone(), path.clone(), key.clone());
+        tokio::spawn(async move {
+            helper_asks(&state, &path, &key, "(u@hpc-a) Password:\u{1b}[2J", "").await
+        })
+    };
+    let q = question(&state, &ws, &id, true).await;
+    assert_eq!(q["kind"], "secret");
+    assert_eq!(q["text"], "(u@hpc-a) Password:[2J");
+    assert_eq!(q["program"], "sh");
+    let status = query(&state, &ws, "status", json!({"id": id})).await;
+    assert_eq!(status["asking"], true);
+    assert!(status.get("question").is_none(), "{status}");
+    // One question at a time.
+    let (code, _) = helper_asks(&state, &path, &key, "again", "").await;
+    assert_eq!(code, StatusCode::CONFLICT);
+    // An answer to another question, or of the wrong shape, goes nowhere.
+    let (code, _) = answer(&state, &ws, &id, json!({"id": "q-other", "answer": "x"})).await;
+    assert_eq!(code, StatusCode::CONFLICT);
+    let qid = q["id"].as_str().unwrap();
+    let (code, body) = answer(&state, &ws, &id, json!({"id": qid, "yes": true})).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{body}");
+    let (code, _) = answer(&state, &ws, &id, json!({"id": qid, "answer": "a\nb"})).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    // Another workspace's or plugin's route doesn't reach it.
+    let (code, _) = request(
+        &state,
+        Method::POST,
+        &format!("/api/v1/workspaces/{ws}/plugins/other/jobs/{id}/question"),
+        Some(json!({"id": qid, "answer": "x"})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+    let secret = "correct horse battery staple";
+    let (code, body) = answer(&state, &ws, &id, json!({"id": qid, "answer": secret})).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let (code, got) = asking.await.unwrap();
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(got, json!({"answer": secret}));
+    assert!(question(&state, &ws, &id, false).await.is_null());
+    let status = query(&state, &ws, "status", json!({"id": id})).await;
+    assert_eq!(status["asking"], false);
+
+    // A yes/no question (a host key): answered with `yes`.
+    let asking = {
+        let (state, path, key) = (state.clone(), path.clone(), key.clone());
+        tokio::spawn(async move {
+            helper_asks(
+                &state,
+                &path,
+                &key,
+                "Are you sure you want to continue connecting (yes/no/[fingerprint])?",
+                "",
+            )
+            .await
+        })
+    };
+    let q = question(&state, &ws, &id, true).await;
+    assert_eq!(q["kind"], "confirm");
+    let (code, _) = answer(&state, &ws, &id, json!({"id": q["id"], "yes": false})).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(asking.await.unwrap().1, json!({"yes": false}));
+
+    // The user's Cancel: the helper hears it (and ends what asked).
+    let asking = {
+        let (state, path, key) = (state.clone(), path.clone(), key.clone());
+        tokio::spawn(async move { helper_asks(&state, &path, &key, "Passcode:", "").await })
+    };
+    let q = question(&state, &ws, &id, true).await;
+    let (code, _) = answer(&state, &ws, &id, json!({"id": q["id"], "cancel": true})).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(asking.await.unwrap().1, json!({"cancelled": true}));
+
+    // The job ending ends a question still waiting.
+    let asking = {
+        let (state, path, key) = (state.clone(), path.clone(), key.clone());
+        tokio::spawn(async move { helper_asks(&state, &path, &key, "Password:", "").await })
+    };
+    question(&state, &ws, &id, true).await;
+    act(&state, &ws, "cancel", json!({"id": id})).await.ok();
+    let (_, got) = tokio::time::timeout(Duration::from_secs(15), asking)
+        .await
+        .expect("the question outlived its job")
+        .unwrap();
+    assert_eq!(got, json!({"cancelled": true}));
+    finished(&state, &ws, &id, Duration::from_secs(20)).await;
+    let (code, _) = helper_asks(&state, &path, &key, "Password:", "").await;
+    assert_eq!(code, StatusCode::GONE);
+
+    // The answer is nowhere the plugin or a log can read it.
+    let roots = query(&state, &ws, "roots", json!({})).await;
+    let dir = std::path::Path::new(roots["output"].as_str().unwrap())
+        .join(".jobs")
+        .join(&id);
+    for log in ["stdout.log", "stderr.log"] {
+        let text = std::fs::read_to_string(dir.join(log)).unwrap_or_default();
+        assert!(!text.contains(secret), "{log}");
+    }
+    let activity = crate::plugins::activity::recent(&state.plugin_catalog.root, PID, 50);
+    assert!(!json!(activity).to_string().contains(secret));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_job_that_may_keep_something_leaves_it_running_only_after_a_clean_exit() {
+    let (state, ws) = jobs_workspace("jobs-keep").await;
+    // Exits 0 at once, leaving a child in its group; no CPU limit applies.
+    let id = act(
+        &state,
+        &ws,
+        "spec",
+        json!({"program": "sh", "keep": true, "cwd": "output:",
+               "args": ["-c", "sleep 30 & echo $! > kept.pid; ulimit -t; echo done"]}),
+    )
+    .await
+    .unwrap();
+    let line = finished(&state, &ws, &id, Duration::from_secs(20)).await;
+    assert!(line.contains("exit=0"), "{line}");
+    let roots = query(&state, &ws, "roots", json!({})).await;
+    let out = std::path::Path::new(roots["output"].as_str().unwrap()).to_path_buf();
+    let lines = stdout_lines(&state, &ws, &id, 2).await;
+    assert_eq!(lines[0], "unlimited", "{lines:?}");
+    let pid: i32 = std::fs::read_to_string(out.join("kept.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(running(pid), "a clean exit leaves what it kept");
+    let jobs = &state.plugin_platform.jobs;
+    assert_eq!(jobs.kept_count(PID), 1);
+    // Switched off in a workspace: what it kept stays (a connection the
+    // user opened outlives a view).
+    crate::plugins::jobs::cancel_where(&state, PID, Some(&ws));
+    assert!(running(pid));
+    // At most KEPT_MAX at once: past that, a keep job is refused.
+    let max = crate::plugins::jobs::KEPT_MAX;
+    for _ in 1..max {
+        let id = act(
+            &state,
+            &ws,
+            "spec",
+            json!({"program": "sh", "keep": true, "args": ["-c", "sleep 30 & exit 0"]}),
+        )
+        .await
+        .unwrap();
+        finished(&state, &ws, &id, Duration::from_secs(20)).await;
+    }
+    assert_eq!(jobs.kept_count(PID), max);
+    let err = act(
+        &state,
+        &ws,
+        "spec",
+        json!({"program": "sh", "keep": true, "args": ["-c", "exit 0"]}),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("already keeps"), "{err}");
+    // A block, an untrust or a remove ends all of it.
+    crate::plugins::jobs::cancel_where(&state, PID, None);
+    let started = Instant::now();
+    while running(pid) || jobs.kept_count(PID) > 0 {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "what a blocked plugin's jobs kept must end"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Exiting with an error: its group goes, as for any job.
+    let id = act(
+        &state,
+        &ws,
+        "spec",
+        json!({"program": "sh", "keep": true, "cwd": "output:",
+               "args": ["-c", "sleep 30 & echo $! > failed.pid; exit 3"]}),
+    )
+    .await
+    .unwrap();
+    let line = finished(&state, &ws, &id, Duration::from_secs(20)).await;
+    assert!(line.contains("exit=3"), "{line}");
+    let pid: i32 = std::fs::read_to_string(out.join("failed.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let started = Instant::now();
+    while running(pid) {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "a failed keep job's group must go"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[cfg(unix)]
+/// An asking job's helper path and key (the lines its program printed).
+async fn asking_job(state: &Arc<AppState>, ws: &str) -> (String, String, String) {
+    let id = act(
+        state,
+        ws,
+        "spec",
+        json!({"program": "sh", "ask": true, "wall_s": 120,
+               "args": ["-c", "printf '%s\\n' \"$CHIMAERA_ASKPASS_URL\" \"$CHIMAERA_ASKPASS_KEY\"; sleep 120"]}),
+    )
+    .await
+    .unwrap();
+    let env = stdout_lines(state, ws, &id, 2).await;
+    let path = env[0]
+        .strip_prefix("http://127.0.0.1:")
+        .and_then(|r| r.split_once('/'))
+        .map(|(_, p)| format!("/{p}"))
+        .unwrap();
+    (id, path, env[1].clone())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_question_is_cancelled_when_the_daemon_stops() {
+    let (state, ws) = jobs_workspace("jobs-ask-stop").await;
+    let (id, path, key) = asking_job(&state, &ws).await;
+    let asking = {
+        let (state, path, key) = (state.clone(), path.clone(), key.clone());
+        tokio::spawn(async move { helper_asks(&state, &path, &key, "Password:", "").await })
+    };
+    question(&state, &ws, &id, true).await;
+    // As `lifecycle` does on a stop signal: graceful shutdown drains
+    // in-flight requests, so this one must not wait out the job's 120 s.
+    state
+        .stopping
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    state.changes.notify_waiters();
+    let (code, got) = tokio::time::timeout(Duration::from_secs(5), asking)
+        .await
+        .expect("a held question stalled the daemon's stop")
+        .unwrap();
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(got, json!({"cancelled": true}));
+    assert!(question(&state, &ws, &id, false).await.is_null());
+    act(&state, &ws, "cancel", json!({"id": id})).await.ok();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_helper_that_goes_away_takes_its_question_with_it() {
+    use tokio::io::AsyncWriteExt;
+    let (state, ws) = jobs_workspace("jobs-ask-gone").await;
+    let (id, path, key) = asking_job(&state, &ws).await;
+    // Over a real connection, as the helper asks: ssh ends a `none`
+    // notifier (touch your key) by killing it, which closes the socket.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = crate::app(state.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let body = json!({"prompt": "Confirm user presence for key", "hint": "none"}).to_string();
+    let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+    conn.write_all(
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let q = question(&state, &ws, &id, true).await;
+    assert_eq!(q["kind"], "notice");
+    drop(conn);
+    assert!(
+        question(&state, &ws, &id, false).await.is_null(),
+        "a question whose helper is gone must not stay on screen"
+    );
+    let status = query(&state, &ws, "status", json!({"id": id})).await;
+    assert_eq!(status["asking"], false);
+    server.abort();
+    act(&state, &ws, "cancel", json!({"id": id})).await.ok();
 }

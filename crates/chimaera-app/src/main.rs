@@ -28,6 +28,15 @@ mod windows;
 mod wsl_beta;
 
 fn main() {
+    // A plugin job's askpass helper is this binary under another name (a
+    // link, or on Windows a hard link or copy, the daemon makes when this app
+    // is the daemon): ssh runs it with the prompt as its only argument.
+    // Checked before everything, so it never starts a window or a second
+    // daemon, and by the program's file name, which no other role uses.
+    if chimaera_server::invoked_as_plugin_askpass() {
+        chimaera_server::plugin_askpass_helper();
+    }
+
     // `chimaera-app agent-hook …`: this executable is the daemon (`--daemon`
     // below), so it is also the status line and SessionStart hook command
     // the daemon writes into a session's settings

@@ -69,9 +69,10 @@ Positioning is product ground truth. Lay out the picture, then let the maintaine
   and refine outputs, and return with project context. Include coordination, document/file
   workflows, history, Knowledge, and extensions; show local/remote reach where relevant.
 - **The current decision** — [product-story.md](../../../docs/product-story.md) records the
-  maintainer's whole-workspace framing: “A workspace for everything you do with agents.”
-  Keep the audience broad, lead with use and value, and place recovery details in operating
-  docs. The homepage describes capabilities positively; it is not an absence checklist.
+  maintainer's framing: “The agentic workspace for your whole project.”, with one sentence
+  of five linked words (run, context, point, extend, anywhere) and one homepage section per
+  word. Keep the audience broad, lead with use and value, and place recovery details in
+  operating docs. The homepage describes capabilities positively; it is not an absence checklist.
 - **The tensions** — distinguish the concrete workspace people open from the extension
   platform that lets it grow. Revisit genuine new choices with the maintainer rather than
   reopening settled wording on every factual update.

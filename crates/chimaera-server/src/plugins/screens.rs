@@ -93,6 +93,7 @@ fn required(node: &str) -> Option<&'static [(&'static str, Kind)]> {
         "diff" => &[],
         "log" => &[("src", Str)],
         "web" => &[("entry", Str), ("label", Str)],
+        "signin" => &[("job", Str)],
         _ => return None,
     })
 }
@@ -252,6 +253,71 @@ impl Walk {
                     .enumerate()
                 {
                     self.node(a, &format!("{iat}.actions[{j}]"), depth + 1);
+                }
+            }
+        }
+        // A form's way out beside its submit: a label and an action.
+        if kind == "form" {
+            if let Some(cancel) = fields.get("cancel").filter(|c| !c.is_null()) {
+                let cat = format!("{at}.cancel");
+                if cancel
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .is_none_or(|l| l.trim().is_empty())
+                {
+                    self.problem(&cat, "a form's cancel has a label");
+                }
+                match cancel.get("action").and_then(Value::as_str) {
+                    Some(_) => self.action(&format!("{cat}.action"), cancel.get("action")),
+                    None => self.problem(&cat, "a form's cancel has an action"),
+                }
+            }
+        }
+        // A card's head: its buttons, and its "…" menu's rows (each a label
+        // and an action the plugin may use).
+        if kind == "card" {
+            for (j, a) in fields
+                .get("actions")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                self.node(a, &format!("{at}.actions[{j}]"), depth + 1);
+            }
+            for (j, row) in fields
+                .get("menu")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                let mat = format!("{at}.menu[{j}]");
+                if row
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .is_none_or(|l| l.trim().is_empty())
+                {
+                    self.problem(&mat, "a menu row has a label");
+                }
+                match row.get("action").and_then(Value::as_str) {
+                    Some(_) => self.action(&format!("{mat}.action"), row.get("action")),
+                    None => self.problem(&mat, "a menu row has an action"),
+                }
+            }
+            for (j, badge) in fields
+                .get("badges")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                if badge
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .is_none_or(|t| t.trim().is_empty())
+                {
+                    self.problem(&format!("{at}.badges[{j}]"), "a badge has text");
                 }
             }
         }
@@ -883,6 +949,97 @@ mod tests {
             .collect();
         let long = json!({"ui": "1", "root": {"type": "list", "items": rows}});
         assert!(check_tree(&long.to_string()).is_err());
+    }
+
+    #[test]
+    fn a_forms_cancel_is_checked() {
+        let ok = json!({"ui": "1", "root": {"type": "form", "action": "save", "submit": "Save",
+            "cancel": {"label": "Cancel", "action": "stop_edit", "payload": {"note": "about"}},
+            "children": [{"type": "textfield", "label": "About", "name": "about", "multiline": true}]}});
+        check_tree(&ok.to_string()).unwrap();
+        for (cancel, want) in [
+            (
+                json!({"action": "x"}),
+                "root.cancel: a form's cancel has a label",
+            ),
+            (
+                json!({"label": "Cancel"}),
+                "root.cancel: a form's cancel has an action",
+            ),
+            (json!("Cancel"), "root.cancel: a form's cancel has a label"),
+        ] {
+            let bad =
+                json!({"ui": "1", "root": {"type": "form", "action": "save", "cancel": cancel}});
+            let problems = check_tree(&bad.to_string()).unwrap_err();
+            assert!(problems.iter().any(|p| p == want), "{problems:?}");
+        }
+        // null is absent, as for a card's `menu` or `actions`
+        let ok = json!({"ui": "1", "root": {"type": "form", "action": "save", "cancel": null}});
+        check_tree(&ok.to_string()).unwrap();
+        let bad = json!({"ui": "1", "root": {"type": "form", "action": "save",
+            "cancel": {"label": "Cancel", "action": "no spaces"}}});
+        let problems = check_tree(&bad.to_string()).unwrap_err();
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.starts_with("root.cancel.action:")),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn a_card_head_is_checked() {
+        let ok = json!({"ui": "1", "root": {"type": "card", "title": "alpha", "collapsible": true,
+            "subtitle": "a kind", "status": {"text": "connected", "state": "ok"},
+            "badges": [{"text": "here", "tone": "accent"}],
+            "actions": [{"type": "button", "label": "Connect", "action": "connect", "size": "small"}],
+            "menu": [{"label": "Remove", "action": "remove", "payload": {"id": 1}, "tone": "bad"}],
+            "children": [
+                {"type": "markdown", "label": "About this", "text": "Notes."},
+                {"type": "list", "label": "Jobs", "items": [
+                    {"title": "align", "meta": "4101", "mono": true, "state": "busy",
+                     "actions": [{"type": "button", "label": "Log", "action": "log"}]}]},
+                {"type": "section", "title": "3 more", "level": 2, "collapsed": true, "children": []}]}});
+        check_tree(&ok.to_string()).unwrap();
+        let bad = json!({"ui": "1", "root": {"type": "card", "title": "alpha",
+            "actions": [{"type": "button", "label": "Go"}],
+            "badges": [{"text": "ok"}, {"text": " "}],
+            "menu": [{"label": "", "action": "x"}, {"label": "Edit"}, {"label": "Bad", "action": "no spaces"}]}});
+        let problems = check_tree(&bad.to_string()).unwrap_err();
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.starts_with("root.actions[0].action:")),
+            "{problems:?}"
+        );
+        assert!(
+            problems
+                .iter()
+                .any(|p| p == "root.badges[1]: a badge has text"),
+            "{problems:?}"
+        );
+        assert!(
+            !problems.iter().any(|p| p.starts_with("root.badges[0]")),
+            "{problems:?}"
+        );
+        assert!(
+            problems
+                .iter()
+                .any(|p| p == "root.menu[0]: a menu row has a label"),
+            "{problems:?}"
+        );
+        assert!(
+            problems
+                .iter()
+                .any(|p| p == "root.menu[1]: a menu row has an action"),
+            "{problems:?}"
+        );
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.starts_with("root.menu[2].action:")),
+            "{problems:?}"
+        );
     }
 
     #[test]

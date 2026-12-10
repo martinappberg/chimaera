@@ -256,7 +256,7 @@ pub(crate) fn ensure_agents_dir(runtime: &std::path::Path) -> anyhow::Result<Pat
 }
 
 #[cfg(windows)]
-mod owner_only;
+pub(crate) mod owner_only;
 
 /// [`chimaera_core::ensure_private_dir`], tightening a folder that is ours
 /// and real but group- or world-accessible (an older daemon made `agents/`

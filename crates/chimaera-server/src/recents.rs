@@ -595,6 +595,11 @@ fn worktree_top(dir: &std::path::Path, managed: &std::path::Path) -> Option<Path
         .map(std::path::Path::to_path_buf)
 }
 
+/// How a question from the assistant's card opens (`web-ui`
+/// `assistant/context.ts` `HEAD`): the first prompt of most of its
+/// conversations (one asked with nothing open carries no block).
+const ASSISTANT_CONTEXT_HEAD: &str = "[workspace context";
+
 /// GET /api/v1/recents?workspace_id= — the workspace's ended agent
 /// conversations, newest first, minus any whose conversation is live again.
 ///
@@ -654,14 +659,31 @@ pub(crate) async fn list_recents(
     // root's own project dir plus its Claude worktrees' (`EnterWorktree`,
     // `.claude/worktrees/<name>`), where conversations from outside chimaera
     // that entered a worktree now live.
-    let (scanned, worktrees) = tokio::task::spawn_blocking(move || {
+    let history_path = state.history.path(&query.workspace_id);
+    let (scanned, worktrees, assistant) = tokio::task::spawn_blocking(move || {
+        // The workspace assistant's own conversations (history marks them
+        // `mastermind`): their transcripts sit in the same project dir as
+        // every other Claude conversation, and the scan below would list
+        // them. They are the observer, never a roster conversation. A
+        // session it handed off to is an ordinary record and stays.
+        let assistant: std::collections::HashSet<String> =
+            crate::history::merge(crate::history::read_lines(&history_path))
+                .records
+                .into_iter()
+                .filter(|r| r.mastermind)
+                .filter_map(|r| r.transcript.and_then(|t| t.native))
+                .collect();
         let mut dirs = vec![store.join(crate::launcher::encode_cwd(&root))];
         dirs.extend(crate::claude_store::claude_worktree_dirs(&store, &[root]));
         let worktrees: Vec<Option<PathBuf>> = cwds
             .into_iter()
             .map(|c| c.and_then(|c| worktree_top(&c, &managed)))
             .collect();
-        (crate::launcher::scan_resumables(&dirs, &exclude), worktrees)
+        (
+            crate::launcher::scan_resumables(&dirs, &exclude),
+            worktrees,
+            assistant,
+        )
     })
     .await
     .unwrap_or_default();
@@ -692,6 +714,17 @@ pub(crate) async fn list_recents(
             continue;
         };
         if seen.contains(id) || live.contains(id) || archived.contains(id) {
+            continue;
+        }
+        // The assistant's, by its history record; or, for one that ended
+        // before the record learned its native id, by the context block
+        // every question from its card opens with.
+        if assistant.contains(id)
+            || row
+                .get("title")
+                .and_then(|t| t.as_str())
+                .is_some_and(|t| t.starts_with(ASSISTANT_CONTEXT_HEAD))
+        {
             continue;
         }
         seen.insert(id.to_string());

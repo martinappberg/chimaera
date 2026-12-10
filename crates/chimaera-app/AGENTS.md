@@ -15,7 +15,10 @@ in-app SSH askpass, a signed auto-updater). Parent map: repo-root
    `--daemon`, and the lightweight `--askpass` relay; before all three, `agent-hook …`, the
    status line and SessionStart hook command the daemon writes into sessions' settings,
    then `--relay-terminal`, a login-node terminal's bridge to the app's relay connection
-   ([detail](REFERENCE.md#one-binary-three-roles)).
+   ([detail](REFERENCE.md#one-binary-three-roles)). First of all, run under the name of a
+   plugin job's askpass helper (the app is the local daemon, so the daemon's link, on
+   Windows a hard link or copy named `chimaera-plugin-askpass.exe`, is this binary), it is
+   that helper and nothing else: `main` checks `chimaera_server::invoked_as_plugin_askpass`.
 3. **Windows runs the same way:** `--daemon` is this exe there too, stopped
    in-band (`POST /api/v1/stop`); the `windows` leg of `app.yml`'s `bundle` matrix is the compile gate
    ([detail](REFERENCE.md#windows-runs-the-same-way)).
@@ -27,7 +30,7 @@ One line each; the full ownership per file is in the
 
 | File | What it owns |
 |---|---|
-| `main.rs` | The 3-role argv dispatch, after the `agent-hook` and `--relay-terminal` checks (order is load-bearing). |
+| `main.rs` | The 3-role argv dispatch, after the plugin askpass helper, `agent-hook` and `--relay-terminal` checks (order is load-bearing). |
 | `Entitlements.plist` · `Info.plist` | Hardened-runtime entitlements (Wasmtime's executable memory, the microphone); the microphone usage string and the ATS exception that lets pane views load `<label>.localhost` app origins over http. |
 | `command_manifest.rs` | The daemon command vocabulary for build-time permissions and runtime grants; `COMMAND_AUTHORITY` classes every command. |
 | `shell.rs` | App-global `Shell` state, the Tauri `Builder` (`run`), window lifecycle, the quit teardown (also on SIGTERM/SIGHUP on Unix, `quit_on_signal`: a Linux logout; a second signal exits at once), and the host boundary (`daemon_api` / `daemon_workspaces`: the blocking JSON request to a daemon on loopback or through its tunnel, which commands share): web-view-scoped grants, per-window delivery, the caller checks. |

@@ -14,7 +14,7 @@
   import type { Session } from "../workspace/sessions";
   import ListBox from "./ListBox.svelte";
   import ListRow from "./ListRow.svelte";
-  import SectionLabel from "./SectionLabel.svelte";
+  import SectionLabel from "../shared/ui/SectionLabel.svelte";
   import { foldCountLabel, recentRows, shortAge, type RecentRow } from "./recent";
 
   interface Props {

@@ -16,7 +16,7 @@
   import { knowledgePlugin, knowledgeProviderActive } from "../plugins/store";
   import ListBox from "./ListBox.svelte";
   import ListRow from "./ListRow.svelte";
-  import SectionLabel from "./SectionLabel.svelte";
+  import SectionLabel from "../shared/ui/SectionLabel.svelte";
   import { todoRows, todoStatus, todoTone } from "./todo";
 
   interface Props {

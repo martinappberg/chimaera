@@ -36,7 +36,7 @@ const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 /// file below it). An error when the DACL can't be read or set (a volume
 /// without ACLs, a folder this user may not change): the caller then
 /// writes no key there.
-pub(super) fn protect(dir: &Path) -> io::Result<()> {
+pub(crate) fn protect(dir: &Path) -> io::Result<()> {
     let user = User::current()?;
     let folder = open(dir)?;
     if grants(&folder, &user)? == Some(true) {

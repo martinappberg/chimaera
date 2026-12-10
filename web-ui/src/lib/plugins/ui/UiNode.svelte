@@ -21,6 +21,13 @@
   import UiNode from "./UiNode.svelte";
   import DeckNode from "./DeckNode.svelte";
   import WebNode from "./WebNode.svelte";
+  import SigninNode from "./SigninNode.svelte";
+  import Chevron from "../../shared/Chevron.svelte";
+  import MoreButton from "../../shared/MoreButton.svelte";
+  import Dot from "../../shared/ui/Dot.svelte";
+  import Badge from "../../shared/ui/Badge.svelte";
+  import Callout from "../../shared/ui/Callout.svelte";
+  import SectionLabel from "../../shared/ui/SectionLabel.svelte";
   import Switch from "../../shared/Switch.svelte";
   import FileIcon from "../../shared/FileIcon.svelte";
   import { pluginIcon, UNKNOWN_ICON } from "./icons";
@@ -32,9 +39,21 @@
   import { fetchGitDiff } from "../../workspace/git";
   import {
     KNOWN_NODES,
+    cardStatus,
     diffLines,
+    disclosureOpen,
+    cardBadges,
+    childKeys,
+    BUILTIN_ACTIONS,
+    formSecondary,
+    menuRows,
+    richCard,
+    rowMark,
+    stateDot,
     nodes,
+    optionValues,
     provideForm,
+    seedField,
     str,
     tone,
     useForm,
@@ -63,6 +82,10 @@
   function run(action: unknown, payload: unknown, extra?: { form?: Record<string, unknown>; value?: unknown }): void {
     const a = str(action);
     if (a === "") return;
+    // Anything the plugin runs from inside a form (its submit, a Reset or
+    // Fill button): the tree it draws next is what its fields show. A
+    // built-in (copy, open a file) draws nothing new, so typed text stays.
+    if (form !== undefined && !BUILTIN_ACTIONS.has(a)) form.dirty = {};
     void screen.act(a, payload ?? null, extra);
   }
 
@@ -84,22 +107,32 @@
   // A form collects its fields' values; its submit sends them. A node's
   // type is fixed for its instance: children are keyed by position and
   // type, so a new tree with another node there mounts a new one.
-  const formCtx: FormCtx = $state({ values: {} });
+  const formCtx: FormCtx = $state({ values: {}, dirty: {}, seeded: {} });
   const isForm = (n: { type: string }): boolean => n.type === "form";
   if (isForm(untrack(() => node))) provideForm(formCtx);
 
-  // An input's own value (seeded from the tree; a new tree reseeds it).
+  // An input's own value, seeded from the tree. A new tree reseeds it,
+  // except a field of a form the user changed and hasn't sent, whose value
+  // the plugin left as it was: what they typed stays (kept by `name` in the
+  // form, so it survives the field's node being drawn again); `seedField`.
   let inputValue = $state<unknown>(null);
   $effect(() => {
-    inputValue = node.value ?? (node.type === "toggle" ? false : "");
-    if (form !== undefined && typeof node.name === "string" && node.type !== "button") {
-      form.values[node.name] = inputValue;
+    const seeded = node.value ?? (node.type === "toggle" ? false : "");
+    const name = typeof node.name === "string" ? node.name : null;
+    if (form !== undefined && name !== null && node.type !== "button") {
+      const options = node.type === "select" || node.type === "segmented" ? optionValues(node.options) : null;
+      const valid = (v: unknown): boolean => options === null || options.includes(str(v));
+      inputValue = untrack(() => seedField(form, name, seeded, valid));
+    } else {
+      inputValue = seeded;
     }
   });
   function setInput(v: unknown): void {
     inputValue = v;
-    if (form !== undefined && typeof node.name === "string") form.values[node.name] = v;
-    else if (node.action !== undefined) run(node.action, node.payload, { value: v });
+    if (form !== undefined && typeof node.name === "string") {
+      form.values[node.name] = v;
+      form.dirty[node.name] = true;
+    } else if (node.action !== undefined) run(node.action, node.payload, { value: v });
   }
 
   // `list` and `table` rows, with the pages the plugin's `query` adds.
@@ -175,6 +208,30 @@
       void import("../../previews/FileView.svelte").then((m) => (FileView = m.default as typeof FileView));
     }
   });
+
+  // A collapsible card or section: open unless the plugin draws it
+  // `collapsed`; the user's toggle holds while the plugin keeps sending the
+  // same `collapsed`.
+  let open = $state(true);
+  let wasCollapsed: unknown = undefined;
+  $effect(() => {
+    // A card the user cannot open never starts closed.
+    const c = kind === "card" && node.collapsible !== true ? undefined : node.collapsed;
+    untrack(() => {
+      open = disclosureOpen(open, wasCollapsed, c);
+      wasCollapsed = c === true;
+    });
+  });
+  function setOpen(next: boolean): void {
+    open = next;
+  }
+  const rich = $derived(kind === "card" && richCard(node));
+  const formCancel = $derived(kind === "form" ? formSecondary(node.cancel) : null);
+  const headStatus = $derived(cardStatus(node.status));
+  const menu = $derived(kind === "card" ? menuRows(node.menu) : []);
+  /** Buttons in a card's head: small unless the plugin says otherwise. */
+  const small = (n: UiNodeData): UiNodeData => (n.type === "button" && n.size === undefined ? { ...n, size: "small" } : n);
+  const anyMark = $derived(kind === "list" && listItems.some((i) => rowMark(i) !== null));
 
   // `status`: idle | busy | ok | warn | bad.
   const statusState = $derived(
@@ -274,10 +331,15 @@
   const level = $derived(Math.min(3, Math.max(1, Number(node.level) || 2)));
   const progress = $derived(typeof node.value === "number" ? Math.min(1, Math.max(0, node.value)) : null);
   const severityWord = { error: "error", warning: "warning", info: "note", hint: "hint" } as const;
+
+  // WebKit's own attribute (not in the DOM types): without it the macOS app
+  // rewrites a host name or a flag as the user types it.
+  const NO_AUTOCORRECT = { autocorrect: "off" } as object;
 </script>
 
 {#snippet kids(list: { type: string; [k: string]: unknown }[])}
-  {#each list as child, i (`${i}:${child.type}`)}
+  {@const keys = childKeys(list)}
+  {#each list as child, i (keys[i])}
     <UiNode node={child} depth={depth + 1} />
   {/each}
 {/snippet}
@@ -301,9 +363,20 @@
   </svg>
 {/snippet}
 
+{#snippet mark(m: ReturnType<typeof rowMark>)}
+  <span class="mark">
+    <span class="mark-draw" aria-hidden="true"
+      >{#if m?.kind === "dot"}<Dot state={m.dot} />{:else if m?.kind === "icon"}<span class="tone-{m.tone}"
+          >{@render icon(m.icon, undefined, 14)}</span
+        >{/if}</span
+    >{#if m !== null}<span class="sr-only">{m.word}</span>{/if}
+  </span>
+{/snippet}
+
 {#snippet actionButton(b: Record<string, unknown>)}
   <button
     class="opt small"
+    class:compact={b.size === "small"}
     class:primary={b.tone === "accent"}
     class:danger={b.tone === "bad"}
     disabled={b.disabled === true || screen.busy}
@@ -362,10 +435,65 @@
     {/if}
   </div>
 {:else if kind === "section"}
-  <details class="section" open={node.collapsed !== true}>
-    <summary>{str(node.title)}</summary>
+  <details
+    class="section"
+    class:minor={node.level === 2}
+    {open}
+    ontoggle={(e) => setOpen((e.currentTarget as HTMLDetailsElement).open)}
+  >
+    <summary>{str(node.title)}{#if node.level === 2}<Chevron {open} size={11} />{/if}</summary>
     <div class="section-body stack gap-m">{@render kids(children)}</div>
   </details>
+{:else if kind === "card" && rich}
+  <div class="xcard" class:closed={!open}>
+    <div class="xhead">
+      <div class="xname">
+        {#if node.collapsible === true}
+          <button type="button" class="xtoggle" aria-expanded={open} onclick={() => setOpen(!open)}>
+            <Chevron {open} size={12} />
+            <span class="xtitle">{str(node.title)}</span>
+          </button>
+        {:else}
+          <span class="xtitle">{str(node.title)}</span>
+        {/if}
+        {#if typeof node.subtitle === "string"}<span class="xsub"><span aria-hidden="true">·</span> {node.subtitle}</span>{/if}
+        {#each cardBadges(node.badges) as b, j (j)}
+          <Badge text={b.text} tone={b.tone} />
+        {/each}
+      </div>
+      {#if headStatus !== null || nodes(node.actions).length > 0 || menu.length > 0}
+        <div class="xside">
+          {#if headStatus !== null}
+            <span class="xstatus" title={headStatus.text}
+              >{#if headStatus.state !== null}<Dot state={stateDot(headStatus.state)} />{/if}<span class="xstatus-text"
+                >{headStatus.text}</span
+              ></span
+            >
+          {/if}
+          {#each nodes(node.actions) as a, j (`${j}:${a.type}`)}<UiNode node={small(a)} depth={depth + 1} />{/each}
+          {#if menu.length > 0}
+            <!-- Never disabled while the plugin works: a pick would leave focus
+                 on a dead button. A pick then is dropped instead. -->
+            <MoreButton
+              size={24}
+              label="More for {str(node.title, 'this')}"
+              entries={() =>
+                menu.map((r) => ({
+                  label: r.label,
+                  danger: r.danger || undefined,
+                  onSelect: () => {
+                    if (!screen.busy) run(r.action, r.payload);
+                  },
+                }))}
+            />
+          {/if}
+        </div>
+      {/if}
+    </div>
+    {#if children.length > 0}
+      <div class="xbody stack" class:indent={node.collapsible === true} hidden={!open}>{@render kids(children)}</div>
+    {/if}
+  </div>
 {:else if kind === "card"}
   <div class="card stack gap-s">
     {#if typeof node.title === "string"}<div class="card-title">{node.title}</div>{/if}
@@ -392,7 +520,15 @@
     <h4 class="heading">{str(node.text)}</h4>
   {/if}
 {:else if kind === "markdown"}
-  <div class="markdown"><Markdown text={str(node.text)} /></div>
+  {#if typeof node.label === "string" && node.label !== ""}
+    <!-- A note: a quiet label over the text in a tinted block. -->
+    <div class="note">
+      <SectionLabel text={node.label} />
+      <Callout><div class="note-body"><Markdown text={str(node.text)} /></div></Callout>
+    </div>
+  {:else}
+    <div class="markdown"><Markdown text={str(node.text)} /></div>
+  {/if}
 {:else if kind === "code"}
   <!-- This capped vertical scroller must remain keyboard reachable in WebKit. -->
   <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
@@ -467,21 +603,27 @@
   </div>
 {:else if kind === "list"}
   <div class="list-wrap">
-    <ul class="list">
+    {#if typeof node.label === "string" && node.label !== ""}<SectionLabel text={node.label} />{/if}
+    <ul class="list" class:ruled={typeof node.label === "string" && node.label !== ""}>
       {#each listItems as item, i (i)}
         <li class="item">
+          {#if anyMark}{@render mark(rowMark(item))}{/if}
           <div class="item-main">
-            {#if typeof item?.action === "string" || typeof item?.file === "string"}
-              <button
-                class="item-title link"
-                onclick={() =>
-                  typeof item.action === "string"
-                    ? run(item.action, item.payload)
-                    : run("open-file", { file: item.file, line: item.line })}>{str(item.title)}</button
-              >
-            {:else}
-              <span class="item-title">{str(item?.title)}</span>
-            {/if}
+            <div class="item-line">
+              {#if typeof item?.action === "string" || typeof item?.file === "string"}
+                <button
+                  class="item-title link"
+                  class:mono={item.mono === true}
+                  onclick={() =>
+                    typeof item.action === "string"
+                      ? run(item.action, item.payload)
+                      : run("open-file", { file: item.file, line: item.line })}>{str(item.title)}</button
+                >
+              {:else}
+                <span class="item-title" class:mono={item?.mono === true}>{str(item?.title)}</span>
+              {/if}
+              {#if typeof item?.meta === "string" && item.meta !== ""}<span class="item-meta" class:mono={item.mono === true}>{item.meta}</span>{/if}
+            </div>
             {#if typeof item?.subtitle === "string"}
               {#if typeof item.action === "string" && typeof item.file === "string"}
                 <!-- A row with both: its title runs the action, so its
@@ -555,6 +697,8 @@
   <div class="rich tall"><DeckNode {node} /></div>
 {:else if kind === "web"}
   <div class="rich tall web"><WebNode {node} /></div>
+{:else if kind === "signin"}
+  <SigninNode {node} />
 {:else if kind === "button"}
   {@render actionButton(node)}
 {:else if kind === "toggle"}
@@ -587,7 +731,11 @@
     <span class="field-label">{str(node.label)}</span>
     {#if node.multiline === true}
       <textarea
-        rows="4"
+        rows="5"
+        spellcheck="false"
+        autocapitalize="off"
+        {...NO_AUTOCORRECT}
+        autocomplete="off"
         placeholder={str(node.placeholder)}
         value={str(inputValue)}
         oninput={(e) => form !== undefined && setInput((e.currentTarget as HTMLTextAreaElement).value)}
@@ -596,6 +744,10 @@
     {:else}
       <input
         type="text"
+        spellcheck="false"
+        autocapitalize="off"
+        {...NO_AUTOCORRECT}
+        autocomplete="off"
         placeholder={str(node.placeholder)}
         value={str(inputValue)}
         oninput={(e) => form !== undefined && setInput((e.currentTarget as HTMLInputElement).value)}
@@ -608,12 +760,27 @@
     class="form stack gap-m"
     onsubmit={(e) => {
       e.preventDefault();
+      // Sent: the tree the plugin draws next is what the fields show.
+      if (!BUILTIN_ACTIONS.has(str(node.action))) formCtx.dirty = {};
       run(node.action, node.payload, { form: { ...formCtx.values } });
     }}
   >
     {@render kids(children)}
     <div class="row gap-s">
       <button class="opt primary small" type="submit" disabled={screen.busy}>{str(node.submit, "Submit")}</button>
+      {#if formCancel !== null}
+        <!-- The form's way out (Cancel, Discard): quiet, beside the submit;
+             it runs its own action and sends no field values. -->
+        <button
+          class="opt quiet small"
+          type="button"
+          disabled={screen.busy}
+          onclick={() => {
+            if (!BUILTIN_ACTIONS.has(formCancel.action)) formCtx.dirty = {};
+            void screen.act(formCancel.action, formCancel.payload);
+          }}>{formCancel.label}</button
+        >
+      {/if}
     </div>
   </form>
 {:else if kind === "editor" || kind === "pdf" || kind === "log"}
@@ -769,6 +936,204 @@
   }
   .section-body {
     padding-top: 8px;
+  }
+  /* A minor section: a quiet line (a count, "and 12 more") that opens to
+     more, its chevron after the words. */
+  .section.minor > summary {
+    list-style: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-weight: 400;
+    font-size: var(--text-xs);
+    color: var(--muted);
+    border-radius: 4px;
+  }
+  .section.minor > summary::-webkit-details-marker {
+    display: none;
+  }
+  .section.minor > summary:hover {
+    color: var(--fg);
+  }
+  .section > summary:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 2px;
+  }
+  /* --- a card with a head: a name, its state, its controls; a body ------- */
+  .xcard {
+    border: 1px solid var(--edge);
+    border-radius: var(--radius-card);
+    min-width: 0;
+  }
+  .xhead {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 10px;
+    padding: 9px 12px;
+    min-height: 26px;
+  }
+  /* The name takes what the state and buttons leave: the title cut short
+     with an ellipsis, the kind and tags dropped whole (they wrap onto a
+     second line this box hides) rather than cut. Only when not even seven
+     characters' room is left does the right side go to a line of its own. The 4px padding,
+     taken back by the margin, keeps the toggle's focus ring unclipped. */
+  .xname {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    /* past the 4px focus-ring room, so a dropped line never peeks in */
+    gap: 12px 8px;
+    flex: 1 1 0;
+    min-width: min(calc(var(--text-md) * 7), 100%);
+    box-sizing: content-box;
+    height: calc(var(--text-md) * 1.5);
+    padding: 4px;
+    margin: -4px;
+    overflow: hidden;
+    line-height: 1.5;
+  }
+  .xname > .xtoggle,
+  .xname > .xtitle {
+    flex: 0 1 auto;
+    min-width: 0;
+  }
+  .xname > .xsub,
+  .xname > :global(.badge) {
+    flex: none;
+  }
+  .xtoggle {
+    appearance: none;
+    border: 0;
+    background: none;
+    padding: 0;
+    margin: 0;
+    font: inherit;
+    color: inherit;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    text-align: left;
+    cursor: pointer;
+    border-radius: 4px;
+  }
+  .xtoggle:hover .xtitle {
+    text-decoration: underline;
+    text-decoration-color: color-mix(in srgb, var(--fg) 30%, transparent);
+    text-underline-offset: 3px;
+  }
+  .xtoggle:hover :global(.chev) {
+    color: var(--fg);
+  }
+  .xtoggle:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 3px;
+  }
+  .xtitle {
+    font-size: var(--text-md);
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+  }
+  .xsub {
+    font-size: var(--text-sm);
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  /* As tall as its small buttons, so heads with and without them match. */
+  .xside {
+    display: flex;
+    align-items: center;
+    min-height: 24px;
+    gap: 6px;
+    /* only the status gives way (it ellipsizes); buttons keep their size */
+    flex: 0 1 auto;
+    min-width: 0;
+    margin-left: auto;
+  }
+  .xside > :global(*) {
+    flex: none;
+  }
+  .xside > .xstatus {
+    flex: 0 1 auto;
+  }
+  .xstatus {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--text-sm);
+    color: var(--muted);
+    white-space: nowrap;
+    margin-right: 4px;
+    min-width: 0;
+  }
+  .xstatus-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+  }
+  .xbody {
+    gap: 14px;
+    padding: 2px 14px 14px 12px;
+  }
+  .xbody.indent {
+    padding-left: 32px;
+  }
+  /* A minor section right after a list reads as the list's last line. */
+  .list-wrap + .section.minor {
+    margin-top: -6px;
+  }
+  @container plugin-screen (max-width: 520px) {
+    .xbody.indent {
+      padding-left: 12px;
+    }
+  }
+  .xbody[hidden] {
+    display: none;
+  }
+  /* --- a note (a labelled markdown): the section label over a Callout ---- */
+  .note {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+  .note-body {
+    flex: 1 1 100%;
+    min-width: 0;
+    line-height: 1.55;
+    overflow-wrap: anywhere;
+  }
+  .note-body :global(.md) {
+    font-size: inherit;
+    --chat-line-height: 1.55;
+  }
+  .note-body :global(p),
+  .note-body :global(ul),
+  .note-body :global(ol) {
+    margin: 0;
+  }
+  .note-body :global(* + p),
+  .note-body :global(* + ul),
+  .note-body :global(* + ol) {
+    margin-top: 6px;
+  }
+  /* --- a list row's leading mark ------------------------------------------- */
+  .mark-draw {
+    display: inline-flex;
+  }
+  .mark {
+    flex: none;
+    width: 14px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    align-self: center;
+  }
+  .mark :global(.icon) {
+    vertical-align: middle;
   }
   .card {
     border: 1px solid var(--edge);
@@ -1091,6 +1456,49 @@
     text-align: left;
     overflow-wrap: anywhere;
   }
+  .item-line {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 2px 8px;
+    min-width: 0;
+  }
+  .item-title.mono,
+  .item-meta.mono {
+    font-family: var(--mono);
+    font-size: var(--text-sm);
+  }
+  .item-meta {
+    font-size: var(--text-xs);
+    color: var(--muted);
+  }
+  .item-meta.mono {
+    color: var(--muted);
+  }
+  .list.ruled .item {
+    border-bottom: none;
+    border-top: 1px solid var(--edge);
+    padding: 7px 0;
+    gap: 10px;
+  }
+  /* In a narrow pane a row's buttons go under its text, at the right. */
+  .list.ruled .item {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+  .list.ruled .item-main {
+    flex: 1 1 16em;
+  }
+  .list.ruled .item-main + :global(.opt) {
+    margin-left: auto;
+  }
+  /* `size: "small"` (a card's head draws its buttons small): the recipe the
+     Extensions cards and the file bar use for their small buttons. Not the
+     bare `small` class, which every screen button has carried unstyled. */
+  .opt.compact {
+    font-size: var(--text-xs);
+    padding: 2px 10px;
+  }
   .item-sub {
     font-size: var(--text-xs);
     color: var(--muted);
@@ -1244,8 +1652,18 @@
     min-width: 0;
     max-width: 420px;
   }
+  /* A multiline field takes the width it is given and grows with its text
+     (where the engine can size a field to its content) up to a cap, then
+     scrolls; a single-line one keeps its 420px cap. */
   .field textarea {
     resize: vertical;
+    max-width: none;
+    width: 100%;
+    box-sizing: border-box;
+    line-height: 1.5;
+    min-height: calc(5lh + 10px);
+    max-height: 24em;
+    field-sizing: content;
   }
   .field input:focus-visible,
   .field select:focus-visible,

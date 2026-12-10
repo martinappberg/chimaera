@@ -19,7 +19,7 @@ is a thin delegation to a sibling library crate. Parent map: repo-root
 
 | File | Command / role |
 |---|---|
-| `main.rs` | clap `Cli`/`Command` defs, all flags, `main()` dispatch, `parse_port` (`$PORT` fallback), `#[global_allocator]` mimalloc, tracing→stderr, and the tokio runtime's explicit sizing (4 workers / 128 blocking — see the invariants below). The crate's unit tests (CLI parse assertions). |
+| `main.rs` | clap `Cli`/`Command` defs, all flags, `main()` dispatch, `parse_port` (`$PORT` fallback), `#[global_allocator]` mimalloc, tracing→stderr, and the tokio runtime's explicit sizing (4 workers / 128 blocking — see the invariants below). The crate's unit tests (CLI parse assertions). Before parsing, a binary invoked under the plugin askpass helper's name (`chimaera_server::invoked_as_plugin_askpass`; on Windows `chimaera-plugin-askpass.exe`, a hard link or copy, matched in any case) runs `plugin_askpass_helper` and exits: ssh started by a plugin job runs it with the prompt as its only argument. |
 | `tests/agent_hook.rs` | `agent-hook` run as the built binary, as an agent runs it: the status line's detached post (a copy of the binary), which the server crate's unit tests can't start. |
 | `tests/relay_terminal.rs` | The terminal bridge (`relay-terminal`) as a real process on a real pty (a ConPTY through `cmd.exe /d /c` on Windows, as the app starts it) against the real endpoint and a stand-in remote terminal: raw input, no local echo, a resize, output, the remote status as its exit code. |
 | `tests/relay_process.rs` | The real `chimaera relay` process driven over its stdin and stdout, on every platform: commands, what it started ending with it, and the staged file of a copy cut off with the connection or left by a relay that was killed. |

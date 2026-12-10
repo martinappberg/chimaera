@@ -33,7 +33,7 @@
     visible?: boolean;
     /** The one-of-N open overlay; two-way so the host can open /mcp and the
      *  outside-dismiss action can close everything. */
-    menu: "model" | "mode" | "effort" | "mcp" | "remote" | "options" | "usage" | null;
+    menu: "model" | "mode" | "effort" | "mcp" | "remote" | "activity" | "options" | "usage" | null;
     canPickModel: boolean;
     allowCustomModel?: boolean;
     canPickMode: boolean;
@@ -49,11 +49,13 @@
     hasUltracode: boolean;
     hasThinking: boolean;
     thinking: boolean;
+    activityView?: "compact" | "summary" | "detailed";
     onPickModel: (id: string) => boolean;
     onPickMode: (id: string) => void;
     onPickEffort: (id: string) => void;
     onToggleUltracode: () => void;
     onToggleThinking: () => void;
+    onPickActivityView?: (view: "compact" | "summary" | "detailed") => void;
     /** Turn the agent's Remote Control bridge on/off (claude: the
      *  `remote_control` control; codex answers with a pointer to its daemon). */
     onSetRemoteControl: (enabled: boolean) => void;
@@ -116,11 +118,13 @@
     hasUltracode,
     hasThinking,
     thinking,
+    activityView = "compact",
     onPickModel,
     onPickMode,
     onPickEffort,
     onToggleUltracode,
     onToggleThinking,
+    onPickActivityView,
     onSetRemoteControl,
   }: Props = $props();
 
@@ -293,7 +297,7 @@
   {/if}
   <div class="menu-host extras">
     <button class="chip more" title="Chat options" aria-label="Chat options" aria-haspopup="menu"
-      aria-expanded={menu === "options" || menu === "remote"}
+      aria-expanded={menu === "options" || menu === "remote" || menu === "activity"}
       onclick={() => (menu = menu === "options" ? null : "options")}>
       <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true"><circle cx="3" cy="8" r="1.2" /><circle cx="8" cy="8" r="1.2" /><circle cx="13" cy="8" r="1.2" /></svg>
     </button>
@@ -312,6 +316,13 @@
             thinking <span>{thinking ? "on" : "off"}</span>
           </button>
         {/if}
+        {#if onPickActivityView}
+          <button class="overlay-row menu-row" role="menuitem" aria-haspopup="menu"
+            title="How thinking and tool activity appear in chat: Compact, Summary, or Detailed"
+            onclick={() => (menu = "activity")}>
+            activity view <span>{activityView}</span>
+          </button>
+        {/if}
         {#if rcShown}
           <button class="overlay-row menu-row" role="menuitem" title={rcTitle} onclick={() => (menu = "remote")}>
             Remote Control <span>{rcState}</span>
@@ -325,6 +336,27 @@
         {/if}
       </div>
     {/if}
+      {#if menu === "activity" && onPickActivityView}
+        <div class="overlay-surface menu options-menu" use:toolbarPopover={{ onClose: () => (menu = null) }} role="menu" aria-label="Activity view">
+          <div class="options-heading">activity &amp; thinking</div>
+          {#each [
+            { id: "compact", label: "Compact", hint: "actions + headings / tokens" },
+            { id: "summary", label: "Summary", hint: "actions + live thought line" },
+            { id: "detailed", label: "Detailed", hint: "inline thoughts & tools" },
+          ] as const as opt (opt.id)}
+            <button
+              class="overlay-row menu-row"
+              class:current={activityView === opt.id}
+              role="menuitemradio"
+              aria-checked={activityView === opt.id}
+              title={opt.hint}
+              onclick={() => { onPickActivityView(opt.id); menu = null; }}
+            >
+              {opt.label} <span>{opt.hint}</span>
+            </button>
+          {/each}
+        </div>
+      {/if}
       {#if menu === "remote"}
         <div class="overlay-surface menu rc-menu" use:toolbarPopover={{ onClose: () => (menu = null) }} role="menu" aria-label="remote control">
           <div class="rc-head">

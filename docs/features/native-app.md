@@ -351,7 +351,7 @@ app-build` (never the root `cargo`).
 
 ## Windows: the native daemon (beta)
 
-- **What & when.** Windows runs the same `chimaera` daemon natively — there is no WSL2 anywhere.
+- **What & when.** Windows runs the same `chimaera` daemon natively.
   The app spawns its own exe with `--daemon` exactly like macOS/Linux (`DETACHED_PROCESS |
   CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`, breaking away from the parent's job when allowed),
   so sessions outlive the window. The July WSL2 design
@@ -687,7 +687,8 @@ app-build` (never the root `cargo`).
     minimum width a narrow corner pane's right-hand controls give way from the start, keeping its
     actions menu, rather than slide under the buttons; Home's narrow layout starts below the row); a tab drag starts on a
     tab, not the bar's free space (that is the caption now), and the pane menu is on Pane actions
-    there. An open Mastermind panel holds the corner below the row instead. Focus mode and a
+    there. kai attached as the side pane holds the corner instead, starting below the row with a
+    caption band above it; kai's floating card stays below the row. Focus mode and a
     detached window promote the strip into the row, as on macOS.
   - *The inactive look.* An unfocused window dims the glyphs and the mark, as Windows draws them.
   - *Every window, however it opened.* The row is the page's and the frame is set in

@@ -9,7 +9,9 @@ import { parseUpdateStatus, type UpdateStatus } from "../workspace/update.svelte
 import {
   decodeBrowserLinks,
   decodeBrowserRequest,
+  parseAssistantShow,
   parsePluginReveal,
+  type AssistantShow,
   type BrowserClientMessage,
   type BrowserLink,
   type BrowserRequest,
@@ -104,6 +106,7 @@ export interface EventsSocketHandlers {
    * window decides as for `browser_open`.
    */
   onPluginReveal?(reveal: PluginReveal): void;
+  onAssistantShow?(show: AssistantShow): void;
   /**
    * The agent browser asks this window to act on a page (open, drive,
    * hand over…). Sent to ONE chosen window, never replayed; every request
@@ -370,6 +373,9 @@ export class EventsSocket {
       } else if (msg.type === "plugin_reveal") {
         const reveal = parsePluginReveal(msg);
         if (reveal !== null) this.handlers.onPluginReveal?.(reveal);
+      } else if (msg.type === "assistant_show") {
+        const show = parseAssistantShow(msg);
+        if (show !== null) this.handlers.onAssistantShow?.(show);
       } else if (msg.type === "browser_request") {
         const req = decodeBrowserRequest(msg);
         if (req !== null) this.handlers.onBrowserRequest?.(req);

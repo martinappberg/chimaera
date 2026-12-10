@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  activitySpanMs,
   commsCall,
   commsTitle,
   toolChangeSize,
@@ -7,6 +8,7 @@ import {
   toolTitleParts,
   setAgentNames,
   spanLabel,
+  stepLabel,
   toolDescription,
   toolGroupTitle,
   toolSpanMs,
@@ -467,5 +469,57 @@ describe("toolChangeSize", () => {
     // answers from the first read.
     tool.content.new_text = "b\nc\n";
     expect(toolChangeSize([tool])).toEqual(first);
+  });
+});
+
+describe("cross-provider step labels and activity spans", () => {
+  it("humanizes read/edit/search/execute/agent calls for Codex and ACP without descriptions", () => {
+    expect(
+      stepLabel(tool("read", { status: "in_progress", locations: ["/repo/web-ui/src/ChatView.svelte"] }), true),
+    ).toBe("Reading ChatView.svelte");
+    expect(
+      stepLabel(tool("edit", { locations: ["/repo/a.ts", "/repo/b.ts"] }), false),
+    ).toBe("Edited a.ts +1");
+    expect(
+      stepLabel(tool("search", { status: "in_progress", title: "Grep: foldSpans" }), true),
+    ).toBe("Searching foldSpans");
+    expect(
+      stepLabel(tool("execute", { status: "in_progress", title: 'Bash: cd "/tmp/ws" && cargo test -p chimaera' }), true),
+    ).toBe("Running cargo test -p chimaera");
+    expect(
+      stepLabel(tool("agent", { status: "in_progress", title: "Agent: Audit security" }), true),
+    ).toBe("Running agent “Audit security”");
+    // Bare driver names before enrichment must not stutter ("Reading Read").
+    expect(stepLabel(tool("read", { status: "in_progress", title: "Read" }), true)).toBe("Reading a file");
+    expect(stepLabel(tool("edit", { status: "in_progress", title: "Write" }), true)).toBe("Editing a file");
+    expect(stepLabel(tool("search", { status: "in_progress", title: "Grep" }), true)).toBe("Searching");
+    expect(stepLabel(tool("execute", { status: "in_progress", title: "Bash" }), true)).toBe("Running a command");
+    expect(stepLabel(tool("agent", { status: "in_progress", title: "Agent" }), true)).toBe("Running an agent");
+    expect(stepLabel(tool("fetch", { status: "in_progress", title: "Fetch" }), true)).toBe("Fetching a page");
+  });
+
+  it("prefers Claude Bash descriptions and settled summaries when present", () => {
+    expect(
+      stepLabel(
+        tool("execute", {
+          status: "in_progress",
+          title: "rg foo",
+          nativeInput: { description: "Locating the notify code" },
+        }),
+        true,
+      ),
+    ).toBe("Locating the notify code");
+    expect(
+      stepLabel(tool("read", { summary: "Read auth modules", locations: ["/repo/a.ts"] }), false),
+    ).toBe("Read auth modules");
+  });
+
+  it("measures combined thought + tool spans live and settled", () => {
+    const items = [
+      { startedAtMs: 1_000, endedAtMs: 5_000 },
+      { startedAtMs: 5_000, endedAtMs: 12_000 },
+    ];
+    expect(activitySpanMs(items, 50_000, false)).toBe(11_000);
+    expect(activitySpanMs([{ startedAtMs: 1_000, live: true }], 9_000, true)).toBe(8_000);
   });
 });

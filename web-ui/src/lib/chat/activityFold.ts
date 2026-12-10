@@ -10,7 +10,8 @@
  * so three or more that something has since followed fold on their own, into
  * a line that still says what ended and how (`finishedTitle`).
  */
-import { capitalize, countPhrase, type LabelledTool } from "./toolLabels";
+import { capitalize, countPhrase, isLive, stepLabel, toolGroupTitle, type LabelledTool } from "./toolLabels";
+import { thoughtHeading } from "./thoughtText";
 
 /** Runs of at least `min` (two) activity items that any other item directly
  *  follows, as half-open `[start, end)` spans. A lone line gains nothing
@@ -31,6 +32,86 @@ export function foldSpans<T>(
     start = -1;
   });
   return spans;
+}
+
+/** Every contiguous run of activity items (`min = 1`), including the trailing
+ *  run — used by compact activity mode so both active work and settled runs
+ *  render through one structured timeline disclosure. */
+export function compactActivitySpans<T>(
+  items: readonly T[],
+  isActivity: (item: T) => boolean,
+): { start: number; end: number; trailing: boolean }[] {
+  const spans: { start: number; end: number; trailing: boolean }[] = [];
+  let start = -1;
+  items.forEach((item, i) => {
+    if (isActivity(item)) {
+      if (start === -1) start = i;
+      return;
+    }
+    if (start !== -1) {
+      spans.push({ start, end: i, trailing: false });
+      start = -1;
+    }
+  });
+  if (start !== -1) {
+    spans.push({ start, end: items.length, trailing: true });
+  }
+  return spans;
+}
+
+/** A flat step inside a compact activity run (either a thought block or a
+ *  single tool call). */
+export type CompactStep =
+  | { kind: "thought"; uid: number; text: string; startedAtMs?: number; endedAtMs?: number }
+  | { kind: "tool"; uid: number; tool: LabelledTool & { id: string; startedAtMs?: number; endedAtMs?: number } };
+
+/** The header headline of a compact activity block.
+ *  - While live: names what the agent is doing right now across every provider
+ *    (explicit `activityLine` → newest running tool's `stepLabel` → live
+ *    thought's structured heading or "Thinking" → work done so far).
+ *  - Once settled: a concise summary (lone thought → "Thought" + optional
+ *    heading; tools only → `toolGroupTitle` / `stepLabel`; mixed → `foldTitle`). */
+export function compactActivityTitle(
+  steps: readonly CompactStep[],
+  opts: {
+    live: boolean;
+    activityLine?: string | null;
+    activityKind?: "thinking" | "writing" | "tool" | "waiting" | null;
+  },
+): string {
+  const tools = steps.flatMap((s) => (s.kind === "tool" ? [s.tool] : []));
+  const thoughts = steps.filter((s) => s.kind === "thought");
+
+  if (opts.live) {
+    const line = opts.activityLine?.trim();
+    if (line !== undefined && line !== "") return line;
+    for (let i = steps.length - 1; i >= 0; i--) {
+      const step = steps[i];
+      if (step.kind === "tool" && isLive(step.tool)) return stepLabel(step.tool, true);
+    }
+    const last = steps[steps.length - 1];
+    if (last?.kind === "thought") {
+      const heading = thoughtHeading(last.text, true);
+      return heading !== null ? `Thinking · ${heading}` : "Thinking";
+    }
+    if (opts.activityKind === "thinking") return "Thinking";
+    if (tools.length > 0) {
+      if (thoughts.length === 0) return tools.length === 1 ? stepLabel(tools[0], false) : toolGroupTitle(tools);
+      return foldTitle(thoughts.length, tools);
+    }
+    return "Working";
+  }
+
+  // Settled
+  if (tools.length === 0 && thoughts.length === 1) {
+    const heading = thoughtHeading(thoughts[0].text, false);
+    return heading !== null ? `Thought · ${heading}` : "Thought";
+  }
+  if (thoughts.length === 0) {
+    if (tools.length === 1) return stepLabel(tools[0], false);
+    return toolGroupTitle(tools);
+  }
+  return foldTitle(thoughts.length, tools);
 }
 
 /** "Thought, ran 6 commands, read 2 files". Thoughts are counted only when

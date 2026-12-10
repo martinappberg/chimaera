@@ -73,7 +73,13 @@
   import AgentMessageCards from "./AgentMessageCards.svelte";
   import { isAgentOrigin, parseAgentText } from "./agentMessages";
   import ActivityFold from "./ActivityFold.svelte";
-  import { FINISHED_FOLD_MIN, foldSpans } from "./activityFold";
+  import CompactActivity from "./CompactActivity.svelte";
+  import {
+    compactActivitySpans,
+    FINISHED_FOLD_MIN,
+    foldSpans,
+    type CompactStep,
+  } from "./activityFold";
   import FinishedFold from "./FinishedFold.svelte";
   import { effortScale } from "./effortScale";
   import { backgroundKind } from "./backgroundKinds";
@@ -102,6 +108,8 @@
   import { EmbedResolver } from "./embeds";
   import { splitPageMessage } from "../shared/pageMessage";
   import { parseThreadContext } from "./threadContext";
+  import { askAssistant, assistantNear, assistantUi } from "../assistant/assistantState.svelte";
+  import { parseAssistantMessage } from "../assistant/context";
   import { HoverTargets } from "./hoverTargets";
   import { isMissing, rawUrl, resolveFile, resolveTargets } from "../shared/embed/embed";
   import { HoverPreviews } from "../previews/doc/hoverController.svelte";
@@ -148,6 +156,9 @@
   import { sameFile } from "../workspace/sameFile.svelte";
   import { activeSelection, clearSelection, setSelection } from "../shared/reference";
   import SelectionReply from "./SelectionReply.svelte";
+  import ReplyMarks from "./ReplyMarks.svelte";
+  import UserFold from "./UserFold.svelte";
+  import { findPassageBlock, publishQuotes, type DraftQuote } from "./replyMarks";
   import { insertReplyTags, openItemTag, quoteTag } from "./replyTags";
   import { get } from "svelte/store";
   import { skillBlocksForText, type ComposerCommand } from "./composer";
@@ -198,6 +209,9 @@
     /** Workspace terminals for @term: mention grants. */
     terminals?: TerminalOption[];
     onOpenTerminal?: (id: string) => void;
+    /** No header row (agent, model, mode, effort): the host shows the
+     *  conversation alone and offers those elsewhere (chi). */
+    bare?: boolean;
     /** What the pane shows of this session in the header: its
      *  links and its changed files (the layout owns both). */
     headerContext?: Snippet;
@@ -239,6 +253,7 @@
   let {
     session,
     focused,
+    bare = false,
     visible = true,
     terminals = [],
     onOpenTerminal,
@@ -437,7 +452,7 @@
   // position instead of snapping to the bottom.
   // svelte-ignore state_referenced_locally
   let atBottom = $state(chatScroll(chatId).atBottom);
-  let menu = $state<"model" | "mode" | "effort" | "mcp" | "remote" | "options" | "usage" | null>(null);
+  let menu = $state<"model" | "mode" | "effort" | "mcp" | "remote" | "activity" | "options" | "usage" | null>(null);
 
   // --- bounded transcript DOM ------------------------------------------------
   // The reducer/socket always fold the complete bounded journal so background
@@ -725,9 +740,9 @@
     // Bounded by the live array: a reset or tail splice can shrink it before
     // the windowing effect repairs renderEnd.
     const end = Math.min(renderEnd, store.blocks.length);
-    // The window's trailing run is unfolded; every run before it has a row
-    // after it and renders as its fold's one line.
-    const settledEnd = unfoldedFrom(store.blocks, renderStart, end);
+    // The window's trailing run is unfolded in detailed mode; in compact mode
+    // live activity folds too, so only trailing finished lines remain unfolded.
+    const settledEnd = unfoldedFrom(store.blocks, renderStart, end, compactActivity);
     for (let i = renderStart; i < end; i++) {
       weight += weightAt(store.blocks, i, cpl, i < settledEnd);
     }
@@ -1167,6 +1182,11 @@
   const chatFontSize = $derived(getSetting("chat.fontSize"));
   const chatLineHeight = $derived(getSetting("chat.lineHeight"));
   const chatContentWidth = $derived(getSetting("chat.contentWidth"));
+  const activityView = $derived(getSetting("chat.activityView"));
+  const compactActivity = $derived(activityView !== "detailed");
+  function pickActivityView(view: "compact" | "summary" | "detailed") {
+    setSetting("chat.activityView", view);
+  }
   const chatFontFamily = $derived(
     getSetting("chat.fontFamily").trim() || "var(--ui-font)",
   );
@@ -1225,6 +1245,15 @@
     return () => el.removeEventListener("wheel", onWheel);
   });
 
+  const TURN_SETTLE_HOLD_MS = 600;
+  let scrollWasRunning = false;
+  let turnSettledUntil = 0;
+  $effect(() => {
+    const r = store.running;
+    if (scrollWasRunning && !r) turnSettledUntil = performance.now() + TURN_SETTLE_HOLD_MS;
+    scrollWasRunning = r;
+  });
+
   function onScroll() {
     const el = transcriptEl;
     if (el === null) return;
@@ -1258,7 +1287,7 @@
       moved,
       up,
       byReader,
-      running: store.running,
+      running: store.running || now < turnSettledUntil,
       hasEarlier: renderStart > 0,
     });
     const held = verdict.held;
@@ -1401,6 +1430,9 @@
   async function revealFindMessage(uid: number): Promise<HTMLElement | null> {
     const index = store.blocks.findIndex((block) => block.uid === uid);
     if (index < 0 || !visible || transcriptEl === null) return null;
+    // A folded message of the user's own opens: what is looked for may be
+    // under the fold.
+    if (store.blocks[index].kind === "user") unfoldedUsers.add(uid);
     atBottom = false;
     // A jump is newer intent than a follow still queued (a first mount's
     // land-at-bottom is forced, so it would ignore `atBottom` and undo this).
@@ -3089,6 +3121,18 @@
         thoughts: number;
       }
     | {
+        /** A compact structured activity run (live or settled). */
+        t: "compact";
+        key: string;
+        index: number;
+        endIndex: number;
+        uid: number;
+        steps: CompactStep[];
+        toolBlocks: Map<string, Extract<ChatBlock, { kind: "tool" }>>;
+        tail: TurnTail | undefined;
+        trailing: boolean;
+      }
+    | {
         /** A settled run of finished-work lines (activityFold.ts). */
         t: "finished-fold";
         key: string;
@@ -3146,9 +3190,88 @@
         items.push({ t: "single", key: `b-${block.uid}`, index: originalIndex, block });
       }
     });
-    // Whatever follows a run settles it — a reply, a finished line, a
-    // permission decision, a message sent mid-turn. Only the trailing run
-    // is live work.
+    // Finished-work lines never join an activity fold, but a long settled
+    // run of them folds on its own. The two kinds of run never overlap.
+    const finishedSpans = foldSpans(items, isFinishedItem, FINISHED_FOLD_MIN);
+    if (compactActivity) {
+      const compactSpans = compactActivitySpans(items, isActivityRow);
+      if (compactSpans.length === 0 && finishedSpans.length === 0) return items;
+      const finishedAt = new Set(finishedSpans.map(([start]) => start));
+      const compactByStart = new Map(compactSpans.map((s) => [s.start, s]));
+      const allSpans: [number, number][] = [
+        ...compactSpans.map((s): [number, number] => [s.start, s.end]),
+        ...finishedSpans,
+      ].sort((a, b) => a[0] - b[0]);
+      const folded: RenderItem[] = [];
+      let at = 0;
+      for (const [start, end] of allSpans) {
+        folded.push(...items.slice(at, start));
+        if (finishedAt.has(start)) {
+          const run = items.slice(start, end).filter(isFinishedItem);
+          folded.push({
+            t: "finished-fold",
+            key: `ff-${items[end].key}`,
+            index: run[0].index,
+            endIndex: run[run.length - 1].index,
+            uid: run[0].block.uid,
+            items: run,
+          });
+          at = end;
+          continue;
+        }
+        const span = compactByStart.get(start)!;
+        const run = items.slice(start, end).filter(isActivityRow);
+        const first = run[0];
+        const last = run[run.length - 1];
+        const firstUid = first.t === "group" ? first.tools[0].uid : first.block.uid;
+        const steps: CompactStep[] = [];
+        const toolBlocks = new Map<string, Extract<ChatBlock, { kind: "tool" }>>();
+        for (const row of run) {
+          if (row.t === "single") {
+            steps.push({
+              kind: "thought",
+              uid: row.block.uid,
+              text: row.block.text,
+              startedAtMs: row.block.startedAtMs,
+              endedAtMs: row.block.endedAtMs,
+            });
+          } else {
+            for (const tool of row.tools) {
+              steps.push({ kind: "tool", uid: tool.uid, tool });
+              toolBlocks.set(tool.id, tool);
+            }
+          }
+        }
+        // Key by the run's first block uid so live → settled transitions stay
+        // one component instance (preserving open state). If a very long run's
+        // true start scrolled past the 192-block window (`start === 0 && renderStart > 0`),
+        // anchor to the closer (or `"c-tail"`) so advancing `renderStart` never
+        // remounts the block on every new step.
+        const clippedStart = start === 0 && renderStart > 0;
+        const key = clippedStart
+          ? span.trailing
+            ? "c-tail"
+            : `c-end-${items[end].key}`
+          : `c-${firstUid}`;
+        folded.push({
+          t: "compact",
+          key,
+          index: first.index,
+          endIndex: last.t === "group" ? last.endIndex : last.index,
+          uid: firstUid,
+          steps,
+          toolBlocks,
+          tail: run.reduce<TurnTail | undefined>((tail, item) => (item.t === "group" ? item.tail : tail), undefined),
+          trailing: span.trailing,
+        });
+        at = end;
+      }
+      folded.push(...items.slice(at));
+      return folded;
+    }
+    // Detailed mode: whatever follows a run settles it — a reply, a finished
+    // line, a permission decision, a message sent mid-turn. Only the trailing
+    // run is live work.
     const spans = foldSpans(items, isActivityRow).filter(([, end]) => {
       // A row can land while the run's last calls still run: a permission
       // decision (as its command starts), a message read mid-turn, a peer's
@@ -3163,9 +3286,6 @@
         closer.t !== "single" || closer.block.kind === "message" || closer.block.kind === "finished";
       return settles || !(last.t === "group" && last.tools.some(isLive));
     });
-    // Finished-work lines never join an activity fold, but a long settled
-    // run of them folds on its own. The two kinds of run never overlap.
-    const finishedSpans = foldSpans(items, isFinishedItem, FINISHED_FOLD_MIN);
     if (spans.length === 0 && finishedSpans.length === 0) return items;
     const finishedAt = new Set(finishedSpans.map(([start]) => start));
     const allSpans = [...spans, ...finishedSpans].sort((a, b) => a[0] - b[0]);
@@ -3228,6 +3348,12 @@
     }
     return false;
   });
+  /** A live compact activity block sits at the tail, in view. */
+  const liveCompactInView = $derived.by(() => {
+    if (!compactActivity || !tailInView || !store.running) return false;
+    const last = renderItems[renderItems.length - 1];
+    return last?.t === "compact" && last.trailing;
+  });
   /** The status row drops a phase word only where a row in view already
    *  says it (statusWord.ts); the word stays for the screen reader. */
   const activityShown = $derived(
@@ -3239,6 +3365,7 @@
       newest: store.blocks[store.blocks.length - 1],
       tailInView,
       liveToolLineInView,
+      liveCompactInView,
     }),
   );
 
@@ -3336,6 +3463,14 @@
     /required MCP servers failed to initialize:\s*chimaera:/i.test(store.fatalError ?? ""));
   const mcpSetting = chimaeraMcpSettingId(agentKind);
   const mastermindNeedsMcp = $derived(isMastermind(session));
+  /** The reply box's side question: the passage and the words go to the
+   *  workspace assistant, this chat untouched. */
+  function askAside(passage: string, typed: string, from?: Element): void {
+    const name = displayName(session);
+    askAssistant(typed, { where: `agent ${name} (${session.id})`, text: passage, label: name });
+    const box = from?.getBoundingClientRect();
+    if (box !== undefined && !assistantUi.attached) assistantNear.at = { x: box.left, y: box.bottom + 8 };
+  }
   let mcpRetrying = $state(false);
   let mcpRetryError = $state<string | null>(null);
 
@@ -3372,9 +3507,67 @@
   }
   /** A reply typed at a selection: the passage's tag and the words, on a
    *  new line of this view's draft. */
-  function replyToPassage(passage: string, typed: string): void {
+  function replyToPassage(passage: string, typed: string, range: Range): void {
     const tag = quoteTag(passage);
-    if (tag !== null) insertReplyTags(session.id, [tag], { trailing: typed, view: quoteOwner });
+    if (tag === null) return;
+    marksApi?.add(tag.whole, range);
+    insertReplyTags(session.id, [{ ...tag, from: session.id }], { trailing: typed, view: quoteOwner });
+  }
+
+  // --- a reply's passages: marked while drafted, led back to once sent ----
+  let marksApi = $state<ReplyMarks>();
+  /** What the draft's quote tags stand for, as the composer tells it; null
+   *  until it has. */
+  let draftQuotes = $state.raw<DraftQuote[] | null>(null);
+  // Told to the window: each passage is marked in the transcript it was
+  // selected in, which for kai's docked composer is another chat's.
+  $effect(() => {
+    const quotes = composerDisabled ? null : draftQuotes;
+    if (quotes === null) return;
+    publishQuotes(quoteOwner, { session: session.id, quotes });
+    return () => publishQuotes(quoteOwner, null);
+  });
+  /** The user's own long messages the reader unfolded (`UserFold`), kept
+   *  here so a row the window unmounts comes back as it was left. */
+  const unfoldedUsers = new SvelteSet<number>();
+  function setUnfolded(uid: number, open: boolean): void {
+    if (open) {
+      unfoldedUsers.add(uid);
+      return;
+    }
+    // Folding from the end of a long message takes most of it away above
+    // the control just pressed: keep that control where it was on screen.
+    const control = () => columnEl?.querySelector<HTMLElement>(`[data-block-uid="${uid}"] .fold-toggle`) ?? null;
+    const was = control()?.getBoundingClientRect().top;
+    unfoldedUsers.delete(uid);
+    if (was === undefined) return;
+    void tick().then(() => {
+      const now = control()?.getBoundingClientRect().top;
+      if (now === undefined || transcriptEl === null || Math.abs(now - was) < 1) return;
+      transcriptEl.scrollTop += now - was;
+      pinReadingAnchor();
+    });
+  }
+
+  /** A sent quote tag's way back: bring the passage it quotes into view and
+   *  mark it for a moment. `before`: where the reply stands in the
+   *  conversation (the passage came earlier). A passage that is gone
+   *  (rewound, compacted) leaves the tag doing nothing. */
+  async function leadBack(passage: string, before: number): Promise<void> {
+    const words = passage.replace(/…\s*$/, "");
+    const uid = findPassageBlock(store.blocks, words, before);
+    if (uid === null) return;
+    const row = await revealFindMessage(uid);
+    if (row === null) return;
+    const range = marksApi?.flash(row, words) ?? null;
+    let last: DOMRect | null = null;
+    if (range !== null) for (const rect of range.getClientRects()) if (rect.width > 0) last = rect;
+    if (last === null || transcriptEl === null) return;
+    // Only when the passage sits outside the view the row's jump left.
+    const view = transcriptEl.getBoundingClientRect();
+    if (last.top >= view.top + 24 && last.bottom <= view.bottom - 24) return;
+    transcriptEl.scrollTop += last.top + last.height / 2 - (view.top + view.height / 2);
+    pinReadingAnchor();
   }
 </script>
 
@@ -3409,7 +3602,7 @@
     running={subagentState?.running ?? null}
     onOpenParent={subagent.onOpenParent}
   />
-  {:else}
+  {:else if !bare}
   <ChatHeader
     {store}
     {agentKind}
@@ -3431,11 +3624,13 @@
     {hasUltracode}
     {hasThinking}
     thinking={thinkingOn}
+    {activityView}
     onPickModel={pickModel}
     onPickMode={pickMode}
     onPickEffort={pickEffort}
     onToggleUltracode={toggleUltracode}
     onToggleThinking={toggleThinking}
+    onPickActivityView={pickActivityView}
     onSetRemoteControl={setRemoteControl}
     {sandboxNote}
     onSetUpSandbox={readOnly || sandboxRow?.setup == null ? undefined : () => (sandboxAsk = true)}
@@ -3554,6 +3749,9 @@
         <ThoughtRow
           text={item.block.text}
           live={store.running && item.block.uid === lastInlineUid}
+          startedAtMs={item.block.startedAtMs}
+          endedAtMs={item.block.endedAtMs}
+          clockSkewMs={store.clockSkewMs}
           {visible}
           onOpenPath={openProsePath}
           resolvePaths={prosePaths}
@@ -3582,7 +3780,35 @@
       />
     {/snippet}
     {#each renderItems as item (item.key)}
-      {#if item.t === "fold"}
+      {#if item.t === "compact"}
+        {@const liveTail = item.trailing && store.running && atLiveEdge && visible}
+        <CompactActivity
+          steps={item.steps}
+          toolBlocks={item.toolBlocks}
+          tail={item.tail}
+          live={liveTail}
+          {lastInlineUid}
+          activityLine={liveTail ? store.activityLine : null}
+          activityKind={liveTail ? (store.activity?.kind ?? null) : null}
+          activityDetail={liveTail ? (store.activity?.detail ?? null) : null}
+          whisperMode={activityView === "summary" ? "summary" : "strict"}
+          {visible}
+          clockSkewMs={store.clockSkewMs}
+          sourceIndex={item.index}
+          sourceEnd={item.endIndex}
+          sourceUid={item.uid}
+          onOpenPath={openProsePath}
+          resolvePaths={prosePaths}
+          embeds={proseEmbeds}
+          {hoverTargets}
+          onBackground={!readOnly && supports("background_tool") ? backgroundTool : undefined}
+          onStopTask={!readOnly && supports("stop_task") ? stopTask : undefined}
+          subagents={store.subagents}
+          {modelName}
+          {onOpenSubagent}
+          mods={agentKind === "claude" ? mods : undefined}
+        />
+      {:else if item.t === "fold"}
         <ActivityFold
           tools={item.tools}
           tail={item.tail}
@@ -3624,7 +3850,10 @@
              daemon): the parent's lines behind one closed line, as plain
              text, then the user's own words, if any. -->
         {@const threadContext = block.origin === "thread" ? parseThreadContext(block.text) : null}
-        {@const shownText = pageSent?.body ?? threadContext?.body ?? block.text}
+        <!-- The assistant's own chat: what the window showed rides ahead of
+             every question (`assistant/context.ts`); show the words. -->
+        {@const asideSent = mastermindNeedsMcp ? parseAssistantMessage(block.text) : null}
+        {@const shownText = pageSent?.body ?? threadContext?.body ?? asideSent?.body ?? block.text}
         <div class="msg user" data-block-index={item.index} data-block-uid={block.uid}>
           {#if threadContext !== null}
             <details class="thread-context">
@@ -3637,6 +3866,9 @@
           {/if}
           {#if threadContext === null || threadContext.body !== ""}
           <div class="bubble-row">
+            <!-- chi is spun off with a brief (the assistant area), never
+                 forked or rewound: it is not a line of work of its own. -->
+            {#if !mastermindNeedsMcp}
             <button
               class="message-action fork-btn"
               title={threadsOn
@@ -3661,15 +3893,16 @@
                 ↺
               </button>
             {/if}
+            {/if}
             {#if pictureOnly}
               {@render sentImages(block.attachmentPaths)}
             {:else}
               <div class="bubble">
                 {#if agentKind === "claude" && block.checkpoint?.id}
                   <ModSite {mods} component="UserMessage" instanceId={block.checkpoint.id} active={visible && $pageVisible} props={{ text: shownText, origin: { kind: block.origin ? "unclassified" : "composer" }, isExpanded: true }}>
-                    {#snippet children(draw)}<UserText {terminals} {onOpenTerminal} text={typeof draw.text === "string" ? draw.text : shownText} onOpenPath={openProsePath} resolvePaths={prosePaths} openQuestions={store.openQuestions} />{/snippet}
+                    {#snippet children(draw)}<UserFold bind:open={() => unfoldedUsers.has(block.uid), (open) => setUnfolded(block.uid, open)}><UserText {terminals} {onOpenTerminal} text={typeof draw.text === "string" ? draw.text : shownText} onOpenPath={openProsePath} resolvePaths={prosePaths} openQuestions={store.openQuestions} onQuote={(passage) => void leadBack(passage, item.index)} /></UserFold>{/snippet}
                   </ModSite>
-                {:else}<UserText {terminals} {onOpenTerminal} text={shownText} onOpenPath={openProsePath} resolvePaths={prosePaths} openQuestions={store.openQuestions} />{/if}
+                {:else}<UserFold bind:open={() => unfoldedUsers.has(block.uid), (open) => setUnfolded(block.uid, open)}><UserText {terminals} {onOpenTerminal} text={shownText} onOpenPath={openProsePath} resolvePaths={prosePaths} openQuestions={store.openQuestions} onQuote={(passage) => void leadBack(passage, item.index)} /></UserFold>{/if}
               </div>
             {/if}
           </div>
@@ -3745,8 +3978,8 @@
             text={item.block.text}
             sentAtMs={item.block.sentAtMs}
             nowMs={messageTimeNowMs}
-            onFork={readOnly ? undefined : () => askFork(item.block, item.index)}
-            onRewind={readOnly || rewindTo === undefined ? undefined : () => askRewind(rewindTo, true)}
+            onFork={readOnly || mastermindNeedsMcp ? undefined : () => askFork(item.block, item.index)}
+            onRewind={readOnly || mastermindNeedsMcp || rewindTo === undefined ? undefined : () => askRewind(rewindTo, true)}
             rewindTitle={agentKind === "claude"
               ? "rewind to here (restores files; optionally forks the conversation)"
               : "rewind the conversation to here"}
@@ -4099,12 +4332,15 @@
                 {@render sentImages(send.attachmentPaths)}
               {:else}
                 <div class="bubble">
-                  <UserText {terminals} {onOpenTerminal}
-                    text={pendingText(send)}
-                    onOpenPath={openProsePath}
-                    resolvePaths={prosePaths}
-                    openQuestions={store.openQuestions}
-                  />
+                  <UserFold>
+                    <UserText {terminals} {onOpenTerminal}
+                      text={pendingText(send)}
+                      onOpenPath={openProsePath}
+                      resolvePaths={prosePaths}
+                      openQuestions={store.openQuestions}
+                      onQuote={(passage) => void leadBack(passage, store.blocks.length)}
+                    />
+                  </UserFold>
                 </div>
               {/if}
               {#if send.state === "queued" && !readOnly && supports("cancel_queued")}
@@ -4185,8 +4421,17 @@
 
   {#if visible && !composerDisabled}
     <!-- Floats on the chat root, never in .column (the reading anchor). -->
-    <SelectionReply column={columnEl} scroller={transcriptEl} host={chatEl} onSelection={publishQuote} onReply={replyToPassage} />
+    <SelectionReply column={columnEl} scroller={transcriptEl} host={chatEl} onSelection={publishQuote} onReply={replyToPassage} onSide={assistantUi.available && !mastermindNeedsMcp ? askAside : undefined} />
   {/if}
+
+  <!-- The draft's quoted passages, marked; a sent quote's brief mark. -->
+  <ReplyMarks
+    bind:this={marksApi}
+    sessionId={session.id}
+    column={columnEl}
+    ready={draftQuotes !== null}
+    blocks={() => store.blocks}
+  />
 
   {#snippet agentsTray(embedded: boolean, shown = true)}
     <AgentsTray
@@ -4415,13 +4660,14 @@
     slashCommands={composerCommands}
     workspaceId={session.workspace_id ?? null}
     {terminals}
-    context={session.git ? branchContext : undefined}
+    context={session.git && !mastermindNeedsMcp ? branchContext : undefined}
     contextEnd={sameFile.notesFor(session.id).length > 0 || sandboxNotice !== null ? fileNotice : undefined}
     {focused}
     {visible}
     {onSubmit}
     {voiceTerms}
     onDraftState={(active) => (composerEngaged = active)}
+    onQuoteTags={(quotes) => (draftQuotes = quotes)}
     onInterrupt={interrupt}
     {stopConfirm}
     onCycleMode={cycleMode}

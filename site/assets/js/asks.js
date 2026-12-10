@@ -1,7 +1,7 @@
 /* chimaera site: the hero's scripted workspace.
-   In the file pane part of a file is selected; the selection becomes a
-   reference chip in the composer, the message types and sends, the agent
-   answers in the chat, and the file changes. A file's button jumps to its ask.
+   One ask per highlighted word in the sentence above it: the message types
+   and sends, the agent answers in the chat, and the pane beside it changes
+   while the agent works. A tab or a word jumps to its ask.
    Hovering the window holds it on a finished ask. With reduced motion each
    ask is shown finished, without typing. No dependencies. */
 (function () {
@@ -15,38 +15,31 @@
   var win = document.getElementById("ask-win");
   if (!box || !chips || !text || !then || !log || !win) return;
 
-  // chips: what was selected. ask: "@Name" inside it draws as an agent chip.
+  // chips: what was selected. ask: the words typed.
   // work: the agent's activity row. reply: its answer. then: the caption.
   var asks = [
-    { scene: "slide", chips: ["talk.pptx · slide 4 · chart"],
-      ask: "Start this axis at zero.",
-      work: "Edited talk.pptx", reply: "The y-axis starts at zero now.",
-      then: "Slides open as editable .pptx decks. Click any shape to pass it to your agent." },
-    { scene: "figure", chips: ["yield.png · area"],
+    { verb: "run", scene: "term", chips: [],
+      ask: "Fit the drought model on the cluster.",
+      work: "Ran sbatch fit_model.sh", reply: "Job 48211 finished in four minutes. The fit is in results.csv, with a figure.",
+      then: "Your agents run in terminals you can watch, and what they produce lands in the project." },
+    { verb: "context", scene: "context", chips: [],
+      ask: "Who has the yield figure?",
+      work: "Message to Codex", reply: "Codex is redrawing it in figures/yield.png. I asked it to tell us when it is done.",
+      then: "Your agents see who is working on what in the workspace, and they message each other." },
+    { verb: "point", scene: "figure", chips: ["yield.png · area"],
       ask: "Put this panel on a log scale.",
       work: "Ran plot_yield.py", reply: "Updated plot_yield.py and redrew panel B on a log scale.",
       then: "Draw a box on any figure or PDF page to send that region to your agent." },
-    { scene: "table", chips: ["results.csv · rows 4-6"],
-      ask: "Why did yield drop so much at these sites?",
-      work: "Read results.csv", reply: "All three are on sandy soil. Soil type drives the loss, not rainfall.",
-      then: "Open tables and spreadsheets in the workspace, and select the rows or cells your agent should read." },
-    { scene: "table", chips: ["results.csv · rows 4-6"],
-      ask: "Have @Codex check these against the raw data.",
-      work: "Message to Codex", reply: "Codex compared them with plots.csv. All three rows match.",
-      then: "Your agents can message each other across providers inside the same workspace." },
-    { scene: "pdf", chips: ["manuscript.pdf · page 3"],
-      ask: "This needs the confidence interval.",
-      work: "Edited manuscript.typ", reply: "Added the mean loss with its 95% interval and rebuilt the PDF.",
-      then: "Select a passage in the compiled PDF, and your agent updates the manuscript source and rebuilds it." },
-    { scene: "genome", chips: ["chr3H:412.1-412.3 Mb"],
+    { verb: "extend", scene: "genome", chips: ["chr3H:412.1-412.3 Mb"],
       ask: "What sits under this peak?",
       work: "Read variants.vcf", reply: "HvDRO1, with four variants. Two fall in its first exon.",
-      then: "Rich extensions are agent-first, with interactive views for you and native tools for your agents." },
-    { scene: "notes", chips: ["notes.md · lines 3-5"],
-      ask: "Send this to @Antigravity to rewrite as a scientific paper.",
-      work: "Message to Antigravity", reply: "Sent to Antigravity.",
-      then: "Select lines in any file and @mention another of your agents to hand off the work." }
+      then: "An extension adds a view for you and tools for your agents on the same files." },
+    { verb: "anywhere", scene: "nb", chips: [],
+      ask: "Open the notebook running on the cluster.",
+      work: "Opened cn-114:8888", reply: "JupyterLab from the compute node of job 48305 is open beside the chat.",
+      then: "The workspace runs on your computer, an SSH server, or inside a Slurm job, and a notebook running there opens as a pane." }
   ];
+
 
   var scenes = {};
   Array.prototype.forEach.call(win.querySelectorAll(".ask-scene"), function (el) {
@@ -61,6 +54,14 @@
   function peerOf(a) {
     var m = /^Message to (\w+)/.exec(a.work);
     return m ? peers[m[1]] : null;
+  }
+  // The words in the sentence above the window: the one being shown is
+  // pressed, and pressing one jumps to its ask.
+  var verbs = Array.prototype.slice.call(document.querySelectorAll(".hero__lead--verbs [data-verb]"));
+  function markVerb(index) {
+    verbs.forEach(function (v) {
+      v.setAttribute("aria-pressed", v.getAttribute("data-verb") === asks[index].verb ? "true" : "false");
+    });
   }
   var CHECK = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.5l3 3 6-7"/></svg>';
   var SPIN = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5a5.5 5.5 0 1 0 5.5 5.5"/></svg>';
@@ -88,10 +89,6 @@
   function esc(s) {
     return s.replace(/&/g, "&amp;").replace(/</g, "&lt;");
   }
-  // A finished "@Name" in the typed text is a chip, as in the app's composer.
-  function rich(s) {
-    return esc(s).replace(/@(Codex|Antigravity)\b/g, '<span class="ask-chip ask-chip--agent">@$1</span>');
-  }
   function chipHtml(a) {
     return a.chips.map(function (c) { return '<span class="ask-chip">' + esc(c) + "</span>"; }).join("");
   }
@@ -100,19 +97,17 @@
     Object.keys(scenes).forEach(function (name) {
       var el = scenes[name];
       if (name === a.scene) return;
-      el.classList.remove("is-shown", "is-on", "is-done");
+      el.classList.remove("is-shown", "is-on", "is-working", "is-done");
       el.hidden = true;
     });
     var el = scenes[a.scene];
-    if (fresh) el.classList.remove("is-done");
+    if (fresh) el.classList.remove("is-working", "is-done");
     el.hidden = false;
     void el.offsetWidth; // let the fade start from 0
     el.classList.add("is-shown");
     tabs.forEach(function (t) {
       var on = t.getAttribute("data-scene") === a.scene;
       t.setAttribute("aria-pressed", on ? "true" : "false");
-      // The notes tab opens with its ask and then stays, like any opened file.
-      if (on) t.hidden = false;
       // Keep the active tab in view inside its strip (never scrolls the page).
       if (on && t.parentNode) {
         var strip = t.parentNode;
@@ -159,23 +154,24 @@
     box.classList.add("is-sending");
     later(160, function () {
       box.classList.remove("is-sending");
-      add("ask-msg--you", chipHtml(a) + "<span>" + rich(a.ask) + "</span>");
+      add("ask-msg--you", chipHtml(a) + "<span>" + esc(a.ask) + "</span>");
       chips.textContent = "";
       text.textContent = "";
       composer(true);
       box.setAttribute("data-typing", "false");
       later(520, function () {
         var row = add("ask-msg--work is-running", SPIN + "<span>" + esc(a.work) + "</span>");
+        scenes[a.scene].classList.add("is-working");
         var peer = peerOf(a);
         if (peer) peer.classList.add("is-busy");
-        later(peer ? 1900 : 1100, function () {
+        later(peer ? 1700 : 1300, function () {
           if (peer) peer.classList.remove("is-busy");
           row.classList.remove("is-running");
           row.innerHTML = CHECK + "<span>" + esc(a.work) + "</span>";
           scenes[a.scene].classList.add("is-done");
           later(380, function () {
             add("ask-msg--reply", esc(a.reply));
-            later(4200, function () { play((i + 1) % asks.length); }, true);
+            later(3400, function () { play((i + 1) % asks.length); }, true);
           });
         });
       });
@@ -183,7 +179,7 @@
   }
 
   function type(a, n) {
-    text.innerHTML = rich(a.ask.slice(0, n));
+    text.innerHTML = esc(a.ask.slice(0, n));
     if (n < a.ask.length) later(24 + Math.random() * 30, function () { type(a, n + 1); });
     else later(520, function () { send(a); });
   }
@@ -192,6 +188,7 @@
   // the answer, the change.
   function play(index) {
     i = index;
+    markVerb(i);
     var a = asks[i];
     var el = scenes[a.scene];
     var same = !el.hidden && el.classList.contains("is-on");
@@ -216,11 +213,12 @@
   // The finished state of one ask, with no motion.
   function show(index) {
     i = index;
+    markVerb(i);
     var a = asks[i];
     showScene(a, true);
-    scenes[a.scene].classList.add("is-on", "is-done");
+    scenes[a.scene].classList.add("is-on", "is-working", "is-done");
     log.textContent = "";
-    add("ask-msg--you", chipHtml(a) + "<span>" + rich(a.ask) + "</span>");
+    add("ask-msg--you", chipHtml(a) + "<span>" + esc(a.ask) + "</span>");
     add("ask-msg--work", CHECK + "<span>" + esc(a.work) + "</span>");
     add("ask-msg--reply", esc(a.reply));
     chips.textContent = "";
@@ -245,42 +243,26 @@
     });
   });
 
+  verbs.forEach(function (v) {
+    v.addEventListener("click", function () {
+      for (var k = 0; k < asks.length; k++) {
+        if (asks[k].verb !== v.getAttribute("data-verb")) continue;
+        run++;
+        settle();
+        if (calm) { show(k); slideshow(); } else play(k);
+        return;
+      }
+    });
+  });
+  markVerb(0);
+
   // The page ships with the first ask written in the composer, so it reads
   // without JS; with JS that ask plays from the top.
   if (calm) { show(0); slideshow(); }
   else {
     then.textContent = asks[0].then;
+    scenes[asks[0].scene].classList.remove("is-working", "is-done");
     composer(false);
-    later(900, function () { type(asks[0], asks[0].ask.length); });
+    later(350, function () { type(asks[0], asks[0].ask.length); });
   }
-})();
-
-/* The capture tour: a list of four kinds of work beside one capture. The
-   captures share one place and cross-fade; arrow keys move through the list.
-   Without JS all four show, stacked. */
-(function () {
-  "use strict";
-  var tour = document.getElementById("tour");
-  if (!tour) return;
-  var tabs = Array.prototype.slice.call(tour.querySelectorAll("[role=tab]"));
-  tour.classList.add("tour--js");
-  function pick(tab, focus) {
-    tabs.forEach(function (t) {
-      var on = t === tab;
-      t.setAttribute("aria-selected", on ? "true" : "false");
-      t.tabIndex = on ? 0 : -1;
-      var panel = document.getElementById(t.getAttribute("aria-controls"));
-      if (panel) panel.classList.toggle("is-active", on);
-    });
-    if (focus) tab.focus();
-  }
-  tabs.forEach(function (t, k) {
-    t.addEventListener("click", function () { pick(t); });
-    t.addEventListener("keydown", function (e) {
-      var d = e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 0;
-      if (!d) return;
-      e.preventDefault();
-      pick(tabs[(k + d + tabs.length) % tabs.length], true);
-    });
-  });
 })();

@@ -36,9 +36,49 @@
 //! remove and the daemon's exit reach it too.
 //!
 //! What the host can't stop: a program that leaves its process group
-//! (`setsid`, a double fork) outlives the group's SIGKILL; its CPU is still
-//! bounded by `ulimit -t`, and the host stops reading its output after the
-//! grace, never holding a task for it.
+//! (`setsid`, a double fork, a daemon) outlives the group's SIGKILL; its
+//! CPU is still bounded by `ulimit -t`, and the host stops reading its
+//! output after the grace, never holding a task for it. `ssh -f` is one:
+//! it daemonizes into a session of its own after signing in, with or
+//! without `keep`, so a plugin that runs ssh can leave a master running
+//! whether or not its program says `keeps`. Neither a missing `keeps` line
+//! nor the end of a job is a guarantee that nothing of it still runs.
+//!
+//! Two things a program may declare and a job may then ask for:
+//!
+//! - **`asks` / `ask`:** the program may ask the user a question
+//!   (`SSH_ASKPASS`), shown in the plugin's own view: `asks.rs`. Only the
+//!   user's own copy on the PATH (or a declared usual folder) may ask, never
+//!   one of the plugin's tools: the plugin would have chosen the binary
+//!   that reads the answer.
+//! - **`keeps` / `keep`:** the program may leave something running after it
+//!   ends (an ssh master and its `ProxyJump` child). Such a job runs without
+//!   `ulimit -t` and `nice`/`ionice` (a connection that outlives the job
+//!   must not inherit a CPU limit sized for it, nor idle priority), writes
+//!   its output straight to its two log files (so nothing it leaves behind
+//!   holds a pipe the host reads, or dies of SIGPIPE when the host stops
+//!   reading: the files are capped by `ulimit -f`, 256 MiB each, which what
+//!   it leaves inherits, not `LOG_MAX`; what it leaves may write there and
+//!   hold them open, so a log on NFS that `output::prune_oldest` removes can
+//!   linger as `.nfs*` until it exits, and its bytes are counted against the
+//!   quota at the plugin's next job), and when it exits by itself with
+//!   status 0 within its wall time the host leaves its process group alone.
+//!   A timeout, a cancel, a switch-off, a block or the daemon stopping while
+//!   the job runs still stop the job's group as above.
+//!
+//!   What it left behind has no wall time and no CPU limit. The host keeps
+//!   the group's id (at most `KEPT_MAX` a plugin: a keep job past that is
+//!   refused) and ends that group (SIGTERM, SIGKILL after `TERM_GRACE`) when
+//!   the plugin is blocked, untrusted or removed. Switching the plugin off in
+//!   a workspace leaves it: a connection the user opened is shared by the
+//!   plugin's views in every project on this host, and a view switch must not
+//!   drop it. The daemon stopping leaves it too (an update or a restart must
+//!   not sign the user out), and a new daemon doesn't know it: a block after
+//!   a restart can't reach it. A process that left the group (`ssh -f`'s
+//!   master, above) is reached only through what stays in it: with
+//!   `ProxyJump` the hop stays, and ending it ends the master's connection;
+//!   a direct master is outside the host's reach. On a cluster the Slurm
+//!   job's end reaches all of it.
 //!
 //! On Windows there is no shell between the host and the program at all:
 //! the program runs directly in a Job Object that carries the limits
@@ -46,7 +86,11 @@
 //! per-file size or I/O priority limit exists there), the environment is
 //! the daemon's own, and a stop has no SIGTERM, so the job is killed at
 //! once: a grace nothing was told about would only delay it. A job's
-//! processes can't leave it.
+//! processes can't leave it. A `keep` job's Job Object carries only the
+//! memory limit, its output goes straight to its log files as on Unix
+//! (with no 256 MiB cap: Windows has no per-file limit), and what it left
+//! is the kept Job Object, ended at once on a block, an untrust or a
+//! remove.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -64,8 +108,10 @@ use crate::AppState;
 const RUNNING_MAX: usize = 2;
 const WAITING_MAX: usize = 8;
 const WALL_DEFAULT: u64 = 60;
-const WALL_MAX: u64 = 600;
+pub(crate) const WALL_MAX: u64 = 600;
 const TERM_GRACE: Duration = Duration::from_secs(5);
+/// Process groups a plugin's `keep` jobs may leave running at once.
+pub(crate) const KEPT_MAX: usize = 4;
 /// How long a job's output is still read after its group is gone.
 const DRAIN_GRACE: Duration = Duration::from_secs(5);
 /// Address space, in KiB (`ulimit -v`).
@@ -147,6 +193,12 @@ struct Spec {
     /// `tool:<id>`: this plugin's own copy even when the user has one.
     #[serde(default)]
     prefer: Option<String>,
+    /// The program may ask the user (it declares `asks`).
+    #[serde(default)]
+    ask: bool,
+    /// The program may leave something running (it declares `keeps`).
+    #[serde(default)]
+    keep: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -176,6 +228,8 @@ pub(crate) struct Job {
     stdin_bytes: usize,
     /// Its process tree once it runs (None before): what `kill_all` stops.
     group: TreeSlot,
+    /// Its question to the user, for a job that says `ask`.
+    asker: Option<super::asks::Asker>,
 }
 
 #[derive(Clone)]
@@ -201,6 +255,8 @@ struct Launch {
     stdin: Option<Vec<u8>>,
     wall: Duration,
     output: PathBuf,
+    /// It may leave something running (`keep`): see the module header.
+    keep: bool,
 }
 
 impl Job {
@@ -234,11 +290,76 @@ impl Job {
             "duration_ms": s.duration_ms,
             "stdout": format!("output:.jobs/{}/stdout.log", self.id),
             "stderr": format!("output:.jobs/{}/stderr.log", self.id),
+            // Whether its program waits on the user now (never the question
+            // or an answer: those are the user's, in the plugin's view).
+            "asking": self.asker.as_ref().is_some_and(|a| a.asking()),
         })
+    }
+
+    /// What windows get (the `job` frame, the status route): `json` and the
+    /// pending question's text, never an answer.
+    pub(crate) fn json_for_windows(&self) -> Value {
+        let mut v = self.json();
+        v["question"] = self
+            .asker
+            .as_ref()
+            .map_or(Value::Null, |a| a.question_json(&self.program));
+        v
     }
 
     pub(crate) fn is_done(&self) -> bool {
         self.status().state == State::Done
+    }
+
+    pub(crate) fn asker(&self) -> Option<&super::asks::Asker> {
+        self.asker.as_ref()
+    }
+
+    pub(crate) fn program(&self) -> &str {
+        &self.program
+    }
+
+    pub(crate) fn done_rx(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.done.subscribe()
+    }
+}
+
+/// Tests only: a running `ssh` job as the wire fixtures pin it, with a
+/// pending sign-in question when `asking`.
+#[cfg(test)]
+pub(crate) fn sample_job(asking: bool) -> Job {
+    let (done, _) = tokio::sync::watch::channel(false);
+    let asker = super::asks::Asker::new();
+    if asking {
+        asker.ask_for_tests("(user@hpc-a) Password:", "", "ssh");
+    }
+    Job {
+        id: "j-0123456789".into(),
+        plugin: "hpc".into(),
+        workspace: "w1".into(),
+        program: "ssh".into(),
+        from: "path".into(),
+        label: "Connect to hpc-a".into(),
+        priority: Priority::User,
+        seq: 1,
+        status: Mutex::new(Status {
+            state: State::Running,
+            exit: None,
+            timed_out: false,
+            cancelled: false,
+            error: None,
+            queued_ms: 1_700_000_000_000,
+            started_ms: Some(1_700_000_000_100),
+            finished_ms: None,
+            started: None,
+            duration_ms: 0,
+        }),
+        done,
+        cancel: tokio::sync::Notify::new(),
+        launch: Mutex::new(None),
+        stdin_bytes: 0,
+        group: Mutex::new(None),
+        asker: Some(asker),
     }
 }
 
@@ -282,6 +403,20 @@ struct Inner {
     live: HashMap<String, Arc<Job>>,
     finished: VecDeque<Arc<Job>>,
     setups: Vec<Arc<Setup>>,
+    /// Process trees (groups; Job Objects on Windows) `keep` jobs left
+    /// running, by plugin (≤ `KEPT_MAX` each): what a block, an untrust or a
+    /// remove ends.
+    kept: HashMap<String, Vec<Arc<chimaera_core::proc::ProcessTree>>>,
+}
+
+/// `plugin`'s kept trees that still run (the gone ones dropped).
+fn kept_alive<'a>(
+    kept: &'a mut HashMap<String, Vec<Arc<chimaera_core::proc::ProcessTree>>>,
+    plugin: &str,
+) -> &'a mut Vec<Arc<chimaera_core::proc::ProcessTree>> {
+    let trees = kept.entry(plugin.to_string()).or_default();
+    trees.retain(|t| t.alive());
+    trees
 }
 
 impl Jobs {
@@ -322,6 +457,59 @@ impl Jobs {
         }
     }
 
+    /// A `keep` job of `plugin` left `tree` running: kept, unless the
+    /// plugin already keeps `KEPT_MAX` (then it is ended now).
+    fn keep_group(&self, plugin: &str, tree: Arc<chimaera_core::proc::ProcessTree>) -> bool {
+        if !tree.alive() {
+            return true;
+        }
+        let mut inner = crate::lock(&self.inner);
+        let trees = kept_alive(&mut inner.kept, plugin);
+        if trees.len() < KEPT_MAX {
+            trees.push(tree);
+            return true;
+        }
+        drop(inner);
+        tree.kill();
+        false
+    }
+
+    /// How many groups `plugin`'s `keep` jobs left that still run.
+    #[cfg(test)]
+    pub(crate) fn kept_count(&self, plugin: &str) -> usize {
+        kept_alive(&mut crate::lock(&self.inner).kept, plugin).len()
+    }
+
+    /// End every tree `plugin`'s `keep` jobs left (a block, an untrust, a
+    /// remove): SIGTERM now (an ssh master removes its socket), SIGKILL
+    /// after `TERM_GRACE`; Windows, with no polite signal for a tree, ends
+    /// it now. A tree already gone is fine.
+    fn end_kept(&self, plugin: &str) {
+        let trees = crate::lock(&self.inner)
+            .kept
+            .remove(plugin)
+            .unwrap_or_default();
+        if trees.is_empty() {
+            return;
+        }
+        tracing::info!(
+            plugin,
+            groups = trees.len(),
+            "ending what a plugin's jobs kept running"
+        );
+        for tree in &trees {
+            if !tree.terminate() {
+                tree.kill();
+            }
+        }
+        tokio::spawn(async move {
+            tokio::time::sleep(TERM_GRACE).await;
+            for tree in trees {
+                tree.kill();
+            }
+        });
+    }
+
     /// Record a job's end and move it to the finished ring.
     fn finish(
         &self,
@@ -348,6 +536,10 @@ impl Jobs {
             inner.finished.pop_front();
         }
         drop(inner);
+        // Its question goes with it (the helper hears "cancelled").
+        if let Some(asker) = &job.asker {
+            asker.end();
+        }
         // `send` drops the value when no one has subscribed yet, and a job
         // can end before its agent's call starts waiting on it.
         job.done.send_replace(true);
@@ -398,9 +590,14 @@ pub(crate) fn cancel(state: &Arc<AppState>, id: &str) {
     });
 }
 
-/// Stop every job of `plugin` and its tool setup steps (a hard block, an
-/// untrust, a remove), or only its jobs in `workspace` (switched off there).
+/// Stop every job of `plugin`, its tool setup steps and what its `keep`
+/// jobs left running (a hard block, an untrust, a remove), or only its jobs
+/// in `workspace` (switched off there: what it kept stays, see the module
+/// header).
 pub(crate) fn cancel_where(state: &Arc<AppState>, plugin: &str, workspace: Option<&str>) {
+    if workspace.is_none() {
+        state.plugin_platform.jobs.end_kept(plugin);
+    }
     let inner = crate::lock(&state.plugin_platform.jobs.inner);
     let ids: Vec<String> = inner
         .live
@@ -457,8 +654,13 @@ pub(crate) async fn wait(state: &AppState, plugin: &str, id: &str, limit: Durati
     ended.is_ok()
 }
 
+/// Tell the workspace's windows about `job` (its state, its question).
+pub(crate) fn push_frame(state: &AppState, job: &Job) {
+    frame(state, job);
+}
+
 fn frame(state: &AppState, job: &Job) {
-    let v = crate::ws::frames::plugin_job(job.json(), &job.plugin, &job.workspace);
+    let v = crate::ws::frames::plugin_job(job.json_for_windows(), &job.plugin, &job.workspace);
     state
         .plugin_runtime
         .push_event(&job.workspace, v.to_string());
@@ -861,10 +1063,22 @@ pub(crate) async fn start(
         return Err("a job spec is at most 5 MiB".into());
     }
     let spec: Spec = serde_json::from_str(spec).map_err(|e| format!("the job spec: {e}"))?;
-    if !m.programs.iter().any(|p| p.name == spec.program) {
+    let Some(decl) = m.programs.iter().find(|p| p.name == spec.program) else {
         return Err(format!(
             "{} is not one of {}'s declared programs ([[programs]])",
             spec.program, m.name
+        ));
+    };
+    if spec.ask && !decl.asks {
+        return Err(format!(
+            "{} may not ask the user: its [[programs]] entry doesn't say `asks = true`",
+            spec.program
+        ));
+    }
+    if spec.keep && decl.keeps.is_none() {
+        return Err(format!(
+            "{} may not leave anything running: its [[programs]] entry doesn't say `keeps`",
+            spec.program
         ));
     }
     if spec.args.len() > ARGS_MAX
@@ -946,6 +1160,14 @@ pub(crate) async fn start(
     );
     let (program, tool_bin) =
         resolve(state, m, &spec.program, spec.prefer.as_deref(), &path).await?;
+    // The program that hears the user's answer is the user's own, never a
+    // binary the plugin downloaded.
+    if let (true, Some((tool, _))) = (spec.ask, &tool_bin) {
+        return Err(format!(
+            "{} may ask the user only as this host's own copy on the PATH, not {tool}'s",
+            spec.program
+        ));
+    }
     let mut job_env: Vec<(String, String)> =
         env.iter().filter(|(k, _)| k != "PATH").cloned().collect();
     let job_path = match &tool_bin {
@@ -968,6 +1190,12 @@ pub(crate) async fn start(
     let jobs = &state.plugin_platform.jobs;
     let job = {
         let mut inner = crate::lock(&jobs.inner);
+        if spec.keep && kept_alive(&mut inner.kept, &m.id).len() >= KEPT_MAX {
+            return Err(format!(
+                "{} already keeps {KEPT_MAX} things running; end one first",
+                m.name
+            ));
+        }
         let waiting = inner.waiting.iter().filter(|j| j.plugin == m.id).count();
         if waiting >= WAITING_MAX {
             return Err(format!(
@@ -1014,9 +1242,11 @@ pub(crate) async fn start(
                 stdin,
                 wall,
                 output,
+                keep: spec.keep,
             })),
             stdin_bytes,
             group: Mutex::new(None),
+            asker: spec.ask.then(super::asks::Asker::new),
         });
         inner.live.insert(job.id.clone(), job.clone());
         inner.waiting.push(job.clone());
@@ -1094,9 +1324,17 @@ fn dispatch(state: &Arc<AppState>) {
 }
 
 /// The limits' preamble: POSIX `sh`, fixed text, the program and its
-/// arguments passed through as `"$0" "$@"` (nothing interpolated).
+/// arguments passed through as `"$0" "$@"` (nothing interpolated). A `keep`
+/// job's has no CPU limit and no `nice`/`ionice`: what it leaves running
+/// would inherit them.
 #[cfg(unix)]
-fn preamble(wall: Duration) -> String {
+fn preamble(wall: Duration, keep: bool) -> String {
+    if keep {
+        return format!(
+            "ulimit -v {AS_KB} 2>/dev/null; ulimit -f {FSIZE_BLOCKS} 2>/dev/null\n\
+             exec \"$0\" \"$@\""
+        );
+    }
     let cpu = wall.as_secs() + 30;
     format!(
         "ulimit -v {AS_KB} 2>/dev/null; ulimit -t {cpu} 2>/dev/null; ulimit -f {FSIZE_BLOCKS} 2>/dev/null\n\
@@ -1109,10 +1347,40 @@ fn preamble(wall: Duration) -> String {
 /// Run one job to its end (or its limit, or a cancel).
 async fn run(state: &Arc<AppState>, job: &Arc<Job>) {
     let jobs = &state.plugin_platform.jobs;
-    let Some(launch) = crate::lock(&job.launch).take() else {
+    let Some(mut launch) = crate::lock(&job.launch).take() else {
         jobs.finish(job, None, false, false, Some("nothing to run".into()));
         return;
     };
+    // An asking job's child gets the host's askpass helper (`asks.rs`).
+    if let Some(asker) = &job.asker {
+        let runtime = state.runtime_dir_later();
+        let link = tokio::task::spawn_blocking(move || super::asks::helper_link(&runtime()))
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+        match link {
+            Ok(link) => {
+                let add =
+                    super::asks::helper_env(&launch.env, &link, state.port, &job.id, asker.key());
+                // Windows names are one variable in any case.
+                let same = |a: &str, b: &str| {
+                    if cfg!(windows) {
+                        a.eq_ignore_ascii_case(b)
+                    } else {
+                        a == b
+                    }
+                };
+                launch.env.retain(|(k, _)| {
+                    !add.iter().any(|(a, _)| same(a, k)) && !same(k, "SSH_ASKPASS_PROMPT")
+                });
+                launch.env.extend(add);
+            }
+            Err(err) => {
+                jobs.finish(job, None, false, false, Some(err));
+                return;
+            }
+        }
+    }
     frame(state, job);
     let logs = {
         let dir = launch.output.clone();
@@ -1172,12 +1440,22 @@ async fn run(state: &Arc<AppState>, job: &Arc<Job>) {
         cancelled = outcome.cancelled,
         "plugin job ended"
     );
+    let refused = outcome
+        .kept
+        .is_some_and(|tree| !jobs.keep_group(&job.plugin, tree));
+    let error = if refused {
+        Some(format!(
+            "what it left running was ended: this plugin already keeps {KEPT_MAX}"
+        ))
+    } else {
+        outcome.error
+    };
     jobs.finish(
         job,
         outcome.exit,
         outcome.timed_out,
         outcome.cancelled,
-        outcome.error,
+        error,
     );
     let s = job.status();
     entry["exit"] = json!(s.exit);
@@ -1191,6 +1469,8 @@ async fn run(state: &Arc<AppState>, job: &Arc<Job>) {
 
 /// How a process ended.
 struct Outcome {
+    /// The process tree a `keep` job left running.
+    kept: Option<Arc<chimaera_core::proc::ProcessTree>>,
     exit: Option<i32>,
     timed_out: bool,
     cancelled: bool,
@@ -1206,11 +1486,19 @@ async fn run_process(
     out_file: std::fs::File,
     err_file: std::fs::File,
 ) -> Outcome {
+    let keep = launch.keep;
+    // A `keep` job's output goes straight to its files: what it leaves
+    // running holds no pipe of ours (see the module header).
+    let (stdout, stderr, files) = if keep {
+        (Stdio::from(out_file), Stdio::from(err_file), None)
+    } else {
+        (Stdio::piped(), Stdio::piped(), Some((out_file, err_file)))
+    };
     #[cfg(unix)]
     let mut cmd = {
         let mut cmd = tokio::process::Command::from(chimaera_core::proc::command("/bin/sh"));
         cmd.arg("-c")
-            .arg(preamble(launch.wall))
+            .arg(preamble(launch.wall, keep))
             .arg(&launch.program);
         cmd
     };
@@ -1226,8 +1514,8 @@ async fn run_process(
         } else {
             Stdio::null()
         })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(stdout)
+        .stderr(stderr)
         .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
@@ -1241,6 +1529,7 @@ async fn run_process(
         Ok(child) => child,
         Err(err) => {
             return Outcome {
+                kept: None,
                 exit: None,
                 timed_out: false,
                 cancelled: false,
@@ -1254,11 +1543,13 @@ async fn run_process(
         .map(Arc::new);
     #[cfg(windows)]
     {
+        // A `keep` job's tree gets no CPU limit and no low priority: what
+        // it leaves running stays in the job and would inherit them.
         let limited = group.as_ref().is_some_and(|tree| {
             tree.limit(chimaera_core::proc::JobLimits {
                 memory_bytes: Some(AS_KB * 1024),
-                cpu_seconds: Some(launch.wall.as_secs() + 30),
-                below_normal_priority: true,
+                cpu_seconds: (!keep).then(|| launch.wall.as_secs() + 30),
+                below_normal_priority: !keep,
             })
             .is_ok()
         });
@@ -1280,6 +1571,7 @@ async fn run_process(
                 "could not be given its limits"
             };
             return Outcome {
+                kept: None,
                 exit: None,
                 timed_out: false,
                 cancelled: false,
@@ -1296,8 +1588,10 @@ async fn run_process(
             let _ = stdin.write_all(&bytes).await;
         }));
     }
-    tasks.push(copy_capped(child.stdout.take(), out_file));
-    tasks.push(copy_capped(child.stderr.take(), err_file));
+    if let Some((out_file, err_file)) = files {
+        tasks.push(copy_capped(child.stdout.take(), out_file));
+        tasks.push(copy_capped(child.stderr.take(), err_file));
+    }
     // Whether the tree was asked to stop: never on Windows, which has no
     // polite signal for it.
     let terminate = || group.as_ref().is_some_and(|g| g.terminate());
@@ -1334,15 +1628,21 @@ async fn run_process(
             }
         }
     };
-    // Whatever the program left behind in its group goes too.
-    kill();
-    // The job handle is let go with the job (a group id needs no closing).
+    // Whatever the program left behind in its group goes too, unless it
+    // may keep it (`keep`) and ended by itself, cleanly, in time.
+    let kept = keep && !timed_out && !cancelled && status.is_some_and(|s| s.success());
+    if !kept {
+        kill();
+    }
+    // The job handle is let go with the job (a group id needs no closing);
+    // a kept tree's handle moves to the kept list.
     #[cfg(windows)]
     if let Some(slot) = group_slot {
         *crate::lock(slot) = None;
     }
     settle(tasks, DRAIN_GRACE).await;
     Outcome {
+        kept: if kept { group } else { None },
         exit: status.and_then(|s| s.code()),
         timed_out,
         cancelled,
@@ -1475,6 +1775,7 @@ async fn setup_step(
         stdin: None,
         wall: Duration::from_secs(WALL_MAX),
         output: cwd.to_path_buf(),
+        keep: false,
     };
     tracing::info!(plugin = %m.id, %program, "plugin tool setup step");
     let outcome = run_process(launch, Some(&setup.cancel), Some(&setup.group), out, err).await;
@@ -1544,7 +1845,7 @@ pub(crate) async fn status_route(
     use axum::response::IntoResponse;
     match state.plugin_platform.jobs.get(&id) {
         Some(job) if job.workspace == ws => {
-            let mut v = job.json();
+            let mut v = job.json_for_windows();
             v["plugin"] = json!(job.plugin);
             axum::Json(v).into_response()
         }
@@ -1742,6 +2043,7 @@ mod tests {
             stdin: None,
             wall: Duration::from_secs(1),
             output: dir.clone(),
+            keep: false,
         };
         let started = Instant::now();
         let outcome = run_process(
@@ -1821,6 +2123,7 @@ mod tests {
             stdin: None,
             wall: Duration::from_secs(600),
             output: dir.clone(),
+            keep: false,
         };
         let cancel = tokio::sync::Notify::new();
         let slot: TreeSlot = Mutex::new(None);
@@ -1870,12 +2173,76 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A `keep` job that exits cleanly leaves its Job Object running, kept
+    /// for its plugin, and a block ends it.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_windows_keep_job_leaves_its_tree_until_the_plugin_is_blocked() {
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-jobs-keep-{}-{}",
+            std::process::id(),
+            &chimaera_core::generate_token()[..8]
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("left.pid");
+        let script = format!(
+            "$g = Start-Process -PassThru -NoNewWindow -FilePath ping.exe -ArgumentList '-n','120','127.0.0.1'; \
+             Set-Content -Path '{}' -Value $g.Id; exit 0",
+            pid_file.display()
+        );
+        let launch = Launch {
+            program: PathBuf::from("powershell.exe"),
+            args: vec![
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-Command".into(),
+                script,
+            ],
+            cwd: dir.clone(),
+            env: std::env::vars().collect(),
+            stdin: None,
+            wall: Duration::from_secs(60),
+            output: dir.clone(),
+            keep: true,
+        };
+        let outcome = run_process(
+            launch,
+            None,
+            None,
+            tempfile_for("keep-out"),
+            tempfile_for("keep-err"),
+        )
+        .await;
+        assert_eq!(outcome.exit, Some(0), "{:?}", outcome.error);
+        let tree = outcome.kept.expect("a clean keep job leaves its tree");
+        let left: u32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(chimaera_core::proc::pid_alive(left));
+        let jobs = Jobs::default();
+        assert!(jobs.keep_group("p", tree));
+        assert_eq!(jobs.kept_count("p"), 1);
+        jobs.end_kept("p");
+        assert_eq!(jobs.kept_count("p"), 0);
+        let gone = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            !chimaera_core::proc::pid_alive(left)
+        });
+        assert!(gone, "what the job kept outlived the block");
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_preamble_never_interpolates_the_program() {
-        let p = preamble(Duration::from_secs(60));
+        let p = preamble(Duration::from_secs(60), false);
         assert!(p.contains("ulimit -t 90"));
         assert!(p.contains(r#""$0" "$@""#));
         assert!(!p.contains("{"));
+        // A job that may leave a connection behind: no CPU limit, no nice.
+        let k = preamble(Duration::from_secs(60), true);
+        assert!(!k.contains("ulimit -t") && !k.contains("nice"), "{k}");
+        assert!(k.contains("ulimit -v") && k.contains(r#"exec "$0" "$@""#));
     }
 }

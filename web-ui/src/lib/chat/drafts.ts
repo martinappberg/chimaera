@@ -12,13 +12,21 @@
 import type { ImageAttachment } from "./images";
 import { writable } from "svelte/store";
 
+/** A reply tag saved with a draft: its short form, the whole text it stands
+ *  for and, for a quoted passage, the session it was selected in (`from`). */
+export interface DraftTag {
+  short: string;
+  whole: string;
+  from?: string;
+}
+
 export interface Draft {
   text: string;
   images: ImageAttachment[];
   /** The reply tags the text holds as short forms, each with the whole text
    *  it stands for (`replyTags.ts`): saved beside the text, so a reloaded
    *  draft reads exactly as it was left. */
-  tags?: { short: string; whole: string }[];
+  tags?: DraftTag[];
 }
 
 const drafts = new Map<string, Draft>();
@@ -108,7 +116,7 @@ function storeText(sessionId: string, text: string): boolean {
   }
 }
 
-function storeTags(sessionId: string, tags: { short: string; whole: string }[]): void {
+function storeTags(sessionId: string, tags: DraftTag[]): void {
   try {
     const key = TAGS_PREFIX + sessionId;
     const value = tags.length === 0 ? null : JSON.stringify(tags.slice(0, MAX_TAGS));
@@ -121,12 +129,13 @@ function storeTags(sessionId: string, tags: { short: string; whole: string }[]):
   }
 }
 
-function storedTags(sessionId: string): { short: string; whole: string }[] {
+function storedTags(sessionId: string): DraftTag[] {
   try {
     const raw: unknown = JSON.parse(sessionStorage.getItem(TAGS_PREFIX + sessionId) ?? "[]");
     if (!Array.isArray(raw)) return [];
     return raw
-      .filter((t): t is { short: string; whole: string } => typeof t?.short === "string" && typeof t?.whole === "string")
+      .filter((t): t is DraftTag => typeof t?.short === "string" && typeof t?.whole === "string")
+      .map((t) => (typeof t.from === "string" ? { short: t.short, whole: t.whole, from: t.from } : { short: t.short, whole: t.whole }))
       .slice(0, MAX_TAGS);
   } catch {
     return [];
@@ -151,7 +160,7 @@ export function loadDraft(sessionId: string): Draft {
  *  avoiding synchronous WKWebView storage IPC on every keystroke. */
 const STORAGE_DEBOUNCE_MS = 250;
 const pendingTimers = new Map<string, ReturnType<typeof setTimeout>>();
-const pendingWrites = new Map<string, { text: string; images: ImageAttachment[]; tags: { short: string; whole: string }[] }>();
+const pendingWrites = new Map<string, { text: string; images: ImageAttachment[]; tags: DraftTag[] }>();
 let flushHooked = false;
 
 function ensureFlushListeners(): void {
@@ -194,7 +203,7 @@ function updateMemoryDraft(
   sessionId: string,
   text: string,
   images: ImageAttachment[],
-  tags: { short: string; whole: string }[],
+  tags: DraftTag[],
 ): void {
   if (text.length === 0 && images.length === 0) {
     drafts.delete(sessionId);
@@ -223,7 +232,7 @@ export function saveDraft(
   sessionId: string,
   text: string,
   images: ImageAttachment[],
-  tags: { short: string; whole: string }[] = [],
+  tags: DraftTag[] = [],
 ) {
   const timer = pendingTimers.get(sessionId);
   if (timer !== undefined) {
@@ -247,7 +256,7 @@ export function saveDraftLive(
   sessionId: string,
   text: string,
   images: ImageAttachment[],
-  tags: { short: string; whole: string }[] = [],
+  tags: DraftTag[] = [],
 ) {
   if (text.length === 0 && images.length === 0) {
     saveDraft(sessionId, text, images, tags);

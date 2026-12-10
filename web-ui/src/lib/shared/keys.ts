@@ -156,8 +156,8 @@ export const ACTIONS = [
   },
   {
     id: "mastermind",
-    label: "Mastermind",
-    description: "Open or close this window's Mastermind panel.",
+    label: "kai",
+    description: "Open or close kai, the workspace assistant.",
     def: "Mod+j",
   },
   {

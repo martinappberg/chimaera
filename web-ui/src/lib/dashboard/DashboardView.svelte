@@ -16,7 +16,6 @@
   import { onMount, untrack } from "svelte";
   import BrandMark from "../shared/BrandMark.svelte";
   import SessionGlyph from "../shared/SessionGlyph.svelte";
-  import { setMastermindPanelOpen } from "./mastermindPanelState.svelte";
   import OpenSection from "./OpenSection.svelte";
   import RunningSection from "./RunningSection.svelte";
   import TodoSection from "./TodoSection.svelte";
@@ -34,7 +33,6 @@
   import { agentKind, needsAttention, type Session, isMastermind } from "../workspace/sessions";
   import type { LayoutCtrl } from "../layout/dnd";
   import type { DashCtx } from "./dash";
-  import { getSetting } from "../settings/store.svelte";
   import { lastSeen, markSeen, timelineStore, type SeenMark } from "../workspace/timeline.svelte";
 
   interface Props {
@@ -77,8 +75,9 @@
   // A bound Mastermind counts as "something running" only while it is
   // enabled: then the page shows (with one honest line) instead of the
   // blank state.
-  const mastermindOn = $derived(getSetting("mastermind.enabled") === true);
-  const blank = $derived(nothingRunning && !(mastermindOn && dash.mastermind !== null));
+  // The workspace assistant floats over the window: it is not something
+  // running here, so a workspace with only it bound is still blank.
+  const blank = $derived(nothingRunning);
 
   // --- bounded warm chat stores (inline permission answering) -----------------
   //
@@ -258,13 +257,6 @@
       <div class="blank-actions">
         <button class="cta" onclick={dash.onNewAgent}>+ new agent</button>
         <button class="cta quiet" onclick={dash.onNewTerminal}>+ terminal</button>
-        {#if mastermindOn}
-          <button
-            class="cta quiet"
-            title="one agent that watches the whole workspace and delegates work"
-            onclick={() => setMastermindPanelOpen(true)}>+ mastermind</button
-          >
-        {/if}
       </div>
       {#if dash.recents.length > 0}
         <div class="blank-recents">

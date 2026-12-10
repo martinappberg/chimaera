@@ -499,6 +499,30 @@
     },
     {
       "frame": {
+        "line": 42,
+        "path": "/work/proj/src/align.py",
+        "session_id": "s-chat1",
+        "target": null,
+        "type": "assistant_show",
+        "workspace_id": "w1"
+      },
+      "name": "assistant_show_file",
+      "note": "the workspace assistant opens a file for the user, at a line"
+    },
+    {
+      "frame": {
+        "line": null,
+        "path": null,
+        "session_id": "s-chat1",
+        "target": "s-chat2",
+        "type": "assistant_show",
+        "workspace_id": "w1"
+      },
+      "name": "assistant_show_session",
+      "note": "the workspace assistant brings a session's pane into view"
+    },
+    {
+      "frame": {
         "plugin": "latex",
         "type": "view",
         "view": "preview",
@@ -528,6 +552,63 @@
       },
       "name": "plugin_emit",
       "note": "a plugin's own event, host keys last"
+    },
+    {
+      "frame": {
+        "asking": false,
+        "cancelled": false,
+        "duration_ms": 0,
+        "error": null,
+        "exit": null,
+        "finished_ms": null,
+        "from": "path",
+        "id": "j-0123456789",
+        "label": "Connect to hpc-a",
+        "plugin": "hpc",
+        "program": "ssh",
+        "question": null,
+        "queued_ms": 1700000000000,
+        "started_ms": 1700000000100,
+        "state": "running",
+        "stderr": "output:.jobs/j-0123456789/stderr.log",
+        "stdout": "output:.jobs/j-0123456789/stdout.log",
+        "timed_out": false,
+        "type": "job",
+        "workspace": "w1"
+      },
+      "name": "plugin_job",
+      "note": "a plugin's job, running"
+    },
+    {
+      "frame": {
+        "asking": true,
+        "cancelled": false,
+        "duration_ms": 0,
+        "error": null,
+        "exit": null,
+        "finished_ms": null,
+        "from": "path",
+        "id": "j-0123456789",
+        "label": "Connect to hpc-a",
+        "plugin": "hpc",
+        "program": "ssh",
+        "question": {
+          "id": "q-0123456789ab",
+          "kind": "secret",
+          "program": "ssh",
+          "text": "(user@hpc-a) Password:"
+        },
+        "queued_ms": 1700000000000,
+        "started_ms": 1700000000100,
+        "state": "running",
+        "stderr": "output:.jobs/j-0123456789/stderr.log",
+        "stdout": "output:.jobs/j-0123456789/stdout.log",
+        "timed_out": false,
+        "type": "job",
+        "workspace": "w1"
+      },
+      "name": "plugin_job_asking",
+      "note": "a plugin's job whose program asks the user: the question, never an answer"
     },
     {
       "frame": {

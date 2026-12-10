@@ -81,6 +81,11 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
   default, the Claude desktop app's column) sets the transcript column, its composer and trays, and the
   rendered Markdown column (plus its padding) on every chat surface; a narrower pane still fits its
   space. It used to cap a 48em column, so any value above 48em did nothing.
+- **Chat activity & thinking display.** `chat.activityView` (Chat › Activity & Thinking Display,
+  client-scoped, default `compact`) chooses between **Compact** (one steady line with live action
+  labels and headings/token progress while thinking), **Summary** (adds a paced live thinking
+  clause), and **Detailed** (inline live thought previews and unfolded trailing tool groups); also
+  pickable from Chat options (`…`).
 - **Newer surfaces are represented.** `dashboard.landing` controls the workspace landing and
   `dashboard.cardDensity` picks cards or rows for the dashboard's running agents (Auto and Compact:
   one row each that unfolds to its task list; Comfortable: a card each). Under Agents, `agents.openItems.enabled` (default on) offers chats the `open_items` tool
@@ -88,10 +93,10 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
   on: conversations started under an agent and shown under it in the rail, the `suggest_thread`
   card, the composer's thread button and send to parent; off, the rail is flat and nothing new
   nests, while what is already nested keeps its record
-  ([agents.md](agents.md#threads--conversations-under-an-agent)), and `mastermind.enabled` (default off) turns the
-  Mastermind on ([dashboard.md](dashboard.md#the-mastermind-panel)); all three are daemon-read, and
-  `mastermind.enabled` and `keys.mastermind` are not shown in Settings while the Mastermind is
-  off (`settings/gates.ts`; the retired Mastermind is switched on only in the settings file). Mastermind's
+  ([agents.md](agents.md#threads--conversations-under-an-agent)), and `mastermind.enabled` (titled **kai, the workspace assistant**, default on) is the one switch of the
+  workspace assistant ([assistant.md](assistant.md)); all three are daemon-read, and
+  `keys.mastermind` is not shown in Settings while the assistant is
+  off (`settings/gates.ts`; the switch itself always shows). Mastermind's
   agent/mode are workspace state edited in its setup card, while Environment preludes remain scoped
   records rather than being flattened into global preferences.
 - **Keyboard lists the app menu's own chords too.** Below the rebindable `keys.*` rows, the

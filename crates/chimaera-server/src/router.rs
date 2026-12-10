@@ -228,6 +228,12 @@ pub(crate) fn app(state: Arc<AppState>) -> Router {
             "/workspaces/{id}/jobs/{job}",
             get(plugins::jobs::status_route).delete(plugins::jobs::cancel_route),
         )
+        // A job's question to the user (`plugins::asks`): what the plugin's
+        // `signin` node draws, and the user's answer.
+        .route(
+            "/workspaces/{id}/plugins/{pid}/jobs/{job}/question",
+            get(plugins::asks::question_route).post(plugins::asks::answer_route),
+        )
         // What each agent CLI reports it has here (asked of the agents).
         .route(
             "/workspaces/{id}/agent-plugins",
@@ -503,6 +509,10 @@ pub(crate) fn app(state: Arc<AppState>) -> Router {
         // Same key-in-URL auth story as agent-events: claude's MCP client
         // cannot know the daemon bearer token.
         .route("/mcp/{id}", post(mcp::mcp))
+        // A plugin job's askpass helper (`plugins::asks`): it can't know the
+        // daemon token, so the job's own random key (its bearer) authorizes
+        // it, for that job only.
+        .route("/plugin-askpass/{job}", post(plugins::asks::helper_route))
         .with_state(state.clone());
 
     // The WS routes stay outside the bearer-header middleware: browsers cannot

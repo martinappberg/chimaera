@@ -44,9 +44,12 @@ export type TitleBarRole = "top" | "corner" | null;
  * Which panes' tab strips make up the title bar row: every pane touching the
  * stage's top edge, and the one in its top-right corner, under the window
  * buttons. A row split's children both touch the top; a column split's
- * first child does. The corner is `topRightPane`, the Mastermind icon's pane.
+ * first child does. The corner is `topRightPane`, unless a side panel docked
+ * at the window's right edge (kai's, `assistant/AssistantPanel.svelte`) holds
+ * it: then no pane is under the buttons, and that panel reserves the row's
+ * height at its own top.
  */
-export function titleBarPanes(root: LayoutNode): { top: Set<string>; corner: string } {
+export function titleBarPanes(root: LayoutNode, sidePanelHoldsCorner = false): { top: Set<string>; corner: string } {
   const top = new Set<string>();
   const walk = (node: LayoutNode): void => {
     if (node.type === "pane") {
@@ -59,7 +62,7 @@ export function titleBarPanes(root: LayoutNode): { top: Set<string>; corner: str
     }
   };
   walk(root);
-  return { top, corner: topRightPane(root).id };
+  return { top, corner: sidePanelHoldsCorner ? "" : topRightPane(root).id };
 }
 
 /** The role of `paneId` given the title bar's panes. */

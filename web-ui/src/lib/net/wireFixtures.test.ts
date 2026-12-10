@@ -24,6 +24,7 @@ import { EventsSocket, type EventsSocketHandlers } from "./events";
 import { decodeBrowserLinks, decodeBrowserRequest, type BrowserHello } from "./browserWire";
 import chatEvents from "./fixtures/wire/chat-events.json";
 import chatSocket from "./fixtures/wire/chat-socket.json";
+import { parseJobQuestion } from "../plugins/ui/signin";
 import eventsBus from "./fixtures/wire/events-bus.json";
 import ptySocket from "./fixtures/wire/pty-socket.json";
 import ptyTypes from "./fixtures/wire/pty-types.json";
@@ -444,6 +445,7 @@ describe("events-bus: /ws/events frames through EventsSocket", () => {
       onBrowserOpen: (open) => seen.push({ kind: "browser_open", detail: open }),
       onBrowserRequest: (req) => seen.push({ kind: "browser_request", detail: req }),
       onPluginReveal: (reveal) => seen.push({ kind: "plugin_reveal", detail: reveal }),
+      onAssistantShow: (show) => seen.push({ kind: "assistant_show", detail: show }),
       onStatus: () => {},
       onFatal: (message) => seen.push({ kind: "fatal", detail: message }),
     };
@@ -501,9 +503,25 @@ describe("events-bus: /ws/events frames through EventsSocket", () => {
           detail: expect.objectContaining({ plugin: "genomespy", view: "data", file: "reads/tp53.bam", args: {} }),
         },
       ]),
+    assistant_show_file: (seen) =>
+      expect(seen).toEqual([
+        {
+          kind: "assistant_show",
+          detail: { sessionId: "s-chat1", workspaceId: "w1", path: "/work/proj/src/align.py", line: 42, target: null },
+        },
+      ]),
+    assistant_show_session: (seen) =>
+      expect(seen).toEqual([
+        {
+          kind: "assistant_show",
+          detail: { sessionId: "s-chat1", workspaceId: "w1", path: null, line: null, target: "s-chat2" },
+        },
+      ]),
     plugin_view: (seen) => expect(seen).toEqual([{ kind: "platform", detail: "view" }]),
     plugin_surface: (seen) => expect(seen).toEqual([{ kind: "platform", detail: "surface" }]),
     plugin_emit: (seen) => expect(seen).toEqual([{ kind: "platform", detail: "plugin" }]),
+    plugin_job: (seen) => expect(seen).toEqual([{ kind: "platform", detail: "job" }]),
+    plugin_job_asking: (seen) => expect(seen).toEqual([{ kind: "platform", detail: "job" }]),
     error_unauthorized: (seen) => expect(seen).toEqual([{ kind: "fatal", detail: "unauthorized" }]),
   };
   /** A sessions frame reaches onSessions (and its browser links, when it
@@ -542,6 +560,22 @@ describe("events-bus: /ws/events frames through EventsSocket", () => {
       });
     }
   }
+  it("a job frame's question decodes for the signin node, and a running job has none", () => {
+    const asking = eventsBus.cases.find((c) => c.name === "plugin_job_asking")!.frame as Record<string, unknown>;
+    expect(parseJobQuestion(asking.question)).toEqual({
+      id: "q-0123456789ab",
+      kind: "secret",
+      text: "(user@hpc-a) Password:",
+      program: "ssh",
+    });
+    expect(asking.asking).toBe(true);
+    const running = eventsBus.cases.find((c) => c.name === "plugin_job")!.frame as Record<string, unknown>;
+    expect(parseJobQuestion(running.question)).toBeNull();
+    // Nothing on the wire carries an answer.
+    for (const c of eventsBus.cases.filter((c) => c.frame.type === "job")) {
+      expect(JSON.stringify(c.frame)).not.toMatch(/"answer"/);
+    }
+  });
   it("every browser_request case decodes, with its op's fields", () => {
     for (const c of eventsBus.cases.filter((c) => c.frame.type === "browser_request")) {
       const req = decodeBrowserRequest(c.frame);

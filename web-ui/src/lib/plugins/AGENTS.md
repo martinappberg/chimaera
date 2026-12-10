@@ -38,7 +38,7 @@ One line each; the full ownership per file is in the
 | `TrustDialog.svelte` | The trust prompt for a `TrustNeeded` 409; a curated ask has no warning or typed name. |
 | `references.ts` | Plugins' `references/1` as sources of the shared id registry. Its own chunk: App loads it once a plugin is on in the workspace (`referenceSourceLoader`), and it starts with a full read, so a frame before the load is not lost. |
 | `platform.ts` | The platform's client half: claims, actions, views, Turn on offers, Open with, the platform fetchers and tools, platform frames, opening views. |
-| `ui/` | `ui/1` screens: `UiNode`, `PluginScreen`, `DeckNode` + `deck.ts` (the `slides` node), `PluginTab`, `WebNode` + `webViews.svelte.ts` + `webCalls.ts`, `PluginFileGate` + `FileStatusChip`, `screen.ts`, `icons.ts`. |
+| `ui/` | `ui/1` screens: `UiNode`, `PluginScreen`, `DeckNode` + `deck.ts` (the `slides` node), `PluginTab`, `WebNode` + `webViews.svelte.ts` + `webCalls.ts`, `PluginFileGate` + `FileStatusChip`, `SigninNode` + `signin.ts` (the `signin` node: a job's question and the answer route), `screen.ts`, `icons.ts`. |
 | `editorMarks.ts` | A plugin's `diagnostics/1` as editor marks in `previews/CodeView.svelte`. |
 | `PluginTools.svelte` | A card's Tools section (program tools and data packs); `compact` in the setup panel. |
 | `PluginSettings.svelte` | One plugin's declared settings and output folder, on the card and in `settings/PluginsSettings.svelte`. |

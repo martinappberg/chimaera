@@ -198,10 +198,15 @@ pub(crate) fn prune_oldest(dir: &Path, rel: &Path, keep: usize) -> Result<(), St
     }
     entries.sort_by_key(|(mtime, _)| std::cmp::Reverse(*mtime));
     let mut left = WALK_MAX;
+    // One that can't go (a log a `keep` job's leftover still holds open on
+    // NFS, as `.nfs*`) doesn't stop the rest; the next prune tries again.
+    let mut first = None;
     for (_, name) in entries.into_iter().skip(keep) {
-        remove_entry(&folder, &name, &mut left).map_err(|e| io(rel, e))?;
+        if let Err(e) = remove_entry(&folder, &name, &mut left) {
+            first.get_or_insert_with(|| io(rel, e));
+        }
     }
-    Ok(())
+    first.map_or(Ok(()), Err)
 }
 
 /// The parent folder of `rel` beneath `root`, made on the way (never
@@ -518,10 +523,15 @@ mod win {
         }
         entries.sort_by_key(|(mtime, _)| std::cmp::Reverse(*mtime));
         let mut left = WALK_MAX;
+        // One that can't go (a log a `keep` job's leftover still holds open)
+        // doesn't stop the rest; the next prune tries again.
+        let mut first = None;
         for (_, name) in entries.into_iter().skip(keep) {
-            remove_entry(&folder, &name, &mut left).map_err(|e| io(rel, e))?;
+            if let Err(e) = remove_entry(&folder, &name, &mut left) {
+                first.get_or_insert_with(|| io(rel, e));
+            }
         }
-        Ok(())
+        first.map_or(Ok(()), Err)
     }
 
     /// The parent folder of `rel` beneath `root`, made on the way (never
@@ -1068,6 +1078,75 @@ mod tests {
         assert!(outside.join("keep.txt").exists());
         // Nothing there yet is fine.
         prune_oldest(&dir, Path::new("none"), 2).unwrap();
+    }
+
+    /// Windows: a log held open without delete sharing (what a `keep`
+    /// job's leftover holds) refuses its removal; the rest still goes.
+    #[cfg(windows)]
+    #[test]
+    fn one_entry_that_cant_go_doesnt_stop_the_rest_on_windows() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = temp("prune-stuck-win");
+        let jobs = dir.join(".jobs");
+        std::fs::create_dir_all(&jobs).unwrap();
+        let now = SystemTime::now();
+        for (i, name) in ["j-old", "j-stuck", "j-new"].iter().enumerate() {
+            let f = jobs.join(name);
+            std::fs::create_dir(&f).unwrap();
+            std::fs::write(f.join("stdout.log"), b"log").unwrap();
+            // FILE_WRITE_ATTRIBUTES, on the folder itself.
+            std::fs::OpenOptions::new()
+                .access_mode(0x100)
+                .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS)
+                .open(&f)
+                .unwrap()
+                .set_modified(now + Duration::from_secs(10 + i as u64 * 10))
+                .unwrap();
+        }
+        // Read and write sharing only: no delete.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2)
+            .open(jobs.join("j-stuck").join("stdout.log"))
+            .unwrap();
+        let refused = prune_oldest(&dir, Path::new(".jobs"), 1);
+        drop(held);
+        assert!(!jobs.join("j-old").exists(), "the rest still goes");
+        assert!(jobs.join("j-new").exists());
+        assert!(jobs.join("j-stuck").exists());
+        assert!(refused.is_err());
+    }
+
+    // A folder made unremovable by its mode bits.
+    #[cfg(unix)]
+    #[test]
+    fn one_entry_that_cant_go_doesnt_stop_the_rest() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp("prune-stuck");
+        let jobs = dir.join(".jobs");
+        std::fs::create_dir_all(&jobs).unwrap();
+        let now = SystemTime::now();
+        // Newest first: kept, then one whose log can't be removed (a held
+        // `.nfs*` stands in as a folder that refuses), then an old one.
+        for (i, name) in ["j-old", "j-stuck", "j-new"].iter().enumerate() {
+            let f = jobs.join(name);
+            std::fs::create_dir(&f).unwrap();
+            std::fs::write(f.join("stdout.log"), b"log").unwrap();
+            File::open(&f)
+                .unwrap()
+                .set_modified(now + Duration::from_secs(10 + i as u64 * 10))
+                .unwrap();
+        }
+        let stuck = jobs.join("j-stuck");
+        std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let refused = prune_oldest(&dir, Path::new(".jobs"), 1);
+        std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!jobs.join("j-old").exists(), "the rest still goes");
+        assert!(jobs.join("j-new").exists());
+        // As root nothing refuses; elsewhere the stuck one says so.
+        if stuck.exists() {
+            assert!(refused.is_err());
+        }
     }
 
     #[test]

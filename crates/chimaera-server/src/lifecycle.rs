@@ -176,6 +176,16 @@ pub async fn run(cfg: ServerConfig) -> anyhow::Result<()> {
     // does. Before the ledger restores anything: a restored session then
     // writes its files anew instead of losing them mid-sweep.
     crate::agents::sweep_runtime_files_at_start(state.runtime_dir_later()).await;
+    // Plugin jobs' askpass helper folders of daemons that are gone, for the
+    // same reason; before any job of this daemon can ask.
+    #[cfg(windows)]
+    {
+        let runtime = state.runtime_dir_later();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::plugins::asks::sweep_stale_at_start(&runtime())
+        })
+        .await;
+    }
     // Sessions' status line and SessionStart command run this build's own
     // copy under the builds folder, so replacing the shared binary under
     // them (another app's connect, a downgrade) can't break them. Placed and
@@ -374,6 +384,12 @@ pub async fn run(cfg: ServerConfig) -> anyhow::Result<()> {
     // Plugins' programs end with the daemon, their whole process groups (a
     // build is started again on the next save; nothing resumes it).
     state.plugin_platform.jobs.kill_all();
+    // Their askpass helper goes with them (Windows: nothing else removes it).
+    {
+        let runtime = state.runtime_dir_later();
+        let _ =
+            tokio::task::spawn_blocking(move || crate::plugins::asks::remove_own(&runtime())).await;
+    }
 
     // The refresher runs until here so a long stop tail never lets the
     // record age; it is fully stopped before the final write, which takes the

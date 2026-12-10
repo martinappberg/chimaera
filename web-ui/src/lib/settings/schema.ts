@@ -161,6 +161,7 @@ export type SettingsMap = {
   "daemon.restoreSessions": boolean;
   "chat.remoteControlAtStart": boolean;
   "chat.toolSummaries": boolean;
+  "chat.activityView": "compact" | "summary" | "detailed";
   "chat.codexSteering": "agent" | "next_step" | "immediate";
   "chat.newSessionModel": "remember" | "agent";
   "chat.resumeAfterRestart": boolean;
@@ -359,17 +360,17 @@ const DEFS = {
     default: true,
     scope: "daemon",
   },
-  // Retired from the UI for now, its code kept: off hides every way in (the
-  // panel, the pane-bar icon, the shortcut, Quick Open); the daemon reads it too.
+  // The workspace assistant (the Mastermind's binding and tools under the
+  // floating surface): one switch for the whole feature; the daemon reads it too.
   "mastermind.enabled": {
-    title: "Mastermind",
+    title: "kai, the workspace assistant",
     category: "Agents",
     description:
-      "One agent per workspace that sees every session and can direct the others.",
+      "A side chat for the workspace: it sees what you and your agents are doing, answers briefly, opens things, and can message or steer any agent.",
     type: "boolean",
-    default: false,
+    default: true,
     scope: "daemon",
-    note: "Needs “Agents can see and message each other”.",
+    note: "Needs “Agents can see and message each other”: with that off, the assistant is off too.",
   },
 
   // Claude Code's own switch, set per session through the generated
@@ -1000,6 +1001,20 @@ const DEFS = {
     default: true,
     scope: "daemon",
     note: "Applies to chat sessions started after the change.",
+  },
+  "chat.activityView": {
+    title: "Activity & Thinking Display",
+    category: "Chat",
+    description:
+      "Compact folds live and settled thinking and tool calls into one steady line with live action status and structured headings or token progress while thinking (no raw thought text until expanded). Summary adds a paced one-line live thinking clause for providers without headings. Detailed shows each live thought preview and tool group inline.",
+    type: "enum",
+    default: "compact",
+    options: [
+      { value: "compact", label: "Compact" },
+      { value: "summary", label: "Summary" },
+      { value: "detailed", label: "Detailed" },
+    ],
+    scope: "client",
   },
   "chat.resumeAfterRestart": {
     title: "Pick Up Interrupted Work After a Restart",

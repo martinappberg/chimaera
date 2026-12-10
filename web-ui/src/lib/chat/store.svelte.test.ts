@@ -2651,6 +2651,23 @@ describe("tool timing and prose honesty", () => {
       ["message", "Done."],
     ]);
   });
+
+  it("stamps thought durations across thinking_tokens and trailing phase boundaries", () => {
+    // Codex pattern: thinking_tokens(0) starts the reasoning item at 10s,
+    // summary lands at 17s, then tool call opens at 18s.
+    const store = foldAt([
+      [10_000, { type: "turn_started", turn_id: "t" }],
+      [10_000, { type: "thinking_tokens", tokens: 0 }],
+      [17_000, { type: "thought_chunk", turn_id: "t", text: "**Checking files**" }],
+      [18_000, { type: "tool_call", id: "x", kind: "read", title: "Read: a", status: "in_progress" }],
+    ]);
+    const thought = store.blocks[0];
+    expect(thought?.kind).toBe("thought");
+    if (thought?.kind === "thought") {
+      expect(thought.startedAtMs).toBe(10_000);
+      expect(thought.endedAtMs).toBe(18_000);
+    }
+  });
 });
 
 describe("ChatStore open items", () => {

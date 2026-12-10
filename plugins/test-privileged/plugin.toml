@@ -27,6 +27,8 @@ slot = "tab"
 
 [[programs]]
 name = "sh"
+asks = true
+keeps = "a stand-in process open after it ends"
 
 [[programs]]
 name = "echo"
@@ -37,6 +39,7 @@ name = "sleep"
 [[programs]]
 name = "fixture-tool"
 version = ["--version"]
+asks = true
 
 [[tools]]
 id = "fixture-tool"

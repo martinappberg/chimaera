@@ -18,7 +18,7 @@ export type InsertPlacement = "inline" | "line" | "block";
  *  before it reads the text), and where the caret goes — the draft's end,
  *  or the end of the inserted text's first line. */
 export interface InsertExtra {
-  tags?: { short: string; whole: string }[];
+  tags?: { short: string; whole: string; from?: string }[];
   /** Build the inserted text from the tags themselves, one per line with
    *  `trailing` after the first, using the short forms this composer gives
    *  them (the inserted text is then only the fallback). */

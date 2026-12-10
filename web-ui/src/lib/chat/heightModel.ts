@@ -2,7 +2,10 @@ import { FINISHED_FOLD_MIN } from "./activityFold";
 import { failureLines } from "./failureText";
 import { hookNotice } from "./hookNotice";
 import type { ChatBlock } from "./store.svelte";
+import { sentShownText } from "./replyTags";
 import { parseThreadContext } from "./threadContext";
+import { foldedLines } from "./userFold";
+import { parseAssistantMessage } from "../assistant/context";
 
 /**
  * A content-based height model for transcript blocks that are NOT mounted —
@@ -64,13 +67,18 @@ function isActivity(block: ChatBlock | null): boolean {
 }
 
 /** Where the unfolded trailing run of `blocks[start, end)` begins (`end`
- *  when there is none): the finished lines that end the stretch, else the
- *  thought and tool rows that do. Any other row settles the run before it,
- *  so nothing earlier is unfolded — the rule `foldSpans` renders. */
-export function unfoldedFrom(blocks: readonly ChatBlock[], start: number, end: number): number {
+ *  when there is none): the finished lines that end the stretch, else (in
+ *  detailed mode) the thought and tool rows that do. In compact mode, live
+ *  activity folds too, so only trailing finished lines remain unfolded. */
+export function unfoldedFrom(
+  blocks: readonly ChatBlock[],
+  start: number,
+  end: number,
+  compact = false,
+): number {
   let at = end;
   while (at > start && blocks[at - 1].kind === "finished") at--;
-  if (at < end) return at;
+  if (at < end || compact) return at;
   while (at > start && isActivity(blocks[at - 1])) at--;
   return at;
 }
@@ -96,11 +104,15 @@ export function blockWeight(
       // picture tiles (AttachmentStrip, 112px) sits above one with images.
       // A thread's context block draws as one closed line above the bubble
       // (none when the thread started without words of its own).
+      // A quoted passage is one pill whatever it quotes (`UserText`), and a
+      // long message shows only its first lines (`UserFold`).
       const context = block.origin === "thread" ? parseThreadContext(block.text) : null;
+      const words = (text: string) => foldedLines(textLines(sentShownText(text), charsPerLine * 0.75)) + 1.5;
       const bubble =
         context === null
-          ? textLines(block.text, charsPerLine * 0.75) + 1.5
-          : 1 + (context.body !== "" ? textLines(context.body, charsPerLine * 0.75) + 1.5 : 0);
+          ? // The assistant's chat shows the words after its context block.
+            words(parseAssistantMessage(block.text)?.body ?? block.text)
+          : 1 + (context.body !== "" ? words(context.body) : 0);
       return bubble + (block.attachmentPaths.length > 0 ? 5.5 : 0);
     }
     case "agent_message":

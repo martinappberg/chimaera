@@ -3,7 +3,8 @@
 Claude, Codex, Antigravity, Grok and Cursor chats, plus Claude/Codex terminals, can see which other agents
 are running and what they're doing, read one's recent work, and send them messages that
 actually arrive. The workspace **Mastermind** is part of it: the one coordinator the user
-appoints, whose messages carry direction. It is off by default (`mastermind.enabled`;
+appoints, whose messages carry direction. Since 2026-12-08 it is the
+[workspace assistant](assistant.md), on by default (`mastermind.enabled`;
 [below](#the-mastermind-inside-it)). Built into Chimaera (it replaced the Agent notes
 plugin), **on by default**, switchable off in Settings → Agents. Plan and wire contract:
 [docs/design/agent-communication-plan.md](../design/agent-communication-plan.md) (§12).
@@ -318,8 +319,8 @@ is not moved to the background: its result may be what the next step needs.
   gated by the Mastermind's own ask-first/auto mode, not the wake policy; to a claude
   terminal the hook carrier. Messages to it (`to: "mastermind"`) wake an auto-mode Mastermind
   and wait in the panel's inbox in ask-first mode.
-- **Off by default.** All of the above holds only while `mastermind.enabled` is on (Settings →
-  Agents → **Mastermind**, daemon scope, default off). Every agent-facing use reads the binding
+- **One switch.** All of the above holds only while `mastermind.enabled` is on (Settings →
+  Agents → **kai, the workspace assistant**, daemon scope, default on since 2026-12-08; [assistant.md](assistant.md)). Every agent-facing use reads the binding
   through one predicate, `crates/chimaera-server/src/workspaces.rs` `agent_mastermind`, which
   answers "none" while the setting is off. What a worker sees then: the comms paragraph and the
   `workspace_agents` / `message_agent` descriptions do not name a Mastermind; `to: "mastermind"`

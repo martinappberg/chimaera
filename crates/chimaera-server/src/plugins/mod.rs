@@ -55,6 +55,7 @@ use crate::AppState;
 pub(crate) mod active;
 pub(crate) mod activity;
 pub(crate) mod agent_install;
+pub mod asks;
 pub(crate) mod browser;
 pub mod capabilities;
 pub(crate) mod files;
