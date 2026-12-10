@@ -807,6 +807,11 @@ mod tests {
             ))
             .envs(launch.env.iter().map(|(k, v)| (k, v)))
             .env("PSExecutionPolicyPreference", "AllSigned")
+            // Under a PowerShell 7 parent (CI's shell) the inherited value
+            // names PowerShell 7's modules, and Windows PowerShell then
+            // cannot load the one `Get-ExecutionPolicy` lives in. Unset, it
+            // builds its own.
+            .env_remove("PSModulePath")
             .env("CHIMAERA_PRELUDE", &prelude)
             .env_remove("CHIMAERA_PRELUDE_DONE")
             .stdin(std::process::Stdio::null())
