@@ -8531,7 +8531,9 @@
     justify-content: center;
     width: 22px;
     height: 20px;
-    padding: 0 0 2px;
+    /* The χ's ink hangs below its line box's middle (a deep descender):
+       4px under it puts the ink's middle on the cog's, measured. */
+    padding: 0 0 4px;
     border-radius: 5px;
     color: var(--muted);
     font-family: "STIX Two Math", "Cambria Math", "Times New Roman", Georgia, serif;
