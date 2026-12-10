@@ -21,6 +21,7 @@
   import UiNode from "./UiNode.svelte";
   import DeckNode from "./DeckNode.svelte";
   import WebNode from "./WebNode.svelte";
+  import SigninNode from "./SigninNode.svelte";
   import Switch from "../../shared/Switch.svelte";
   import FileIcon from "../../shared/FileIcon.svelte";
   import { pluginIcon, UNKNOWN_ICON } from "./icons";
@@ -84,22 +85,32 @@
   // A form collects its fields' values; its submit sends them. A node's
   // type is fixed for its instance: children are keyed by position and
   // type, so a new tree with another node there mounts a new one.
-  const formCtx: FormCtx = $state({ values: {} });
+  const formCtx: FormCtx = $state({ values: {}, dirty: {} });
   const isForm = (n: { type: string }): boolean => n.type === "form";
   if (isForm(untrack(() => node))) provideForm(formCtx);
 
-  // An input's own value (seeded from the tree; a new tree reseeds it).
+  // An input's own value, seeded from the tree. A new tree reseeds it,
+  // except a field of a form the user changed and hasn't sent: what they
+  // typed stays (kept by `name` in the form, so it survives the field's
+  // node being drawn again).
   let inputValue = $state<unknown>(null);
   $effect(() => {
-    inputValue = node.value ?? (node.type === "toggle" ? false : "");
-    if (form !== undefined && typeof node.name === "string" && node.type !== "button") {
-      form.values[node.name] = inputValue;
+    const seeded = node.value ?? (node.type === "toggle" ? false : "");
+    const name = typeof node.name === "string" ? node.name : null;
+    if (form !== undefined && name !== null && node.type !== "button") {
+      const kept = untrack(() => form.dirty[name] === true);
+      inputValue = kept ? untrack(() => form.values[name]) : seeded;
+      if (!kept) form.values[name] = seeded;
+    } else {
+      inputValue = seeded;
     }
   });
   function setInput(v: unknown): void {
     inputValue = v;
-    if (form !== undefined && typeof node.name === "string") form.values[node.name] = v;
-    else if (node.action !== undefined) run(node.action, node.payload, { value: v });
+    if (form !== undefined && typeof node.name === "string") {
+      form.values[node.name] = v;
+      form.dirty[node.name] = true;
+    } else if (node.action !== undefined) run(node.action, node.payload, { value: v });
   }
 
   // `list` and `table` rows, with the pages the plugin's `query` adds.
@@ -555,6 +566,8 @@
   <div class="rich tall"><DeckNode {node} /></div>
 {:else if kind === "web"}
   <div class="rich tall web"><WebNode {node} /></div>
+{:else if kind === "signin"}
+  <SigninNode {node} />
 {:else if kind === "button"}
   {@render actionButton(node)}
 {:else if kind === "toggle"}
@@ -608,6 +621,8 @@
     class="form stack gap-m"
     onsubmit={(e) => {
       e.preventDefault();
+      // Sent: the tree the plugin draws next is what the fields show.
+      formCtx.dirty = {};
       run(node.action, node.payload, { form: { ...formCtx.values } });
     }}
   >

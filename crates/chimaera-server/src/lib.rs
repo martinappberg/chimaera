@@ -75,6 +75,10 @@ pub struct ServerConfig {
 
 pub use job_host::run as run_job_host;
 pub use lifecycle::run;
+/// A plugin job's `SSH_ASKPASS` helper mode (`plugins::asks`).
+pub use plugins::asks::{
+    helper as plugin_askpass_helper, invoked_as_helper as invoked_as_plugin_askpass,
+};
 /// `chimaera plugin caps <release.toml> --against <pinned.toml>`: everything
 /// the plugin-lock workflow decides a bump with, by this daemon's own reading.
 pub use plugins::capabilities::describe_bump as plugin_bump;

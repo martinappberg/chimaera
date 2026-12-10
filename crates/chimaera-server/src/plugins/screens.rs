@@ -93,6 +93,7 @@ fn required(node: &str) -> Option<&'static [(&'static str, Kind)]> {
         "diff" => &[],
         "log" => &[("src", Str)],
         "web" => &[("entry", Str), ("label", Str)],
+        "signin" => &[("job", Str)],
         _ => return None,
     })
 }

@@ -776,6 +776,19 @@ pub mod ui {
     pub fn callout(text: &str, tone: &str) -> Value {
         json!({"type": "callout", "text": text, "tone": tone})
     }
+
+    /// Where the question of one of your jobs that says `ask` shows (its
+    /// program declares `asks`): drawn only while that job asks, with the
+    /// question, a masked field or Yes/No, Submit and Cancel. The answer
+    /// goes to the program, never to the plugin. `fallback` is what an
+    /// older chimaera draws instead (say, the terminal command to run).
+    pub fn signin(job: &str, label: Option<&str>, fallback: Value) -> Value {
+        let mut node = json!({"type": "signin", "job": job, "fallback": fallback});
+        if let Some(label) = label {
+            node["label"] = json!(label);
+        }
+        node
+    }
 }
 
 #[cfg(test)]

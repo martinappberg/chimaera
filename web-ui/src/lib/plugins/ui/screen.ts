@@ -20,7 +20,7 @@ export const KNOWN_NODES: ReadonlySet<string> = new Set([
   "text", "heading", "markdown", "code", "keyvalue", "badge", "status", "icon", "progress", "empty", "callout",
   "list", "table", "file", "link", "image", "slides",
   "button", "toggle", "select", "segmented", "textfield", "form",
-  "editor", "pdf", "diagnostics", "diff", "log", "web",
+  "editor", "pdf", "diagnostics", "diff", "log", "web", "signin",
 ]);
 
 /** Actions the client carries out itself; a plugin names them on a button. */
@@ -56,9 +56,13 @@ export function useScreen(): ScreenCtx {
   return getContext<ScreenCtx>(KEY);
 }
 
-/** A form's fields, collected by the inputs inside it. */
+/** A form's fields, collected by the inputs inside it. `dirty` names the
+ *  fields the user changed since the form was last sent: a redraw (the
+ *  plugin's `invalidate`) keeps what they typed instead of the tree's
+ *  `value`. */
 export interface FormCtx {
   values: Record<string, unknown>;
+  dirty: Record<string, boolean>;
 }
 
 const FORM = Symbol("plugin-form");

@@ -316,6 +316,12 @@ fn browse(
 }
 
 fn main() -> anyhow::Result<()> {
+    // A plugin job's askpass helper is this binary under another name (a
+    // link the daemon makes): ssh runs it with the prompt as its only
+    // argument, so it never reaches the CLI parser.
+    if chimaera_server::invoked_as_plugin_askpass() {
+        chimaera_server::plugin_askpass_helper();
+    }
     let cli = Cli::parse();
 
     // Detach BEFORE the async runtime exists. `fork` is only safe while the

@@ -240,6 +240,18 @@ pub(crate) struct ProgramDecl {
     /// own tools; disclosed on the card, part of the capability digest.
     #[serde(default)]
     pub(crate) also: Vec<String>,
+    /// It may ask the user a question while it runs (a password, a sign-in
+    /// code, a host key), through `SSH_ASKPASS`: a job that says `ask`
+    /// gets the host's helper, and the question shows in the plugin's own
+    /// view (`signin` node). On the card, part of the capability digest.
+    #[serde(default)]
+    pub(crate) asks: bool,
+    /// What it may leave running after its job ends ("a connection open
+    /// after it ends"): a job that says `keep` is not stopped as a whole
+    /// process group when it exits cleanly. On the card, part of the
+    /// capability digest.
+    #[serde(default)]
+    pub(crate) keeps: Option<String>,
 }
 
 /// An `also` folder as an absolute path (`~/` is the daemon user's home);
@@ -497,6 +509,18 @@ fn validate_programs(m: &Manifest) -> Result<(), String> {
             if net.trim().is_empty() || net.len() > 120 || net.chars().any(char::is_control) {
                 return Err(format!(
                     "program {}: `network` is one short line saying what it reaches",
+                    p.name
+                ));
+            }
+        }
+        if let Some(keeps) = &p.keeps {
+            // Read on the card's Can line: no control or direction character.
+            if keeps.trim().is_empty()
+                || keeps.len() > 120
+                || !keeps.chars().all(|c| super::surfaces::plain_char(c, false))
+            {
+                return Err(format!(
+                    "program {}: `keeps` is one short line saying what it leaves running",
                     p.name
                 ));
             }
