@@ -162,6 +162,11 @@ app-build` (never the root `cargo`).
   during startup) it opens Home. A repeated launch focuses the most recent on-screen window the same way. Minimized
   windows are never mass-restored.
 
+## Mailed codes stay out of text fields (macOS)
+
+- **What & when.** macOS offers a code that just arrived in Mail or Messages ("Fill code … From Mail") over whatever text field an app has focused; in Chimaera that was the chat composer, reply boxes and search. The bundle's `Info.plist` sets `NSAutoFillRequiresTextContentTypeForOneTimeCodeOnMac`, so only a field marked `autocomplete="one-time-code"` gets the offer, and no Chimaera field is: SSH/Duo passcodes come from the Duo app and plugin sign-ins ask for passwords. `autocomplete="off"` on a field does not stop the offer; only this key does.
+- **Where it lives.** `crates/chimaera-app/Info.plist` (pinned by `the_bundle_offers_mailed_codes_only_to_code_fields` in `shell.rs`); `.claude/skills/develop/run-app-isolated.sh` copies it into the dev bundle. A browser tab is the browser's own business.
+
 ## Window names in Mission Control (macOS)
 
 - **What & when.** While Mission Control or App Exposé shows every window as a thumbnail, each workspace's main window shows its name large: the chimaera mark on an app tile, the workspace name sized to fit one line, a host pill for a remote window (so the same project on two hosts reads apart), and a Dock-style badge on the tile when chats in that window wait on the person. Torn-off windows and Home show nothing. It appears at once and fades out as Mission Control zooms back.
