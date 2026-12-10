@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { draftWithInsert } from "./composer";
 import { adoptTags, openItemTag, quoteTag, replyTagKind, sentShownText, sentTagSegments, tagLines } from "./replyTags";
-import { expandUploadMentions, renameTags, settleEdit, snapRange, tagTypingTarget, tokenSpans, withoutTag, type UploadTokens } from "./uploadTokens";
+import { expandUploadMentions, renameTags, settleEdit, snapRange, tagTypingTarget, tokenSpans, type UploadTokens } from "./uploadTokens";
 
 const batch = openItemTag({ question: "Which batch correction?", pick: "Harmony" });
 const cells = openItemTag({ question: "Drop the 212 low-quality cells?", pick: "Dropping them" });
@@ -239,17 +239,5 @@ describe("a sent message's tag lines", () => {
   it("weighs a sent message as the bubble shows it", () => {
     expect(sentShownText("plain words")).toBe("plain words");
     expect(sentShownText(`${quote.whole}\n\nwhy?`)).toBe(`${quote.short} why?`);
-  });
-});
-
-describe("letting a tag go", () => {
-  it("takes the tag and its space, and the line when nothing else is on it", () => {
-    const tokens = tokensWith(quote, batch);
-    expect(withoutTag(`${quote.short} why?`, tokens, quote.whole)).toBe("why?");
-    expect(withoutTag(`first\n${quote.short} \n${batch.short} ok`, tokens, quote.whole)).toBe(`first\n${batch.short} ok`);
-    expect(withoutTag(`${batch.short} ok\n${quote.short} `, tokens, quote.whole)).toBe(`${batch.short} ok`);
-    expect(withoutTag(`${quote.short} `, tokens, quote.whole)).toBe("");
-    // Another tag's whole text: nothing changes.
-    expect(withoutTag(`${quote.short} why?`, tokens, "> something else")).toBe(`${quote.short} why?`);
   });
 });

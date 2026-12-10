@@ -150,12 +150,10 @@ export interface DraftQuote {
   from?: string;
 }
 
-/** What one mounted composer's draft quotes. `drop`: let one go (the × at
- *  its mark); null where marks carry no × (kai's composer). */
+/** What one mounted composer's draft quotes. */
 export interface QuotePublisher {
   session: string;
   quotes: readonly DraftQuote[];
-  drop: ((whole: string) => void) | null;
 }
 
 const publishers = new Map<object, QuotePublisher>();
@@ -178,26 +176,15 @@ export function watchQuotes(watch: () => void): () => void {
   return () => watchers.delete(watch);
 }
 
-/** A passage to keep marked in one session's transcript. */
-export interface SessionQuote {
-  whole: string;
-  /** Take its tag out of the draft that holds it; null for no ×. */
-  drop: (() => void) | null;
-}
-
-/** The passages the window's drafts quote from `session`'s transcript, once
- *  each (two drafts quoting the same words share a mark; a × if either
- *  offers one). */
-export function quotesFrom(session: string): SessionQuote[] {
-  const out = new Map<string, SessionQuote>();
+/** The passages (tags' whole texts) the window's drafts quote from
+ *  `session`'s transcript, once each: two drafts quoting the same words
+ *  share a mark. */
+export function quotesFrom(session: string): string[] {
+  const out = new Set<string>();
   for (const publisher of publishers.values()) {
     for (const quote of publisher.quotes) {
-      if ((quote.from ?? publisher.session) !== session) continue;
-      const drop = publisher.drop;
-      const known = out.get(quote.whole);
-      if (known === undefined) out.set(quote.whole, { whole: quote.whole, drop: drop !== null ? () => drop(quote.whole) : null });
-      else if (known.drop === null && drop !== null) known.drop = () => drop(quote.whole);
+      if ((quote.from ?? publisher.session) === session) out.add(quote.whole);
     }
   }
-  return [...out.values()];
+  return [...out];
 }
