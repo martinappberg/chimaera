@@ -61,8 +61,9 @@ pub fn canonicalize(path: &Path) -> io::Result<PathBuf> {
 
 /// The user's home directory. Unix: `$HOME` when set and non-empty (what
 /// the user's shells and agents see), else the passwd entry. Windows: the
-/// profile folder (`%USERPROFILE%`); `HOME` is not a Windows convention and
-/// is usually unset.
+/// profile folder as the shell reports it (the `Profile` known folder, which
+/// `%USERPROFILE%` normally names; setting that variable does not move it);
+/// `HOME` is not a Windows convention and is usually unset.
 pub fn home_dir() -> Option<PathBuf> {
     #[cfg(unix)]
     {
@@ -202,9 +203,17 @@ fn candidates_with(path: &Path, exts: &[String]) -> Vec<PathBuf> {
 }
 
 /// UNC servers a path may name without a base standing on them: this
-/// machine (loopback SMB) and WSL's file server (not SMB at all).
+/// machine (loopback SMB). Not WSL's `wsl$` / `wsl.localhost`: a lookup there
+/// can boot a stopped distro, a VM, so it needs a base on that server too.
 #[cfg(windows)]
-const LOCAL_UNC_SERVERS: [&str; 4] = ["localhost", "127.0.0.1", "wsl$", "wsl.localhost"];
+const LOCAL_UNC_SERVERS: [&str; 2] = ["localhost", "127.0.0.1"];
+
+/// Share names that are no folder on any server: `\\srv\pipe\x` opens a
+/// named pipe and `\\srv\mailslot\x` a mailslot (on this machine too, through
+/// the loopback), and `IPC$` is the pipe share's own name. Compared without
+/// case.
+#[cfg(windows)]
+const DEVICE_SHARES: [&str; 3] = ["pipe", "mailslot", "ipc$"];
 
 /// A Windows path's root, as far as [`may_touch`] cares.
 #[cfg(windows)]
@@ -236,11 +245,15 @@ fn windows_root(path: &Path) -> WindowsRoot {
     match path.components().next() {
         Some(Component::Prefix(p)) => match p.kind() {
             Prefix::Disk(_) | Prefix::VerbatimDisk(_) => WindowsRoot::Local,
-            Prefix::UNC(server, _) | Prefix::VerbatimUNC(server, _) => {
+            Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
                 let server = server.to_string_lossy().to_ascii_lowercase();
+                // Win32 drops trailing dots and spaces from a path's last
+                // part, so `\\srv\pipe.` is the pipe share.
+                let share = share.to_string_lossy().to_ascii_lowercase();
+                let share = share.trim_end_matches(['.', ' ']);
                 // `//./x` and `//?/x` written with forward slashes parse as
                 // UNC, yet Windows reads them as device paths.
-                if server == "." || server == "?" {
+                if server == "." || server == "?" || DEVICE_SHARES.contains(&share) {
                     WindowsRoot::Device
                 } else {
                     WindowsRoot::Unc(server)
@@ -257,16 +270,27 @@ fn windows_root(path: &Path) -> WindowsRoot {
     }
 }
 
-/// Whether a lookup of `path` (a stat, a canonicalize, an open) stays on
-/// this machine or on a server the caller already stands on. On Windows a
-/// lookup is not always a local look: a UNC path makes Windows connect and
-/// sign in to the server it names (SMB with the user's NTLM credentials, or
-/// WebDAV for `\\host@80\…`), and a device path opens a pipe or a device.
-/// So a path taken from text a document, a terminal or an agent wrote may be
-/// looked up only when it is a drive path (or relative), a UNC path on this
-/// machine or WSL, or a UNC path on a server one of `bases` stands on (the
-/// folders the request is about: a workspace that really lives on
-/// `\\fs\proj` keeps working). Never a device path.
+/// Whether `path`, as written, names somewhere a lookup (a stat, a
+/// canonicalize, an open) may go: this machine, or a server the caller
+/// already stands on. On Windows a lookup is not always a local look: a UNC
+/// path makes Windows connect and sign in to the server it names (SMB with
+/// the user's NTLM credentials, or WebDAV for `\\host@80\…`), a path on
+/// WSL's server (`\\wsl$`, `\\wsl.localhost`) can start a distro, and a
+/// device path or a `pipe` / `mailslot` / `IPC$` share opens a pipe or a
+/// device. So a path taken from text a document, a terminal or an agent
+/// wrote may be looked up only when it is a drive path (or relative), a
+/// folder share on this machine (`localhost`, `127.0.0.1`, this computer's
+/// name), or a UNC path on a server one of `bases` stands on (the folders the
+/// request is about: a workspace that really lives on `\\fs\proj` or
+/// `\\wsl.localhost\Ubuntu\…` keeps working). Never a device path.
+///
+/// A check on the text alone: it reads no link. A local path whose folder
+/// is a symbolic link or junction to a share (`docs -> \\srv\s` in a cloned
+/// repository) passes, and a lookup that follows the link signs in to that
+/// server. A caller that walks a tree it does not trust, rather than one
+/// path a user or agent named, has to look at the links on the way itself
+/// (open with `FILE_FLAG_OPEN_REPARSE_POINT`, or `symlink_metadata` each
+/// part) before it follows one.
 #[cfg(windows)]
 pub fn may_touch(path: &Path, bases: &[PathBuf]) -> bool {
     match windows_root(path) {
@@ -323,6 +347,69 @@ mod tests {
         assert!(may("C:/w/x", &[]));
         assert!(may("x/y", &[]));
         assert!(may(r"\\localhost\C$\x", &[]));
+    }
+
+    /// WSL's file server needs a base on it: a lookup can boot a stopped
+    /// distro. A workspace inside WSL still reaches its own files.
+    #[cfg(windows)]
+    #[test]
+    fn a_wsl_share_is_touched_only_from_a_base_on_it() {
+        for path in [
+            r"\\wsl.localhost\Ubuntu\home\me\x",
+            r"\\wsl$\Ubuntu\home\me\x",
+            "//WSL.localhost/Ubuntu/x",
+            r"\\?\UNC\wsl$\Ubuntu\x",
+        ] {
+            assert!(!may(path, &["C:/w"]), "{path}");
+        }
+        assert!(may(
+            r"\\wsl.localhost\Ubuntu\home\me\x",
+            &["//wsl.localhost/Ubuntu/home/me"]
+        ));
+        assert!(may(r"\\wsl$\Debian\x", &[r"\\wsl$\Ubuntu\w"]));
+    }
+
+    /// A pipe, mailslot or IPC share is a device on any server, this
+    /// machine's own and a base's included.
+    #[cfg(windows)]
+    #[test]
+    fn a_pipe_share_is_never_touched() {
+        let me = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "localhost".into());
+        for path in [
+            r"\\localhost\pipe\chimaera".to_string(),
+            r"\\127.0.0.1\PIPE\x".to_string(),
+            format!(r"\\{me}\pipe\x"),
+            "//localhost/pipe/x".to_string(),
+            r"\\?\UNC\localhost\pipe\x".to_string(),
+            r"\\localhost\pipe.".to_string(),
+            r"\\localhost\mailslot\x".to_string(),
+            r"\\localhost\IPC$\x".to_string(),
+            r"\\fs.example\pipe\x".to_string(),
+        ] {
+            assert!(!may(&path, &["//fs.example/proj"]), "{path}");
+        }
+        // A folder share whose name only starts like one is a folder.
+        assert!(may(r"\\localhost\pipeline\x", &[]));
+    }
+
+    /// A device or NT path is never looked up, whatever the bases; a drive
+    /// path stays a drive path behind its verbatim prefix.
+    #[cfg(windows)]
+    #[test]
+    fn a_device_path_is_never_touched() {
+        for path in [
+            r"\\.\pipe\chimaera",
+            "//./pipe/chimaera",
+            r"\\.\PhysicalDrive0",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume3\x",
+            r"\\?\Volume{0b1c2d3e-0000-0000-0000-100000000000}\x",
+            "//?/C:/x",
+        ] {
+            assert!(!may(path, &["C:/w"]), "{path}");
+        }
+        assert!(!may(r"\\.\pipe\x\y", &[r"\\.\pipe\x"]));
+        assert!(may(r"C:\Users\me\x.rs", &[]));
+        assert!(may(r"\\?\C:\Users\me\x.rs", &[]));
     }
 
     #[cfg(not(windows))]

@@ -127,7 +127,8 @@ pub fn on_console_end(on_end: impl Fn(&'static str) + Send + Sync + 'static) -> 
 /// ([`DETACHED_CREATION_FLAGS`]), and without this a terminal's programs
 /// would never see the Ctrl+C their console makes of a typed 0x03. The
 /// attribute is process-wide; a child spawned with [`TREE_CREATION_FLAGS`]
-/// still leads its own group and ignores Ctrl+C as before.
+/// still leads its own group and ignores Ctrl+C as before. Once is enough
+/// (at startup): after the first success later calls return at once.
 #[cfg(windows)]
 pub fn take_ctrl_c() -> io::Result<()> {
     windows::take_ctrl_c()
@@ -332,10 +333,17 @@ impl ProcessTree {
     /// process's executable header and waits briefly for the ended ones,
     /// so async callers run it off the reactor.
     ///
-    /// Windows tells a program with windows from a console program by the
-    /// subsystem its executable names (`IMAGE_SUBSYSTEM_WINDOWS_GUI`). A
-    /// console program that a windowed one started (an editor's language
-    /// server, its terminal's shell) is kept with it. Unix: the same as
+    /// A program with windows is one whose executable names the Windows GUI
+    /// subsystem (`IMAGE_SUBSYSTEM_WINDOWS_GUI`) and that shows a visible
+    /// top-level window when the tree ends: a GUI-subsystem program with
+    /// none (`pythonw` or `javaw` running a server, `wscript` running a
+    /// background script) ends like a console program. A console program
+    /// that a windowed one started (an editor's language server, its
+    /// terminal's shell) is kept with it. Each process is asked and ended
+    /// through one handle, so a recycled pid is never the one ended. When
+    /// nothing is kept and a process could not be opened (another integrity
+    /// level), the whole job is ended instead; when something is kept, such
+    /// a process is let go with it. Unix: the same as
     /// [`ProcessTree::kill`]; a program there opens a window outside the
     /// group (macOS `open`) or not at all.
     pub fn end_except_windowed(&self) {
@@ -393,9 +401,10 @@ pub fn pid_alive(pid: u32) -> bool {
 /// console is closing ([`on_console_end`]) it has been left, and the break
 /// goes out again.
 ///
-/// Windows: blocking. One break at a time takes a process-wide lock, and
-/// during a console close the break waits (up to a second) for the thread
-/// that handles the close to send it; async callers run it off the reactor.
+/// Windows: blocking, for at most about 6 s. One break at a time takes a
+/// process-wide lock (waited on up to 5 s), and during a console close the
+/// break waits (up to a second more) for the thread that handles the close
+/// to send it; async callers run it off the reactor.
 pub fn terminate_pid(pid: u32) -> bool {
     #[cfg(unix)]
     {
@@ -465,7 +474,8 @@ mod windows {
         TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
         JOB_OBJECT_LIMIT_JOB_TIME, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOB_OBJECT_LIMIT_PRIORITY_CLASS, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+        JOB_OBJECT_LIMIT_PRESERVE_JOB_TIME, JOB_OBJECT_LIMIT_PRIORITY_CLASS,
+        JOB_OBJECT_LIMIT_PROCESS_MEMORY,
     };
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, OpenProcess, TerminateProcess, BELOW_NORMAL_PRIORITY_CLASS,
@@ -592,8 +602,14 @@ mod windows {
         let size = std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
         // Read first so limits set earlier survive the write.
         let mut info = query_limits(job)?;
-        info.BasicLimitInformation.LimitFlags =
-            (info.BasicLimitInformation.LimitFlags | set) & !clear;
+        let mut flags = (info.BasicLimitInformation.LimitFlags | set) & !clear;
+        // Writing JOB_TIME again would establish the CPU budget anew; the
+        // documented way to keep it (and the time already used) while other
+        // flags change is PRESERVE_JOB_TIME in its place.
+        if flags & JOB_OBJECT_LIMIT_JOB_TIME != 0 {
+            flags = (flags & !JOB_OBJECT_LIMIT_JOB_TIME) | JOB_OBJECT_LIMIT_PRESERVE_JOB_TIME;
+        }
+        info.BasicLimitInformation.LimitFlags = flags;
         // SAFETY: as above.
         let ok = unsafe {
             SetInformationJobObject(
@@ -682,8 +698,11 @@ mod windows {
     /// ended to be gone before it looks at the job again.
     const SWEEP_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
-    /// What the sweep knows of one process in the job.
+    /// What the sweep knows of one process in the job, and the one handle
+    /// it is asked and ended through: the handle pins the process object,
+    /// so a pid recycled after the look can't be the one ended.
     struct Member {
+        process: OwnedHandle,
         created: u64,
         parent: Option<u32>,
         windowed: bool,
@@ -691,43 +710,63 @@ mod windows {
 
     pub(super) fn end_except_windowed(job: &OwnedHandle) {
         use std::collections::HashMap;
-        use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, WAIT_TIMEOUT};
         use windows_sys::Win32::System::Threading::{WaitForSingleObject, PROCESS_SYNCHRONIZE};
         let deadline = std::time::Instant::now() + SWEEP_WAIT;
         // Keyed by pid and creation time: a pid seen again is the same
         // process only while that time matches.
-        let mut windowed: HashMap<(u32, u64), bool> = HashMap::new();
+        let mut gui: HashMap<(u32, u64), bool> = HashMap::new();
         for _ in 0..SWEEP_ROUNDS {
             let pids = job_pids(job);
             if pids.is_empty() {
                 return;
             }
             let parents = parent_pids();
+            let shown = pids_with_visible_windows();
             let mut members = HashMap::new();
+            // A member this process may not open (another integrity level)
+            // can be neither asked nor ended one by one.
+            let mut closed_to_us = false;
             for pid in pids {
-                let Some(process) = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION) else {
+                let access =
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE;
+                let Some(process) = open_process(pid, access) else {
+                    // Anything else: it ended between the list and the open.
+                    closed_to_us |= io::Error::last_os_error().raw_os_error()
+                        == Some(ERROR_ACCESS_DENIED as i32);
                     continue;
                 };
                 let Some(created) = created_ticks(&process) else {
                     continue;
                 };
-                let windowed = *windowed.entry((pid, created)).or_insert_with(|| {
+                // A GUI-subsystem program counts only while it shows a
+                // window: `pythonw`, `javaw` or `wscript` running a
+                // background job has none, and ends like a console program.
+                let windowed = *gui.entry((pid, created)).or_insert_with(|| {
                     image_path(&process).is_some_and(|path| image_is_windowed(&path))
-                });
+                }) && shown.contains(&pid);
                 let parent = parents.get(&pid).copied();
                 members.insert(
                     pid,
                     Member {
+                        process,
                         created,
                         parent,
                         windowed,
                     },
                 );
             }
-            let ending: Vec<OwnedHandle> = members
-                .keys()
-                .filter(|&&pid| !kept(pid, &members))
-                .filter_map(|&pid| open_process(pid, PROCESS_TERMINATE | PROCESS_SYNCHRONIZE))
+            let keeps_any = members.keys().any(|&pid| kept(pid, &members));
+            if closed_to_us && !keeps_any {
+                // Nothing to spare: the job ends them all, the ones this
+                // process could not open included.
+                terminate_job(job);
+                return;
+            }
+            let ending: Vec<&OwnedHandle> = members
+                .iter()
+                .filter(|&(&pid, _)| !kept(pid, &members))
+                .map(|(_, member)| &member.process)
                 .filter(|process| {
                     // SAFETY: the handle is open with terminate rights.
                     unsafe { TerminateProcess(process.0, 1) != 0 }
@@ -736,7 +775,7 @@ mod windows {
             if ending.is_empty() {
                 return;
             }
-            for process in &ending {
+            for process in ending {
                 let left = deadline.saturating_duration_since(std::time::Instant::now());
                 // SAFETY: the handle is open with synchronize rights.
                 let waited = unsafe { WaitForSingleObject(process.0, left.as_millis() as u32) };
@@ -748,8 +787,38 @@ mod windows {
         }
     }
 
-    /// Whether the sweep keeps `pid`: it has windows of its own, or one of
-    /// its ancestors in the job has. A parent counts only if it was created
+    /// The pids that own a visible top-level window on this desktop.
+    pub(super) fn pids_with_visible_windows() -> std::collections::HashSet<u32> {
+        use windows_sys::core::BOOL;
+        use windows_sys::Win32::Foundation::{HWND, LPARAM};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
+        };
+        unsafe extern "system" fn each(window: HWND, data: LPARAM) -> BOOL {
+            // SAFETY: `data` is the set passed to `EnumWindows` below, alive
+            // and borrowed by nothing else for the whole enumeration.
+            let pids = unsafe { &mut *(data as *mut std::collections::HashSet<u32>) };
+            // SAFETY: `window` is a live top-level window handed to us by
+            // the enumeration; both calls only read it.
+            if unsafe { IsWindowVisible(window) } != 0 {
+                let mut pid = 0u32;
+                // SAFETY: as above; `pid` outlives the call, which fills it.
+                unsafe { GetWindowThreadProcessId(window, &mut pid) };
+                if pid != 0 {
+                    pids.insert(pid);
+                }
+            }
+            1
+        }
+        let mut pids = std::collections::HashSet::new();
+        // SAFETY: the callback runs only during this call, while `pids` is
+        // alive; a failure leaves the set as far as it got.
+        unsafe { EnumWindows(Some(each), std::ptr::from_mut(&mut pids) as LPARAM) };
+        pids
+    }
+
+    /// Whether the sweep keeps `pid`: it shows windows of its own, or one of
+    /// its ancestors in the job does. A parent counts only if it was created
     /// before the child, so a recycled pid is never taken for one.
     fn kept(pid: u32, members: &std::collections::HashMap<u32, Member>) -> bool {
         let mut at = pid;
@@ -964,6 +1033,12 @@ mod windows {
     /// in case attaching filled empty ones in with the borrowed console's.
     /// This process leads its own group (the daemon is spawned so), so the
     /// break, aimed at `pid`'s group alone, never comes back to it.
+    ///
+    /// The console calls run on a thread of their own, waited on for at
+    /// most [`BREAK_WAIT`]: a console control event that comes while one is
+    /// under way (a sign-out is when a graceful stop sends its breaks) blocks
+    /// that thread until the process ends, lock held, and the caller then
+    /// hands the break to the handler's thread instead of waiting forever.
     pub(super) fn ctrl_break(pid: u32) -> bool {
         if pid == 0 || pid == std::process::id() {
             return false;
@@ -973,17 +1048,30 @@ mod windows {
         if let Some(sent) = relay_break(pid) {
             return sent;
         }
-        let one_at_a_time = CONSOLE.lock().unwrap_or_else(PoisonError::into_inner);
-        // The event may have come while this thread waited for the lock.
-        if ENDING
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_some()
-        {
-            drop(one_at_a_time);
-            return relay_break(pid).unwrap_or(false);
+        let (done, outcome) = std::sync::mpsc::sync_channel(1);
+        let worker = std::thread::Builder::new()
+            .name("chimaera-ctrl-break".into())
+            .spawn(move || {
+                let one_at_a_time = CONSOLE.lock().unwrap_or_else(PoisonError::into_inner);
+                // The event may have come while this thread waited for the
+                // lock: `None` hands the break on.
+                let ending = ENDING
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .is_some();
+                let sent = (!ending).then(|| break_into(pid));
+                drop(one_at_a_time);
+                let _ = done.send(sent);
+            });
+        if worker.is_err() {
+            return false;
         }
-        break_into(pid)
+        match outcome.recv_timeout(BREAK_WAIT) {
+            Ok(Some(sent)) => sent,
+            // The event came first, or froze this break mid-way: the
+            // handler's thread sends it (a second break is harmless).
+            Ok(None) | Err(_) => relay_break(pid).unwrap_or(false),
+        }
     }
 
     /// Once a console control event is being handled, have its thread send
@@ -1040,18 +1128,26 @@ mod windows {
     /// How long a thread waits for the handler's thread to send its break.
     const BREAK_RELAY_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
+    /// How long [`ctrl_break`] waits for its own console calls: the lock
+    /// behind other breaks (each a few milliseconds) and the break itself.
+    const BREAK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
     pub(super) fn on_console_end(
         on_end: Box<dyn Fn(&'static str) + Send + Sync>,
     ) -> io::Result<()> {
         use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
-        ON_END
-            .set(on_end)
-            .map_err(|_| io::Error::other("a console-end reaction is already set"))?;
+        if ON_END.get().is_some() {
+            return Err(io::Error::other("a console-end reaction is already set"));
+        }
+        // Registered before the reaction is kept, so a failed registration
+        // leaves nothing set and can be tried again.
         // SAFETY: registers a handler with the 'static lifetime of the fn.
         if unsafe { SetConsoleCtrlHandler(Some(console_end_handler), 1) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(())
+        ON_END
+            .set(on_end)
+            .map_err(|_| io::Error::other("a console-end reaction is already set"))
     }
 
     unsafe extern "system" fn console_end_handler(kind: u32) -> windows_sys::core::BOOL {
@@ -1094,14 +1190,171 @@ mod windows {
         }
     }
 
+    /// Set once [`take_ctrl_c`] has cleared the attribute: nothing in this
+    /// process sets it again, so later calls have nothing to do.
+    static CTRL_C_TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
     pub(super) fn take_ctrl_c() -> io::Result<()> {
+        use std::sync::atomic::Ordering;
         use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+        if CTRL_C_TAKEN.load(Ordering::Acquire) {
+            return Ok(());
+        }
         // SAFETY: a null handler registers nothing; FALSE only clears this
         // process's inherited ignore-Ctrl+C attribute.
         if unsafe { SetConsoleCtrlHandler(None, 0) } == 0 {
             return Err(io::Error::last_os_error());
         }
+        CTRL_C_TAKEN.store(true, Ordering::Release);
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::io::{BufRead, BufReader};
+        use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        use super::*;
+
+        /// Puts [`ENDING`] back however the test ends.
+        struct Unset;
+        impl Drop for Unset {
+            fn drop(&mut self) {
+                *ENDING.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            }
+        }
+
+        fn ending(requests: Option<mpsc::Sender<BreakRequest>>) {
+            *ENDING.lock().unwrap_or_else(PoisonError::into_inner) = requests;
+        }
+
+        /// While a console event is handled, a break goes to the handler's
+        /// thread and comes back with its answer; with nobody serving it
+        /// gives up after [`BREAK_RELAY_WAIT`], and with the handler gone it
+        /// fails at once. No console call is made here (the pid is never
+        /// attached to), so the test's own console is never touched.
+        #[test]
+        fn a_break_during_a_console_close_goes_to_the_handlers_thread() {
+            let _unset = Unset;
+            let (requests, served) = mpsc::channel::<BreakRequest>();
+            ending(Some(requests));
+            let handler = std::thread::spawn(move || {
+                let (pid, reply) = served.recv().expect("a relayed break");
+                reply.send(true).expect("answer it");
+                pid
+            });
+            assert!(ctrl_break(4242), "the handler's answer");
+            assert_eq!(handler.join().expect("handler"), 4242);
+
+            let (requests, unserved) = mpsc::channel::<BreakRequest>();
+            ending(Some(requests));
+            let asked = Instant::now();
+            assert!(!ctrl_break(4242), "nobody served it");
+            assert!(asked.elapsed() >= BREAK_RELAY_WAIT);
+
+            drop(unserved);
+            let asked = Instant::now();
+            assert!(!ctrl_break(4242), "the handler is gone");
+            assert!(asked.elapsed() < BREAK_RELAY_WAIT);
+        }
+
+        /// Set on the detached copy of this test binary that
+        /// [`a_closing_console_relays_breaks_through_its_handler`] starts.
+        const CONSOLE_END_HELPER_ENV: &str = "CHIMAERA_TEST_CONSOLE_END_HELPER";
+
+        /// Not a test of its own (ignored): run detached, with no console,
+        /// as the daemon runs. It registers a reaction, starts a `ping` on a
+        /// hidden console of its own, plays a console close into the real
+        /// handler, and then asks for a break from another thread, which the
+        /// handler's thread must send. ping prints "Control-Break" for it.
+        #[test]
+        #[ignore = "a helper process, run by a_closing_console_relays_breaks_through_its_handler"]
+        fn console_end_helper() {
+            use windows_sys::Win32::System::Console::CTRL_CLOSE_EVENT;
+            if std::env::var_os(CONSOLE_END_HELPER_ENV).is_none() {
+                return;
+            }
+            let (ended, what) = mpsc::channel();
+            let ended = Mutex::new(ended);
+            super::on_console_end(Box::new(move |w| {
+                let _ = ended.lock().unwrap_or_else(PoisonError::into_inner).send(w);
+            }))
+            .expect("register the handler");
+            let mut ping = crate::proc::command("ping.exe")
+                .args(["-n", "30", "127.0.0.1"])
+                .creation_flags(crate::proc::TREE_CREATION_FLAGS)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn ping");
+            let (lines, seen) = mpsc::channel();
+            let stdout = ping.stdout.take().expect("stdout");
+            std::thread::spawn(move || {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if lines.send(line).is_err() {
+                        break;
+                    }
+                }
+            });
+            let wait_for = |want: &str| {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+                    match seen.recv_timeout(left) {
+                        Ok(line) if line.contains(want) => return true,
+                        Ok(_) => {}
+                        Err(_) => return false,
+                    }
+                }
+                false
+            };
+            assert!(wait_for("127.0.0.1:"), "ping never replied");
+            // Windows runs a handler on a thread of its own, which it never
+            // returns from.
+            std::thread::spawn(|| {
+                // SAFETY: called as Windows calls it, with a close event.
+                unsafe { console_end_handler(CTRL_CLOSE_EVENT) }
+            });
+            let what = what.recv_timeout(Duration::from_secs(10));
+            let sent = ctrl_break(ping.id());
+            let arrived = sent && wait_for("Control-Break");
+            let _ = ping.kill();
+            let _ = ping.wait();
+            assert_eq!(what, Ok("the console closed"));
+            assert!(sent, "the handler's thread did not send the break");
+            assert!(arrived, "ping never saw the break");
+            // libtest may already have written `test … ... ` on this line.
+            println!("\nRELAY_OK");
+        }
+
+        #[test]
+        fn a_closing_console_relays_breaks_through_its_handler() {
+            let exe = std::env::current_exe().expect("test binary");
+            let out = crate::proc::command(exe)
+                .args([
+                    "--exact",
+                    "proc::windows::tests::console_end_helper",
+                    "--ignored",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(CONSOLE_END_HELPER_ENV, "1")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .creation_flags(crate::proc::DETACHED_CREATION_FLAGS)
+                .output()
+                .expect("run the detached copy");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("RELAY_OK"),
+                "the detached copy failed: {stdout}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 }
 
@@ -1234,20 +1487,44 @@ mod tests {
         }
     }
 
+    /// A live tree takes an empty set of limits (a no-op on Unix, a job
+    /// write that adds nothing on Windows) and every flag change after it.
     #[test]
-    fn limits_are_a_no_op_off_windows_and_accepted_on_it() {
-        let mut child = std::process::Command::new(if cfg!(windows) { "cmd" } else { "true" })
-            .args(if cfg!(windows) {
-                &["/C", "exit 0"][..]
-            } else {
-                &[][..]
-            })
+    fn empty_limits_and_flag_changes_are_accepted_on_a_live_tree() {
+        let mut cmd = if cfg!(windows) {
+            let mut c = std::process::Command::new("ping");
+            c.args(["-n", "30", "127.0.0.1"]);
+            c
+        } else {
+            let mut c = std::process::Command::new("sleep");
+            c.arg("30");
+            c
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(TREE_CREATION_FLAGS);
+        }
+        let mut child = cmd
+            .stdout(std::process::Stdio::null())
             .spawn()
             .expect("spawn");
-        if let Ok(tree) = ProcessTree::adopt(child.id()) {
-            tree.limit(JobLimits::default()).expect("no limits");
+        fn apply(tree: &ProcessTree) -> std::io::Result<()> {
+            tree.limit(JobLimits::default())?;
+            tree.end_with_owner()?;
+            tree.allow_breakaway()?;
+            tree.outlive_owner()
         }
+        let tree = ProcessTree::adopt(child.id()).expect("adopt a live child");
+        let outcome = apply(&tree);
+        tree.kill();
         let _ = child.wait();
+        outcome.expect("limits and flags on a live tree");
     }
 }
 
@@ -1292,11 +1569,13 @@ mod windows_tests {
     /// [`detached_from_a_terminal_job`] starts as its helper.
     const DETACH_HELPER_ENV: &str = "CHIMAERA_TEST_SPAWN_DETACHED_HELPER";
 
-    /// Not a test of its own: a no-op unless [`DETACH_HELPER_ENV`] is set,
-    /// when it is the process inside the job. It waits for a line on stdin
-    /// (by then the parent has put it in the job), starts a `ping` through
-    /// [`spawn_detached`] and prints its pid.
+    /// Not a test of its own (ignored, so no run reports it as a pass): the
+    /// process inside the job, run with `--ignored` by
+    /// [`detached_from_a_terminal_job`], a no-op without [`DETACH_HELPER_ENV`].
+    /// It waits for a line on stdin (by then the parent has put it in the
+    /// job), starts a `ping` through [`spawn_detached`] and prints its pid.
     #[test]
+    #[ignore = "a helper process, run by detached_from_a_terminal_job"]
     fn spawn_detached_helper() {
         if std::env::var_os(DETACH_HELPER_ENV).is_none() {
             return;
@@ -1346,6 +1625,7 @@ mod windows_tests {
             .args([
                 "--exact",
                 "proc::windows_tests::spawn_detached_helper",
+                "--ignored",
                 "--nocapture",
                 "--test-threads=1",
             ])
@@ -1386,6 +1666,12 @@ mod windows_tests {
     #[test]
     fn a_breakaway_spawn_outlives_a_terminal_job_that_allows_it() {
         if !breakaway_allowed_here() {
+            // Under CI a skip would read as a pass: fail, so the runner's
+            // job (if any) is seen to forbid it.
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "this test process may not break away from its own job on a CI runner"
+            );
             eprintln!("skipped: this test process may not break away from its own job");
             return;
         }
@@ -1422,19 +1708,31 @@ mod windows_tests {
     }
 
     /// A tree like an agent's: `cmd` (the agent) runs a console `ping`
-    /// and opens `wscript` (a program with windows), which starts a hidden
-    /// console `ping` of its own (as an editor starts its helpers).
-    /// Returns the tree and those four pids once all four run.
+    /// and opens `wscript` (a GUI-subsystem program), which starts a hidden
+    /// console `ping` of its own (as an editor starts its helpers). With
+    /// `shown`, `wscript` then shows a message box, a window of its own;
+    /// without, it only sleeps, as a `pythonw` server would.
+    /// Returns the tree and those four pids once all four run (and the
+    /// window is up).
     #[allow(
         clippy::zombie_processes,
         reason = "the caller waits on the child it is handed"
     )]
-    fn agent_like_tree(script: &std::path::Path) -> (std::process::Child, ProcessTree, [u32; 4]) {
+    fn agent_like_tree(
+        script: &std::path::Path,
+        shown: bool,
+    ) -> (std::process::Child, ProcessTree, [u32; 4]) {
         use std::io::Write;
+        let wait = if shown {
+            "MsgBox \"chimaera proc test\", 0, \"chimaera\"\r\n"
+        } else {
+            "WScript.Sleep 120000\r\n"
+        };
         std::fs::write(
             script,
-            "CreateObject(\"WScript.Shell\").Run \"ping -n 120 127.0.0.1\", 0, False\r\n\
-             WScript.Sleep 120000\r\n",
+            format!(
+                "CreateObject(\"WScript.Shell\").Run \"ping -n 120 127.0.0.1\", 0, False\r\n{wait}"
+            ),
         )
         .expect("write the script");
         let mut child = Command::new("cmd.exe")
@@ -1473,7 +1771,9 @@ mod windows_tests {
             if let (Some(w), Some(console), Some(helper)) =
                 (wscript, ping_of(Some(leader)), ping_of(wscript))
             {
-                return (child, tree, [leader, console, w, helper]);
+                if !shown || windows::pids_with_visible_windows().contains(&w) {
+                    return (child, tree, [leader, console, w, helper]);
+                }
             }
             if Instant::now() > deadline {
                 tree.kill();
@@ -1511,7 +1811,7 @@ mod windows_tests {
             "chimaera-proc-windowed-{}.vbs",
             std::process::id()
         ));
-        let (mut child, tree, [leader, console, windowed, helper]) = agent_like_tree(&script);
+        let (mut child, tree, [leader, console, windowed, helper]) = agent_like_tree(&script, true);
         let _reap = Reap(vec![leader, console, windowed, helper]);
         tree.end_except_windowed();
         let _ = wait_within(&mut child, CHILD_DEADLINE);
@@ -1526,13 +1826,34 @@ mod windows_tests {
         assert!(pid_alive(helper), "the windowed program's helper was ended");
     }
 
+    /// A GUI-subsystem program that shows no window (`pythonw`, `javaw`
+    /// running a server) is no window the user would miss: it ends with
+    /// the tree, and so does what it started.
+    #[test]
+    fn ending_a_tree_ends_a_gui_program_that_shows_no_window() {
+        let script = crate::test_support::temp_path(format!(
+            "chimaera-proc-hidden-{}.vbs",
+            std::process::id()
+        ));
+        let (mut child, tree, pids) = agent_like_tree(&script, false);
+        let _reap = Reap(pids.to_vec());
+        tree.end_except_windowed();
+        let _ = wait_within(&mut child, CHILD_DEADLINE);
+        for pid in pids {
+            assert!(
+                ends_within(pid, Duration::from_secs(5)),
+                "{pid} outlived the stop"
+            );
+        }
+    }
+
     #[test]
     fn killing_a_tree_ends_its_windowed_programs_too() {
         let script = crate::test_support::temp_path(format!(
             "chimaera-proc-killed-{}.vbs",
             std::process::id()
         ));
-        let (mut child, tree, pids) = agent_like_tree(&script);
+        let (mut child, tree, pids) = agent_like_tree(&script, true);
         let _reap = Reap(pids.to_vec());
         tree.kill();
         let _ = wait_within(&mut child, CHILD_DEADLINE);
@@ -1554,6 +1875,10 @@ mod windows_tests {
             ..JobLimits::default()
         })
         .expect("limit");
+        // Later flag changes keep the CPU budget (PRESERVE_JOB_TIME).
+        tree.end_with_owner()
+            .expect("kill on close over a CPU limit");
+        tree.outlive_owner().expect("and back");
         let code = wait_within(&mut child, CHILD_DEADLINE);
         assert_ne!(code, Some(0));
     }

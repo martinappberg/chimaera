@@ -21,7 +21,9 @@ dunce.workspace = true
 nix = { workspace = true, features = ["user"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys.workspace = true
+# `Win32_UI_WindowsAndMessaging`: which processes own a visible top-level
+# window (`proc`'s `end_except_windowed`).
+windows-sys = { workspace = true, features = ["Win32_UI_WindowsAndMessaging"] }
 
 [features]
 # `test_support` (temp paths that remove themselves when a test ends) for the
