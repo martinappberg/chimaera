@@ -1004,6 +1004,14 @@ async fn handle_chat(mut socket: WebSocket, id: String, state: Arc<AppState>) {
                             continue;
                         }
                     }
+                    // The user is about to type (the composer took focus):
+                    // a sleeping chat starts its process now, and a running
+                    // one is not put to sleep under their hands.
+                    if serde_json::from_str::<ChatFrameKind<'_>>(&text).is_ok_and(|f| f.kind == "wake") {
+                        state.chat.touch(&id);
+                        state.chat.wake(&id);
+                        continue;
+                    }
                     match serde_json::from_str::<chimaera_agent::model::AgentCommand>(&text) {
                         Ok(mut cmd) => {
                             // A send a page asked for (the page API's

@@ -1082,20 +1082,12 @@ pub(crate) async fn delete_session(
 ) -> Response {
     // Chat sessions: ask the driver to stop (the exit path retires the
     // record). A driver already dead (kept visible after a protocol error)
-    // is removed and retired directly.
+    // or asleep is removed and retired directly.
     if let Some(info) = state.chat.get(&id) {
-        if info.alive {
+        if info.has_process() {
             state.chat.kill(&id);
         } else {
-            state.chat.remove(&id);
-            crate::recents::retire_with_resume(
-                &state,
-                &id,
-                None,
-                None,
-                chimaera_agent::model::SessionUi::Chat,
-                info.native_session_id,
-            );
+            crate::chat::close_without_process(&state, &info);
         }
         state.changes.notify_waiters();
         return StatusCode::NO_CONTENT.into_response();

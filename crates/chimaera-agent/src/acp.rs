@@ -349,6 +349,18 @@ impl Driver for AcpAdapter {
         let mut mapper = AcpMapper::new(native.to_owned(), &init, &session, self.kind);
         if !mcp_skipped {
             mapper.mcp_auto_approve = spec.mcp_auto_approve.clone();
+            // "Allow for this session" answers given to an earlier process
+            // of this session (it slept since) still hold.
+            mapper.grants = spec.session_grants.clone();
+            for grant in mapper.grants.all() {
+                if let (Some(server), Some(tool)) =
+                    (grant["server"].as_str(), grant["tool"].as_str())
+                {
+                    if mapper.session_allowed.len() < MAX_SESSION_ALLOWED {
+                        mapper.session_allowed.insert((server.into(), tool.into()));
+                    }
+                }
+            }
         }
         mapper.cwd = spec.cwd.clone();
         mapper.launch_bypass_active = spec.launch_bypass && self.launch_bypass;
@@ -549,6 +561,9 @@ pub struct AcpMapper {
     /// (`SESSION_ALLOW_OPTION`); held by this process only, so a relaunch
     /// asks again.
     session_allowed: HashSet<(String, String)>,
+    /// The session's copy of `session_allowed`, which outlives this process
+    /// (`SpawnSpec.session_grants`).
+    grants: crate::driver::SessionGrants,
     /// Calls of the agent's own plan tool: the plan card is their whole
     /// surface, so they draw no row (as claude's TodoWrite).
     hidden_calls: HashSet<String>,
@@ -894,6 +909,7 @@ impl AcpMapper {
             mcp_unavailable: false,
             mcp_calls: HashMap::new(),
             session_allowed: HashSet::new(),
+            grants: Default::default(),
             hidden_calls: HashSet::new(),
             open_rows: HashMap::new(),
             todos: Vec::new(),
@@ -2285,6 +2301,7 @@ impl Mapper for AcpMapper {
                             ask.session_allow.as_ref().expect("checked above");
                         if self.session_allowed.len() < MAX_SESSION_ALLOWED {
                             self.session_allowed.insert((server.clone(), tool.clone()));
+                            self.grants.add(json!({ "server": server, "tool": tool }));
                         }
                         wire_option = allow_once;
                         // Cards already open for the same tool are covered

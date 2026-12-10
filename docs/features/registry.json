@@ -341,6 +341,7 @@
         "web-ui/src/lib/chat/**",
         "web-ui/src/lib/shared/TaskListGlyph.svelte",
         "crates/chimaera-server/src/chat.rs",
+        "crates/chimaera-server/src/chat/**",
         "web-ui/src/lib/shared/ActivityGlyph.svelte",
         "web-ui/src/lib/shared/WorkTray.svelte"
       ],

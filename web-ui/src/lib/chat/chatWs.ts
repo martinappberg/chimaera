@@ -25,6 +25,9 @@ export interface ChatSessionInfo {
   id: string;
   agent: string;
   alive: boolean;
+  /** The idle chat's process is stopped and the chat stays open (`alive`
+   *  stays true); absent when false. */
+  asleep?: boolean;
   exit_status: number | null;
   native_session_id: string | null;
   model: string | null;
@@ -46,7 +49,8 @@ export interface ChatSocketHandlers {
   onError(message: string): void;
   /** One command was refused (`command_failed` or `invalid_command`): the
    *  socket stays up and keeps reconnecting — surface it, don't die. */
-  onCommandFailed(message: string): void;
+  /** `wasSend`: the last command this socket sent was a message. */
+  onCommandFailed(message: string, wasSend: boolean): void;
   /** The socket dropped and is reconnecting; the UI is no longer live. */
   onDisconnected(): void;
   /** Highest seq applied so far — sent with auth so reconnects replay only the gap. */
@@ -99,10 +103,15 @@ export class ChatSocket {
       switch (delivery.kind) {
         case "ready":
           this.handlers.onReady(delivery.session, delivery.replayFrom, delivery.head);
-          if (this.ws?.readyState === WebSocket.OPEN && this.healthy) this.nativeUi.connected();
+          // A sleeping chat has no process for Mods to attach to.
+          if (delivery.session.asleep === true) this.nativeUi.suspend();
+          else if (this.ws?.readyState === WebSocket.OPEN && this.healthy) this.nativeUi.connected();
           break;
         case "event":
           this.handlers.onEvent(delivery.entry, delivery.live);
+          // Live only: `ready` already said where the process stands, and a
+          // replay's sleeps and wakes are history.
+          if (delivery.live === true) this.followProcess(delivery.entry.ev.type);
           break;
         case "degraded":
           this.handlers.onDegraded();
@@ -114,7 +123,7 @@ export class ChatSocket {
           this.handlers.onError(delivery.message);
           break;
         case "command_failed":
-          this.handlers.onCommandFailed(delivery.message);
+          this.handlers.onCommandFailed(delivery.message, this.lastSent === "send");
           break;
         case "disconnected":
           this.handlers.onDisconnected();
@@ -257,12 +266,24 @@ export class ChatSocket {
     return !this.closed && !this.fatal && !this.ended;
   }
 
+  /** Mods talk to the process: gone while the chat sleeps, attached again
+   *  once a woken process is up. */
+  private followProcess(type: string): void {
+    if (type === "asleep") this.nativeUi.suspend();
+    else if (type === "init" && !this.nativeUi.ready && this.ws?.readyState === WebSocket.OPEN && this.healthy) {
+      this.nativeUi.connected();
+    }
+  }
+
   /** Send an AgentCommand frame; false when the socket is not open. */
   send(command: Record<string, unknown>): boolean {
     if (this.ws?.readyState !== WebSocket.OPEN) return false;
     this.ws.send(JSON.stringify(command));
+    this.lastSent = typeof command.type === "string" ? command.type : null;
     return true;
   }
+  /** The type of the last command sent: a refusal is that command's. */
+  private lastSent: string | null = null;
 
   close(): void {
     this.closed = true;

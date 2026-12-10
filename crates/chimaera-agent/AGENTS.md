@@ -47,7 +47,7 @@ in the [reference](REFERENCE.md#file-map-in-full).
 
 | File | What it owns |
 |---|---|
-| `lib.rs` | `ChatManager`: the session registry, the pump (`absorb`), `spawn`/`attach`/`command`/`kill`/`remove`, the retained-Send budget, `annotate`, the folded `ChatInfo` and `Carryover`, `main_wait()`. |
+| `lib.rs` | `ChatManager`: the session registry, the pump (`absorb`), `spawn`/`attach`/`command`/`kill`/`remove`, the retained-Send budget, `annotate`, the folded `ChatInfo` and `Carryover`, `main_wait()`; a session outlives its process: `sleep`, `busy`, held commands and the wake hook ([detail](REFERENCE.md#a-session-outlives-its-process)). |
 | `driver.rs` | The `AgentAdapter`/`Mapper` traits, `SpawnSpec`, `StartGate`, `DriverExit`, and the `run_driver` harness (version drift, startup failure, `tick`/`drain_pending`). |
 | `model.rs` | The normalized `AgentEvent`/`AgentCommand` types, command-ingress validation, `Usage`, the delta `Coalescer`, every size cap, and `plan_reanchor_note` (the plan a compacted agent is handed back). Some events are journal-only, appended by the daemon and emitted by no driver (`OpenItems`, `ThreadSuggestion`: [cross-agent.md](protocol/cross-agent.md#thread-suggestions)). |
 | `native_ui.rs` | Claude Mod controls: a transient, bounded lane per window that never takes a journal seq ([Mods feature](../../docs/features/claude-mods.md)). |
@@ -100,5 +100,7 @@ Implement `AgentAdapter` over `ndjson.rs`, emit only `model.rs` events, pin
 - **Remote Control is process-owned** on both wires ([detail](REFERENCE.md#remote-control-is-process-owned)).
 - **Portable branch context is spawn initialization, never a synthetic `Send`**
   ([detail](REFERENCE.md#portable-branch-context)).
+- **A sleeping session is alive with no process;** ask `ChatInfo::has_process()`
+  before stopping or waiting on one ([detail](REFERENCE.md#a-session-outlives-its-process)).
 - **A `ProtocolError` session stays in the registry dead;** `contains(id)` is not
   "alive" ([detail](REFERENCE.md#dead-protocolerror-sessions)).

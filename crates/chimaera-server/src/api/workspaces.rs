@@ -431,7 +431,7 @@ async fn retire_mastermind_session(state: &Arc<AppState>, session_id: &str) {
     crate::lock(&state.session_workspaces).remove(session_id);
     crate::lock(&state.chat_recipes).remove(session_id);
     if let Some(info) = state.chat.get(session_id) {
-        if info.alive {
+        if info.has_process() {
             state.chat.kill(session_id);
         } else {
             state.chat.remove(session_id);

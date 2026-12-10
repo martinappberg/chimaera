@@ -20,6 +20,7 @@
   } from "../net/native";
   import { asyncDisposer } from "../shared/asyncDisposer";
   import { modalFocus } from "../shared/modalFocus";
+  import { secretAutocomplete } from "../shared/codeField";
   import { askpassBelongsToHost } from "./askpassScope";
 
   interface Props {
@@ -123,7 +124,7 @@
         <input
           class="askpass-input"
           type={revealSecret ? "text" : "password"}
-          autocomplete="off"
+          autocomplete={secretAutocomplete(askpass.prompt)}
           autocapitalize="off"
           autocorrect="off"
           spellcheck="false"

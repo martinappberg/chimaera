@@ -1087,7 +1087,12 @@ fn park_one(state: &AppState, sid: &str, known: Option<&LedgerEntry>) {
     crate::lock(&state.ledger).parking.insert(sid.to_string());
     if state.chat.kill(sid) {
         tracing::info!(session = %sid,
-            "kai is off; its session stopped and waits, unspawned");
+            "the Mastermind is off; its session stopped and waits, unspawned");
+    } else if state.chat.is_asleep(sid) {
+        // Asleep: no process to stop and no exit to wait for.
+        crate::chat::settle_parked(state, sid);
+        tracing::info!(session = %sid,
+            "the Mastermind is off; its sleeping session waits, unspawned");
     } else {
         crate::lock(&state.ledger).parking.remove(sid);
     }

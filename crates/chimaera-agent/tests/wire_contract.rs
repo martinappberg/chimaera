@@ -1559,6 +1559,11 @@ fn chat_events_fixture() {
             AgentEvent::Exited { status: None },
         ),
         (
+            "asleep",
+            "the idle chat's process was stopped; the chat stays open",
+            AgentEvent::Asleep,
+        ),
+        (
             "user_message_update",
             "a queued message was read",
             AgentEvent::UserMessageUpdate {
@@ -1940,6 +1945,7 @@ fn chat_events_fixture() {
             AgentEvent::Forked { .. } => "forked",
             AgentEvent::Error { .. } => "error",
             AgentEvent::Exited { .. } => "exited",
+            AgentEvent::Asleep => "asleep",
             AgentEvent::UserMessageUpdate { .. } => "user_message_update",
             AgentEvent::BackgroundTasks { .. } => "background_tasks",
             AgentEvent::SessionStatus { .. } => "session_status",
@@ -1987,7 +1993,7 @@ fn chat_events_fixture() {
         .collect();
     assert_eq!(
         covered.len(),
-        60,
+        61,
         "every AgentEvent variant has at least one case"
     );
     pin(

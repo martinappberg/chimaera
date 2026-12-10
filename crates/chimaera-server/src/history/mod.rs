@@ -1606,7 +1606,7 @@ pub(crate) fn observe_exit(state: &AppState, sid: &str, exit: &chimaera_agent::d
     let failed = match exit {
         DriverExit::ProtocolError(_) | DriverExit::HandshakeFailed { .. } => true,
         DriverExit::Clean(Some(code)) => *code != 0,
-        DriverExit::Clean(None) | DriverExit::Killed => false,
+        DriverExit::Clean(None) | DriverExit::Killed | DriverExit::Slept => false,
     };
     if failed {
         if let Some(l) = crate::lock(&state.history.live).get_mut(sid) {

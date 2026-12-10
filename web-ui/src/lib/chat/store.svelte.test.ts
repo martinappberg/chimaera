@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import type { ChatSessionInfo, SeqEvent } from "./chatWs";
 import { ChatStore, compactionNotice } from "./store.svelte";
+import { chatSendBlocked } from "./sendBlocked";
 import { toolSpanMs } from "./toolLabels";
 
 /** Build a numbered event stream (seq assigned in order) and fold it through a
@@ -2546,6 +2547,161 @@ describe("startup progress", () => {
     expect(store.fatalError).toBeNull();
     expect(store.exited).toBeNull();
     expect(store.initialized).toBe(false);
+  });
+});
+
+describe("a sleeping chat", () => {
+  const HISTORY: Record<string, unknown>[] = [
+    { type: "init", agent: "claude", model: "fable", native_session_id: "n1" },
+    { type: "user_message", text: "hi", id: "u1" },
+    { type: "turn_started", turn_id: "t1" },
+    { type: "message_chunk", turn_id: "t1", text: "hello" },
+    { type: "turn_completed", turn_id: "t1", usage: { output_tokens: 1 } },
+  ];
+  const session: ChatSessionInfo = {
+    id: "s1",
+    agent: "claude",
+    alive: true,
+    exit_status: null,
+    native_session_id: "n1",
+    model: null,
+    current_mode: null,
+    pending_permission: false,
+  };
+
+  it("stays open and looks idle: no exit, composer open, history kept", () => {
+    const store = fold([...HISTORY, { type: "asleep" }]);
+    expect(store.asleep).toBe(true);
+    expect(store.exited).toBeNull();
+    expect(store.initialized).toBe(true);
+    expect(store.model).toBe("fable");
+    expect(store.running).toBe(false);
+    expect(store.resuming).toBe(false);
+    expect(chatSendBlocked(store)).toBe(false);
+    expect(store.blocks.length).toBeGreaterThan(0);
+    expect(store.unhandledEventTypes.size).toBe(0);
+  });
+
+  it("is no longer ended once a restart's sleep follows the old daemon's exit", () => {
+    const store = fold([...HISTORY, { type: "exited", status: 0 }, { type: "asleep" }]);
+    expect(store.exited).toBeNull();
+    expect(store.asleep).toBe(true);
+  });
+
+  it("wakes on the next init, whose startup keeps the controls it had", () => {
+    const store = fold([
+      ...HISTORY,
+      { type: "asleep" },
+      { type: "startup_progress", detail: "Checking agent sign-in…" },
+    ]);
+    expect(store.initialized).toBe(true);
+    expect(store.resuming).toBe(true);
+    expect(store.startupDetail).toBe("Checking agent sign-in…");
+    store.apply({ seq: 8, ts: 8, ev: { type: "init", agent: "claude", model: "fable" } } as SeqEvent);
+    expect(store.asleep).toBe(false);
+    expect(store.resuming).toBe(false);
+    expect(store.startupDetail).toBeNull();
+  });
+
+  it("resumes on this view's ask until the process is up; never while awake", () => {
+    const awake = fold(HISTORY);
+    awake.markWakeAsked();
+    expect(awake.resuming).toBe(false);
+    const store = fold([...HISTORY, { type: "asleep" }]);
+    store.markWakeAsked();
+    expect(store.resuming).toBe(true);
+    store.apply({ seq: 7, ts: 7, ev: { type: "init", agent: "claude" } } as SeqEvent);
+    expect(store.resuming).toBe(false);
+    // A later sleep starts without the old ask.
+    store.apply({ seq: 8, ts: 8, ev: { type: "asleep" } } as SeqEvent);
+    expect(store.resuming).toBe(false);
+  });
+
+  it("ends like any dead chat when the wake fails", () => {
+    const store = fold([
+      ...HISTORY,
+      { type: "asleep" },
+      { type: "error", message: "The agent could not be started again: gone", fatal: true },
+      { type: "exited", status: null },
+    ]);
+    expect(store.asleep).toBe(false);
+    expect(store.resuming).toBe(false);
+    expect(store.exited).toEqual({ status: null });
+    expect(store.fatalError).toBe("The agent could not be started again: gone");
+  });
+
+  it("shows a send to a sleeping chat until the woken process echoes it, in order", () => {
+    const awake = fold(HISTORY);
+    awake.holdSleepSend("not held", 0);
+    expect(awake.sleepSends).toEqual([]);
+
+    const store = fold([...HISTORY, { type: "asleep" }]);
+    store.holdSleepSend("first", 0);
+    store.holdSleepSend("second", 2);
+    expect(store.sleepSends.map((s) => [s.text, s.attachments])).toEqual([["first", 0], ["second", 2]]);
+    const blocksBefore = store.blocks.length;
+    let seq = 7;
+    const apply = (ev: Record<string, unknown>) => store.apply({ seq, ts: seq++, ev } as SeqEvent);
+    apply({ type: "init", agent: "claude" });
+    expect(store.sleepSends).toHaveLength(2);
+    // Another agent's message is not one of ours.
+    apply({ type: "user_message", text: "from a peer", id: "a1", origin: "agent" });
+    expect(store.sleepSends).toHaveLength(2);
+    // The echo takes the first bubble's place in the same apply.
+    apply({ type: "user_message", text: "first", id: "u2" });
+    expect(store.sleepSends.map((s) => s.text)).toEqual(["second"]);
+    expect(store.blocks.slice(blocksBefore).some((b) => b.kind === "user" && b.text === "first")).toBe(true);
+    // The second reaches the running turn as a queued send: the waiting stack.
+    apply({ type: "turn_started", turn_id: "t2" });
+    apply({ type: "user_message", text: "second", id: "u3", queued: true });
+    expect(store.sleepSends).toEqual([]);
+    expect(store.pendingSends.map((p) => p.text)).toEqual(["second"]);
+  });
+
+  it("keeps held sends as not delivered when the wake fails, until a reset", () => {
+    const store = fold([...HISTORY, { type: "asleep" }]);
+    store.holdSleepSend("kept", 0);
+    store.apply({ seq: 7, ts: 7, ev: { type: "error", message: "could not start", fatal: true } } as SeqEvent);
+    store.apply({ seq: 8, ts: 8, ev: { type: "exited", status: null } } as SeqEvent);
+    expect(store.sleepSends.map((s) => [s.text, s.dropped])).toEqual([["kept", true]]);
+    expect(store.resuming).toBe(false);
+    // A journal reset rebuilds the transcript without them.
+    store.onReady({ ...session, alive: false }, 0, 1);
+    expect(store.sleepSends).toEqual([]);
+  });
+
+  it("holds a send the session row already calls asleep, and resumes once the sleep lands", () => {
+    const store = fold(HISTORY);
+    store.holdSleepSend("in the window", 0, true);
+    expect(store.sleepSends.map((s) => s.text)).toEqual(["in the window"]);
+    expect(store.resuming).toBe(false);
+    store.apply({ seq: 6, ts: 6, ev: { type: "asleep" } } as SeqEvent);
+    expect(store.resuming).toBe(true);
+    store.apply({ seq: 7, ts: 7, ev: { type: "init", agent: "claude" } } as SeqEvent);
+    store.apply({ seq: 8, ts: 8, ev: { type: "user_message", text: "in the window", id: "u9" } } as SeqEvent);
+    expect(store.sleepSends).toEqual([]);
+  });
+
+  it("marks the newest held send not delivered when the daemon refuses a command", () => {
+    const store = fold(HISTORY);
+    store.refuseSleepSend();
+    expect(store.sleepSends).toEqual([]);
+    store.holdSleepSend("first", 0, true);
+    store.holdSleepSend("second", 0, true);
+    store.refuseSleepSend();
+    expect(store.sleepSends.map((s) => [s.text, s.dropped])).toEqual([
+      ["first", false],
+      ["second", true],
+    ]);
+  });
+
+  it("takes the ready frame's asleep, and its absence as awake", () => {
+    const store = fold(HISTORY);
+    store.onReady({ ...session, asleep: true }, 5, 5);
+    expect(store.asleep).toBe(true);
+    expect(store.exited).toBeNull();
+    store.onReady(session, 5, 5);
+    expect(store.asleep).toBe(false);
   });
 });
 

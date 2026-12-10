@@ -3352,3 +3352,143 @@ async fn pending_bypass_relaunch_cancels_or_replaces_before_turn_end() {
 
     state.chat.kill(&id);
 }
+
+/// An idle chat is put to sleep through its route, stays in the roster as
+/// the same session, wakes on the next message anyone sends it, and closes
+/// into Recents straight from its sleep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sleeping_chat_stays_open_wakes_on_a_message_and_closes() {
+    use chimaera_agent::model::{AgentCommand, AgentEvent, ContentBlock};
+    let state = test_state();
+    let ws = make_workspace(&state, "sleep-wake").await;
+    preset_agent(
+        &state,
+        agents::AgentKind::Claude,
+        Ok(write_fake_claude("sleep-wake-bin")),
+        Some("9.9.9-fake"),
+    );
+    let (status, row) = request(
+        &state,
+        Method::POST,
+        "/api/v1/sessions",
+        Some(serde_json::json!({"workspace_id": ws, "kind": "agent", "ui": "chat"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    let id = row["id"].as_str().unwrap().to_string();
+    let settle = |what: &'static str, done: Box<dyn Fn() -> bool + Send>| async move {
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while !done() {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+    };
+    let (s, i) = (state.clone(), id.clone());
+    settle("the handshake", Box::new(move || s.chat.busy(&i).is_none())).await;
+
+    let sleep_path = format!("/api/v1/sessions/{id}/sleep");
+    let (status, body) = request(&state, Method::POST, &sleep_path, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (s, i) = (state.clone(), id.clone());
+    settle("the sleep", Box::new(move || s.chat.is_asleep(&i))).await;
+    let info = state.chat.get(&id).expect("still a chat");
+    assert!(info.alive && info.asleep);
+    assert!(lock(&state.agents).contains_key(&id), "its identity stays");
+    assert!(lock(&state.chat_recipes).contains_key(&id));
+    let (_, sessions) = request(&state, Method::GET, "/api/v1/sessions", None).await;
+    let listed = sessions["sessions"]
+        .as_array()
+        .or(sessions.as_array())
+        .and_then(|rows| rows.iter().find(|r| r["id"] == id.as_str()))
+        .cloned()
+        .expect("still in the roster");
+    assert_eq!(listed["asleep"], true);
+    assert_eq!(listed["alive"], true);
+    // Already asleep: said, not repeated.
+    let (status, body) = request(&state, Method::POST, &sleep_path, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    // Any sender's message starts the process again.
+    state
+        .chat
+        .command_as(
+            &id,
+            AgentCommand::Send {
+                blocks: vec![ContentBlock::Text {
+                    text: "are you there".into(),
+                }],
+            },
+            None,
+        )
+        .await
+        .expect("a sleeping chat takes the message");
+    let (s, i) = (state.clone(), id.clone());
+    settle(
+        "the wake",
+        Box::new(move || {
+            let Ok(att) = s.chat.attach(&i, 0) else {
+                return false;
+            };
+            let Some(slept) = att
+                .replay
+                .iter()
+                .position(|e| matches!(e.ev, AgentEvent::Asleep))
+            else {
+                return false;
+            };
+            att.replay[slept..]
+                .iter()
+                .any(|e| matches!(e.ev, AgentEvent::Init { .. }))
+        }),
+    )
+    .await;
+    let info = state.chat.get(&id).expect("the same chat");
+    assert!(info.has_process());
+    assert!(
+        !state
+            .chat
+            .attach(&id, 0)
+            .expect("attach")
+            .replay
+            .iter()
+            .any(|e| matches!(e.ev, AgentEvent::Exited { .. })),
+        "a sleep is not an exit"
+    );
+
+    // Closed while asleep: no process will report an exit, so the close
+    // retires it itself.
+    let second = {
+        let (status, row) = request(
+            &state,
+            Method::POST,
+            "/api/v1/sessions",
+            Some(serde_json::json!({"workspace_id": ws, "kind": "agent", "ui": "chat"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{row}");
+        row["id"].as_str().unwrap().to_string()
+    };
+    let (s, i) = (state.clone(), second.clone());
+    settle(
+        "the second handshake",
+        Box::new(move || s.chat.busy(&i).is_none()),
+    )
+    .await;
+    chat::sleep::sleep(&state, &second).await.expect("sleep");
+    let (s, i) = (state.clone(), second.clone());
+    settle("the second sleep", Box::new(move || s.chat.is_asleep(&i))).await;
+    let (status, _) = request(
+        &state,
+        Method::DELETE,
+        &format!("/api/v1/sessions/{second}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(state.chat.get(&second).is_none());
+    assert!(!lock(&state.agents).contains_key(&second));
+    assert!(!lock(&state.chat_recipes).contains_key(&second));
+    state.chat.kill(&id);
+}
