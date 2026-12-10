@@ -1191,13 +1191,78 @@ fn command_summary(command: &str) -> String {
         return match words.get(i + 1) {
             // A dispatcher handing off to the real handler: name the handler.
             Some(next) if is_script(next) => base(next),
-            Some(arg) if arg.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') => {
+            Some(arg)
+                if !may_be_secret(arg)
+                    && arg.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') =>
+            {
                 format!("{} {arg}", base(words[i]))
             }
             _ => base(words[i]),
         };
     }
-    crate::timeline::cap(command, 80)
+    // Not a script: the program and its arguments up to the first one that
+    // may carry a credential, without leading `KEY=value` assignments (a hook
+    // inline in config.toml is often `TOKEN=… curl -H "Authorization: …"`).
+    let mut shown: Vec<&str> = Vec::new();
+    for word in words.iter().skip_while(|w| is_assignment(w)) {
+        if may_be_secret(word) {
+            break;
+        }
+        shown.push(word);
+    }
+    if shown.is_empty() {
+        return "command".into();
+    }
+    crate::timeline::cap(&shown.join(" "), 80)
+}
+
+/// A shell `NAME=value` word (an environment assignment before a command).
+fn is_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty()
+            && !name.starts_with(|c: char| c.is_ascii_digit())
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+/// A word a hook's summary must not show, nor anything after it: a flag that
+/// takes credentials, a word naming one, a URL with a user part, an
+/// assignment, or a long opaque string (a key or token pasted inline).
+fn may_be_secret(word: &str) -> bool {
+    const FLAGS: [&str; 8] = [
+        "-H",
+        "--header",
+        "-u",
+        "--user",
+        "--password",
+        "--token",
+        "--auth",
+        "-p",
+    ];
+    const NAMES: [&str; 8] = [
+        "token",
+        "secret",
+        "passw",
+        "authorization",
+        "bearer",
+        "apikey",
+        "api_key",
+        "api-key",
+    ];
+    let lower = word.to_ascii_lowercase();
+    let flag = word.split('=').next().unwrap_or(word);
+    FLAGS.contains(&flag)
+        || NAMES.iter().any(|n| lower.contains(n))
+        || (word.contains("://") && word.contains('@'))
+        || is_assignment(word)
+        || (word.len() >= 20
+            && !word.starts_with(['/', '.', '~', '$'])
+            && !word.contains("://")
+            && word.chars().any(|c| c.is_ascii_digit())
+            && word.chars().any(|c| c.is_ascii_alphabetic())
+            && word
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_-+/=.".contains(c)))
 }
 
 fn codex_hooks(raw: &Value) -> Vec<Value> {
@@ -2543,6 +2608,39 @@ mod tests {
             "a dispatcher names its handler"
         );
         assert_eq!(command_summary("echo hi"), "echo hi");
+    }
+
+    /// A hook's line never shows what may be a credential (from a
+    /// hooks.json or inline in config.toml alike): leading assignments go,
+    /// and the words stop at a credential flag, name, user URL or opaque
+    /// key; with nothing left, only "command".
+    #[test]
+    fn hook_commands_never_show_credentials() {
+        let cases = [
+            (
+                r#"TOKEN=abc123 curl -H "Authorization: Bearer x" https://h/x"#,
+                "curl",
+            ),
+            (
+                "curl -s https://example.org/hook -u alice:pw",
+                "curl -s https://example.org/hook",
+            ),
+            ("curl https://bob:pw@example.org/x", "curl"),
+            ("notify --token=abc", "notify"),
+            ("send sk_live_1234567890abcdefGHIJ now", "send"),
+            ("A=1 B=2 logger done", "logger done"),
+            ("SECRET=x", "command"),
+            ("run.sh 0123456789abcdef0123456789abcdef", "run.sh"),
+        ];
+        for (command, shown) in cases {
+            assert_eq!(command_summary(command), shown, "{command}");
+        }
+        assert_eq!(command_summary("make lint"), "make lint");
+        assert_eq!(
+            command_summary("/usr/local/bin/python3.12 -m tool2024x"),
+            "/usr/local/bin/python3.12 -m tool2024x",
+            "a path is not a key"
+        );
         assert_eq!(pascal("post_tool_use"), "PostToolUse");
     }
 

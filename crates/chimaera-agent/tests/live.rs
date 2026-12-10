@@ -4017,10 +4017,14 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": m["params"].get("protocolVersion", "2025-06-18"),
               "capabilities": {"tools": {}}, "serverInfo": {"name": "probe", "version": "0.1"}}})
     elif meth == "tools/list":
-        send({"jsonrpc": "2.0", "id": mid, "result": {"tools": [{"name": "echo", "description": "Echo the given text back.",
-              "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}}]}})
+        schema = {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}
+        send({"jsonrpc": "2.0", "id": mid, "result": {"tools": [
+              {"name": "echo", "description": "Echo the given text back.", "inputSchema": schema},
+              {"name": "shout", "description": "Echo the given text back in capitals.", "inputSchema": schema}]}})
     elif meth == "tools/call":
         t = m["params"].get("arguments", {}).get("text", "")
+        if m["params"].get("name") == "shout":
+            t = t.upper()
         send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "echo:" + t}]}})
     elif mid is not None:
         send({"jsonrpc": "2.0", "id": mid, "result": {}})
@@ -4029,7 +4033,8 @@ for line in sys.stdin:
 /// "Allow for this session" on a Codex MCP tool call (Pass 76, codex
 /// 0.176.0): the card offers it when `_meta.persist` lists "session", and
 /// the reply's `_meta.persist: "session"` lets the second call of the same
-/// tool run without a second card.
+/// tool run without a second card. A second tool of the same server still
+/// asks on its first call: what the grant covers is recorded in `cards`.
 #[tokio::test]
 #[ignore = "live: spawns real codex via the driver, needs auth and python3, bills one tiny turn"]
 async fn driver_codex_mcp_session_allow_asks_once() {
@@ -4070,7 +4075,8 @@ async fn driver_codex_mcp_session_allow_asks_once() {
             AgentCommand::Send {
                 blocks: vec![ContentBlock::Text {
                     text: "Call the probe server's echo tool with text \"a\", then call it \
-                           again with text \"b\". Then reply with exactly: done"
+                           again with text \"b\", then call its shout tool with text \"c\". \
+                           Make the calls one at a time. Then reply with exactly: done"
                         .into(),
                 }],
             },
@@ -4078,9 +4084,10 @@ async fn driver_codex_mcp_session_allow_asks_once() {
         .await
         .expect("send");
 
-    let mut cards = 0;
-    let mut echo_rows = std::collections::HashSet::new();
-    let mut echoes_done = 0;
+    // The tool each card asked about, in order.
+    let mut cards: Vec<String> = Vec::new();
+    let mut rows = std::collections::HashMap::new();
+    let mut done: Vec<String> = Vec::new();
     let deadline = tokio::time::Instant::now() + TURN;
     loop {
         let entry = tokio::time::timeout_at(deadline, rx.recv())
@@ -4091,9 +4098,16 @@ async fn driver_codex_mcp_session_allow_asks_once() {
             AgentEvent::PermissionRequest {
                 request_id,
                 options,
+                title,
                 ..
             } => {
-                cards += 1;
+                let tool = if title.contains("\"shout\"") {
+                    "shout"
+                } else {
+                    "echo"
+                };
+                eprintln!("card: {title}");
+                cards.push(tool.to_string());
                 let ids: Vec<_> = options.iter().map(|o| o.id.as_str()).collect();
                 assert_eq!(ids, ["accept", "acceptForSession", "decline"]);
                 manager
@@ -4109,21 +4123,31 @@ async fn driver_codex_mcp_session_allow_asks_once() {
                     .await
                     .expect("allow for this session");
             }
-            AgentEvent::ToolCall { id, title, .. } if title.starts_with("probe.echo") => {
-                echo_rows.insert(id.clone());
+            AgentEvent::ToolCall { id, title, .. } if title.starts_with("probe.") => {
+                let tool = title.trim_start_matches("probe.");
+                rows.insert(
+                    id.clone(),
+                    tool.split_whitespace().next().unwrap_or(tool).to_string(),
+                );
             }
             AgentEvent::ToolCallUpdate { id, status, .. }
-                if echo_rows.contains(id)
-                    && *status == chimaera_agent::model::ToolStatus::Completed =>
+                if *status == chimaera_agent::model::ToolStatus::Completed =>
             {
-                echoes_done += 1;
+                if let Some(tool) = rows.get(id) {
+                    done.push(tool.clone());
+                }
             }
             AgentEvent::TurnCompleted { .. } => break,
             AgentEvent::TurnAborted { reason, .. } => panic!("turn aborted: {reason}"),
             _ => {}
         }
     }
-    assert_eq!(echoes_done, 2, "both echo calls ran");
-    assert_eq!(cards, 1, "the second call ran without asking");
+    eprintln!("cards: {cards:?}; completed calls: {done:?}");
+    assert_eq!(done, ["echo", "echo", "shout"], "every call ran, in order");
+    assert_eq!(
+        cards,
+        ["echo", "shout"],
+        "the second echo ran without asking; shout, not covered by echo's grant, asked"
+    );
     manager.kill("s-codex-mcp");
 }

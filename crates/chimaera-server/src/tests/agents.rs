@@ -2568,8 +2568,9 @@ async fn the_cluster_context_rides_session_start_once_and_after_a_lost_context()
 }
 
 /// A chat's turn ends are the protocol's: the `Interrupt` hook it also
-/// fires (through the same `--settings`) moves no state, since it can land
-/// after a Send now's next turn opened. Other hooks still do.
+/// fires (through the same `--settings`) is no turn end there, since it can
+/// land after a Send now's next turn opened. It moves no state and clears
+/// none of what that turn is doing; other hooks still do.
 #[tokio::test]
 async fn interrupt_hook_moves_only_a_terminals_state() {
     let state = test_state();
@@ -2578,22 +2579,42 @@ async fn interrupt_hook_moves_only_a_terminals_state() {
         id.clone(),
         agents::AgentRecord::new("k".into(), agents::AgentKind::Claude),
     );
+    // The next turn under way: a prompt, a subagent, a tool it waits on.
+    for hook in [
+        serde_json::json!({"hook_event_name": "UserPromptSubmit", "prompt": "go"}),
+        serde_json::json!({"hook_event_name": "SubagentStart",
+            "agent_id": "a-1", "agent_type": "Explore"}),
+        serde_json::json!({"hook_event_name": "PreToolUse", "tool_name": "Bash",
+            "tool_use_id": "toolu_1", "tool_input": {"command": "ls"}}),
+    ] {
+        assert_eq!(post_hook(&state, &id, "k", hook).await, StatusCode::OK);
+    }
+    let snapshot = |state: &Arc<AppState>| {
+        let agents = lock(&state.agents);
+        let r = &agents[&id];
+        (
+            r.state,
+            r.subagents.len(),
+            r.main_calls.len(),
+            r.turn_started_ms,
+            r.now_line.clone(),
+        )
+    };
+    let before = snapshot(&state);
+    assert_eq!(before.0, agent_state::AgentState::Running);
+    assert_eq!((before.1, before.2), (1, 1));
+    assert!(before.3.is_some() && before.4.is_some());
     let interrupt = serde_json::json!({
         "hook_event_name": "Interrupt", "source": "user",
         "reason": "stop", "via": "client",
     });
-    lock(&state.agents).get_mut(&id).unwrap().state = agent_state::AgentState::Running;
     assert_eq!(post_hook(&state, &id, "k", interrupt).await, StatusCode::OK);
-    assert_eq!(
-        lock(&state.agents)[&id].state,
-        agent_state::AgentState::Running
-    );
+    assert_eq!(snapshot(&state), before);
     let stop = serde_json::json!({"hook_event_name": "Stop"});
     assert_eq!(post_hook(&state, &id, "k", stop).await, StatusCode::OK);
-    assert_eq!(
-        lock(&state.agents)[&id].state,
-        agent_state::AgentState::Finished
-    );
+    let after = snapshot(&state);
+    assert_eq!(after.0, agent_state::AgentState::Finished);
+    assert_eq!((after.1, after.2, after.3, after.4), (0, 0, None, None));
 }
 
 #[tokio::test]

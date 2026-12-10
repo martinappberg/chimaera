@@ -1372,6 +1372,7 @@ async fn resolve_respawn_inputs(
         // The presence checks and the refresh (a read, maybe a rewrite) are
         // blocking fs: one trip off the reactor.
         let (probe_settings, probe_mcp) = (settings_path.clone(), mcp_path.clone());
+        let interrupt_hook = crate::agents::claude_interrupt_hook_now(state).await;
         // The reused settings name the SessionStart hook script and its
         // header file: written again, since a scrub may have taken them
         // alone (the hook would fail at every start and compaction).
@@ -1391,7 +1392,12 @@ async fn resolve_respawn_inputs(
                 return false;
             }
             let refreshed =
-                crate::agents::refresh_settings_compaction(&probe_settings, compaction, mcp_enabled)
+                crate::agents::refresh_settings_compaction(
+                    &probe_settings,
+                    compaction,
+                    mcp_enabled,
+                    interrupt_hook,
+                )
                 .and_then(|reused| {
                     if let (true, Some((runtime, id, key, port))) = (reused, &hook) {
                         crate::agents::write_hook_script(runtime, id, key, *port)?;

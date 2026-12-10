@@ -609,7 +609,10 @@ async fn codex_handshake(
             )
             .await
             {
-                Ok(_) => settled = true,
+                Ok(_) => {
+                    settled = true;
+                    side.rewound();
+                }
                 Err(RpcFailure::Transport(msg)) => return Err(msg),
                 // Anything else — a pre-revert binary (structured method-not-
                 // found), a stale turn id, a timeout — still tries the count
@@ -641,7 +644,7 @@ async fn codex_handshake(
                 {
                     Ok(_) => {
                         rollback_error = None;
-                        settled = true;
+                        side.rewound();
                     }
                     Err(RpcFailure::Transport(msg)) => return Err(msg),
                     Err(failure) => {
@@ -649,10 +652,6 @@ async fn codex_handshake(
                     }
                 }
             }
-        }
-        // The resume announced the usage of a turn the rewind just dropped.
-        if settled {
-            side.token_usage = None;
         }
     }
 
@@ -971,6 +970,13 @@ struct HandshakeSideband {
 const HANDSHAKE_REQUESTS_CAP: usize = 16;
 
 impl HandshakeSideband {
+    /// A rewind's answer just arrived. Every usage reading before it in the
+    /// stream counted a turn the rewind removed; one after it is current
+    /// and is kept.
+    fn rewound(&mut self) {
+        self.token_usage = None;
+    }
+
     fn note(&mut self, frame: &Value) {
         let method = frame["method"].as_str().unwrap_or_default();
         if method == "remoteControl/status/changed" {
@@ -12787,6 +12793,9 @@ while IFS= read -r line; do
       echo "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"thr-1\"},\"model\":\"m\",\"reasoningEffort\":\"low\"}}"
       echo "$usage"
       echo "$usage" | sed 's/"thr-1"/"child"/' ;;
+    *'"method":"thread/revert"'*)
+      echo "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"thr-1\"}}}"
+      echo "$usage" | sed 's/"last":{"totalTokens":110/"last":{"totalTokens":55/' ;;
     *'"method":"skills/list"'*)
       echo '{"method":"skills/changed","params":{}}'
       echo "{\"id\":$id,\"result\":{\"data\":[{\"cwd\":\"/\",\"skills\":[],\"errors\":[]}]}}" ;;
@@ -12822,7 +12831,7 @@ done
     /// End to end through the handshake: a resumed thread's meter is
     /// journaled at once (only the parent's), and a `skills/changed` that
     /// raced the handshake's own list asks again once the chat is live. A
-    /// rewind drops the usage: it counted a turn the revert removed.
+    /// rewind drops only the readings that predate its answer.
     #[tokio::test]
     async fn handshake_replays_resumed_usage_and_a_racing_skills_change() {
         let hs = scripted_handshake(false).await;
@@ -12844,12 +12853,19 @@ done
         assert_eq!(relists, 1);
         assert!(hs.mapper.skills_listing);
 
+        // The reading before the revert's answer is dropped; the one the
+        // server sends after it is the thread as it now stands.
         let hs = scripted_handshake(true).await;
-        assert!(!hs
+        let meters: Vec<_> = hs
             .initial
             .iter()
             .flat_map(|s| &s.events)
-            .any(|e| matches!(e, AgentEvent::ContextUsage { .. })));
+            .filter_map(|e| match e {
+                AgentEvent::ContextUsage { total_tokens, .. } => Some(*total_tokens),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(meters, [55]);
     }
 
     /// Resume announces the last turn's usage right after the open answer,

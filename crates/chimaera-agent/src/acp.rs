@@ -40,6 +40,8 @@ pub const SESSION_ALLOW_OPTION: &str = "chimaera-session-allow";
 /// Distinct (server, tool) pairs a session may allow this way.
 const MAX_SESSION_ALLOWED: usize = 64;
 const MAX_CHOICES: usize = 64;
+/// Interjections Grok has taken and not yet read (`AcpMapper::grok_held`).
+const MAX_HELD: usize = 16;
 
 /// A distribution supplies identity/auth policy; the protocol engine is shared.
 #[derive(Clone, Copy)]
@@ -477,10 +479,18 @@ struct Steer {
     item: Queued,
     /// `SendIfRunning`: a refusal settles it `Dropped`, never a later turn.
     if_running: bool,
-    /// Sent as Grok's `_x.ai/interject`: read once Grok echoes it
-    /// (`_x.ai/session/interjection`), and never promoted to the turn's
-    /// prompt, as no prompt of its own carries it.
+    /// Sent as Grok's `_x.ai/interject`: never promoted to the turn's
+    /// prompt, as no prompt of its own carries it. Once Grok has taken it
+    /// (its echo, or a `queued` answer) it moves to `AcpMapper::grok_held`.
     interject: bool,
+}
+/// An interjection Grok took and holds for its next model call (Pass 76:
+/// the echo and the `queued` answer only acknowledge the queueing).
+struct Held {
+    item: Queued,
+    /// Taken while a model call was streaming: that call does not read it,
+    /// so a read counts only after its `response_completed`.
+    boundary: bool,
 }
 /// One `agy acp` form question: `q<N>` with its option consts, parallel to
 /// the [`Question`]'s options, and whether `q<N>_other` takes free text.
@@ -549,8 +559,8 @@ pub struct AcpMapper {
     /// Grok switches always-approve with `session/resume {_meta.yoloMode}`
     /// on its open session (Pass 76): no prompt, no wait for the turn. Set
     /// when Grok advertises `sessionCapabilities.resume`; cleared for good
-    /// when Grok refuses one, which falls back to the `/always-approve`
-    /// prompt.
+    /// only when Grok answers that it has no such method or parameter
+    /// (-32601, -32602), which falls back to the `/always-approve` prompt.
     yolo_resume: bool,
     /// The value the last unanswered `YoloResume` asked for: what a new pick
     /// is compared against while it is out.
@@ -605,6 +615,15 @@ pub struct AcpMapper {
     /// `AcpAdapter::interjects`.
     interjects: bool,
     steer: Option<Steer>,
+    /// Grok's taken interjections, oldest first. Each stays `queued` until
+    /// a model call that began after it was taken: Grok drains pending
+    /// interjections into each model call and before a turn completes, and
+    /// a stopped turn keeps them for the next prompt, so Chimaera never
+    /// sends one again.
+    grok_held: Vec<Held>,
+    /// A Grok model call is streaming (a chunk came, its
+    /// `response_completed` did not yet).
+    grok_sampling: bool,
     /// Open questions by request id (Antigravity only).
     questions: HashMap<String, AskedQuestion>,
     /// Open non-question forms (`agy acp`): request id → (wire id, form).
@@ -973,6 +992,8 @@ impl AcpMapper {
             steers: false,
             interjects: false,
             steer: None,
+            grok_held: Vec::new(),
+            grok_sampling: false,
             questions: HashMap::new(),
             forms: HashMap::new(),
             launch_bypass_offered: false,
@@ -1101,6 +1122,7 @@ impl AcpMapper {
             && !self.interrupted
             && !self.switching()
             && self.steer.is_none()
+            && self.grok_held.len() < MAX_HELD
             && self.pending.len() < MAX_PENDING
             && self.queue.is_empty()
             && self.asks.is_empty()
@@ -1203,6 +1225,32 @@ impl AcpMapper {
             });
         }
     }
+    /// The in-flight interjection is Grok's now: it leaves the steer slot
+    /// (so the next message can interject) and waits, `queued`, for a
+    /// model call that reads it.
+    fn hold_steer(&mut self) {
+        if let Some(steer) = self.steer.take_if(|s| s.interject) {
+            self.grok_held.push(Held {
+                item: steer.item,
+                boundary: self.grok_sampling,
+            });
+        }
+    }
+    /// A Grok model call that began after these interjections were taken
+    /// is under way or done: it read them.
+    fn grok_read(&mut self, step: &mut DriverStep) {
+        if self.grok_held.iter().all(|h| h.boundary) {
+            return;
+        }
+        self.flush_into(step);
+        let (read, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.grok_held)
+            .into_iter()
+            .partition(|h| !h.boundary);
+        self.grok_held = waiting;
+        for held in read {
+            Self::settle_sent(&held.item, step);
+        }
+    }
     fn prompt_blocks(item: &Queued) -> Vec<Value> {
         item.blocks
             .iter()
@@ -1243,7 +1291,9 @@ impl AcpMapper {
         }
         let on = target == ALWAYS_APPROVE;
         if by_resume {
-            if on != self.yolo_target.unwrap_or(self.always_approve) {
+            // A restore always states the value: what a reopened session
+            // runs with is never left to Grok's own default.
+            if !chosen || on != self.yolo_target.unwrap_or(self.always_approve) {
                 let before = self.pending.len();
                 self.request(
                     "session/resume",
@@ -1963,10 +2013,14 @@ impl AcpMapper {
         // A question still open when the turn ends would hold the agent's
         // request forever: it is answered cancelled.
         self.withdraw_questions(true, step);
-        // An interjection Grok never echoed was not read by this turn: it
-        // goes as the next prompt (a `SendIfRunning` missed its turn).
-        if self.steer.as_ref().is_some_and(|s| s.interject) {
-            self.unsteer(step);
+        // An interjection Grok took is never sent again: Grok drains one it
+        // still holds before completing the turn, and a stopped turn keeps
+        // it for the next prompt (Pass 76). One whose answer is still out
+        // stays in flight, holding the next prompt until that answer says
+        // whether Grok took it.
+        self.grok_sampling = false;
+        for held in &mut self.grok_held {
+            held.boundary = false;
         }
         self.resume(step);
     }
@@ -2526,29 +2580,35 @@ impl Mapper for AcpMapper {
                         self.resume(&mut step);
                     }
                 }
-                // Grok answers `{result: {status: "queued"}}` and echoes the
-                // text as `_x.ai/session/interjection`, which is what settles
-                // it `sent`. Anything else, for the steer still in flight,
-                // puts it back on the queue path (Pass 76).
+                // Grok answers `{result: {status: "queued"}}`: taken, and
+                // Grok's to deliver (it is never sent again); the read is
+                // settled by a later model call. Anything else, for the
+                // steer still in flight, puts it back on the queue path
+                // (Pass 76).
                 Pending::Interject => {
                     let result = &frame["result"];
                     let queued = error.is_none()
                         && (result["result"]["status"] == "queued" || result["status"] == "queued");
-                    if !queued
-                        && self
-                            .steer
-                            .as_ref()
-                            .is_some_and(|s| s.interject && Some(s.wire_id) == wire_id)
-                    {
+                    let ours = self
+                        .steer
+                        .as_ref()
+                        .is_some_and(|s| s.interject && Some(s.wire_id) == wire_id);
+                    if ours && !queued {
                         self.unsteer(&mut step);
                         self.resume(&mut step);
+                    } else if ours {
+                        self.hold_steer();
+                        // Answered after its turn ended: Grok holds it for
+                        // the next prompt, which may now go.
+                        if self.turn.is_none() {
+                            self.resume(&mut step);
+                        }
                     }
                 }
                 Pending::Prompt(turn_id) => self.end_turn(turn_id, frame, error, &mut step),
                 // Answered at once, mid-turn too (live 1.0.106): the answer
-                // is the switch's acknowledgement. A refusal means this Grok
-                // has no such switch: the `/always-approve` prompt takes over
-                // for this and every later pick.
+                // is the switch's acknowledgement. It leaves model and effort
+                // as they were (live 1.0.106), so its catalog is not re-read.
                 Pending::YoloResume(on, chosen) => {
                     if !self
                         .pending
@@ -2557,11 +2617,24 @@ impl Mapper for AcpMapper {
                     {
                         self.yolo_target = None;
                     }
-                    if error.is_some() {
+                    let code = frame["error"]["code"].as_i64();
+                    if matches!(code, Some(-32601 | -32602)) {
+                        // This Grok has no such switch: the prompt takes over.
                         self.yolo_resume = false;
                         self.yolo_target = None;
                         let target = if on { ALWAYS_APPROVE } else { "default" };
                         self.set_grok_mode(target, chosen, &mut step);
+                    } else if let Some(message) = error {
+                        // A failed switch, not a missing one: the state is
+                        // unchanged and the next pick tries the same way.
+                        step.events.push(AgentEvent::Error {
+                            message: format!("Grok did not change always-approve: {message}"),
+                            fatal: false,
+                            sign_in: false,
+                        });
+                        if chosen {
+                            self.changed("mode", self.grok_mode().into(), true, &mut step);
+                        }
                     } else {
                         self.always_approve = on;
                         self.changed("mode", self.grok_mode().into(), chosen, &mut step);
@@ -2667,15 +2740,31 @@ impl Mapper for AcpMapper {
             return step;
         }
         let params = &frame["params"];
-        // Grok echoes an interjection it took (Pass 76): the running turn
-        // reads it at its next model call, so the message is `sent`.
+        // Grok echoes an interjection it queued (Pass 76). The echo is not
+        // the read: the message is held `queued` until a model call that
+        // began after it. Only our own text is ours: another client of the
+        // session can interject too.
         if frame["method"] == "_x.ai/session/interjection" && frame.get("id").is_none() {
             if params["sessionId"] == self.native
-                && self.steer.as_ref().is_some_and(|s| s.interject)
+                && self.steer.as_ref().is_some_and(|s| {
+                    s.interject && params["text"].as_str() == Some(&blocks_text(&s.item.blocks))
+                })
             {
-                self.flush_into(&mut step);
-                let steer = self.steer.take().expect("checked above");
-                Self::settle_sent(&steer.item, &mut step);
+                self.hold_steer();
+            }
+            return step;
+        }
+        // Each Grok model call ends with `response_completed`: one that began
+        // after an interjection was taken has read it.
+        if frame["method"] == "_x.ai/session_notification"
+            && frame.get("id").is_none()
+            && params["sessionId"] == self.native
+            && params["update"]["sessionUpdate"] == "response_completed"
+        {
+            self.grok_sampling = false;
+            self.grok_read(&mut step);
+            for held in &mut self.grok_held {
+                held.boundary = false;
             }
             return step;
         }
@@ -2870,6 +2959,17 @@ impl Mapper for AcpMapper {
             return step;
         }
         let update = &params["update"];
+        if self.kind == GROK.kind
+            && matches!(
+                update["sessionUpdate"].as_str(),
+                Some("agent_message_chunk" | "agent_thought_chunk")
+            )
+        {
+            // A model call is streaming; a held interjection taken before
+            // it began is in its input.
+            self.grok_sampling = true;
+            self.grok_read(&mut step);
+        }
         match update["sessionUpdate"].as_str().unwrap_or_default() {
             // The agent named the conversation (ACP `session_info_update`;
             // `agy acp` after the first prompt, Grok and Cursor too, Pass 59
@@ -3214,6 +3314,11 @@ impl Mapper for AcpMapper {
         if let Some(steer) = self.steer.take() {
             self.queue.push_front(steer.item);
         }
+        // Grok's held interjections die with its process unread.
+        for held in self.grok_held.drain(..).rev() {
+            self.queue.push_front(held.item);
+        }
+        self.grok_sampling = false;
         events.extend(
             self.queue
                 .drain(..)
@@ -5872,6 +5977,13 @@ mod tests {
     fn interjection(text: &str) -> Value {
         json!({"jsonrpc":"2.0","method":"_x.ai/session/interjection","params":{"sessionId":"session","text":text}})
     }
+    fn chunk(kind: &str, text: &str) -> Value {
+        update(json!({"sessionUpdate":kind,"content":{"type":"text","text":text}}))
+    }
+    fn response_completed() -> Value {
+        json!({"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"session",
+            "update":{"sessionUpdate":"response_completed","usage":{"input_tokens":1,"output_tokens":1}}}})
+    }
     fn sent_ids(step: &DriverStep) -> Vec<String> {
         step.events
             .iter()
@@ -5896,8 +6008,8 @@ mod tests {
         }
     }
     /// Live 1.0.106 (Pass 76): `_x.ai/interject {sessionId, text}` while a
-    /// turn runs answers `{result: {status: "queued"}}`, Grok echoes the text
-    /// as `_x.ai/session/interjection`, and the running turn reads it.
+    /// turn runs answers `{result: {status: "queued"}}` and Grok echoes the
+    /// text as `_x.ai/session/interjection`; the next model call reads it.
     #[test]
     fn grok_interjects_a_running_turn_and_falls_back_to_the_queue() {
         let mut m = grok();
@@ -5911,13 +6023,20 @@ mod tests {
             json!({"sessionId":"session","text":"Also end your reply with the word MANGO."})
         );
         let id = echo_id(&steer);
-        // The echo (live, ahead of the answer) is the read.
-        let read = m.on_frame(&interjection("Also end your reply with the word MANGO."));
-        assert_eq!(sent_ids(&read), [id]);
+        // The echo only acknowledges the queueing: taken during the shell
+        // call (no model call streaming), the bubble stays queued.
+        let echoed = m.on_frame(&interjection("Also end your reply with the word MANGO."));
+        assert!(echoed.events.is_empty());
+        assert!(m.steer.is_none() && m.grok_held.len() == 1);
         let answered = m.on_frame(
             &json!({"jsonrpc":"2.0","id":steer.outbound[0]["id"],"result":{"result":{"status":"queued"}}}),
         );
         assert!(answered.events.is_empty() && answered.outbound.is_empty());
+        // The next model call reads it (live: its first thought names it).
+        let read = m.on_frame(&chunk("agent_thought_chunk", "The user wants"));
+        assert_eq!(sent_ids(&read), [id]);
+        assert!(m.grok_held.is_empty());
+        m.on_frame(&response_completed());
         // The same turn ends: no prompt of the interjection's own follows.
         let done =
             m.on_frame(&json!({"id":turn.outbound[0]["id"],"result":{"stopReason":"end_turn"}}));
@@ -5931,45 +6050,90 @@ mod tests {
             .all(|f| f["method"] != "session/prompt"));
         assert!(m.steer.is_none() && m.queue.is_empty());
 
-        // Refused: it waits for the turn's end and goes as the next prompt.
+        // Taken while the final reply streams: that model call did not read
+        // it; the one after its `response_completed` does.
         let mut m = grok();
-        let turn = send(&mut m, "job");
-        let steer = send(&mut m, "later please");
-        let refused = m.on_frame(&json!({"id":steer.outbound[0]["id"],"error":{"code":-32602,"message":"Invalid params","data":"invalid params: missing field `text`"}}));
-        assert!(refused.events.is_empty() && refused.outbound.is_empty());
-        let ended =
-            m.on_frame(&json!({"id":turn.outbound[0]["id"],"result":{"stopReason":"end_turn"}}));
-        let next = ended
-            .outbound
-            .iter()
-            .find(|f| f["method"] == "session/prompt")
-            .expect("the refused message goes next");
-        assert_eq!(next["params"]["prompt"][0]["text"], "later please");
-
-        // Taken but never echoed by the turn's end: this turn did not read
-        // it, so it goes next, with what queued behind it, in the order sent.
-        let mut m = grok();
-        let turn = send(&mut m, "job");
-        let steer = send(&mut m, "first");
+        let turn = send(&mut m, "count to 300");
+        m.on_frame(&chunk("agent_message_chunk", "1 2 3"));
+        let steer = send(&mut m, "then MANGO");
+        let id = echo_id(&steer);
         m.on_frame(&json!({"id":steer.outbound[0]["id"],"result":{"result":{"status":"queued"}}}));
-        let behind = send(&mut m, "second");
-        assert!(behind.outbound.is_empty(), "one interjection at a time");
-        let ended =
-            m.on_frame(&json!({"id":turn.outbound[0]["id"],"result":{"stopReason":"end_turn"}}));
-        let next = ended
+        assert!(m
+            .on_frame(&chunk("agent_message_chunk", " 4 5"))
+            .events
+            .is_empty());
+        assert!(m.on_frame(&response_completed()).events.is_empty());
+        let read = m.on_frame(&chunk("agent_thought_chunk", "MANGO"));
+        assert_eq!(sent_ids(&read), [id]);
+        m.on_frame(&json!({"id":turn.outbound[0]["id"],"result":{"stopReason":"end_turn"}}));
+
+        // Stopped after Grok took it: Grok keeps it for the next prompt, so
+        // it is never sent again; the next turn's model call reads it.
+        let mut m = grok();
+        let turn = send(&mut m, "job");
+        m.on_frame(&chunk("agent_message_chunk", "working"));
+        let steer = send(&mut m, "first");
+        let first = echo_id(&steer);
+        m.on_frame(&interjection("first"));
+        m.on_command(AgentCommand::Interrupt);
+        let stopped =
+            m.on_frame(&json!({"id":turn.outbound[0]["id"],"result":{"stopReason":"cancelled"}}));
+        assert!(sent_ids(&stopped).is_empty());
+        assert!(stopped
             .outbound
             .iter()
-            .find(|f| f["method"] == "session/prompt")
-            .unwrap();
-        let texts: Vec<_> = next["params"]["prompt"]
+            .all(|f| f["method"] != "session/prompt"));
+        assert!(m.queue.is_empty() && m.grok_held.len() == 1);
+        let next = send(&mut m, "second");
+        let texts: Vec<_> = next.outbound[0]["params"]["prompt"]
             .as_array()
             .unwrap()
             .iter()
             .map(|b| b["text"].as_str().unwrap())
             .collect();
-        assert_eq!(texts, ["first", "second"]);
-        // A late echo for a message already re-queued changes nothing.
-        assert!(m.on_frame(&interjection("first")).events.is_empty());
+        assert_eq!(texts, ["second"], "never sent twice");
+        let read = m.on_frame(&chunk("agent_thought_chunk", "first, then second"));
+        assert_eq!(sent_ids(&read), [first]);
+
+        // Another client's interjection with other text is not ours.
+        let mut m = grok();
+        send(&mut m, "job");
+        send(&mut m, "mine");
+        assert!(m.on_frame(&interjection("theirs")).events.is_empty());
+        assert!(m.steer.is_some() && m.grok_held.is_empty());
+
+        // The turn ends before Grok answers the interject: the next prompt
+        // waits for that answer, which says Grok holds it.
+        let mut m = grok();
+        let turn = send(&mut m, "job");
+        let steer = send(&mut m, "late");
+        let queued = send(&mut m, "after");
+        assert!(queued.outbound.is_empty());
+        let ended =
+            m.on_frame(&json!({"id":turn.outbound[0]["id"],"result":{"stopReason":"end_turn"}}));
+        assert!(ended
+            .outbound
+            .iter()
+            .all(|f| f["method"] != "session/prompt"));
+        let answered = m.on_frame(
+            &json!({"id":steer.outbound[0]["id"],"result":{"result":{"status":"queued"}}}),
+        );
+        let next = answered
+            .outbound
+            .iter()
+            .find(|f| f["method"] == "session/prompt")
+            .expect("the queued message goes once the answer is in");
+        assert_eq!(next["params"]["prompt"][0]["text"], "after");
+        assert_eq!(next["params"]["prompt"].as_array().unwrap().len(), 1);
+        // A held interjection dies with the process, settled.
+        let left = m.drain_pending();
+        assert!(left.iter().any(|e| matches!(
+            e,
+            AgentEvent::UserMessageUpdate {
+                state: UserMessageState::Dropped,
+                ..
+            }
+        )));
 
         // An answer other than "queued" is a refusal too.
         let mut m = grok();
@@ -6174,6 +6338,36 @@ mod tests {
         assert_eq!(resume["params"]["_meta"]["yoloMode"], true);
         let acked = m.on_frame(&json!({"id":resume["id"],"result":{}}));
         assert_eq!(mode_events(&acked), [("always-approve".to_string(), false)]);
+
+        // A restore of the default states it too: a reopened session never
+        // runs on whatever Grok kept.
+        let mut m = grok();
+        m.restoring = true;
+        let restore = m.on_command(AgentCommand::SetMode {
+            mode_id: "default".into(),
+        });
+        m.restoring = false;
+        assert_eq!(restore.outbound[0]["method"], "session/resume");
+        assert_eq!(restore.outbound[0]["params"]["_meta"]["yoloMode"], false);
+
+        // Any other failure keeps the switch: reported, the pick reads back
+        // the state that holds, and the next pick tries the resume again.
+        let mut m = grok();
+        let step = m.on_command(AgentCommand::SetMode {
+            mode_id: "always-approve".into(),
+        });
+        let failed = m.on_frame(&json!({"id":step.outbound[0]["id"],"error":{"code":-32603,"message":"Internal error"}}));
+        assert!(failed
+            .events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Error { fatal: false, .. })));
+        assert_eq!(mode_events(&failed), [("default".to_string(), true)]);
+        assert!(failed.outbound.is_empty());
+        assert!(m.yolo_resume && !m.always_approve);
+        let retry = m.on_command(AgentCommand::SetMode {
+            mode_id: "always-approve".into(),
+        });
+        assert_eq!(retry.outbound[0]["method"], "session/resume");
     }
     /// Live 1.0.106 (Pass 76): Grok's turn tokens ride `result._meta.usage`,
     /// `inputTokens` holding the cached reads already.
