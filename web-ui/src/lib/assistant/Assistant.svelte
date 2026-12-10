@@ -48,8 +48,7 @@
     setAssistantPlace,
     takeAssistantAsk,
     type AssistantPlace,
-    type AssistantSnapshot,
-  } from "./assistantState.svelte";
+    type AssistantSnapshot, assistantPassageWaiting, leaveAssistantPassage, takeCarriedPassage, } from "./assistantState.svelte";
   import { composeAssistantMessage, latestExchange, SPIN_OFF_ASK } from "./context";
 
   interface Props {
@@ -221,6 +220,23 @@
   let root = $state<HTMLElement | null>(null);
   // Opened on a selection: mark it before the field takes the keyboard.
   grabMark();
+  // Floated from the docked pane with a passage held: it comes along.
+  $effect(() => {
+    if (!assistantPassageWaiting()) return;
+    untrack(() => {
+      const carriedIn = takeCarriedPassage();
+      if (carriedIn === null) return;
+      snap = carriedIn.snapshot;
+      mark = carriedIn.range;
+      unreferenced = false;
+      handed = true;
+    });
+  });
+  // Docked with a passage held: the pane takes it.
+  $effect(() => () => {
+    // `context()`: the held passage, or one still selected in the page.
+    if (!unreferenced) leaveAssistantPassage(mark, context());
+  });
   let field = $state<HTMLTextAreaElement | null>(null);
   /** What had the keyboard before the card took it. */
   let opener: HTMLElement | null = null;
@@ -401,8 +417,7 @@
       stay();
       const active = document.activeElement;
       if (active instanceof HTMLElement && root !== null && !root.contains(active)) opener = active;
-      snap = assistantSnapshot();
-      grabMark();
+      resnap();
       void tick().then(() => field?.focus());
     });
   });
@@ -588,9 +603,16 @@
     if (root !== null && !root.contains(document.activeElement)) {
       const active = document.activeElement;
       if (active instanceof HTMLElement) opener = active;
-      snap = assistantSnapshot();
-      grabMark();
+      resnap();
     }
+  }
+  /** Read the window again, keeping a passage that was handed over (it is
+   *  no longer selected in the page, so the window would not name it). */
+  function resnap(): void {
+    const fresh = assistantSnapshot();
+    if (handed && fresh.ctx.selection === null && snap.ctx.selection !== null) return;
+    snap = fresh;
+    grabMark();
   }
 
   function useAgent(next: Agent): void {

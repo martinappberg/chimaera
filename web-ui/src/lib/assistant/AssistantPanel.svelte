@@ -24,7 +24,7 @@
   } from "../dashboard/mastermindPanelState.svelte";
   import { untrack } from "svelte";
   import { acquireChat, releaseChat } from "../chat/chatPool";
-  import { askAssistant, assistantControls, assistantMarkStale, assistantUi, dropAssistantMark, setAssistantAttached, setAssistantOpen, takeAssistantAsk } from "./assistantState.svelte";
+  import { askAssistant, assistantControls, assistantMarkStale, assistantUi, adoptCarriedPassage, assistantPassageWaiting, dropAssistantMark, releaseAssistantMark, setAssistantAttached, setAssistantOpen, takeAssistantAsk } from "./assistantState.svelte";
   import { activeSelection } from "../shared/reference";
   import { composeAssistantMessage, latestExchange, SPIN_OFF_ASK } from "./context";
   import { insertIntoComposer } from "../chat/composerBus";
@@ -115,7 +115,12 @@
   $effect(() => {
     if (running || ($activeSelection !== null && assistantMarkStale())) dropAssistantMark();
   });
-  $effect(() => () => dropAssistantMark());
+  $effect(() => () => releaseAssistantMark());
+  // Docked from the card with a passage held: it comes along (whichever
+  // of the two, this mounting or the card going, happens first).
+  $effect(() => {
+    if (assistantPassageWaiting()) untrack(adoptCarriedPassage);
+  });
   /** The hand-off's options card (the one a thread starts from), open. */
   let handing = $state(false);
   let onward = $state<HTMLElement | null>(null);

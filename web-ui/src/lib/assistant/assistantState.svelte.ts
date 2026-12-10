@@ -138,6 +138,20 @@ export function setAssistantAvailable(on: boolean): void {
 // keeps its own (`Assistant.svelte`), under the same highlight name.
 type RangeSet = { add(r: Range): void; delete(r: Range): boolean; size: number };
 let marked: Range | null = null;
+/** What the marked passage is (its place and text), kept with the mark so
+ *  it can follow kai from the pane to the card. */
+let markedAs: AssistantSnapshot | null = null;
+/** A held passage on its way between the card and the pane: left by the
+ *  one that goes, taken by the other if it shows up at once (the two swap
+ *  within a frame or two; the order they see `attached` change in is not
+ *  ours to rely on). */
+type Carried = { range: Range | null; snapshot: AssistantSnapshot; at: number };
+const carry = $state<{ c: Carried | null }>({ c: null });
+const CARRY_MS = 1500;
+/** Read in an effect: true while a passage waits to be taken. */
+export function assistantPassageWaiting(): boolean {
+  return carry.c !== null;
+}
 function markSet(make: boolean): { registry: Map<string, RangeSet>; set: RangeSet } | null {
   const registry = typeof CSS !== "undefined" ? (CSS as { highlights?: Map<string, RangeSet> }).highlights : undefined;
   const Highlight = (globalThis as { Highlight?: new (...ranges: Range[]) => RangeSet }).Highlight;
@@ -148,6 +162,7 @@ function markSet(make: boolean): { registry: Map<string, RangeSet>; set: RangeSe
 export function dropAssistantMark(): void {
   const range = marked;
   marked = null;
+  markedAs = null;
   const m = markSet(false);
   if (range === null || m === null) return;
   m.set.delete(range);
@@ -159,16 +174,41 @@ export function assistantMarkStale(): boolean {
   if (marked === null || sel === null || sel.isCollapsed) return false;
   return sel.toString() !== marked.toString();
 }
-export function holdAssistantMark(): void {
+export function holdAssistantMark(as?: AssistantSnapshot, range?: Range): void {
   dropAssistantMark();
-  const given = takeHandedRange();
+  const given = range ?? takeHandedRange();
   const sel = document.getSelection();
   if (given === null && (sel === null || sel.rangeCount === 0 || sel.isCollapsed)) return;
   const m = markSet(true);
   if (m === null) return;
   marked = given ?? sel!.getRangeAt(0).cloneRange();
+  markedAs = as ?? assistantSnapshot();
   m.set.add(marked);
   m.registry.set("chi-reference", m.set);
+}
+/** The card or the pane goes while holding a passage: it is left for the
+ *  other to take. */
+export function leaveAssistantPassage(range: Range | null, snapshot: AssistantSnapshot | null): void {
+  if (snapshot === null || snapshot.ctx.selection === null) return;
+  carry.c = { range, snapshot, at: Date.now() };
+}
+/** The pane goes: its mark is let go, and left for the card. */
+export function releaseAssistantMark(): void {
+  leaveAssistantPassage(marked, markedAs);
+  dropAssistantMark();
+}
+export function takeCarriedPassage(): Carried | null {
+  const c = carry.c;
+  carry.c = null;
+  return c !== null && Date.now() - c.at < CARRY_MS ? c : null;
+}
+/** The pane arrives where the card just held a passage: it is marked and
+ *  quoted into the composer, as a passage handed over docked is. */
+export function adoptCarriedPassage(): void {
+  const c = takeCarriedPassage();
+  if (c === null) return;
+  if (c.range !== null) holdAssistantMark(c.snapshot, c.range);
+  assistantUi.ask = { n: ++asks, words: "", snapshot: c.snapshot };
 }
 
 /** The mounted card's way of closing (animated, the keyboard handed back). */
@@ -253,7 +293,7 @@ export function askAssistant(words: string, about?: { where: string; text: strin
   }
   // Docked, the pane has no mark of its own: keep the passage marked here
   // (the card takes the handed range itself when it takes the question).
-  if (about !== undefined && assistantUi.attached) holdAssistantMark();
+  if (about !== undefined && assistantUi.attached) holdAssistantMark(snapshot);
   setAssistantOpen(true);
   assistantUi.ask = { n: ++asks, words: text, snapshot };
 }
