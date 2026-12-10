@@ -164,8 +164,8 @@ app-build` (never the root `cargo`).
 
 ## Mailed codes stay out of text fields (macOS)
 
-- **What & when.** macOS offers a code that just arrived in Mail or Messages ("Fill code … From Mail") over whatever text field an app has focused; in Chimaera that was the chat composer, reply boxes and search. The bundle's `Info.plist` sets `NSAutoFillRequiresTextContentTypeForOneTimeCodeOnMac`, so only a field marked `autocomplete="one-time-code"` gets the offer, and no Chimaera field is: SSH/Duo passcodes come from the Duo app and plugin sign-ins ask for passwords. `autocomplete="off"` on a field does not stop the offer; only this key does.
-- **Where it lives.** `crates/chimaera-app/Info.plist` (pinned by `the_bundle_offers_mailed_codes_only_to_code_fields` in `shell.rs`); `.claude/skills/develop/run-app-isolated.sh` copies it into the dev bundle. A browser tab is the browser's own business.
+- **What & when.** macOS offers a code that just arrived in Mail or Messages ("Fill code … From Mail") over whatever text field an app has focused; in Chimaera that was the chat composer, reply boxes and search. The bundle's `Info.plist` sets `NSAutoFillRequiresTextContentTypeForOneTimeCodeOnMac`, so only a field marked `autocomplete="one-time-code"` gets the offer. The two fields that can ask for a texted or mailed code are marked so when their prompt does not name a password: the SSH sign-in prompt (a Duo "Passcode or option" question, whose SMS passcode Messages can relay) and a plugin sign-in's secret question (`shared/codeField.ts::secretAutocomplete`). `autocomplete="off"` on a field does not stop the offer; only this key does.
+- **Where it lives.** `crates/chimaera-app/Info.plist` (pinned by `the_bundle_offers_mailed_codes_only_to_code_fields` in `shell.rs`); the code fields are `web-ui/src/lib/workspace/AskpassModal.svelte` and `web-ui/src/lib/plugins/ui/SigninNode.svelte`; `.claude/skills/develop/run-app-isolated.sh` copies it into the dev bundle. A browser tab is the browser's own business.
 
 ## Window names in Mission Control (macOS)
 
