@@ -36,4 +36,33 @@ describe("native Mod attachment lifecycle", () => {
     release2(); expect(count("ui_detach")).toHaveLength(1);
     answer(count("ui_detach")[0]);
   });
+
+  it("hides a sleeping chat's Mods without an error and attaches the woken process", async () => {
+    const frames: UiRecord[] = [];
+    const transport = new NativeUiTransport((frame) => { frames.push(frame); return true; });
+    const answer = (frame: UiRecord, result: UiRecord = {}) => transport.receive({ kind: "response", request_id: frame.request_id, result });
+    const count = (method: string) => frames.filter((frame) => (frame.request as UiRecord).subtype === method);
+    const controller = new ModsController(transport);
+    transport.connected();
+    const release = controller.retain();
+    answer(count("ui_attach")[0]); await settle();
+    answer(count("ui_panes")[0], { panes: [{ id: "p", title: "Pane", plugin: "x" }], shown_id: "p" }); await settle();
+    transport.receive({ kind: "notification", payload: { type: "ui_status", plugin: "x", text: "busy" } });
+    expect(controller.panes).toHaveLength(1);
+    transport.suspend(); await settle();
+    expect(controller.attached).toBe(false);
+    expect(controller.error).toBeNull();
+    expect(controller.panes).toEqual([]);
+    expect(controller.shown).toBeNull();
+    expect(controller.statuses).toEqual([]);
+    // A lagged-stream reset while asleep asks nothing.
+    transport.reset(); await settle();
+    expect(count("ui_attach")).toHaveLength(1);
+    expect(controller.error).toBeNull();
+    transport.connected();
+    expect(count("ui_attach")).toHaveLength(2);
+    answer(count("ui_attach")[1]); await settle();
+    expect(controller.attached).toBe(true);
+    release();
+  });
 });

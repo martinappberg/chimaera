@@ -170,7 +170,8 @@
     d.id.startsWith("agents.threads.") ||
     d.id === "mastermind.enabled";
   /** Agent-wide session behavior: a titled block of its own. */
-  const isContextDef = (d: SettingDef) => d.id === "agents.autoCompact" || d.id === "agents.autoCompactAt";
+  const isContextDef = (d: SettingDef) =>
+    d.id === "agents.autoCompact" || d.id === "agents.autoCompactAt" || d.id === "agents.sleepAfterMinutes";
   const isMcpDef = (d: SettingDef) => isChimaeraMcpSetting(d.id);
   const claudeMcpVisible = $derived(visible.some((d) => d.id === "agents.claude.mcp"));
   const managedClaudeMcp = $derived($agentCatalog.some((agent) => agent.id === "claude" && agent.enterpriseMcp));

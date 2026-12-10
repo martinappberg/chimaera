@@ -11,7 +11,7 @@ Orientation for coding agents. This crate is the daemon: every HTTP route, every
 | `api/`, `exec.rs` | REST by resource; `run_exec`, the shared type-a-command helper. |
 | `persist.rs`, `session_view.rs` | Atomic small-JSON writes; the session-row JSON builders (`pty_row` / `switching_row` / `finish_row`; their tests write `session-rows.json`, [reference](REFERENCE.md#session_viewrs)). |
 | `ws.rs`, `ws/frames.rs` | PTY, chat, events sockets; **every daemon→UI frame is built in `frames.rs`**, whose tests write the wire fixtures ([reference](REFERENCE.md#wsframesrs)); `native_ui` frames for Claude Mods. |
-| `chat.rs` | Chat-mode glue: which driver runs, what surrounds its lifecycle. |
+| `chat.rs`, `chat/sleep.rs` | Chat-mode glue: which driver runs, what surrounds its lifecycle. `sleep.rs`: an idle chat's agent process is stopped and the chat stays open; the idle sweep (`agents.sleepAfterMinutes`), the wake any command triggers, `POST /sessions/{id}/sleep` ([reference](REFERENCE.md#sleeping-chats)). |
 | `claude_store.rs`, `goal_outcome.rs` | Where a Claude transcript lives; how a `/goal` ended. |
 | `operation.rs`, `agent_setup.rs`, `agent_auth.rs` | Per-agent bounded jobs: installs, sign-in (also `plugins/agent_install.rs`: agent-plugin installs in the background). |
 | `launcher.rs` | argv assembly, binary detection and resolution, role prompts; the catalog's `?refresh=true` (every launcher open; Settings → Agents on show, after a save, an uninstall or a sign-in) resolves an agent again at most once per `CATALOG_REFRESH_EVERY` (60 s), while a Retry, Settings' Check (`check=true`), Extensions' re-check and a path change look at once. |
@@ -42,7 +42,7 @@ A chat session's truth spans several `AppState` locks; keep them coherent ([→]
 
 | Lock | Holds |
 |---|---|
-| `state.chat` | Live driver registry; dead entries stay visible, so presence ≠ alive. |
+| `state.chat` | Live driver registry; dead entries stay visible, so presence ≠ alive, and a sleeping chat is alive with no process (`ChatInfo::has_process`). |
 | `state.agents` | `AgentRecord`: the identity both surfaces share. |
 | `state.chat_recipes` | Respawn recipe per id; removed when the session ends, except a PTY successor keeps it one round trip. |
 | `state.chat_switching` | Ids mid view-switch or startup cleanup; one switch per id; the exit path keys on it. |

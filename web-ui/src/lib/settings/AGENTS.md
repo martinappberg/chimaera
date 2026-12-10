@@ -68,7 +68,7 @@ skips its Chimaera MCP connection on this host. The startup recovery card’s
 The **Context** block holds `agents.autoCompact` (Claude's auto-compact for new
 sessions; daemon-read: Agent default writes nothing, On/Off write the value; a chat's own
 switch wins for its conversation) and `agents.autoCompactAt` (Agent default or 50–90%; Claude's
-`--settings` env and Codex's thread config, from a session's next start or resume) — then **Agent communication** — `agents.communication.enabled`,
+`--settings` env and Codex's thread config, from a session's next start or resume) and `agents.sleepAfterMinutes` (minutes idle before a chat's agent process is stopped, the chat kept; 0 never; default 60; daemon-read) — then **Agent communication** — `agents.communication.enabled`,
 `agents.communication.wakes` and `agents.communication.freeSubagents`, plus
 `agents.openItems.enabled` (agents note decisions and open questions),
 `agents.threads.enabled` (conversations started under an agent, shown under it
