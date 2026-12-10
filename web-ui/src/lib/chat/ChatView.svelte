@@ -280,7 +280,7 @@
   /** This chat's thread actions: on, writable, and still running. */
   const threadActions = $derived(threadsOn && !readOnly && store.exited === null);
   const mods = modsFor(socket.nativeUi);
-  let composerApi = $state<NativeComposer & { dropTag(whole: string): void }>();
+  let composerApi = $state<NativeComposer>();
   let modDockWidth = $state(0);
   onDestroy(() => releaseChat(chatId));
   // The parent chat says whether the subagent is still working and which
@@ -3374,14 +3374,12 @@
   /** What the draft's quote tags stand for, as the composer tells it; null
    *  until it has. */
   let draftQuotes = $state.raw<DraftQuote[] | null>(null);
-  const dropQuote = (whole: string) => composerApi?.dropTag(whole);
   // Told to the window: each passage is marked in the transcript it was
-  // selected in, which for kai's docked composer is another chat's. kai's
-  // marks carry no × (a passage there is asked about, not replied to).
+  // selected in, which for kai's docked composer is another chat's.
   $effect(() => {
     const quotes = composerDisabled ? null : draftQuotes;
     if (quotes === null) return;
-    publishQuotes(quoteOwner, { session: session.id, quotes, drop: mastermindNeedsMcp ? null : dropQuote });
+    publishQuotes(quoteOwner, { session: session.id, quotes });
     return () => publishQuotes(quoteOwner, null);
   });
   /** The user's own long messages the reader unfolded (`UserFold`), kept
@@ -4251,8 +4249,6 @@
     bind:this={marksApi}
     sessionId={session.id}
     column={columnEl}
-    scroller={transcriptEl}
-    host={chatEl}
     ready={draftQuotes !== null}
     blocks={() => store.blocks}
   />

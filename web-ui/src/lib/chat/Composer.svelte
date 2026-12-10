@@ -42,7 +42,6 @@
     expandUploadMentions,
     renameTags,
     tokenSpans,
-    withoutTag,
     type UploadTokens,
   } from "./uploadTokens";
   import { adoptTags, replyTagKind, tagLines } from "./replyTags";
@@ -250,15 +249,6 @@
     toldQuotes = key;
     onQuoteTags(quotes);
   });
-  /** Let a reply tag go from the draft (the × at its marked passage); the
-   *  words that answered it stay. */
-  export function dropTag(whole: string): void {
-    const next = withoutTag(draft, uploadTokens, whole);
-    if (next === draft) return;
-    draft = next;
-    caret = Math.min(caret, draft.length);
-    persistDraft();
-  }
   let el = $state<HTMLTextAreaElement | null>(null);
   /** The New thread card, open with the draft it was opened on. */
   let threadDraft = $state<string | null>(null);

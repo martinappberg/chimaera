@@ -630,17 +630,16 @@ unused week reads 0%); an
   selection removes it; Escape from the box gives the selection back. Copying a passage and
   pasting it into a *terminal* agent tags it ` [from <chat> reply] ` (copy provenance).
   - **The passage stays marked while its reply is being written.** For as long as a quote tag is
-    in the unsent draft, the passage it quotes stays highlighted in the transcript, with a small
-    × over the end of the marked text. The × lets the passage go: the tag leaves the draft (the
-    words typed after it stay) and the mark goes with it. Sending, deleting the tag or clearing
-    the draft ends the mark the same way, because the draft is the one owner: every chat
+    in the unsent draft, the passage it quotes stays highlighted in the transcript. Nothing
+    sits on the marked text (a × at its end was tried and taken out: Martin regretted it); the
+    passage is let go by deleting its tag in the draft. Sending, deleting the tag or clearing
+    the draft ends the mark, because the draft is the one owner: every chat
     composer in the window says which passages its tags quote (`onQuoteTags` →
     `replyMarks.ts` `publishQuotes`), and a mark exists only for one of those. Several tags each
     keep their own mark. The mark follows the tag, not the composer: a tag remembers the chat
     its passage came from (`from`, saved with the draft), and that chat's transcript marks it
     wherever it is mounted, so a passage handed to kai's docked pane stays marked in the chat
-    it was selected in while the tag sits in kai's draft. That one has no ×: kai's tag is
-    taken out in kai's own composer. A mark is a range painted by the CSS Custom
+    it was selected in while the tag sits in kai's draft. A mark is a range painted by the CSS Custom
     Highlight API, so the message's DOM is never touched; a range dies when the transcript's
     window unmounts its row (or a streaming reply re-renders it), and is found again when the row
     is back, by where it was made (block uid and offset) and its words, so the same sentence
@@ -659,7 +658,7 @@ unused week reads 0%); an
     tag.
 
   Where: `SelectionReply.svelte` (floats on the chat root — not in the column, whose children the
-  reading anchor walks as a stack), `ReplyMarks.svelte` (the draft's marks, their ×, and the way
+  reading anchor walks as a stack), `ReplyMarks.svelte` (the draft's marks and the way
   back's brief mark), `replyMarks.ts` / `replyMarksDom.ts` (finding a passage again: the pure
   half and the DOM half), `replyTags.ts` (the tag forms, their expansion on send, and
   `sentTagSegments`, which cuts a sent message back into tags and words),
