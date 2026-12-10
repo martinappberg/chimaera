@@ -13,7 +13,7 @@ in-app SSH askpass, a signed auto-updater). Parent map: repo-root
    twice on purpose. Never fold it into the root workspace; use `just app-dev` /
    `just app-check` / `just app-build` ([why](REFERENCE.md#its-own-standalone-cargo-workspace)).
 2. **One binary, three roles, selected by argv in `main.rs`:** the shell,
-   `--daemon`, and the lightweight `--askpass` relay ([detail](REFERENCE.md#one-binary-three-roles)).
+   `--daemon`, and the lightweight `--askpass` relay ([detail](REFERENCE.md#one-binary-three-roles)). Run under the name of a plugin job's askpass link (the app is the local daemon, so the daemon's link points at this binary), it is that helper and nothing else: `main` checks `chimaera_server::invoked_as_plugin_askpass` first.
 3. **On Windows the daemon is NEVER this exe:** it is the Linux musl binary in
    WSL2 (`wsl.rs`); `app.yml`'s `windows` job is the compile gate
    ([detail](REFERENCE.md#windows-the-daemon-is-never-this-exe)).

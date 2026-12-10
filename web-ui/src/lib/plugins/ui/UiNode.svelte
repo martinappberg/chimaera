@@ -334,7 +334,7 @@
 
   // WebKit's own attribute (not in the DOM types): without it the macOS app
   // rewrites a host name or a flag as the user types it.
-  const NO_AUTOCORRECT = { autocorrect: "off" };
+  const NO_AUTOCORRECT = { autocorrect: "off" } as object;
 </script>
 
 {#snippet kids(list: { type: string; [k: string]: unknown }[])}
