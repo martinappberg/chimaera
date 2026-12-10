@@ -797,13 +797,17 @@
     const { h, v } = sizing.corner;
     const dx = h === null ? 0 : (e.clientX - sizing.x) * (h === "right" ? 1 : -1);
     const dy = v === null ? 0 : (e.clientY - sizing.y) * (v === "bottom" ? 1 : -1);
-    const next = { w: nearest(WIDTHS, sizing.w + dx), h: nearest(HEIGHTS, sizing.h + dy) };
+    // It follows the pointer while held, so the drag answers at once; it
+    // lands on the nearest step when let go.
+    const within = (steps: number[], n: number) => Math.round(Math.min(Math.max(n, steps[0]), steps[steps.length - 1]));
+    const next = { w: within(WIDTHS, sizing.w + dx), h: within(HEIGHTS, sizing.h + dy) };
     if (next.w !== dims.w || next.h !== dims.h) dims = next;
   }
   function onSizeUp(): void {
     if (sizing === null) return;
     sizing = null;
     resizing = false;
+    dims = { w: nearest(WIDTHS, dims.w), h: nearest(HEIGHTS, dims.h) };
     try {
       localStorage.setItem(DIMS_KEY, JSON.stringify(dims));
     } catch {
@@ -1092,20 +1096,25 @@
     z-index: 1;
     touch-action: none;
   }
+  /* Held, it follows the pointer exactly; the ease is for the landing. */
+  .chi.resizing,
+  .chi.resizing .body {
+    transition: none;
+  }
   /* The sides: a thin strip between the corners. */
   .size.edge.t,
   .size.edge.b {
     left: 10px;
     right: 10px;
     width: auto;
-    height: 4px;
+    height: 6px;
     cursor: ns-resize;
   }
   .size.edge.l,
   .size.edge.r {
     top: 10px;
     bottom: 10px;
-    width: 4px;
+    width: 6px;
     height: auto;
     cursor: ew-resize;
   }
