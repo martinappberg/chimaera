@@ -1,6 +1,6 @@
 <p align="center">
   <a href="https://chimaera.sh/">
-    <img src="site/assets/img/og-agentic-workspace-2026-12.png" alt="Chimaera. The agentic workspace for your whole project. Your agents. Your files. Local or remote." width="1200">
+    <img src="site/assets/img/og-agentic-workspace-2026-12.png" alt="Chimaera. The agentic workspace for your whole project. A conversation beside a figure with one panel selected." width="1200">
   </a>
 </p>
 
