@@ -1,40 +1,55 @@
 # The Chimaera product story
 
-Public-messaging decisions and the evidence behind them, as of the 2026-11-29
+Public-messaging decisions and the evidence behind them, as of the 2026-12-10
 refresh. This is an editorial guide for anyone writing the README, the website or
 a release note; the [feature catalog](features/README.md) owns behavior. The
-2026-10-01 version of this page is in git history.
+2026-11-29 and 2026-10-01 versions of this page are in git history.
 
 ## Agreed direction
 
-The maintainer decided on 2026-11-29 to write the public face for **research, data
-and document work**: people whose work ends as a slide deck, a paper, a figure, a
-report or a dataset, often on a server or a cluster, and who already use coding
-agents to get there. Software engineers remain welcome and well served; they are
-no longer who the page is written for.
+The maintainer decided on 2026-12-10 that the public face has one job: make it
+plain why Chimaera is the app a person opens every day for a project. Visitors to
+the November page saw good file views and did not understand why they should use
+the app.
 
-What Chimaera offers that audience is one sentence:
+The headline is **“The agentic workspace for your whole project.”** One sentence
+under it carries the whole pitch, with five linked words:
 
-> Whatever your agent makes opens as the real thing beside the conversation, where
-> both of you can see it and point at it, on the machine that holds the work.
+> Run your agents with full project context, point at exactly what to change,
+> extend it for your field, and work anywhere.
 
-**The frame stays workspace-first.** Chimaera is an **agent workbench**: the
-workspace is the home, and agents do the work inside it. The page must show
-agentic work happening, agents running things, making things and being steered,
-not a gallery of file viewers. Workspace-first is not unique on its own, and it
-is still the right frame: the views, the extensions and the cluster placement
-are what make this workspace worth choosing, and they only make sense inside it.
-The October headline, “A workspace for everything you do with agents”, stays:
-the maintainer kept it after reading the alternatives.
+Each word is one thing the product does, and each gets one section of the page:
 
-### What changed since October, and why
+- **Run.** The person's own agents, side by side in one project, on the accounts
+  they already have. They can message each other.
+- **Context.** Every chat starts in the project folder with its files and notes.
+  The workspace keeps what each session did, so the project is explained once.
+- **Point.** What an agent makes opens as the real file beside the chat, and a
+  selection in it becomes the subject of the next message.
+- **Extend.** An extension adds a view for the person and tools for the agents on
+  the same files.
+- **Anywhere.** The workspace runs on the person's computer, an SSH server, or
+  inside a Slurm job, and a notebook or app running there opens as a pane.
 
-In October the audience was broad and the pitch was the combination of agent
-choice, file viewers, remote hosts and extensions. A November survey of the field
-(below) found that each of those, stated generally, is now offered by larger
-projects aimed at software engineers. A general pitch competes on their ground.
-The capabilities nobody else offers all serve work that is not a pull request, so
-the page is written for the people doing that work.
+**The frame stays workspace-first**, and the word is now “agentic workspace”. The
+maintainer's own summary is that one app stands in for a notes app, a documents
+app, the agents' own desktop apps, an editor with extensions and a terminal
+multiplexer. The page says this in categories (“One app in place of five”), and
+names no other product.
+
+**The audience is anyone with a project**, not only people who write code. The
+maintainer rejected “for code” (“it is for projects more”) and “for documents”
+(“vague”). Research, data and document work remains where the examples come
+from, because that is where the capabilities nobody else offers are.
+
+### What changed since November, and why
+
+The November page was written for research, data and document work and led with
+what opens beside the chat. The survey behind it still stands (below). What
+failed was clarity: the page showed views and did not say what a person does
+with the app or why. The December page follows a familiar product-page pattern:
+one sentence with a few highlighted words, then one section per word, each with
+a short claim and a picture of it happening.
 
 ## Voice: a workbench, not an AI scientist
 
@@ -63,6 +78,13 @@ already use.
 - Short, concrete sentences. No em or en dashes. No slogans, no superlatives, no
   “first” or “only”, no comparisons with named products.
 - State what works. The page is not a list of caveats, and it is not a roadmap.
+- Say what the product does, never what it is not. No “this, not that” framing.
+- Sell only what is worth selling. A plain fact every tool shares (the person can
+  check what an agent made; the app has notes and documents) is not a selling
+  point. Say what the person can do because the agents share the project.
+- Labels and examples on the homepage stay general. A label names a kind of work
+  anyone has (a terminal, a figure, notes), not a task from one field.
+- Show, with few words. One short claim per section and a picture of it.
 
 ## What leads, what supports, what stays off the page
 
@@ -178,6 +200,8 @@ Write from this list and the linked pages, not from older public copy.
 - A record of each agent session and what it changed, with or without Git, and a
   Timeline of activity in the workspace.
 - Agents can see and drive web pages to check their own work.
+- kai, a small workspace assistant that knows what is running, what is open and
+  what is selected, and hands real work to an agent ([assistant](features/assistant.md)).
 - Open source under AGPL-3.0. One Rust binary serves the same interface locally,
   remotely and in the native app.
 
@@ -188,43 +212,52 @@ LSF workspaces (they are detected, Slurm is what runs).
 
 ## Page structure
 
-The homepage as built in the 2026-11-29 refresh, top to bottom. The README tells
+The homepage as built in the 2026-12-10 refresh, top to bottom. The README tells
 the same story in scannable form and then covers everything in the fact sheet;
 the docs page explains setup and use.
 
-1. **Hero.** The headline, the download action, and one line of facts under it.
-   Below them a scripted workspace plays: a file is open beside a conversation,
-   part of it is selected, the selection becomes a reference in the message, the
-   agent answers, and the file changes. It moves through a slide shape, a figure
-   region, table rows, a PDF passage, a genome region and lines of notes, and it
-   shows more than one agent in the workspace, with one message handed to
-   another agent. One sentence under the window says what the visitor just saw.
-2. **Your agents.** The five runtimes under the person's own accounts; one line
-   each for messaging and the chat and terminal switch.
-3. **The work.** Four real captures of the app, one piece of work each: run the
-   analysis, build the talk, write the paper, explore domain data. The full
-   window shows on wide screens so the visitor sees the app itself.
-4. **Files.** What opens, and that any part of it can be pointed at.
-5. **Extensions.** What an extension is, the first-party list by name, and
+1. **Hero.** Left-aligned on the page edge: the headline as the large type, the
+   five-word sentence under it at lead-paragraph size, then the download action
+   in a row with one line of facts (free and open source, version, platform).
+   Below them a scripted workspace plays one scene per highlighted word, and the
+   word being shown is marked. Clicking a word jumps to its scene. The scenes: an
+   agent runs a cluster job in a terminal; an agent answers from the project
+   notes; a boxed figure panel becomes a reference; a marked genome region
+   becomes a reference; a notebook running in the job opens as a pane.
+2. **One section per word**, all in one shape, with a short claim on the left and
+   a picture on the right: run, context, point, extend, where it runs. Context
+   shows four cards (session record, timeline, project memory, kai). Where it
+   runs shows the three hosts.
+3. **Extensions.** What an extension is, the first-party list by name, and
    building your own.
-6. **Where it runs.** Your computer, SSH servers, Slurm clusters, and a running
-   notebook or app from that machine as a pane.
-7. **Download.**
-8. **Questions.**
+4. **One app in place of five.** Six cards that sum up what the one window takes
+   over, each linking to its docs section.
+5. **Download.**
+6. **Questions.**
 
 Decisions the maintainer made while it was built, so the next pass keeps them:
 
-- The headline stays “A workspace for everything you do with agents.” The hero
-  carries no second sentence; the scripted workspace does that job.
+- The headline is “The agentic workspace for your whole project.” The sentence
+  under it starts “Run your agents”, and “for your field” stays (“use case” and
+  “task” were considered and dropped).
+- The hero is left-aligned, with the headline larger than the sentence. A
+  centered stack of headline, paragraph and button was rejected as generic.
+- Every picture of the app on the homepage is drawn in the scripted workspace's
+  style. Real captures were tried in the hero and in the sections and rejected
+  as dense and messy.
+- The hero demo has one scene per highlighted word and no more.
+- The top bar has an outlined Download that appears once the hero's own button
+  has scrolled away, and a GitHub button that shows the live star count. One
+  solid download button is visible at a time, in a neutral colour.
+- The page says “free and open source” next to the download.
 - No small labels above headings, and no lines that explain the page itself.
   Every sentence states something the product does, with the real nouns.
-  Sayings and neat reversals read as filler and were removed each time.
-- “Your agents”, never “several agents”.
-- The top bar has Download, GitHub and Star, with no star count.
+- “Your agents”, never “several agents” or “every agent”.
+- kai appears once, as a card in the context section.
 - The extensions heading is the maintainer's: rich, agent-first extensions you
   can customize. The where-it-runs heading is also the maintainer's.
-- Captures and the scripted workspace use one fictional sample project, never
-  anyone's real work.
+- The scripted workspace uses one fictional sample project, never anyone's real
+  work.
 
 The docs page describes the dashboard in a usage section; the dashboard appears
 nowhere in the story text of the homepage or the README. The Mastermind was retired behind

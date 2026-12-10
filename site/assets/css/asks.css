@@ -969,3 +969,163 @@ span.ask-af {
 @media (max-width: 480px) {
   .ask-stage figcaption { min-height: 4.35em; }
 }
+
+/* --- Steps: what the sample workspace shows, one button per ask --------------- */
+.ask-steps {
+  justify-content: center;
+  flex-wrap: wrap;
+  margin: 0 0 18px;
+}
+.ask-steps button {
+  padding: 8px 12px;
+  font-size: 13.5px;
+}
+.ask-steps button[aria-pressed="true"] {
+  color: var(--fg);
+  background: var(--overlay-bg);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 55%, var(--edge));
+}
+@media (max-width: 760px) {
+  .ask-steps {
+    flex-wrap: nowrap;
+    justify-content: flex-start;
+  }
+}
+
+/* --- Terminal and code: the notes scene's rows, in the app's mono ------------- */
+.ask-scene[data-scene="term"],
+.ask-scene[data-scene="code"] {
+  align-items: flex-start;
+  padding: 14px 0 0;
+}
+.ask-term > div {
+  padding: 5px 16px;
+}
+.ask-term i {
+  font-style: normal;
+  color: var(--accent);
+}
+.ask-term span,
+.ask-code > div > span {
+  white-space: pre;
+}
+.ask-term .ask-out {
+  visibility: hidden;
+}
+.is-done .ask-term .ask-out {
+  visibility: visible;
+  animation: ask-fade 0.5s ease both;
+}
+.is-done .ask-term .ask-out:nth-child(4) { animation-delay: 0.15s; }
+.is-done .ask-term .ask-out:nth-child(5) { animation-delay: 0.45s; }
+.is-done .ask-term .ask-out:nth-child(6) { animation-delay: 0.6s; }
+.is-done .ask-term .ask-out:nth-child(7) { animation-delay: 0.8s; }
+.is-done .ask-code .ask-af {
+  font: inherit;
+}
+.is-done .ask-code .ask-chg {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+@media (max-width: 900px) {
+  .ask-scene[data-scene="term"],
+  .ask-scene[data-scene="code"] {
+    padding: 2px 0 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .is-done .ask-term .ask-out {
+    animation: none;
+  }
+}
+
+/* --- Context and notebook scenes ------------------------------------------------ */
+.ask-scene[data-scene="context"],
+.ask-scene[data-scene="nb"] {
+  align-items: flex-start;
+  padding: 14px 0 0;
+}
+.ask-ctx > div {
+  transition: background-color 0.4s ease, box-shadow 0.4s ease;
+}
+.is-done .ask-ctx .ask-found {
+  background: var(--accent-soft);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.ask-nb {
+  width: 100%;
+  padding: 0 16px;
+  display: grid;
+  gap: 10px;
+  font: 12px/1.4 var(--mono);
+  color: var(--fg);
+}
+.ask-nb__bar {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 11px;
+  border: 1px solid var(--edge);
+  border-radius: 7px;
+  color: var(--muted);
+}
+.ask-nb__bar i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.ask-nb__bar small {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--faint);
+}
+.ask-nb__cell {
+  display: flex;
+  gap: 10px;
+  align-items: baseline;
+}
+.ask-nb__cell b {
+  font-weight: 400;
+  color: var(--faint);
+}
+.ask-nb__cell code {
+  flex: 1;
+  padding: 7px 10px;
+  border: 1px solid var(--edge);
+  border-radius: 6px;
+  background: var(--rail-bg);
+  font: inherit;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ask-nb__plot {
+  margin-left: 30px;
+  padding: 8px;
+  border-radius: 6px;
+  background: #fff;
+  max-width: 300px;
+}
+.ask-nb__plot svg {
+  display: block;
+  width: 100%;
+}
+.ask-nb .ask-out {
+  visibility: hidden;
+}
+.is-done .ask-nb .ask-out {
+  visibility: visible;
+  animation: ask-fade 0.5s ease both;
+}
+.is-done .ask-nb .ask-out:nth-child(3) { animation-delay: 0.25s; }
+.is-done .ask-nb .ask-out:nth-child(4) { animation-delay: 0.6s; }
+@media (max-width: 900px) {
+  .ask-scene[data-scene="context"],
+  .ask-scene[data-scene="nb"] {
+    padding: 2px 0 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .is-done .ask-nb .ask-out { animation: none; }
+}

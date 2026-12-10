@@ -1,6 +1,6 @@
 <p align="center">
   <a href="https://chimaera.sh/">
-    <img src="site/assets/img/og-workspace-2026-10.png" alt="Chimaera. A workspace for everything you do with agents. Your agents. Your files. Local or remote." width="1200">
+    <img src="site/assets/img/og-agentic-workspace-2026-12.png" alt="Chimaera. The agentic workspace for your whole project. Your agents. Your files. Local or remote." width="1200">
   </a>
 </p>
 
@@ -20,14 +20,15 @@
   <img alt="Platforms: macOS, Linux, Windows beta" src="https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows%20(beta)-lightgrey.svg">
 </p>
 
-**A workspace for everything you do with agents.**
+**The agentic workspace for your whole project.**
 
-Chimaera is an open-source **agent workbench** for research, data, documents,
-and software. Open a project folder and keep your agent conversations side by
-side with editable `.pptx` slide decks, compiled papers, figures, spreadsheets,
-notebooks, terminals, and live web apps. Select a slide shape, PDF passage,
-table row, or image region to pass it straight into your prompt instead of
-describing where to look.
+Chimaera is an open-source **agentic workspace**. Open a project folder and run
+your agents inside it, with its files and notes as their context. What they
+make opens beside the conversation as the real file: editable `.pptx` slide
+decks, compiled papers, figures, spreadsheets, notebooks, terminals, and live
+web apps. Select a slide shape, PDF passage, table row, or image region to pass
+it straight into your prompt instead of describing where to look. Extensions
+add views and agent tools for your field.
 
 It runs your own **Claude Code, Codex, Antigravity, Grok Build, and Cursor
 CLI**, with the accounts, skills, and connections you already set up. Chimaera

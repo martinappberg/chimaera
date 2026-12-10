@@ -14,7 +14,7 @@ rather than front-loading everything.
 
 ## What Chimaera is
 
-**A workspace for everything you do with agents.** Chimaera is an agent
+**The agentic workspace for your whole project.** Chimaera is an agent
 workbench that brings conversations, terminals, files and artifacts, git review,
 workspace context, and extensions into one workspace on the host that owns the
 work — locally, over SSH, or inside a Slurm allocation. One Rust binary

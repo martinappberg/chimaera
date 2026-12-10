@@ -18,35 +18,28 @@
   // chips: what was selected. ask: "@Name" inside it draws as an agent chip.
   // work: the agent's activity row. reply: its answer. then: the caption.
   var asks = [
-    { scene: "slide", chips: ["talk.pptx · slide 4 · chart"],
-      ask: "Start this axis at zero.",
-      work: "Edited talk.pptx", reply: "The y-axis starts at zero now.",
-      then: "Slides open as editable .pptx decks. Click any shape to pass it to your agent." },
-    { scene: "figure", chips: ["yield.png · area"],
+    { verb: "run", scene: "term", chips: [],
+      ask: "Fit the drought model on the cluster.",
+      work: "Ran sbatch fit_model.sh", reply: "Job 48211 finished in four minutes. The fit is in results.csv, with a figure.",
+      then: "Your agents run in terminals you can watch, and what they produce lands in the project." },
+    { verb: "context", scene: "context", chips: [],
+      ask: "Did we keep site 4 in the model?",
+      work: "Read notes.md", reply: "No. You dropped it after the plot flooded twice, and the fit excludes it.",
+      then: "Every chat starts in the project folder with its notes and files at hand, so you explain the project once." },
+    { verb: "point", scene: "figure", chips: ["yield.png · area"],
       ask: "Put this panel on a log scale.",
       work: "Ran plot_yield.py", reply: "Updated plot_yield.py and redrew panel B on a log scale.",
       then: "Draw a box on any figure or PDF page to send that region to your agent." },
-    { scene: "table", chips: ["results.csv · rows 4-6"],
-      ask: "Why did yield drop so much at these sites?",
-      work: "Read results.csv", reply: "All three are on sandy soil. Soil type drives the loss, not rainfall.",
-      then: "Open tables and spreadsheets in the workspace, and select the rows or cells your agent should read." },
-    { scene: "table", chips: ["results.csv · rows 4-6"],
-      ask: "Have @Codex check these against the raw data.",
-      work: "Message to Codex", reply: "Codex compared them with plots.csv. All three rows match.",
-      then: "Your agents can message each other across providers inside the same workspace." },
-    { scene: "pdf", chips: ["manuscript.pdf · page 3"],
-      ask: "This needs the confidence interval.",
-      work: "Edited manuscript.typ", reply: "Added the mean loss with its 95% interval and rebuilt the PDF.",
-      then: "Select a passage in the compiled PDF, and your agent updates the manuscript source and rebuilds it." },
-    { scene: "genome", chips: ["chr3H:412.1-412.3 Mb"],
+    { verb: "extend", scene: "genome", chips: ["chr3H:412.1-412.3 Mb"],
       ask: "What sits under this peak?",
       work: "Read variants.vcf", reply: "HvDRO1, with four variants. Two fall in its first exon.",
-      then: "Rich extensions are agent-first, with interactive views for you and native tools for your agents." },
-    { scene: "notes", chips: ["notes.md · lines 3-5"],
-      ask: "Send this to @Antigravity to rewrite as a scientific paper.",
-      work: "Message to Antigravity", reply: "Sent to Antigravity.",
-      then: "Select lines in any file and @mention another of your agents to hand off the work." }
+      then: "An extension adds a view for you and tools for your agents on the same files." },
+    { verb: "anywhere", scene: "nb", chips: [],
+      ask: "Open the notebook running in the job.",
+      work: "Opened cn-114:8888", reply: "JupyterLab from the compute node is open beside the chat.",
+      then: "The workspace runs on your computer, an SSH server, or inside a Slurm job, and a notebook running there opens as a pane." }
   ];
+
 
   var scenes = {};
   Array.prototype.forEach.call(win.querySelectorAll(".ask-scene"), function (el) {
@@ -61,6 +54,29 @@
   function peerOf(a) {
     var m = /^Message to (\w+)/.exec(a.work);
     return m ? peers[m[1]] : null;
+  }
+  // The strip above the window names each ask; the one playing is marked.
+  // The verbs in the sentence above the window: the one being shown is marked,
+  // and clicking one jumps to its first ask.
+  var verbs = Array.prototype.slice.call(document.querySelectorAll(".hero__lead--verbs [data-verb]"));
+  function markVerb(index) {
+    verbs.forEach(function (v) {
+      if (v.getAttribute("data-verb") === asks[index].verb) v.setAttribute("aria-current", "true");
+      else v.removeAttribute("aria-current");
+    });
+  }
+  var steps = Array.prototype.slice.call(document.querySelectorAll(".ask-steps [data-ask]"));
+  function markStep(index) {
+    steps.forEach(function (b) {
+      var on = Number(b.getAttribute("data-ask")) === index;
+      b.setAttribute("aria-pressed", on ? "true" : "false");
+      if (on && b.parentNode) {
+        var strip = b.parentNode;
+        var end = b.offsetLeft + b.offsetWidth;
+        if (end > strip.scrollLeft + strip.clientWidth) strip.scrollLeft = end - strip.clientWidth;
+        else if (b.offsetLeft < strip.scrollLeft) strip.scrollLeft = b.offsetLeft;
+      }
+    });
   }
   var CHECK = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.5l3 3 6-7"/></svg>';
   var SPIN = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5a5.5 5.5 0 1 0 5.5 5.5"/></svg>';
@@ -192,6 +208,8 @@
   // the answer, the change.
   function play(index) {
     i = index;
+    markStep(i);
+    markVerb(i);
     var a = asks[i];
     var el = scenes[a.scene];
     var same = !el.hidden && el.classList.contains("is-on");
@@ -216,6 +234,8 @@
   // The finished state of one ask, with no motion.
   function show(index) {
     i = index;
+    markStep(i);
+    markVerb(i);
     var a = asks[i];
     showScene(a, true);
     scenes[a.scene].classList.add("is-on", "is-done");
@@ -244,6 +264,29 @@
       }
     });
   });
+
+  steps.forEach(function (b) {
+    b.addEventListener("click", function () {
+      var k = Number(b.getAttribute("data-ask"));
+      run++;
+      settle();
+      if (calm) { show(k); slideshow(); } else play(k);
+    });
+  });
+
+  verbs.forEach(function (v) {
+    v.addEventListener("click", function (e) {
+      for (var k = 0; k < asks.length; k++) {
+        if (asks[k].verb !== v.getAttribute("data-verb")) continue;
+        e.preventDefault();
+        run++;
+        settle();
+        if (calm) { show(k); slideshow(); } else play(k);
+        return;
+      }
+    });
+  });
+  markVerb(0);
 
   // The page ships with the first ask written in the composer, so it reads
   // without JS; with JS that ask plays from the top.

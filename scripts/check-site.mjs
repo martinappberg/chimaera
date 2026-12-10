@@ -105,9 +105,9 @@ const robots = read('robots.txt');
 assert(/^User-agent: \*$/m.test(robots) && /^Allow: \/$/m.test(robots), 'robots: site must be crawlable');
 assert(!/^Disallow:\s*\//mi.test(robots), 'robots: public pages or assets blocked');
 assert(robots.includes(`Sitemap: ${origin}/sitemap.xml`), 'robots: missing sitemap');
-// The hero's scripted workspace and the capture tour hold sample content.
+// The hero's scripted workspace and the captures under it hold sample content.
 assert(/<figure\b[^>]*id="workspace"[^>]*data-nosnippet/.test(read('index.html')), 'demo: sample content must be excluded from search snippets');
-const tourPanels = read('index.html').match(/<figure\b[^>]*class="tour__panel[^>]*>/g) ?? [];
-assert(tourPanels.length > 0, 'tour: capture panels not found');
-assert(tourPanels.every((panel) => panel.includes('data-nosnippet')), 'tour: sample screenshots must be excluded from search snippets');
+const captures = read('index.html').match(/<figure\b[^>]*class="show__shot[^>]*>/g) ?? [];
+assert(captures.length > 0, 'captures: none found');
+assert(captures.every((capture) => capture.includes('data-nosnippet')), 'captures: sample screenshots must be excluded from search snippets');
 console.log(`✓ public site OK (${pages.length} pages, local links, search/sharing metadata, structured data, sitemap)`);

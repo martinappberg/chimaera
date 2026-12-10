@@ -81,6 +81,15 @@
   }
 
   /* ---- Footer year -------------------------------------------------------- */
+  // One download button on screen at a time: the top bar's waits until the
+  // hero's has scrolled out of view.
+  var heroCta = document.getElementById("hero-dl");
+  if (nav && heroCta && "IntersectionObserver" in window) {
+    new IntersectionObserver(function (entries) {
+      nav.classList.toggle("nav--hero-cta", entries[0].isIntersecting);
+    }).observe(heroCta);
+  }
+
   var year = document.getElementById("year");
   if (year) year.textContent = String(new Date().getFullYear());
 
@@ -103,6 +112,24 @@
   function setHref(id, url) {
     var el = document.getElementById(id);
     if (el && url) el.setAttribute("href", url);
+  }
+
+  /* ---- Star count, shown beside the Star button when GitHub answers -------- */
+  var starEls = document.querySelectorAll("[data-stars]");
+  if (starEls.length) {
+    fetch("https://api.github.com/repos/" + REPO, { headers: { Accept: "application/vnd.github+json" } })
+      .then(function (r) { if (!r.ok) throw new Error("no repo"); return r.json(); })
+      .then(function (repo) {
+        var n = repo.stargazers_count;
+        if (typeof n !== "number" || n < 1) return;
+        var label = n >= 1000 ? (n / 1000).toFixed(1).replace(/\.0$/, "") + "k" : String(n);
+        Array.prototype.forEach.call(starEls, function (el) {
+          el.textContent = label;
+          el.setAttribute("aria-label", label + (n === 1 ? " star" : " stars"));
+          el.hidden = false;
+        });
+      })
+      .catch(function () {});
   }
 
   var appList = document.getElementById("asset-list");

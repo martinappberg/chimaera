@@ -1,6 +1,6 @@
 # Chimaera documentation
 
-Chimaera is an agent workbench: a workspace for everything you do with agents.
+Chimaera is an agent workbench: the agentic workspace for your whole project.
 Start with the guide for what you want to do.
 
 | I want to… | Start here |

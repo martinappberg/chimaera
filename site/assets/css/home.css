@@ -280,3 +280,542 @@
     display: none;
   }
 }
+
+/* --- Two-tone headings: the claim, then what it means in a quieter voice ----- */
+.dim {
+  color: var(--muted);
+}
+.section-head--wide {
+  max-width: 800px;
+}
+.section-head--wide p {
+  max-width: 660px;
+}
+
+/* --- Hero: the claim, one sentence of what the app is, the download ---------- */
+.hero .hero__head--lead {
+  display: block;
+  max-width: none;
+  margin-inline: auto;
+  text-align: center;
+}
+.hero .hero__head--lead h1 {
+  font-size: clamp(32px, 4.5vw, 54px);
+  line-height: 1.05;
+  letter-spacing: -0.035em;
+}
+.hero .hero__head--lead h1 .dim {
+  display: block;
+}
+.hero__lead {
+  margin: 22px auto 0;
+  max-width: 640px;
+  font-size: clamp(16px, 1.7vw, 19px);
+  line-height: 1.5;
+  color: var(--muted);
+  text-wrap: pretty;
+}
+.hero .hero__head--lead .hero__actions {
+  order: 0;
+  margin-top: 30px;
+  padding: 0;
+}
+.hero .hero__head--lead .hero__cta {
+  justify-content: center;
+}
+.hero .hero__head--lead .hero__note {
+  text-align: center;
+}
+.hero .ask-stage {
+  margin-top: clamp(36px, 4.6vw, 56px);
+}
+
+/* --- Pillars: what the one window takes over, each with a small picture ------ */
+.pillars {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+.pillar {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--edge);
+  border-radius: 14px;
+  background: var(--overlay-bg);
+  overflow: hidden;
+  color: inherit;
+  transition: border-color 0.15s ease;
+}
+.pillar:hover {
+  text-decoration: none;
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--edge));
+}
+.pillar:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+.pillar h3 {
+  margin: 20px 22px 0;
+  font-size: 17px;
+  letter-spacing: -0.015em;
+}
+.pillar p {
+  margin: 7px 22px 24px;
+  font-size: 14.5px;
+  line-height: 1.5;
+  color: var(--muted);
+  text-wrap: pretty;
+}
+.pillar__art {
+  height: 148px;
+  display: grid;
+  place-items: center;
+  padding: 16px 20px;
+  background: var(--rail-bg);
+  border-bottom: 1px solid var(--edge);
+  overflow: hidden;
+}
+
+.art-agents {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 7px;
+}
+.art-agents li {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 11px 6px 9px;
+  border: 1px solid var(--edge);
+  border-radius: 999px;
+  background: var(--overlay-bg);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.art-agents .glyph {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: var(--accent);
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.art-doc,
+.art-code {
+  width: 100%;
+  max-width: 290px;
+  display: grid;
+  gap: 5px;
+  padding: 13px 15px;
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+  background: var(--overlay-bg);
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+.art-doc b {
+  font-size: 13.5px;
+  color: var(--fg);
+}
+.art-doc u {
+  text-decoration: none;
+  color: var(--accent);
+}
+.art-doc span,
+.art-code code,
+.art-code span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.art-code {
+  gap: 2px;
+  padding: 10px 0 11px;
+}
+.art-code span {
+  padding: 0 13px 6px;
+  font: 500 11px/1.3 var(--mono);
+  color: var(--faint);
+}
+.art-code code {
+  display: block;
+  padding: 1px 13px;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  font: 400 11px/1.5 var(--mono);
+  color: var(--muted);
+  white-space: pre;
+}
+.art-code code.is-add {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--fg);
+}
+.art-code code.is-del {
+  background: color-mix(in srgb, #d0605a 14%, transparent);
+  color: var(--faint);
+}
+.art-code--term {
+  background: var(--term-bg);
+}
+.art-code--term i {
+  font-style: normal;
+  color: var(--accent);
+}
+
+.art-svg {
+  width: 100%;
+  max-width: 290px;
+  height: auto;
+}
+.art-card rect {
+  fill: var(--overlay-bg);
+  stroke: var(--edge);
+}
+.art-line {
+  fill: none;
+  stroke: var(--edge);
+  stroke-width: 1.5;
+  stroke-linecap: round;
+}
+.art-line--tick {
+  stroke: var(--faint);
+}
+.art-mute {
+  fill: color-mix(in srgb, var(--faint) 55%, transparent);
+}
+.art-fill {
+  fill: var(--accent);
+}
+.art-hit {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1.5;
+  stroke-linecap: round;
+}
+.art-cov {
+  fill: color-mix(in srgb, var(--accent) 22%, transparent);
+  stroke: var(--accent);
+  stroke-width: 1.2;
+  stroke-linejoin: round;
+}
+.art-pick {
+  fill: color-mix(in srgb, var(--accent) 10%, transparent);
+  stroke: var(--accent);
+  stroke-width: 1.2;
+  stroke-dasharray: 3 3;
+}
+
+@media (max-width: 900px) {
+  .pillars {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 600px) {
+  .pillars {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .hero .hero__head--lead h1 .dim {
+    display: inline;
+  }
+}
+
+/* --- Quiet actions: one ink button in the hero, outlines in the top bar ------ */
+.btn--ink {
+  background: var(--fg);
+  border-color: var(--fg);
+  color: var(--bg);
+  font-weight: 600;
+}
+.btn--ink:hover {
+  background: color-mix(in srgb, var(--fg) 86%, var(--bg));
+  border-color: color-mix(in srgb, var(--fg) 86%, var(--bg));
+  color: var(--bg);
+}
+.nav__stars {
+  padding-left: 8px;
+  margin-left: 2px;
+  border-left: 1px solid var(--edge);
+  font-variant-numeric: tabular-nums;
+  color: var(--fg);
+}
+.nav__stars[hidden] {
+  display: none;
+}
+.hero .hero__head--lead .hero__note {
+  color: var(--muted);
+}
+.ask-steps {
+  flex-wrap: nowrap;
+}
+
+.features--4 {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+@media (max-width: 900px) {
+  .features--4 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 520px) {
+  .features--4 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.art-tree {
+  width: 100%;
+  max-width: 230px;
+  display: grid;
+  gap: 4px;
+  padding: 12px 14px;
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+  background: var(--overlay-bg);
+  font: 400 12px/1.4 var(--mono);
+  color: var(--muted);
+}
+.art-tree b {
+  margin-bottom: 3px;
+  font: 600 12.5px/1.3 var(--sans);
+  color: var(--fg);
+}
+.art-tree span {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.art-tree svg {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: var(--faint);
+  stroke-width: 1.3;
+  stroke-linejoin: round;
+}
+.art-tree .is-note {
+  color: var(--fg);
+}
+.art-tree .is-note svg {
+  stroke: var(--accent);
+}
+
+/* --- Hero sentence: four verbs, each the heading of a section below ---------- */
+.hero__lead--verbs {
+  max-width: 720px;
+  font-size: clamp(17px, 2vw, 22px);
+  line-height: 1.45;
+}
+.hero__lead--verbs a {
+  font-weight: 600;
+  color: var(--fg);
+  text-decoration: none;
+  transition: color 0.2s ease;
+}
+.hero__lead--verbs a:hover,
+.hero__lead--verbs a[aria-current="true"] {
+  color: var(--accent);
+  text-decoration: none;
+}
+
+/* --- Show: one verb, a few words, and the app doing it ----------------------- */
+.wrap--wide {
+  max-width: 1280px;
+}
+.show {
+  display: grid;
+  grid-template-columns: minmax(0, 0.42fr) minmax(0, 1fr);
+  gap: clamp(28px, 4vw, 64px);
+  align-items: center;
+}
+.show__copy h2 {
+  font-size: clamp(28px, 3.3vw, 42px);
+  line-height: 1.08;
+  letter-spacing: -0.03em;
+  text-wrap: balance;
+}
+.show__copy p {
+  margin-top: 18px;
+  font-size: 17px;
+  line-height: 1.55;
+  color: var(--muted);
+  text-wrap: pretty;
+}
+.show__copy a {
+  display: inline-block;
+  margin-top: 20px;
+  font-size: 15px;
+  font-weight: 500;
+}
+.show__shot {
+  margin: 0;
+}
+@media (max-width: 900px) {
+  .show {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* The top bar's Download appears once the hero's own button has scrolled away. */
+.nav--hero-cta .nav__get {
+  display: none;
+}
+
+/* --- Hero captures: the real app, one capture per verb in the sentence ------- */
+.hero-tour {
+  margin-top: clamp(36px, 4.6vw, 56px);
+}
+.hero-tour .wrap {
+  max-width: 1240px;
+}
+.hero-tour .tour__panels {
+  margin-top: 0;
+}
+.hero-tour .tour__shot {
+  border-radius: 14px;
+}
+.show--stack {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 36px;
+}
+.show--stack .show__copy {
+  max-width: 620px;
+}
+.show--stack .ask-stage {
+  margin: 0;
+}
+
+/* --- Verb sections whose picture is a set of cards ---------------------------- */
+.show__side {
+  min-width: 0;
+}
+.features--2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.show__side .feature {
+  padding: 26px 24px;
+}
+.show__side .feature h3 {
+  font-size: 16px;
+}
+.show__side .workspace-host {
+  padding: 22px;
+  border: 1px solid var(--edge);
+  border-radius: 12px;
+  background: var(--overlay-bg);
+  grid-template-columns: 34px minmax(0, 1fr);
+}
+@media (max-width: 520px) {
+  .features--2 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* --- One page width: every section, the top bar and the demo share an edge --- */
+:root {
+  --maxw: 1200px;
+}
+.wrap--wide {
+  max-width: var(--maxw);
+}
+.hero .ask-win {
+  height: clamp(390px, 40vw, 500px);
+}
+
+/* --- Top bar: links never wrap; the GitHub button carries the star count ----- */
+.nav__links a {
+  white-space: nowrap;
+}
+
+/* --- Drawn windows in the verb sections: the hero demo's parts, held still --- */
+@media (min-width: 981px) {
+  .show__shot--still .ask-win {
+    grid-template-columns: 168px minmax(0, 0.72fr) minmax(0, 1fr);
+    height: clamp(380px, 34vw, 440px);
+  }
+}
+@media (max-width: 700px) {
+  .show__shot--still .ask-win {
+    grid-template-rows: auto 260px auto;
+  }
+  .show__shot--still .ask-chat__log {
+    height: auto;
+    -webkit-mask-image: none;
+    mask-image: none;
+  }
+}
+.show__shot--still .ask-chat__log {
+  justify-content: flex-end;
+}
+.show__shot--still .ask-msg {
+  animation: none;
+}
+@media (max-width: 1100px) {
+  .show {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* --- Hero on the page edge: a short name line, then the sentence as the large
+   type, with the download beside its note. Everything starts at the same left
+   edge as the top bar and the window under it. */
+.hero .hero__head--lead {
+  text-align: left;
+  margin: 0;
+}
+.hero .hero__head--lead h1 {
+  font-size: clamp(34px, 4.6vw, 58px);
+  line-height: 1.05;
+  letter-spacing: -0.035em;
+  margin: 0;
+}
+.hero .hero__head--lead h1 .dim {
+  display: inline;
+}
+.hero .hero__head--lead .hero__lead--verbs {
+  margin: 22px 0 0;
+  max-width: 900px;
+  font-size: clamp(18px, 1.75vw, 23px);
+  line-height: 1.45;
+  letter-spacing: -0.01em;
+  color: var(--muted);
+  text-wrap: pretty;
+}
+.hero .hero__head--lead .hero__actions {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 14px 20px;
+  margin-top: 30px;
+}
+.hero .hero__head--lead .hero__cta {
+  justify-content: flex-start;
+  margin: 0;
+}
+.hero .hero__head--lead .hero__note {
+  margin: 0;
+  text-align: left;
+}
+
+/* The count reads as stars: a small filled star before the number. */
+.nav__stars::before {
+  content: "";
+  display: inline-block;
+  width: 11px;
+  height: 11px;
+  margin-right: 5px;
+  vertical-align: -1px;
+  background: currentColor;
+  opacity: 0.62;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M12 2.5l2.9 6.2 6.6.8-4.9 4.6 1.3 6.6L12 17.4l-5.9 3.3 1.3-6.6L2.5 9.5l6.6-.8z'/%3E%3C/svg%3E") center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M12 2.5l2.9 6.2 6.6.8-4.9 4.6 1.3 6.6L12 17.4l-5.9 3.3 1.3-6.6L2.5 9.5l6.6-.8z'/%3E%3C/svg%3E") center / contain no-repeat;
+}
