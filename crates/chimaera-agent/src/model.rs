@@ -2382,10 +2382,12 @@ pub const FORK_OMISSION_ROW: &str =
     r#"{"role":"omission","content":"middle transcript rows omitted from the model handoff"}"#;
 
 /// Fit a portable fork handoff into `budget` bytes by leaving out whole
-/// transcript rows: the oldest of the recent rows first, then the latest of
-/// the opening ones, so the start of the conversation and its newest rows
-/// stay. Every kept row is whole, and one omission row marks the gap.
-/// `None` when even the frame without any row is over the budget.
+/// transcript rows. The oldest of the recent rows go first, down to half the
+/// budget; then the opening rows after the first; then the rest of the
+/// recent rows, oldest first; the first row last. So the newest rows keep
+/// room however tight the budget is. Every kept row is whole, and one
+/// omission row marks the gap. `None` when even the frame without any row
+/// is over the budget.
 pub fn fit_fork_context(context: &str, budget: usize) -> Option<std::borrow::Cow<'_, str>> {
     if context.len() <= budget {
         return Some(std::borrow::Cow::Borrowed(context));
@@ -2409,16 +2411,29 @@ pub fn fit_fork_context(context: &str, budget: usize) -> Option<std::borrow::Cow
         + suffix.len()
         + rows.iter().map(|row| row.len() + 1).sum::<usize>();
     let (mut head_end, mut tail_start) = (gap, gap);
-    while size > budget {
-        if tail_start < rows.len() {
-            size -= rows[tail_start].len() + 1;
-            tail_start += 1;
-        } else if head_end > 0 {
-            head_end -= 1;
-            size -= rows[head_end].len() + 1;
-        } else {
-            return None;
-        }
+    let mut tail_bytes: usize = rows[gap..].iter().map(|row| row.len() + 1).sum();
+    let drop_tail = |size: &mut usize, tail_bytes: &mut usize, tail_start: &mut usize| {
+        let cost = rows[*tail_start].len() + 1;
+        *size -= cost;
+        *tail_bytes -= cost;
+        *tail_start += 1;
+    };
+    while size > budget && tail_bytes > budget / 2 && tail_start < rows.len() {
+        drop_tail(&mut size, &mut tail_bytes, &mut tail_start);
+    }
+    while size > budget && head_end > 1 {
+        head_end -= 1;
+        size -= rows[head_end].len() + 1;
+    }
+    while size > budget && tail_start < rows.len() {
+        drop_tail(&mut size, &mut tail_bytes, &mut tail_start);
+    }
+    while size > budget && head_end > 0 {
+        head_end -= 1;
+        size -= rows[head_end].len() + 1;
+    }
+    if size > budget {
+        return None;
     }
     let mut out = String::with_capacity(size);
     out.push_str(prefix);
@@ -3308,7 +3323,7 @@ mod fork_context_tests {
     }
 
     #[test]
-    fn an_existing_gap_is_reused_and_recent_rows_go_first() {
+    fn an_existing_gap_is_reused_and_a_small_tail_is_kept() {
         let context = handoff(&[
             r#"{"role":"user","content":"head one"}"#,
             r#"{"role":"assistant","content":"head two"}"#,
@@ -3322,12 +3337,30 @@ mod fork_context_tests {
             kept,
             [
                 r#"{"role":"user","content":"head one"}"#,
-                r#"{"role":"assistant","content":"head two"}"#,
                 FORK_OMISSION_ROW,
+                r#"{"role":"user","content":"old recent"}"#,
                 r#"{"role":"user","content":"newest"}"#,
             ]
         );
         assert_eq!(kept.iter().filter(|r| *r == FORK_OMISSION_ROW).count(), 1);
+    }
+
+    #[test]
+    fn a_tight_budget_keeps_the_newest_rows_over_the_opening_ones() {
+        let row = |n: usize| format!(r#"{{"role":"user","content":"{n} {}"}}"#, "q".repeat(1000));
+        let all: Vec<String> = (0..60).map(row).collect();
+        let mut refs: Vec<&str> = all.iter().map(String::as_str).collect();
+        // A long opening (the daemon's head partition) before its gap.
+        refs.insert(30, FORK_OMISSION_ROW);
+        let context = handoff(&refs);
+        let fitted = fit_fork_context(&context, 8_000).unwrap();
+        assert!(fitted.len() <= 8_000);
+        let kept = rows_of(&fitted);
+        assert_eq!(kept[0], all[0], "the first row stays");
+        let gap = kept.iter().position(|r| r == FORK_OMISSION_ROW).unwrap();
+        assert!(gap < 30, "opening rows went to make room");
+        assert_eq!(kept.last().unwrap(), all.last().unwrap());
+        assert!(kept.len() - gap > 3, "the newest rows keep their room");
     }
 
     #[test]

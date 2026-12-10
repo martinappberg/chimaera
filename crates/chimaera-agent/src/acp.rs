@@ -545,6 +545,8 @@ pub struct AcpMapper {
     portable_context: Option<String>,
     /// [`AcpAdapter::prompt_text_cap`].
     prompt_text_cap: Option<usize>,
+    /// The running turn's prompt carried `portable_context`.
+    context_in_prompt: bool,
     restoring: bool,
     /// Grok advertises no modes; this adapter offers its always-approve
     /// toggle as one (see `offer_grok_modes`).
@@ -915,6 +917,7 @@ impl AcpMapper {
             coalescer: Coalescer::new(),
             portable_context: None,
             prompt_text_cap: None,
+            context_in_prompt: false,
             restoring: false,
             grok_modes: false,
             rate_limit_sent: None,
@@ -1341,6 +1344,7 @@ impl AcpMapper {
             return;
         }
         let mut prompt = Self::prompt_blocks(&item);
+        self.context_in_prompt = false;
         if let Some(context) = &self.portable_context {
             // The handoff goes first, so an agent that cuts long prompts off
             // the end would cut the user's own words: fit it beside them.
@@ -1359,9 +1363,12 @@ impl AcpMapper {
                 None => Some(std::borrow::Cow::Borrowed(context.as_str())),
             };
             match fitted {
-                Some(context) => prompt.insert(0, json!({"type":"text","text":context})),
+                Some(context) => {
+                    prompt.insert(0, json!({"type":"text","text":context}));
+                    self.context_in_prompt = true;
+                }
                 None => step.events.push(AgentEvent::Notice {
-                    text: "This message is too long to send with the copied conversation, so the agent gets the message alone".into(),
+                    text: "This message is too long to send with the copied conversation: the agent gets it alone, and the conversation goes with your next message".into(),
                 }),
             }
         }
@@ -1903,7 +1910,9 @@ impl AcpMapper {
         self.resume(step);
     }
     fn accept_context(&mut self, step: &mut DriverStep) {
-        if self.turn.is_some() && self.portable_context.take().is_some() {
+        // A prompt sent without the copy (it did not fit beside the
+        // message) leaves it held for the next one.
+        if self.turn.is_some() && self.context_in_prompt && self.portable_context.take().is_some() {
             step.events.push(AgentEvent::ForkContextConsumed);
         }
     }
@@ -3458,6 +3467,42 @@ mod tests {
         grok.portable_context = Some(context.clone());
         let step = send(&mut grok, "go");
         assert_eq!(step.outbound[0]["params"]["prompt"][0]["text"], context);
+    }
+    /// A first message too long to carry the copy goes alone, and the copy
+    /// stays held for the next message instead of being marked consumed.
+    #[test]
+    fn a_copy_that_did_not_fit_waits_for_the_next_message() {
+        use crate::model::{FORK_TRANSCRIPT_BEGIN, FORK_TRANSCRIPT_END};
+        let context = format!(
+            "frame\n{FORK_TRANSCRIPT_BEGIN}{}{FORK_TRANSCRIPT_END}",
+            r#"{"role":"user","content":"old"}"#
+        );
+        let mut m = mapper();
+        m.adopt(&ANTIGRAVITY_CLI);
+        m.portable_context = Some(context.clone());
+        let huge = "h".repeat(AGY_PROMPT_TEXT_CAP);
+        let step = send(&mut m, &huge);
+        let prompt = step.outbound[0]["params"]["prompt"].as_array().unwrap();
+        assert_eq!(prompt.len(), 1, "the message alone");
+        assert!(step
+            .events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Notice { .. })));
+        let id = step.outbound[0]["id"].clone();
+        let reply = m.on_frame(&json!({"method":"session/update","params":{"sessionId":"session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok"}}}}));
+        assert!(!reply
+            .events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ForkContextConsumed)));
+        m.on_frame(&json!({"id":id,"result":{"stopReason":"end_turn"}}));
+        let next = send(&mut m, "short");
+        assert_eq!(next.outbound[0]["params"]["prompt"][0]["text"], context);
+        let id = next.outbound[0]["id"].clone();
+        let done = m.on_frame(&json!({"id":id,"result":{"stopReason":"end_turn"}}));
+        assert!(done
+            .events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ForkContextConsumed)));
     }
     #[test]
     fn rejected_first_prompt_keeps_context_until_provider_accepts_it() {

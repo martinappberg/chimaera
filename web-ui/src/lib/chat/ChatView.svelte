@@ -2656,8 +2656,8 @@
     const next = !thinkingOn;
     store.setThinking(next);
     if (!sendCommand({ type: "set_thinking", enabled: next }, "thinking change not sent")) {
-      // Keep the user's preference, but mark it unsynchronized so the existing
-      // connected-effect retries it on the next ready frame.
+      // Keep the user's preference, but mark it unsynchronized so the push
+      // effect retries it once the next connection has caught up.
       store.markThinkingPending();
     }
   }

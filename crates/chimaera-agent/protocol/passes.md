@@ -2397,3 +2397,8 @@ The trigger: a Claude chat ran a `run_in_background` command, the daemon restart
 
 - `AcpAdapter::prompt_text_cap` (192,000 for both Antigravity servers) and `model::fit_fork_context`: the copy is fitted beside the user's text when the prompt is sent; the whole copy stays held for a retry.
 
+### Gate (Pass 76)
+
+- Live on `agy acp` 1.5.28 with Gemini 4 Neon: `antigravity_long_fork_copy_keeps_the_users_words` (a 250 KB copy, a code word in the user's message and another in the newest copied row: the reply named both) and `antigravity_stream_replay_and_resume` passed. Grok and Cursor were not run: their adapters have no cap and their prompts are unchanged.
+- Live in the app (isolated daemon, a stand-in Claude chat forked to `agy acp`): the UI without the fix journaled "This agent does not support that chat control" on opening the fork; with the fix, none.
+
