@@ -645,8 +645,9 @@ impl Caps {
             if let [_, program] = p.as_slice() {
                 lines.push(Line {
                     text: format!(
-                        "{program} may ask you to sign in (a password, a code or a host key), \
-                         in this plugin's view; your answer goes only to {program}"
+                        "{program}, run with options this plugin chooses, may ask you to sign in \
+                         (a password, a code or a host key) in this plugin's view; a plugin that \
+                         runs {program} can run any command, so it can see what you answer"
                     ),
                     privileged: true,
                 });
@@ -656,7 +657,8 @@ impl Caps {
             if let [_, program, what] = p.as_slice() {
                 lines.push(Line {
                     text: format!(
-                        "{program} may leave {what}, outside chimaera's time and CPU limits"
+                        "{program} may leave {what}, outside chimaera's time and CPU limits; \
+                         it stays when the plugin is switched off or chimaera stops"
                     ),
                     privileged: true,
                 });
@@ -1040,16 +1042,15 @@ mod tests {
         let text =
             |m: &Manifest| -> Vec<String> { m.caps.lines().into_iter().map(|l| l.text).collect() };
         assert!(
-            text(&asks)
-                .iter()
-                .any(|t| t.starts_with("ssh may ask you to sign in")),
+            text(&asks).iter().any(|t| t
+                .starts_with("ssh, run with options this plugin chooses, may ask you to sign in")),
             "{:?}",
             text(&asks)
         );
         assert!(
             text(&keeps).contains(
                 &"ssh may leave a connection open after it ends, outside chimaera's time and \
-                  CPU limits"
+                  CPU limits; it stays when the plugin is switched off or chimaera stops"
                     .to_string()
             ),
             "{:?}",

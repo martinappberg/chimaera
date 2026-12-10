@@ -3,14 +3,23 @@
    * The `signin` node: a plugin job's program asking the user (a password,
    * a second-factor code, a host key), drawn where the plugin placed it and
    * only while that job has a question. The answer goes from the field to
-   * the daemon's question route and on to the program alone (never to the
-   * plugin, never on a frame); the field is cleared as it is sent.
+   * the daemon's question route and on to the program (never on a frame or
+   * into a log); the field is cleared as it is sent. The plugin chose that
+   * program's options, so the heading always names the program and says
+   * the plugin runs it: the plugin's `label` adds to it, never replaces it.
    * Wire and fetchers: `signin.ts`; daemon side: `plugins/asks.rs`.
    */
   import { onDestroy, onMount, tick } from "svelte";
   import { onPlatformFrame } from "../platform";
   import { useScreen, str } from "./screen";
-  import { answerJobQuestion, fetchJobQuestion, parseJobQuestion, type JobAnswer, type JobQuestion } from "./signin";
+  import {
+    answerJobQuestion,
+    fetchJobQuestion,
+    parseJobQuestion,
+    signinHeading,
+    type JobAnswer,
+    type JobQuestion,
+  } from "./signin";
 
   interface Props {
     node: { type: string; [prop: string]: unknown };
@@ -92,13 +101,8 @@
     }
   }
 
-  const title = $derived(
-    typeof node.label === "string" && node.label.trim() !== ""
-      ? node.label
-      : question?.kind === "confirm"
-        ? `${question.program || "A program"} asks you to confirm`
-        : `${question?.program || "A program"} asks you to sign in`,
-  );
+  const title = $derived(question === null ? "" : signinHeading(question));
+  const label = $derived(typeof node.label === "string" ? node.label.trim().slice(0, 200) : "");
 </script>
 
 {#if question !== null}
@@ -109,6 +113,7 @@
         <path d="M8 10.5V7.5a4 4 0 0 1 8 0v3" />
       </svg>
       <span class="title">{title}</span>
+      {#if label !== ""}<span class="label">{label}</span>{/if}
     </div>
     <p class="text">{question.text}</p>
     {#if question.kind === "secret"}
@@ -174,6 +179,10 @@
   }
   .title {
     font-weight: 600;
+  }
+  .label {
+    color: var(--muted);
+    overflow-wrap: anywhere;
   }
   .text {
     margin: 0;

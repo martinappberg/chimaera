@@ -36,27 +36,49 @@
 //! remove and the daemon's exit reach it too.
 //!
 //! What the host can't stop: a program that leaves its process group
-//! (`setsid`, a double fork) outlives the group's SIGKILL; its CPU is still
-//! bounded by `ulimit -t`, and the host stops reading its output after the
-//! grace, never holding a task for it.
+//! (`setsid`, a double fork, a daemon) outlives the group's SIGKILL; its
+//! CPU is still bounded by `ulimit -t`, and the host stops reading its
+//! output after the grace, never holding a task for it. `ssh -f` is one:
+//! it daemonizes into a session of its own after signing in, with or
+//! without `keep`, so a plugin that runs ssh can leave a master running
+//! whether or not its program says `keeps`. Neither a missing `keeps` line
+//! nor the end of a job is a guarantee that nothing of it still runs.
 //!
 //! Two things a program may declare and a job may then ask for:
 //!
 //! - **`asks` / `ask`:** the program may ask the user a question
-//!   (`SSH_ASKPASS`), shown in the plugin's own view: `asks.rs`.
+//!   (`SSH_ASKPASS`), shown in the plugin's own view: `asks.rs`. Only the
+//!   user's own copy on the PATH (or a declared usual folder) may ask, never
+//!   one of the plugin's tools: the plugin would have chosen the binary
+//!   that reads the answer.
 //! - **`keeps` / `keep`:** the program may leave something running after it
 //!   ends (an ssh master and its `ProxyJump` child). Such a job runs without
 //!   `ulimit -t` and `nice`/`ionice` (a connection that outlives the job
 //!   must not inherit a CPU limit sized for it, nor idle priority), writes
 //!   its output straight to its two log files (so nothing it leaves behind
 //!   holds a pipe the host reads, or dies of SIGPIPE when the host stops
-//!   reading: the files are capped by `ulimit -f`, 256 MiB, not `LOG_MAX`),
-//!   and when it exits by itself with status 0 within its wall time the
-//!   host leaves its process group alone. A timeout, a cancel, a switch-off,
-//!   a block or the daemon stopping still stop the job's group as above.
-//!   What it left behind is then outside the host's control: no wall time,
-//!   no CPU limit, not stopped with the plugin or the daemon (on a cluster,
-//!   the Slurm job's end still reaches it).
+//!   reading: the files are capped by `ulimit -f`, 256 MiB each, which what
+//!   it leaves inherits, not `LOG_MAX`; what it leaves may write there and
+//!   hold them open, so a log on NFS that `output::prune_oldest` removes can
+//!   linger as `.nfs*` until it exits, and its bytes are counted against the
+//!   quota at the plugin's next job), and when it exits by itself with
+//!   status 0 within its wall time the host leaves its process group alone.
+//!   A timeout, a cancel, a switch-off, a block or the daemon stopping while
+//!   the job runs still stop the job's group as above.
+//!
+//!   What it left behind has no wall time and no CPU limit. The host keeps
+//!   the group's id (at most `KEPT_MAX` a plugin: a keep job past that is
+//!   refused) and ends that group (SIGTERM, SIGKILL after `TERM_GRACE`) when
+//!   the plugin is blocked, untrusted or removed. Switching the plugin off in
+//!   a workspace leaves it: a connection the user opened is shared by the
+//!   plugin's views in every project on this host, and a view switch must not
+//!   drop it. The daemon stopping leaves it too (an update or a restart must
+//!   not sign the user out), and a new daemon doesn't know it: a block after
+//!   a restart can't reach it. A process that left the group (`ssh -f`'s
+//!   master, above) is reached only through what stays in it: with
+//!   `ProxyJump` the hop stays, and ending it ends the master's connection;
+//!   a direct master is outside the host's reach. On a cluster the Slurm
+//!   job's end reaches all of it.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -76,6 +98,8 @@ const WAITING_MAX: usize = 8;
 const WALL_DEFAULT: u64 = 60;
 pub(crate) const WALL_MAX: u64 = 600;
 const TERM_GRACE: Duration = Duration::from_secs(5);
+/// Process groups a plugin's `keep` jobs may leave running at once.
+pub(crate) const KEPT_MAX: usize = 4;
 /// How long a job's output is still read after its group is gone.
 const DRAIN_GRACE: Duration = Duration::from_secs(5);
 /// Address space, in KiB (`ulimit -v`).
@@ -356,6 +380,21 @@ struct Inner {
     live: HashMap<String, Arc<Job>>,
     finished: VecDeque<Arc<Job>>,
     setups: Vec<Arc<Setup>>,
+    /// Process groups `keep` jobs left running, by plugin (≤ `KEPT_MAX`
+    /// each): what a block, an untrust or a remove ends.
+    kept: HashMap<String, Vec<i32>>,
+}
+
+/// Whether a process group still has a member.
+fn group_alive(g: i32) -> bool {
+    nix::sys::signal::killpg(nix::unistd::Pid::from_raw(g), None).is_ok()
+}
+
+/// `plugin`'s kept groups that still run (the gone ones dropped).
+fn kept_alive<'a>(kept: &'a mut HashMap<String, Vec<i32>>, plugin: &str) -> &'a mut Vec<i32> {
+    let groups = kept.entry(plugin.to_string()).or_default();
+    groups.retain(|g| group_alive(*g));
+    groups
 }
 
 impl Jobs {
@@ -398,6 +437,65 @@ impl Jobs {
                 nix::sys::signal::Signal::SIGKILL,
             );
         }
+    }
+
+    /// A `keep` job of `plugin` left group `g` running: kept, unless the
+    /// plugin already keeps `KEPT_MAX` (then it is ended now).
+    fn keep_group(&self, plugin: &str, g: i32) -> bool {
+        if !group_alive(g) {
+            return true;
+        }
+        let mut inner = crate::lock(&self.inner);
+        let groups = kept_alive(&mut inner.kept, plugin);
+        if groups.len() < KEPT_MAX {
+            groups.push(g);
+            return true;
+        }
+        drop(inner);
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(g),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+        false
+    }
+
+    /// How many groups `plugin`'s `keep` jobs left that still run.
+    #[cfg(test)]
+    pub(crate) fn kept_count(&self, plugin: &str) -> usize {
+        kept_alive(&mut crate::lock(&self.inner).kept, plugin).len()
+    }
+
+    /// End every group `plugin`'s `keep` jobs left (a block, an untrust, a
+    /// remove): SIGTERM now (an ssh master removes its socket), SIGKILL
+    /// after `TERM_GRACE`. A group already gone is fine.
+    fn end_kept(&self, plugin: &str) {
+        let groups = crate::lock(&self.inner)
+            .kept
+            .remove(plugin)
+            .unwrap_or_default();
+        if groups.is_empty() {
+            return;
+        }
+        tracing::info!(
+            plugin,
+            groups = groups.len(),
+            "ending what a plugin's jobs kept running"
+        );
+        for g in &groups {
+            let _ = nix::sys::signal::killpg(
+                nix::unistd::Pid::from_raw(*g),
+                nix::sys::signal::Signal::SIGTERM,
+            );
+        }
+        tokio::spawn(async move {
+            tokio::time::sleep(TERM_GRACE).await;
+            for g in groups {
+                let _ = nix::sys::signal::killpg(
+                    nix::unistd::Pid::from_raw(g),
+                    nix::sys::signal::Signal::SIGKILL,
+                );
+            }
+        });
     }
 
     /// Record a job's end and move it to the finished ring.
@@ -480,9 +578,14 @@ pub(crate) fn cancel(state: &Arc<AppState>, id: &str) {
     });
 }
 
-/// Stop every job of `plugin` and its tool setup steps (a hard block, an
-/// untrust, a remove), or only its jobs in `workspace` (switched off there).
+/// Stop every job of `plugin`, its tool setup steps and what its `keep`
+/// jobs left running (a hard block, an untrust, a remove), or only its jobs
+/// in `workspace` (switched off there: what it kept stays, see the module
+/// header).
 pub(crate) fn cancel_where(state: &Arc<AppState>, plugin: &str, workspace: Option<&str>) {
+    if workspace.is_none() {
+        state.plugin_platform.jobs.end_kept(plugin);
+    }
     let inner = crate::lock(&state.plugin_platform.jobs.inner);
     let ids: Vec<String> = inner
         .live
@@ -908,6 +1011,14 @@ pub(crate) async fn start(
     );
     let (program, tool_bin) =
         resolve(state, m, &spec.program, spec.prefer.as_deref(), &path).await?;
+    // The program that hears the user's answer is the user's own, never a
+    // binary the plugin downloaded.
+    if let (true, Some((tool, _))) = (spec.ask, &tool_bin) {
+        return Err(format!(
+            "{} may ask the user only as this host's own copy on the PATH, not {tool}'s",
+            spec.program
+        ));
+    }
     let mut job_env: Vec<(String, String)> =
         env.iter().filter(|(k, _)| k != "PATH").cloned().collect();
     let job_path = match &tool_bin {
@@ -930,6 +1041,12 @@ pub(crate) async fn start(
     let jobs = &state.plugin_platform.jobs;
     let job = {
         let mut inner = crate::lock(&jobs.inner);
+        if spec.keep && kept_alive(&mut inner.kept, &m.id).len() >= KEPT_MAX {
+            return Err(format!(
+                "{} already keeps {KEPT_MAX} things running; end one first",
+                m.name
+            ));
+        }
         let waiting = inner.waiting.iter().filter(|j| j.plugin == m.id).count();
         if waiting >= WAITING_MAX {
             return Err(format!(
@@ -1165,12 +1282,18 @@ async fn run(state: &Arc<AppState>, job: &Arc<Job>) {
         cancelled = outcome.cancelled,
         "plugin job ended"
     );
+    let error = match outcome.kept {
+        Some(g) if !jobs.keep_group(&job.plugin, g) => Some(format!(
+            "what it left running was ended: this plugin already keeps {KEPT_MAX}"
+        )),
+        _ => outcome.error,
+    };
     jobs.finish(
         job,
         outcome.exit,
         outcome.timed_out,
         outcome.cancelled,
-        outcome.error,
+        error,
     );
     let s = job.status();
     entry["exit"] = json!(s.exit);
@@ -1184,6 +1307,8 @@ async fn run(state: &Arc<AppState>, job: &Arc<Job>) {
 
 /// How a process ended.
 struct Outcome {
+    /// The process group a `keep` job left running.
+    kept: Option<i32>,
     exit: Option<i32>,
     timed_out: bool,
     cancelled: bool,
@@ -1228,6 +1353,7 @@ async fn run_process(
         Ok(child) => child,
         Err(err) => {
             return Outcome {
+                kept: None,
                 exit: None,
                 timed_out: false,
                 cancelled: false,
@@ -1284,6 +1410,11 @@ async fn run_process(
     }
     settle(tasks, DRAIN_GRACE).await;
     Outcome {
+        kept: if kept {
+            group.map(|g| g.as_raw())
+        } else {
+            None
+        },
         exit: status.and_then(|s| s.code()),
         timed_out,
         cancelled,

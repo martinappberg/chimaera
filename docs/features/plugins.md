@@ -1057,23 +1057,36 @@ A 0.3 plugin may ship its own HTML/JS page for a drawing area (a `web` node), an
 - **A program that asks you to sign in.** A program whose manifest entry says `asks = true`
   (ssh) may ask you a question while it runs as a job: a password, a second-factor code, a
   passphrase, or whether to trust a host key. A job has no terminal, so the question shows
-  in the plugin's own view, where the plugin placed a `signin` node for that job: the
-  question's text, a masked field and **Submit** / **Cancel** (for a host key or another
-  yes/no question, the text unmasked and **Yes** / **No**). Focus moves to the field when the
-  question appears, unless you are typing elsewhere (a terminal, an editor); Enter submits.
-  Your answer goes to the program and nowhere else: not to the plugin (its `job_status` says
-  only `asking`), not to any log, the job's output or the Activity log, not on a WebSocket
-  frame. **Cancel** ends the program that asked, so ssh fails at once instead of asking
-  again. The question lasts as long as the job and goes with it. The card says so under
-  **Can**: "ssh may ask you to sign in (a password, a code or a host key), in this plugin's
-  view; your answer goes only to ssh".
+  in the plugin's own view, where the plugin placed a `signin` node for that job, under a
+  heading that always names the program and says the plugin runs it ("ssh, run by this
+  plugin, asks you to sign in"; the plugin's own label sits beside it, never in its place):
+  the question's text, a masked field and **Submit** / **Cancel** (for a host key or another
+  yes/no question, the text unmasked and **Yes** / **No**; a notice, **OK**). Focus moves to
+  the field when the question appears, unless you are typing elsewhere (a terminal, an
+  editor); Enter submits. Chimaera hands your answer to the program and keeps it off every
+  log, the job's output, the Activity log and every WebSocket frame, and the plugin's own
+  `job_status` says only `asking`. That doesn't wall the answer off from the plugin: it
+  chooses ssh's options, and ssh's options can run any command, so the card says so under
+  **Can**: "ssh, run with options this plugin chooses, may ask you to sign in (a password, a
+  code or a host key) in this plugin's view; a plugin that runs ssh can run any command, so
+  it can see what you answer". Only your own ssh (on the PATH, or a usual folder the plugin
+  names) may ask, never a copy the plugin downloaded. **Cancel** ends the program that
+  asked, so ssh fails at once instead of asking again. One question at a time; the
+  question lasts as long as the job and goes with it, and a daemon that stops cancels it.
 - **A program that leaves a connection open.** A program whose entry says `keeps = "…"` may
   leave something running after its job ends, said on the card ("ssh may leave a
-  connection open after it ends, outside chimaera's time and CPU limits"). A job that asks
-  for it (`keep`) runs without the CPU limit and low priority, and when it exits by itself
-  with status 0 within its time its process group is left alone (an ssh master and its
-  `ProxyJump` child). What it leaves is then outside chimaera's control: no time limit, not
-  stopped when the plugin is switched off or the daemon stops.
+  connection open after it ends, outside chimaera's time and CPU limits; it stays when the
+  plugin is switched off or chimaera stops"). A job that asks for it (`keep`) runs without
+  the CPU limit and low priority, and when it exits by itself with status 0 within its time
+  its process group is left alone (an ssh master's `ProxyJump` hop). What it leaves has no
+  time or CPU limit. Chimaera remembers up to 4 such groups a plugin (a fifth keep job is
+  refused) and ends them when the plugin is blocked, untrusted or removed; switching the
+  plugin off in a workspace leaves them (one connection serves every project on the host),
+  and so does the daemon stopping (an update must not sign you out), after which they are
+  no longer known to it. What leaves the group on its own (`ssh -f` daemonizes the master,
+  with or without `keep`) is beyond chimaera's reach in any case, so a program without
+  `keeps` is no promise that nothing outlives its job. What it leaves may write up to
+  256 MiB into each of the job's two logs and hold them open.
 - **A tool as the agent browser's Chromium.** A plugin whose manifest says
   `provides.browser = "<program>"` (one of its tools' programs) supplies the
   [agent browser](agent-browser.md)'s headless browser on a host with none: its card's Can list

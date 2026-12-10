@@ -3,7 +3,9 @@
  * program asks through `SSH_ASKPASS`; daemon side `plugins/asks.rs`). The
  * question arrives in the `job` frame's `question` and from
  * `GET …/jobs/{job}/question`; the answer goes back on `POST` of the same
- * route and nowhere else: it is never kept here past the request.
+ * route and nowhere else; this module keeps no copy of it. The
+ * plugin chooses the program's options (and ssh's options run commands), so
+ * nothing here tells the user the plugin can't see the answer.
  */
 import { api, ApiError } from "../../net/api";
 
@@ -25,6 +27,15 @@ export function parseJobQuestion(raw: unknown): JobQuestion | null {
   if (typeof q.id !== "string" || q.id === "" || typeof q.text !== "string") return null;
   const kind: QuestionKind = q.kind === "confirm" || q.kind === "notice" ? q.kind : "secret";
   return { id: q.id, kind, text: q.text, program: typeof q.program === "string" ? q.program : "" };
+}
+
+/** The node's heading: always the program's name and that this plugin runs
+ *  it, whatever the plugin's `label` adds beside it. */
+export function signinHeading(q: Pick<JobQuestion, "kind" | "program">): string {
+  const program = q.program.trim() || "A program";
+  const asks =
+    q.kind === "confirm" ? "asks you to confirm" : q.kind === "notice" ? "asks for your attention" : "asks you to sign in";
+  return `${program}, run by this plugin, ${asks}`;
 }
 
 const route = (ws: string, pid: string, job: string): string =>

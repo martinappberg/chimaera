@@ -779,8 +779,10 @@ pub mod ui {
 
     /// Where the question of one of your jobs that says `ask` shows (its
     /// program declares `asks`): drawn only while that job asks, with the
-    /// question, a masked field or Yes/No, Submit and Cancel. The answer
-    /// goes to the program, never to the plugin. `fallback` is what an
+    /// question, a masked field or Yes/No, Submit and Cancel, under a
+    /// heading that always names the program and says your plugin runs it
+    /// (`label` is shown beside it, never in its place). The host hands the
+    /// answer to the program, not to your plugin. `fallback` is what an
     /// older chimaera draws instead (say, the terminal command to run).
     pub fn signin(job: &str, label: Option<&str>, fallback: Value) -> Value {
         let mut node = json!({"type": "signin", "job": job, "fallback": fallback});

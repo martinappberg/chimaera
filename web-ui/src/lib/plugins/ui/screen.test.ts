@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { diffLines, nodes, str, tone } from "./screen";
+import { diffLines, nodes, optionValues, seedField, str, tone, type FormCtx } from "./screen";
 
 describe("a screen's small rules", () => {
   it("reads tones and nodes defensively", () => {
@@ -30,5 +30,49 @@ describe("the diff node", () => {
     const big = Array.from({ length: 3000 }, (_, i) => `line ${i}`).join("\n");
     const out = diffLines(big, `${big}\nmore`, false);
     expect(out.length).toBeGreaterThan(3000);
+  });
+});
+
+describe("a form field across redraws", () => {
+  const fresh = (): FormCtx => ({ values: {}, dirty: {}, seeded: {} });
+
+  it("keeps what the user typed while the plugin draws the same value", () => {
+    const f = fresh();
+    expect(seedField(f, "note", "")).toBe("");
+    f.values.note = "typed";
+    f.dirty.note = true;
+    expect(seedField(f, "note", "")).toBe("typed");
+    expect(f.dirty.note).toBe(true);
+  });
+
+  it("lets the plugin win when it changes the value (a Reset, a Fill, a push)", () => {
+    const f = fresh();
+    seedField(f, "note", "");
+    f.values.note = "typed";
+    f.dirty.note = true;
+    expect(seedField(f, "note", "filled")).toBe("filled");
+    expect(f.dirty.note).toBeUndefined();
+    expect(f.values.note).toBe("filled");
+    // From then on a redraw with the same value shows it.
+    expect(seedField(f, "note", "filled")).toBe("filled");
+  });
+
+  it("drops a kept choice the plugin no longer offers", () => {
+    const f = fresh();
+    const offered = (opts: unknown) => (v: unknown) => optionValues(opts).includes(str(v));
+    seedField(f, "host", "a", offered(["a", "b"]));
+    f.values.host = "b";
+    f.dirty.host = true;
+    expect(seedField(f, "host", "a", offered(["a", "b"]))).toBe("b");
+    expect(seedField(f, "host", "a", offered([{ value: "a" }]))).toBe("a");
+    expect(f.dirty.host).toBeUndefined();
+  });
+
+  it("compares values, not identities", () => {
+    const f = fresh();
+    seedField(f, "tags", ["x"]);
+    f.values.tags = ["y"];
+    f.dirty.tags = true;
+    expect(seedField(f, "tags", ["x"])).toEqual(["y"]);
   });
 });

@@ -943,13 +943,13 @@ daemon log).
 | `select` | **`label`**, **`name`**, **`options`** (`[{value, label}]` or strings), `value`, `action` |
 | `segmented` | **`name`**, **`options`** (`[{value, label, icon?, title?}]` or strings), `value`, `action` (sends `{value}` beside the payload), `label` — the app's own switch (Split · Source · PDF) |
 | `textfield` | **`label`**, **`name`**, `value`, `placeholder`, `multiline` |
-| `form` | **`action`**, `children` (its fields), `submit`; sends `{form: {name: value}}` beside the payload. A field the user changed keeps their text when the view draws again (by `name`), until the form is sent |
+| `form` | **`action`**, `children` (its fields), `submit`; sends `{form: {name: value}}` beside the payload. A field the user changed keeps their text when the view draws again (by `name`) while the tree's `value` for it stays the same; a different `value` (a Reset or Fill button, a pushed update) wins, as does any action run from inside the form, and a kept `select` choice you no longer offer is dropped |
 | `editor` | **`path`** — the file in the app's own editor (saves, merges) |
 | `pdf` | **`src`** — the app's PDF viewer |
 | `log` | **`src`** — the app's viewer for that file (a `.log` streams from its tail) |
 | `diagnostics` | `file`; `key` (one of your surface keys only: a document's problems); `mine` (only yours); `quiet` (draws nothing while there is nothing to say); `compact` (a shorter list); `title` — the problems list from every active plugin's `diagnostics/1`: counts in its head, each row opens its place (**Go to**) with **Ask agent**, `info`/`hint` items (a LaTeX box) behind a "Show N layout notes" toggle |
 | `diff` | `before` + `after`, or `path` + `base` (`head`, `index`, `rev:<ref>`, `output:<path>`); `mode` `prose` (default: words within a changed line) or `code` |
-| `signin` | **`job`** (one of your jobs started with `ask`), `label` (its heading; else "ssh asks you to sign in"), `fallback` — draws nothing until that job's program asks, then its question: the text, a masked field with **Submit** and **Cancel**, or **Yes** / **No** for a yes/no question. The answer goes to the program, never to you; [programs that ask](#a-program-that-asks-and-a-connection-that-stays). Give it a `fallback` (the terminal command to run): a chimaera before this node draws that instead |
+| `signin` | **`job`** (one of your jobs started with `ask`), `label` (≤ 200 characters shown beside the heading, never in its place: the heading always reads "ssh, run by this plugin, asks you to sign in"), `fallback` — draws nothing until that job's program asks, then its question: the text, a masked field with **Submit** and **Cancel**, **Yes** / **No** for a yes/no question, or **OK** for a notice. The host hands the answer to the program, not to you; [programs that ask](#a-program-that-asks-and-a-connection-that-stays). Give it a `fallback` (the terminal command to run): a chimaera before this node draws that instead |
 
 A node this chimaera doesn't know draws its `fallback` (a node, or `"drop"`),
 else a quiet "needs a newer chimaera" with its children. Actions a plugin names
@@ -1093,37 +1093,65 @@ manifest keys on a `[[programs]]` entry, each a capability with its own line on
 the card and its own atom (`program-asks`, `program-keeps`), so a release that
 adds one asks for trust again:
 
-- **`asks = true`**: "ssh may ask you to sign in (a password, a code or a host
-  key), in this plugin's view; your answer goes only to ssh". A job spec with
-  `ask: true` (refused for a program that doesn't declare it) runs with
-  `SSH_ASKPASS` pointing at chimaera's helper and `SSH_ASKPASS_REQUIRE=force`
-  (and `DISPLAY`, when the environment has none, for OpenSSH before 8.4), set on
-  that child only; `CHIMAERA_*` variables tell the helper where its daemon is and
-  carry the job's own key, which no plugin can set. When the program asks, the
-  question waits on the job (one at a time) and shows in your view where you put
-  a `signin` node for that job ([the node](#screens-ui1)). The user's answer goes
-  to the program and nowhere else: not to your plugin (`job_status` says only
-  `asking`), not into the job's logs, the Activity log or a frame. **Cancel**
+- **`asks = true`**: "ssh, run with options this plugin chooses, may ask you
+  to sign in (a password, a code or a host key) in this plugin's view; a plugin
+  that runs ssh can run any command, so it can see what you answer". A job spec
+  with `ask: true` (refused for a program that doesn't declare it, and for one
+  that would run from your plugin's own tools: only the user's copy on the PATH
+  or a declared usual folder may ask) runs with `SSH_ASKPASS` pointing at
+  chimaera's helper and `SSH_ASKPASS_REQUIRE=force` (and, when the environment
+  has no `DISPLAY`, the never-resolving placeholder `chimaera-askpass.invalid:0`
+  for OpenSSH before 8.4), set on that child only; `CHIMAERA_*` variables tell
+  the helper where its daemon is and carry the job's own key, which no plugin can
+  set in a spec. When the program asks, the question waits on the job and shows
+  in your view where you put a `signin` node for that job ([the node](#screens-ui1)),
+  under a heading that always names the program and says your plugin runs it.
+  One question at a time: a second asked while one waits is refused (409) and
+  its helper ends the program, as a cancel does. The host hands the answer to
+  the program and keeps it out of your plugin's reach (`job_status` says only
+  `asking`), the job's logs, the Activity log and every frame. That is not a
+  wall around the answer: you choose ssh's arguments, and its options run
+  commands (`ProxyCommand`, `LocalCommand`, `KnownHostsCommand`) that inherit the
+  job's environment, the helper's key included, so a plugin that runs ssh is
+  trusted like one that runs a shell, which is what the card says. **Cancel**
   ends the program that asked (OpenSSH would otherwise ask again). OpenSSH's
   `SSH_ASKPASS_PROMPT` is honoured: `confirm` is a yes/no question answered by the
-  helper's exit status, `none` a notice with an OK; a prompt that asks
-  "(yes/no…)" itself (an unknown host key) is drawn with **Yes** / **No** and
-  answered with the word. The question lasts as long as the job: its wall time,
-  a cancel or a switch-off ends both. Start such a job from the user's click
-  (a **Connect** button), never on your own, and keep `wall_s` long enough for a
+  helper's exit status, `none` a notice with an OK (it goes when ssh stops
+  waiting for it); a prompt that asks "(yes/no…)" itself (an unknown host key) is
+  drawn with **Yes** / **No** and answered with the word. The question lasts as
+  long as the job: its wall time, a cancel or a switch-off ends both, and the
+  daemon stopping cancels it at once. Start such a job from the user's click (a
+  **Connect** button), never on your own, and keep `wall_s` long enough for a
   person to answer (a second factor on a phone takes a minute).
 - **`keeps = "<what>"`**: "ssh may leave <what>, outside chimaera's time and CPU
-  limits" (one short line, ≤ 120 bytes). A job spec with `keep: true` (refused
-  otherwise) runs without `ulimit -t` and `nice`/`ionice`, writes its output
-  straight to its two log files, and when the program exits by itself with
-  status 0 within `wall_s` the host does not kill its process group, so an ssh
-  master (`ssh -fN -o ControlMaster=yes -o ControlPersist=yes …`) and its
-  `ProxyJump` child stay. A timeout, a nonzero exit, a cancel, a switch-off, a
-  block or the daemon stopping still end the job's group as for any job. What
-  it left is then outside the host's control: no wall time, no CPU limit, not
-  stopped when your plugin is switched off or removed, or when the daemon
-  stops (in a Slurm job, the job's end still reaches it). Ending it is yours to
-  offer (`ssh -O exit`, as another job).
+  limits; it stays when the plugin is switched off or chimaera stops" (one short
+  line, ≤ 120 bytes). A job spec with `keep: true` (refused otherwise, and while
+  your plugin already keeps 4 things running) runs without `ulimit -t` and
+  `nice`/`ionice`, writes its output straight to its two log files, and when the
+  program exits by itself with status 0 within `wall_s` the host does not kill
+  its process group, so the `ProxyJump` hop of an ssh master stays. A timeout, a
+  nonzero exit, a cancel, a switch-off, a block or the daemon stopping while the
+  job runs still end the job's group as for any job.
+  - **What happens to it later.** It has no wall time and no CPU limit. The
+    host remembers its process group (at most 4 a plugin) and ends it
+    (SIGTERM, then SIGKILL 5 s later) when your plugin is blocked, untrusted or
+    removed. Switching your plugin off in a workspace leaves it: one connection
+    serves your views in every project on the host, and turning a view off must
+    not sign the user out. The daemon stopping leaves it too (an update or a
+    restart must not sign the user out), and a daemon started later doesn't
+    know it, so a block after a restart doesn't reach it. In a Slurm job, the
+    job's end reaches all of it.
+  - **Its logs.** What it leaves may keep writing to the job's two log files,
+    up to 256 MiB each (the `ulimit -f` it inherits), and holds them open: on
+    NFS a removed old log stays as `.nfs*` until it exits, and what it wrote
+    counts against your output quota at your next job.
+  - **What leaves the group can't be reached.** `ssh -f` daemonizes the master
+    into a session of its own after signing in, with or without `keep`: the
+    host's group kill never reaches it, and with `ProxyJump` only ending the
+    hop (which stays in the group) ends its connection. So the absence of a
+    `keeps` line is no guarantee that nothing runs after a job ends; it is a
+    promise about the job's own process group. Ending a master is yours to
+    offer (`ssh -O exit`, as another job).
 
 ```rust
 // On the user's Connect click: a master that may ask, and stays.

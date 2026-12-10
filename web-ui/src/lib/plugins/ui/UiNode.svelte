@@ -35,7 +35,9 @@
     KNOWN_NODES,
     diffLines,
     nodes,
+    optionValues,
     provideForm,
+    seedField,
     str,
     tone,
     useForm,
@@ -64,6 +66,9 @@
   function run(action: unknown, payload: unknown, extra?: { form?: Record<string, unknown>; value?: unknown }): void {
     const a = str(action);
     if (a === "") return;
+    // Anything run from inside a form (its submit, a Reset or Fill button):
+    // the tree the plugin draws next is what its fields show.
+    if (form !== undefined) form.dirty = {};
     void screen.act(a, payload ?? null, extra);
   }
 
@@ -85,22 +90,22 @@
   // A form collects its fields' values; its submit sends them. A node's
   // type is fixed for its instance: children are keyed by position and
   // type, so a new tree with another node there mounts a new one.
-  const formCtx: FormCtx = $state({ values: {}, dirty: {} });
+  const formCtx: FormCtx = $state({ values: {}, dirty: {}, seeded: {} });
   const isForm = (n: { type: string }): boolean => n.type === "form";
   if (isForm(untrack(() => node))) provideForm(formCtx);
 
   // An input's own value, seeded from the tree. A new tree reseeds it,
-  // except a field of a form the user changed and hasn't sent: what they
-  // typed stays (kept by `name` in the form, so it survives the field's
-  // node being drawn again).
+  // except a field of a form the user changed and hasn't sent, whose value
+  // the plugin left as it was: what they typed stays (kept by `name` in the
+  // form, so it survives the field's node being drawn again); `seedField`.
   let inputValue = $state<unknown>(null);
   $effect(() => {
     const seeded = node.value ?? (node.type === "toggle" ? false : "");
     const name = typeof node.name === "string" ? node.name : null;
     if (form !== undefined && name !== null && node.type !== "button") {
-      const kept = untrack(() => form.dirty[name] === true);
-      inputValue = kept ? untrack(() => form.values[name]) : seeded;
-      if (!kept) form.values[name] = seeded;
+      const options = node.type === "select" || node.type === "segmented" ? optionValues(node.options) : null;
+      const valid = (v: unknown): boolean => options === null || options.includes(str(v));
+      inputValue = untrack(() => seedField(form, name, seeded, valid));
     } else {
       inputValue = seeded;
     }

@@ -57,12 +57,44 @@ export function useScreen(): ScreenCtx {
 }
 
 /** A form's fields, collected by the inputs inside it. `dirty` names the
- *  fields the user changed since the form was last sent: a redraw (the
- *  plugin's `invalidate`) keeps what they typed instead of the tree's
- *  `value`. */
+ *  fields the user changed since the form last sent or ran anything: a
+ *  redraw (the plugin's `invalidate`) keeps what they typed instead of the
+ *  tree's `value`, unless the plugin changed that value (`seeded` is the
+ *  last one each field was drawn with). */
 export interface FormCtx {
   values: Record<string, unknown>;
   dirty: Record<string, boolean>;
+  seeded: Record<string, unknown>;
+}
+
+/** What field `name` of `form` shows when a tree draws it with `incoming`:
+ *  the user's own text while they changed it and the plugin didn't (a
+ *  redraw), else the plugin's value, which then clears `dirty` (a Reset, a
+ *  Fill, a pushed update). `valid` says whether a kept value still fits
+ *  (a select's option the plugin removed doesn't). Updates `form`. */
+export function seedField(form: FormCtx, name: string, incoming: unknown, valid: (v: unknown) => boolean = () => true): unknown {
+  const changedByPlugin = name in form.seeded && !sameValue(form.seeded[name], incoming);
+  form.seeded[name] = incoming;
+  if (form.dirty[name] === true && !changedByPlugin && valid(form.values[name])) return form.values[name];
+  delete form.dirty[name];
+  form.values[name] = incoming;
+  return incoming;
+}
+
+/** A select's or segmented switch's option values (`[{value}]` or bare). */
+export function optionValues(options: unknown): string[] {
+  return (Array.isArray(options) ? options : []).map((o) =>
+    typeof o === "object" && o !== null ? str((o as Record<string, unknown>).value) : str(o),
+  );
+}
+
+function sameValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  try {
+    return JSON.stringify(a) === JSON.stringify(b);
+  } catch {
+    return false;
+  }
 }
 
 const FORM = Symbol("plugin-form");

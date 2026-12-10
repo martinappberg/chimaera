@@ -264,8 +264,10 @@ at the lock's pin.
 **Signing in.** A plugin's jobs have no terminal. The host now lets a
 declared program ask (`asks = true` on its `[[programs]]` entry, `ask: true`
 on the job): ssh's password, second-factor, passphrase and host-key
-questions show in the plugin's view, in a `signin` node for that job, and
-the answer goes only to ssh. A master opened that way stays after its job
+questions show in the plugin's view, in a `signin` node for that job, under
+the program's name, and the host hands the answer to the user's own ssh
+(never a copy the plugin downloaded; the plugin chooses ssh's options, so
+it is trusted like a shell, as its card says). A master opened that way stays after its job
 ends when the program also declares `keeps` and the job asks for `keep`
 ([the guide](../agent-guides/plugins.md#a-program-that-asks-and-a-connection-that-stays)).
 These keys need a chimaera that knows them (`[requires] chimaera`); the

@@ -39,6 +39,7 @@ name = "sleep"
 [[programs]]
 name = "fixture-tool"
 version = ["--version"]
+asks = true
 
 [[tools]]
 id = "fixture-tool"

@@ -4,12 +4,17 @@
 //! `SSH_ASKPASS` instead. For such a job the host sets, on that child only:
 //!
 //! - `SSH_ASKPASS`: a link named `chimaera-plugin-askpass` to the running
-//!   `chimaera` binary (in the daemon's runtime dir), which `main` runs in
-//!   this module's helper mode (`helper`) by that name. A link, not a
-//!   script: the binary's own folder is executable where a runtime dir on a
-//!   `noexec` tmpfs is not.
-//! - `SSH_ASKPASS_REQUIRE=force` (OpenSSH 8.4+), and `DISPLAY` when the
-//!   login environment has none (older OpenSSH asks only with one).
+//!   `chimaera` binary, in a folder of this daemon's own in its runtime dir
+//!   (`askpass-<pid>`: two daemons of different versions never repoint each
+//!   other's), which `main` runs in this module's helper mode (`helper`) by
+//!   that name. A link, not a script: the binary's own folder is executable
+//!   where a runtime dir on a `noexec` tmpfs is not. A binary replaced on
+//!   disk since the daemon started (a self-update) is refused clearly.
+//! - `SSH_ASKPASS_REQUIRE=force` (OpenSSH 8.4+), and, when the login
+//!   environment has no `DISPLAY`, the placeholder `DISPLAY_PLACEHOLDER`:
+//!   OpenSSH before 8.4 asks only with a `DISPLAY` set, and a host under the
+//!   `.invalid` name (RFC 6761) never resolves, so it can't be anyone's
+//!   real X server, for this job or what it keeps.
 //! - `CHIMAERA_ASKPASS_URL` and `CHIMAERA_ASKPASS_KEY`: where the helper
 //!   reaches THIS daemon over loopback (`POST /api/v1/plugin-askpass/{job}`)
 //!   and the job's own random key. Never the app's relay: the daemon may run
@@ -17,23 +22,38 @@
 //!   `CHIMAERA_*` variable, and the captured login environment drops them.
 //!
 //! The helper's request holds one pending question on the job (at most
-//! one; a second is refused), its text bounded and stripped of control and
+//! one: a second asked while one waits gets 409, and that helper ends its
+//! program as for a cancel), its text bounded and stripped of control and
 //! direction characters. Windows of the workspace hear it in the `job`
 //! frame's `question` (never an answer), the plugin's `signin` node draws
-//! it, and the user's answer comes back on
+//! it under the program's name, and the user's answer comes back on
 //! `POST /workspaces/{id}/plugins/{pid}/jobs/{job}/question`, the bearer-
 //! authenticated route scoped to that workspace, plugin and job, checked
-//! against the question's id. The answer goes from that route to the
-//! helper's open request and on to the program's stdin-less askpass read:
-//! never logged, never into the job's output, never to the plugin (its
-//! `job_status` says only `asking`), never on a WebSocket frame.
+//! against the question's id. The host hands the answer from that route to
+//! the helper's open request and so to the program: the host never logs
+//! it, never writes it into the job's output, never gives it to the plugin
+//! (its `job_status` says only `asking`) and never puts it on a WebSocket
+//! frame.
+//!
+//! What this does NOT promise: that the plugin can't see the answer. The
+//! plugin chooses the program's arguments, and ssh's own options run
+//! commands (`ProxyCommand`, `LocalCommand`, `KnownHostsCommand`) that
+//! inherit the job's environment, the helper's URL and key included; such
+//! a command can read what ssh is told or ask questions of its own. So a
+//! program that asks is only ever the user's own copy on the PATH (never
+//! one of the plugin's tools: `jobs::start` refuses that), the node always
+//! names the program, and the card says a plugin that runs ssh can run any
+//! command.
 //!
 //! The question lasts as long as the job: its wall time, a cancel, a switch
-//! off or the daemon stopping ends the job, which drops the question and
-//! answers the helper "cancelled". A cancel (the user's, or any question
-//! that gets no answer) makes the helper end the program that asked
-//! (`SIGTERM` to its parent): OpenSSH reads a failed askpass as an empty
-//! password and asks again, so a cancel can't be said any other way.
+//! off end the job, which drops the question and answers the helper
+//! "cancelled". The daemon stopping answers it "cancelled" at once (graceful
+//! shutdown drains in-flight requests, and one held for a job's whole wall
+//! time would hold the ledger's last flush). A cancel (the user's, or any
+//! question that gets no answer) makes the helper end the program that
+//! asked (`SIGTERM` to its parent, only while that is still the process
+//! that started it): OpenSSH reads a failed askpass as an empty password
+//! and asks again, so a cancel can't be said any other way.
 //!
 //! OpenSSH's `SSH_ASKPASS_PROMPT`: `confirm` is a yes/no question answered
 //! by the helper's exit status, `none` a notice (touch your key) that needs
@@ -57,6 +77,9 @@ use crate::AppState;
 pub const HELPER_NAME: &str = "chimaera-plugin-askpass";
 pub(crate) const URL_ENV: &str = "CHIMAERA_ASKPASS_URL";
 pub(crate) const KEY_ENV: &str = "CHIMAERA_ASKPASS_KEY";
+/// `DISPLAY` for a job whose environment has none: set so OpenSSH before
+/// 8.4 uses `SSH_ASKPASS`, under a name that never resolves.
+pub(crate) const DISPLAY_PLACEHOLDER: &str = "chimaera-askpass.invalid:0";
 /// A question's text, in characters (a host-key question is ~400).
 const TEXT_MAX: usize = 2000;
 /// An answer, in bytes.
@@ -293,6 +316,7 @@ pub(crate) async fn helper_route(
     let reply = tokio::select! {
         r = rx => r.unwrap_or(Reply::Cancel),
         _ = done.wait_for(|d| *d) => Reply::Cancel,
+        () = stopping(&state) => Reply::Cancel,
     };
     drop(asked);
     Json(match reply {
@@ -301,6 +325,22 @@ pub(crate) async fn helper_route(
         Reply::Cancel => json!({"cancelled": true}),
     })
     .into_response()
+}
+
+/// Ready once the daemon is stopping (`lifecycle` sets the flag, then wakes
+/// `changes`).
+async fn stopping(state: &AppState) {
+    loop {
+        let wake = state.changes.notified();
+        tokio::pin!(wake);
+        // Register before reading the flag: `Notify` wakes only waiters
+        // registered at wake time (as `notices::get_notices` does).
+        let _ = futures::poll!(wake.as_mut());
+        if state.stopping.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        wake.await;
+    }
 }
 
 /// The job, if it is `pid`'s in `ws` and asks.
@@ -347,7 +387,10 @@ pub(crate) async fn answer_route(
         return error(StatusCode::CONFLICT, "this job asks nothing");
     };
     if body.len() > BODY_MAX {
-        return error(StatusCode::PAYLOAD_TOO_LARGE, "an answer is at most 4 KiB");
+        return error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "a request is at most 16 KiB (an answer, 4 KiB)",
+        );
     }
     // Parsed by hand: a serde error could echo the answer back.
     let Ok(Value::Object(req)) = serde_json::from_slice::<Value>(&body) else {
@@ -396,14 +439,18 @@ pub(crate) async fn answer_route(
     Json(json!({"ok": true})).into_response()
 }
 
-/// The helper's link in `runtime` (made or repointed at this binary).
+/// The helper's link, in this daemon's own folder of `runtime` (made, or
+/// repointed at this binary).
 pub(crate) fn helper_link(runtime: &Path) -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("this program's path: {e}"))?;
-    let link = runtime.join(HELPER_NAME);
+    usable_exe(&exe)?;
+    let dir = runtime.join(format!("askpass-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("the askpass helper: {e}"))?;
+    let link = dir.join(HELPER_NAME);
     if std::fs::read_link(&link).is_ok_and(|to| to == exe) {
         return Ok(link);
     }
-    let tmp = runtime.join(format!(
+    let tmp = dir.join(format!(
         ".{HELPER_NAME}.{}",
         &chimaera_core::generate_token()[..8]
     ));
@@ -413,6 +460,18 @@ pub(crate) fn helper_link(runtime: &Path) -> Result<PathBuf, String> {
         format!("the askpass helper: {e}")
     })?;
     Ok(link)
+}
+
+/// Refuse a binary replaced on disk since the daemon started: Linux names
+/// it `… (deleted)`, and a link to that path runs nothing.
+fn usable_exe(exe: &Path) -> Result<(), String> {
+    if exe.to_string_lossy().ends_with(" (deleted)") || !exe.is_file() {
+        return Err(format!(
+            "chimaera was replaced on disk since this daemon started ({}): restart it to sign in here",
+            exe.display()
+        ));
+    }
+    Ok(())
 }
 
 /// The variables an asking job's child gets (`base` is its environment so
@@ -434,7 +493,7 @@ pub(crate) fn helper_env(
         (KEY_ENV.to_string(), key.to_string()),
     ];
     if !base.iter().any(|(k, v)| k == "DISPLAY" && !v.is_empty()) {
-        env.push(("DISPLAY".to_string(), ":0".to_string()));
+        env.push(("DISPLAY".to_string(), DISPLAY_PLACEHOLDER.to_string()));
     }
     env
 }
@@ -454,13 +513,20 @@ pub fn invoked_as_helper() -> bool {
 /// The helper: `chimaera-plugin-askpass "<prompt>"`, as ssh runs it. Hands
 /// the question to the daemon and prints the answer (a secret, or the word
 /// for a yes/no prompt), or exits by OpenSSH's `confirm` rules. With no
-/// answer it ends the program that asked (see the module header).
+/// answer it ends the program that asked (see the module header), but only
+/// when the host started it (its variables are there) and only the process
+/// that started it: a parent that died meanwhile has handed this one to a
+/// subreaper or init, which must never get the signal.
 pub fn helper() -> ! {
-    let prompt = std::env::args().nth(1).unwrap_or_default();
+    let parent = nix::unistd::getppid();
+    let prompt = std::env::args_os()
+        .nth(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let hint = std::env::var("SSH_ASKPASS_PROMPT").unwrap_or_default();
-    let reply = match (std::env::var(URL_ENV), std::env::var(KEY_ENV)) {
-        (Ok(url), Ok(key)) => ask(&url, &key, &prompt, &hint).ok(),
-        _ => None,
+    let (reply, ours) = match (std::env::var(URL_ENV), std::env::var(KEY_ENV)) {
+        (Ok(url), Ok(key)) => (ask(&url, &key, &prompt, &hint).ok(), true),
+        _ => (None, false),
     };
     use std::io::Write;
     match reply {
@@ -480,10 +546,18 @@ pub fn helper() -> ! {
         }
         None => {
             eprintln!("authentication cancelled");
-            let _ = nix::sys::signal::kill(nix::unistd::getppid(), nix::sys::signal::SIGTERM);
+            if may_end_parent(ours, parent, nix::unistd::getppid()) {
+                let _ = nix::sys::signal::kill(parent, nix::sys::signal::SIGTERM);
+            }
             std::process::exit(CANCELLED_EXIT);
         }
     }
+}
+
+/// Whether the helper may end its parent: the host started it (`ours`),
+/// and the parent is still the process it started under, and not init.
+fn may_end_parent(ours: bool, parent: nix::unistd::Pid, now: nix::unistd::Pid) -> bool {
+    ours && parent == now && parent.as_raw() > 1
 }
 
 enum HelperReply {
@@ -599,12 +673,53 @@ mod tests {
         let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
         assert_eq!(get("SSH_ASKPASS"), Some("/run/x/chimaera-plugin-askpass"));
         assert_eq!(get("SSH_ASKPASS_REQUIRE"), Some("force"));
-        assert_eq!(get("DISPLAY"), Some(":0"));
+        assert_eq!(get("DISPLAY"), Some(DISPLAY_PLACEHOLDER));
         assert_eq!(
             get(URL_ENV),
             Some("http://127.0.0.1:4321/api/v1/plugin-askpass/j-1")
         );
         let env = helper_env(&[("DISPLAY".into(), ":5".into())], link, 1, "j", "k");
         assert!(!env.iter().any(|(k, _)| k == "DISPLAY"));
+    }
+
+    #[test]
+    fn the_helper_ends_only_the_parent_it_started_under() {
+        use nix::unistd::Pid;
+        let p = Pid::from_raw(4242);
+        assert!(may_end_parent(true, p, p));
+        // Run by hand, without the host's variables: never.
+        assert!(!may_end_parent(false, p, p));
+        // Re-parented (the asker died): never the new parent.
+        assert!(!may_end_parent(true, p, Pid::from_raw(1)));
+        assert!(!may_end_parent(true, p, Pid::from_raw(777)));
+        assert!(!may_end_parent(true, Pid::from_raw(1), Pid::from_raw(1)));
+    }
+
+    #[test]
+    fn a_binary_replaced_on_disk_is_refused_clearly() {
+        let err = usable_exe(Path::new("/usr/bin/chimaera (deleted)")).unwrap_err();
+        assert!(err.contains("restart"), "{err}");
+        assert!(usable_exe(&std::env::current_exe().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn each_daemon_has_its_own_helper_folder() {
+        let root = chimaera_core::test_support::temp_path(format!(
+            "chimaera-askpass-link-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let link = helper_link(&root).unwrap();
+        assert_eq!(link.file_name().unwrap(), HELPER_NAME);
+        assert_eq!(
+            link.parent().unwrap(),
+            root.join(format!("askpass-{}", std::process::id()))
+        );
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            std::env::current_exe().unwrap()
+        );
+        // Again: the same link, left as it is.
+        assert_eq!(helper_link(&root).unwrap(), link);
     }
 }
