@@ -8,6 +8,7 @@
    * The shell (width, resize edge, overlay rule) is the old Mastermind
    * panel's, with its state (`dashboard/mastermindPanelState.svelte.ts`).
    */
+  import { openSettingsAt } from "../settings/jump";
   import ChatView from "../chat/ChatView.svelte";
   import type { OpenPathFn } from "../chat/paths";
   import { keyHintSuffix } from "../shared/keybindings";
@@ -156,6 +157,7 @@
           checked: assistantControls.shown,
           onSelect: () => (assistantControls.shown = !assistantControls.shown),
         },
+        { label: "Turn off in Settings…", onSelect: () => openSettingsAt("mastermind.enabled") },
       ],
       { alignRight: true },
     );

@@ -31,6 +31,7 @@
   import { Dictation, hostCanDictate } from "../chat/voice.svelte";
   import { ApiError } from "../net/api";
   import { resolvedTheme } from "../settings/store.svelte";
+  import { openSettingsAt } from "../settings/jump";
   import { keyHint, keyHintSuffix } from "../shared/keybindings";
   import { activeSelection } from "../shared/reference";
   import { getAgentDefault } from "../workspace/launcher";
@@ -618,6 +619,8 @@
           setAssistantAttached(true);
         },
       },
+      // Where kai is switched off, so nobody has to hunt for it.
+      { label: "Turn off in Settings…", onSelect: () => openSettingsAt("mastermind.enabled") },
     ];
     contextMenu.openAtPoint(box.right, box.bottom + 4, items, { alignRight: true });
   }
@@ -844,7 +847,17 @@
     return () => document.removeEventListener("pointerdown", onPress, true);
   });
   const settled = $derived(pinned && !engaged && !handing && !running && !waiting && !resizing);
-  const hasBody = $derived(question !== null || error !== null || failed || needsYou);
+  /** Nothing asked yet (and, where a conversation exists, it has loaded to
+   *  say so): the card says what kai is, with two things to ask. */
+  const empty = $derived(
+    question === null && error === null && !failed && !needsYou && !creating && !settled &&
+      (cfg === null || (chat?.store.liveEpoch ?? 0) > 0),
+  );
+  const STARTERS = [
+    { label: "What needs me?", words: "What needs my attention right now?" },
+    { label: "What is this?", words: "What is this?" },
+  ];
+  const hasBody = $derived(empty || question !== null || error !== null || failed || needsYou);
 </script>
 
 {#if docking}<div class="dock" aria-hidden="true"></div>{/if}
@@ -924,8 +937,21 @@
     <!-- Always there, opened by what it holds: one eased height, the same
          timing as every other change of the card's size. -->
     <div class="reveal" class:open={hasBody}><div class="clip">
-    <div class="body" aria-live="polite">
-      {#if briefing}
+    <div class="body quiet-scrollbar" aria-live="polite">
+      {#if empty}
+        <div class="empty">
+          <span class="etch" aria-hidden="true">χ</span>
+          <p>Ask about what you’re looking at, or what your agents are doing.</p>
+          <!-- Only with nothing held: a selection is already the question's subject. -->
+          {#if referenced === null}
+            <div class="starters">
+              {#each STARTERS as s (s.label)}
+                <button type="button" onclick={() => void ask(s.words, context(), false)}>{s.label}</button>
+              {/each}
+            </div>
+          {/if}
+        </div>
+      {:else if briefing}
         <div class="quiet">Writing a brief for a new session…</div>
       {:else}
         {#if question !== null}<div class="q">{question}</div>{/if}
@@ -1333,6 +1359,55 @@
   .quiet {
     color: var(--muted);
     font-size: var(--text-sm);
+  }
+  .empty {
+    position: relative;
+    overflow: hidden;
+    padding: 14px 0 6px;
+  }
+  /* The mark, large and barely there, behind the words. */
+  .etch {
+    position: absolute;
+    right: 2px;
+    top: 50%;
+    translate: 0 -56%;
+    font-family: "STIX Two Math", "Cambria Math", "Times New Roman", Georgia, serif;
+    font-style: italic;
+    font-size: 104px;
+    line-height: 1;
+    color: var(--fg);
+    opacity: 0.045;
+    pointer-events: none;
+    user-select: none;
+  }
+  .empty p {
+    position: relative;
+    margin: 0 0 10px;
+    max-width: 30ch;
+    color: var(--muted);
+    font-size: var(--text-sm);
+    line-height: 1.45;
+  }
+  .starters {
+    position: relative;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .starters button {
+    appearance: none;
+    padding: 3px 10px;
+    border: 1px solid var(--edge);
+    border-radius: 999px;
+    background: transparent;
+    color: var(--fg);
+    font: inherit;
+    font-size: var(--text-sm);
+    cursor: pointer;
+    transition: background-color 0.12s, border-color 0.12s;
+  }
+  .starters button:hover {
+    background: color-mix(in srgb, var(--fg) 6%, transparent);
   }
   .line {
     appearance: none;
