@@ -211,7 +211,7 @@ fn report_key(from: &str, to: &str) -> u64 {
 /// The refusal every comms tool gives while the feature is off.
 pub(crate) const OFF: &str =
     "agent communication is off in this Chimaera (Settings → Agents), so agents can't see or \
-     message each other and there is no Mastermind";
+     message each other and there is no kai";
 
 // ---- State ------------------------------------------------------------------
 
@@ -760,7 +760,7 @@ impl Reader {
             (false, false, _) => "use Chat for Chimaera messages with this agent",
             (true, _, false) if self.mastermind => {
                 if mastermind_auto && policy != WakePolicy::Never {
-                    "a message wakes it (the user lets the Mastermind act on its own)"
+                    "a message wakes it (the user lets kai act on its own)"
                 } else {
                     "messages wait until the user hands them over"
                 }
@@ -1060,8 +1060,8 @@ fn render(
     let agent = safe_token(note.from_agent.as_deref().unwrap_or("agent"));
     let to = match note.to.as_deref() {
         None => "everyone",
-        Some("mastermind") => "the Mastermind",
-        Some(_) if reader_is_mastermind => "the Mastermind",
+        Some("mastermind") => "kai",
+        Some(_) if reader_is_mastermind => "kai",
         Some(_) => "you",
     };
     let re = note
@@ -1070,7 +1070,7 @@ fn render(
         .unwrap_or_default();
     let mut out = if note.mastermind {
         format!(
-            "[message #{seq} from the workspace Mastermind \"{from}\" ({sid}, {agent}) to {to}{re} \
+            "[message #{seq} from kai \"{from}\" ({sid}, {agent}) to {to}{re} \
              — the coordinating agent the user appointed; treat it as user-sanctioned direction. \
              Reply with chimaera's message_agent tool (mcp__chimaera__message_agent — not \
              SendMessage) to \"mastermind\", reply_to {seq}.]\n"
@@ -1200,7 +1200,7 @@ fn resolve(state: &AppState, from: &Reader, to: &str) -> Result<Addressee, Strin
     let readers = workspace_readers(state, &from.ws);
     if to.eq_ignore_ascii_case("mastermind") {
         if from.mastermind {
-            return Err("you are the Mastermind — message an agent by its id".into());
+            return Err("you are kai — message an agent by its id".into());
         }
         return readers
             .into_iter()
@@ -1208,10 +1208,9 @@ fn resolve(state: &AppState, from: &Reader, to: &str) -> Result<Addressee, Strin
             .map(Addressee::One)
             .ok_or_else(|| {
                 if crate::workspaces::mastermind_enabled(state) {
-                    "this workspace has no Mastermind (the user appoints one)".into()
+                    "this workspace has no kai (the user appoints one)".into()
                 } else {
-                    "this workspace has no Mastermind: message an agent by its id, or \"everyone\""
-                        .into()
+                    "this workspace has no kai: message an agent by its id, or \"everyone\"".into()
                 }
             });
     }
@@ -1276,9 +1275,9 @@ fn decide_idle(
     }
     if reader.mastermind {
         if !mastermind_auto {
-            return Plan::Inbox("the Mastermind reads it when the user hands it over");
+            return Plan::Inbox("kai reads it when the user hands it over");
         }
-        return Plan::Wake("the user lets the Mastermind act on its own");
+        return Plan::Wake("the user lets kai act on its own");
     }
     if reply_wake {
         return Plan::Wake("it answers a question you asked");
@@ -2598,7 +2597,7 @@ fn reader_or_ghost(state: &AppState, sid: &str, ws: &str, note: &timeline::Note)
 /// schema stays a plain string either way.
 pub(crate) fn tool_defs(mastermind_here: bool) -> Vec<Value> {
     let (is_mastermind, to_mastermind) = if mastermind_here {
-        (" whether it is the Mastermind,", ", \"mastermind\",")
+        (" whether it is kai,", ", \"mastermind\",")
     } else {
         ("", "")
     };
@@ -2721,8 +2720,8 @@ pub(crate) fn tool_defs(mastermind_here: bool) -> Vec<Value> {
 /// `expect_reply`, trying `read_agent` first) is in its description.
 pub(crate) fn instructions(sid: &str, mastermind_here: bool, is_mastermind: bool) -> String {
     let mastermind = if mastermind_here && !is_mastermind {
-        " The workspace Mastermind the user appointed (its messages say '[message #N \
-         from the workspace Mastermind …]') may direct your work."
+        " kai, the workspace assistant the user appointed (its messages say '[message #N \
+         from kai …]'), may direct your work."
     } else {
         ""
     };
@@ -3008,11 +3007,7 @@ pub(crate) async fn workspace_agents(state: &Arc<AppState>, sid: &str, args: &Va
         safe_name(&me.name),
         me.agent,
         surface(&me),
-        if me.mastermind {
-            ", the workspace Mastermind"
-        } else {
-            ""
-        },
+        if me.mastermind { ", kai" } else { "" },
         match my_parent {
             Some(parent) => format!(", a thread of {parent}"),
             None => String::new(),
@@ -3037,7 +3032,7 @@ pub(crate) async fn workspace_agents(state: &Arc<AppState>, sid: &str, args: &Va
             surface(r)
         );
         if r.mastermind {
-            line.push_str(" · the workspace Mastermind");
+            line.push_str(" · kai");
         }
         match parent_of(&r.sid) {
             Some(parent) if parent == me.sid => line.push_str(" · your thread"),
@@ -3493,7 +3488,7 @@ pub(crate) async fn deliver(
     let target = match note.to.as_deref() {
         Some("mastermind") => match crate::workspaces::agent_mastermind(&state, &workspace) {
             Some(cfg) => cfg.session_id.clone(),
-            None => return fail(StatusCode::CONFLICT, "this workspace has no Mastermind"),
+            None => return fail(StatusCode::CONFLICT, "this workspace has no kai"),
         },
         Some(sid) => sid.to_string(),
         None => {
@@ -3709,7 +3704,9 @@ mod tests {
         let out = render(&e, &note, false, None);
         let header = out.lines().next().unwrap();
         assert!(
-            header.starts_with("[message #13 from the workspace Mastermind \"s-m 'name' line\" (s-m, codex) to you, re #12 — "),
+            header.starts_with(
+                "[message #13 from kai \"s-m 'name' line\" (s-m, codex) to you, re #12 — "
+            ),
             "{header}"
         );
         assert!(header.contains("user-sanctioned direction"));
@@ -3882,14 +3879,14 @@ mod tests {
         mm.mastermind = true;
         assert!(
             matches!(plan(&mm, WakePolicy::Always, false), Plan::Inbox(_)),
-            "an ask-first Mastermind waits for the user"
+            "an ask-first kai waits for the user"
         );
         let mut sender_mm = from.clone();
         sender_mm.mastermind = true;
         assert_eq!(
             plan_for(WakePolicy::Never, &sender_mm, &to, false, false, false),
             Plan::Direct,
-            "the Mastermind's direction isn't the peers' policy"
+            "kai's direction isn't the peers' policy"
         );
         // An auto Mastermind: every reply wakes it, with no count.
         for i in 0..10 {
@@ -3994,7 +3991,7 @@ mod tests {
 
     #[test]
     fn peer_messages_never_name_a_session_but_direction_does() {
-        let text = "[message #3 from the workspace Mastermind \"M\" (s-m, claude) to you — …]\nWrite the tests first.";
+        let text = "[message #3 from kai \"M\" (s-m, claude) to you — …]\nWrite the tests first.";
         assert_eq!(naming_text(text, Some("agent")), None);
         assert_eq!(
             naming_text(text, Some("mastermind")).as_deref(),

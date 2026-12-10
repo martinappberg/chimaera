@@ -61,7 +61,7 @@ describe("honest numbers", () => {
     const names = (id: string) =>
       id === "s-1" ? "fix normalization" : undefined;
     expect(startedByLabel("you", names)).toBe("you");
-    expect(startedByLabel("mastermind", names)).toBe("the Mastermind");
+    expect(startedByLabel("mastermind", names)).toBe("kai");
     expect(startedByLabel("restart", names)).toBe("a restart");
     expect(startedByLabel("s-1", names)).toBe("fork of fix normalization");
     expect(startedByLabel("s-gone", names)).toBe("a fork");
@@ -84,7 +84,7 @@ describe("honest numbers", () => {
       "fix it",
     );
     expect(recordTitle({ agent: "codex" })).toBe("codex");
-    expect(recordTitle({ agent: "claude", mastermind: true })).toBe("Mastermind");
+    expect(recordTitle({ agent: "claude", mastermind: true })).toBe("kai");
   });
 
   it("drops malformed rows instead of the list", () => {

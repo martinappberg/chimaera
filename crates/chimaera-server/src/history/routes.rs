@@ -68,7 +68,7 @@ fn reopen(
     let (resume, gone): (Option<String>, Option<String>) = if rec.mastermind {
         (
             None,
-            Some("A Mastermind conversation isn't reopened as a session.".into()),
+            Some("A conversation with kai isn't reopened as a session.".into()),
         )
     } else {
         match rec.agent.as_str() {

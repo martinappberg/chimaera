@@ -1160,16 +1160,16 @@
       <button
         class="mm-toggle"
         class:attn={mastermindPanel.attention}
-        title="Mastermind{keyHintSuffix('mastermind')}{mastermindPanel.attention
+        title="kai{keyHintSuffix('mastermind')}{mastermindPanel.attention
           ? ' — needs you or has a new reply'
           : ''}"
-        aria-label="open the Mastermind"
+        aria-label="open kai"
         onclick={(e) => {
           e.stopPropagation();
           setMastermindPanelOpen(true);
         }}
       >
-        <BrandMark size={13} title="Mastermind" />
+        <BrandMark size={13} title="kai" />
         {#if mastermindPanel.attention}<span class="mm-dot" aria-hidden="true"></span>{/if}
       </button>
     {/if}
