@@ -261,12 +261,16 @@ is exactly where a master has to be opened (§6).
 Running programs makes the plugin privileged, so every release is reviewed
 at the lock's pin.
 
-**Signing in.** A plugin's jobs have no terminal, so a job can open a master
-only where no question is asked (keys, an ssh agent). For a host that asks
-for a password or a code, the view gives the exact command and the user
-runs it in a workspace terminal, answering there; an agent may run it in a
-terminal the user sees. A prompt drawn by the app itself would need a host
-addition and is left for later.
+**Signing in.** A plugin's jobs have no terminal. The host now lets a
+declared program ask (`asks = true` on its `[[programs]]` entry, `ask: true`
+on the job): ssh's password, second-factor, passphrase and host-key
+questions show in the plugin's view, in a `signin` node for that job, and
+the answer goes only to ssh. A master opened that way stays after its job
+ends when the program also declares `keeps` and the job asks for `keep`
+([the guide](../agent-guides/plugins.md#a-program-that-asks-and-a-connection-that-stays)).
+These keys need a chimaera that knows them (`[requires] chimaera`); the
+node's fallback still gives the exact command to run in a workspace
+terminal, for an older one.
 
 **Existing masters count.** Before opening its own, the plugin looks for a
 live master from the user's own ssh configuration or from the app, and uses

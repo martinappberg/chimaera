@@ -338,7 +338,7 @@ What each part does, and what exists today:
 | `provides.events` | declared events only (none by default): `hook`, `session-ended`, `switched-on`, `switched-off`; API 0.2 also supports file, settings and job events, and 0.5 `hold-ended` ([events](#events)) | `runtime`, workspace switch handler, `files.rs`, `pdata.rs`, `jobs.rs` |
 | `provides.views` | legacy string list; does not declare a platform screen. Use top-level `[[views]]` for screens | `manifest_json`; `platform::validate` for `[[views]]` |
 | `[[views]]`, `[[files]]`, `[[actions]]`, `[[settings]]` | API 0.2 screens, file kinds, file actions and declared settings; see the [platform reference](#the-platform-api-02) | `platform.rs`, `screens.rs`, `files.rs`, `pdata.rs` |
-| `[[programs]]`, `[[tools]]` | API 0.2 native jobs and optional downloaded tools; either makes the plugin privileged. From 0.6 a tool with `kind = "data"` carries `[[tools.packs]]` instead of programs: archives the plugin only reads ([data packs](#data-packs-files-your-plugin-only-reads-api-06)); also privileged | `platform.rs`, `jobs.rs`, `toolchain.rs`, `packs.rs` |
+| `[[programs]]`, `[[tools]]` | API 0.2 native jobs and optional downloaded tools; either makes the plugin privileged. From 0.6 a tool with `kind = "data"` carries `[[tools.packs]]` instead of programs: archives the plugin only reads ([data packs](#data-packs-files-your-plugin-only-reads-api-06)); also privileged. A program may say `asks = true` (it may ask the user to sign in, in the plugin's view) and `keeps = "…"` (what it may leave running after its job ends): [below](#a-program-that-asks-and-a-connection-that-stays). A daemon older than these keys refuses a manifest that has them, so a plugin that sets one also sets `[requires] chimaera` | `platform.rs`, `jobs.rs`, `asks.rs`, `toolchain.rs`, `packs.rs` |
 | `[adds]` | the card's "For you: …" (`ui`) and "For agents: …" (`agents`) sentences | the UI |
 | `[release] github` | where the checker and Update look for newer versions; required for release installs and must match the repository being fetched; the verified mark additionally requires a recorded official source or pinned bytes | `plugins/releases.rs`, `plugins/installed.rs`, `plugins/mod.rs` |
 
@@ -943,12 +943,13 @@ daemon log).
 | `select` | **`label`**, **`name`**, **`options`** (`[{value, label}]` or strings), `value`, `action` |
 | `segmented` | **`name`**, **`options`** (`[{value, label, icon?, title?}]` or strings), `value`, `action` (sends `{value}` beside the payload), `label` — the app's own switch (Split · Source · PDF) |
 | `textfield` | **`label`**, **`name`**, `value`, `placeholder`, `multiline` |
-| `form` | **`action`**, `children` (its fields), `submit`; sends `{form: {name: value}}` beside the payload |
+| `form` | **`action`**, `children` (its fields), `submit`; sends `{form: {name: value}}` beside the payload. A field the user changed keeps their text when the view draws again (by `name`), until the form is sent |
 | `editor` | **`path`** — the file in the app's own editor (saves, merges) |
 | `pdf` | **`src`** — the app's PDF viewer |
 | `log` | **`src`** — the app's viewer for that file (a `.log` streams from its tail) |
 | `diagnostics` | `file`; `key` (one of your surface keys only: a document's problems); `mine` (only yours); `quiet` (draws nothing while there is nothing to say); `compact` (a shorter list); `title` — the problems list from every active plugin's `diagnostics/1`: counts in its head, each row opens its place (**Go to**) with **Ask agent**, `info`/`hint` items (a LaTeX box) behind a "Show N layout notes" toggle |
 | `diff` | `before` + `after`, or `path` + `base` (`head`, `index`, `rev:<ref>`, `output:<path>`); `mode` `prose` (default: words within a changed line) or `code` |
+| `signin` | **`job`** (one of your jobs started with `ask`), `label` (its heading; else "ssh asks you to sign in"), `fallback` — draws nothing until that job's program asks, then its question: the text, a masked field with **Submit** and **Cancel**, or **Yes** / **No** for a yes/no question. The answer goes to the program, never to you; [programs that ask](#a-program-that-asks-and-a-connection-that-stays). Give it a `fallback` (the terminal command to run): a chimaera before this node draws that instead |
 
 A node this chimaera doesn't know draws its `fallback` (a node, or `"drop"`),
 else a quiet "needs a newer chimaera" with its children. Actions a plugin names
@@ -1025,6 +1026,11 @@ network = "CTAN mirrors (TeX Live packages)"   # what it reaches: said on the ca
 name = "soffice"
 also = ["/Applications/LibreOffice.app/Contents/MacOS"]   # ≤ 4 folders (absolute or ~/…) looked in after the PATH, before your tools; on the card
 
+[[programs]]
+name = "ssh"
+asks = true                # it may ask the user (password, code, host key) in your view; on the card
+keeps = "a connection open after it ends"   # what it may leave running (one short line); on the card
+
 [[tools]]                  # a side program the host downloads on the user's click
 id = "tinytex"
 name = "TeX Live (TinyTeX)"
@@ -1056,25 +1062,81 @@ validate: the manifest's sha256 must stay true.
 the output folder), `env` (added variables, portable names in either case; never `PATH`,
 `HOME`, `SHELL`, `USER`, `LD_*`, `DYLD_*`, `CHIMAERA_*`), `stdin` (≤ 4 MiB,
 else closed), `wall_s` (60 by default, ≤ 600), `label` (the UI's words),
-`priority` (`user`, `agent`, `background`) and `prefer` (`"tool:<id>"`: this
+`priority` (`user`, `agent`, `background`), `prefer` (`"tool:<id>"`: this
 plugin's own copy even when the user has one; otherwise the user's copy on the
-PATH their terminals get, host and workspace prelude included, wins). It answers
+PATH their terminals get, host and workspace prelude included, wins), `ask`
+(`true`: the program may ask the user, only for a program that declares `asks`)
+and `keep` (`true`: it may leave something running, only for a program that
+declares `keeps`; [below](#a-program-that-asks-and-a-connection-that-stays)). It answers
 the job's id at once; the host runs it:
 
 | Limit | What |
 |---|---|
 | Queue | 2 jobs running daemon-wide, 1 per plugin, 8 waiting per plugin (a 9th is refused), by priority then age |
 | Time | `wall_s`, then SIGTERM to the whole process group and SIGKILL 5 s later |
-| Memory, CPU, files | `ulimit -v` 4 GiB, `-t` the wall time plus slack, `-f` 256 MiB per written file; `nice -n 10`, idle I/O where there is `ionice` |
-| Output | `output:.jobs/<id>/stdout.log` and `stderr.log`, 16 MiB each |
+| Memory, CPU, files | `ulimit -v` 4 GiB, `-t` the wall time plus slack, `-f` 256 MiB per written file; `nice -n 10`, idle I/O where there is `ionice` (a `keep` job: no `-t`, no `nice`/`ionice`) |
+| Output | `output:.jobs/<id>/stdout.log` and `stderr.log`, 16 MiB each (a `keep` job writes them directly, up to the 256 MiB file limit) |
 | Switched off, blocked | its jobs are cancelled |
 
 `job_status(cx, id)` answers `{id, state (queued running done), program,
 from (`path`: the user's copy; `tool:<id>`: one of yours), label, exit, timed_out, cancelled, error, queued_ms, started_ms, finished_ms,
-duration_ms, stdout, stderr}` for this plugin's jobs in this workspace. When
+duration_ms, stdout, stderr, asking}` for this plugin's jobs in this workspace
+(`asking`: its program waits on the user's answer now; never the question or the answer). When
 one ends the plugin hears `job-finished {id, exit, timed_out, duration_ms}`
 (with the 30 s budget, so it can digest a large output), and windows get a
 `job` frame.
+
+#### A program that asks, and a connection that stays
+
+A job has no terminal, so a program can't ask the user anything there. Two
+manifest keys on a `[[programs]]` entry, each a capability with its own line on
+the card and its own atom (`program-asks`, `program-keeps`), so a release that
+adds one asks for trust again:
+
+- **`asks = true`**: "ssh may ask you to sign in (a password, a code or a host
+  key), in this plugin's view; your answer goes only to ssh". A job spec with
+  `ask: true` (refused for a program that doesn't declare it) runs with
+  `SSH_ASKPASS` pointing at chimaera's helper and `SSH_ASKPASS_REQUIRE=force`
+  (and `DISPLAY`, when the environment has none, for OpenSSH before 8.4), set on
+  that child only; `CHIMAERA_*` variables tell the helper where its daemon is and
+  carry the job's own key, which no plugin can set. When the program asks, the
+  question waits on the job (one at a time) and shows in your view where you put
+  a `signin` node for that job ([the node](#screens-ui1)). The user's answer goes
+  to the program and nowhere else: not to your plugin (`job_status` says only
+  `asking`), not into the job's logs, the Activity log or a frame. **Cancel**
+  ends the program that asked (OpenSSH would otherwise ask again). OpenSSH's
+  `SSH_ASKPASS_PROMPT` is honoured: `confirm` is a yes/no question answered by the
+  helper's exit status, `none` a notice with an OK; a prompt that asks
+  "(yes/no…)" itself (an unknown host key) is drawn with **Yes** / **No** and
+  answered with the word. The question lasts as long as the job: its wall time,
+  a cancel or a switch-off ends both. Start such a job from the user's click
+  (a **Connect** button), never on your own, and keep `wall_s` long enough for a
+  person to answer (a second factor on a phone takes a minute).
+- **`keeps = "<what>"`**: "ssh may leave <what>, outside chimaera's time and CPU
+  limits" (one short line, ≤ 120 bytes). A job spec with `keep: true` (refused
+  otherwise) runs without `ulimit -t` and `nice`/`ionice`, writes its output
+  straight to its two log files, and when the program exits by itself with
+  status 0 within `wall_s` the host does not kill its process group, so an ssh
+  master (`ssh -fN -o ControlMaster=yes -o ControlPersist=yes …`) and its
+  `ProxyJump` child stay. A timeout, a nonzero exit, a cancel, a switch-off, a
+  block or the daemon stopping still end the job's group as for any job. What
+  it left is then outside the host's control: no wall time, no CPU limit, not
+  stopped when your plugin is switched off or removed, or when the daemon
+  stops (in a Slurm job, the job's end still reaches it). Ending it is yours to
+  offer (`ssh -O exit`, as another job).
+
+```rust
+// On the user's Connect click: a master that may ask, and stays.
+let id = platform::job_start(&cx, &json!({
+    "program": "ssh", "ask": true, "keep": true, "wall_s": 300,
+    "label": "Connect to hpc-a",
+    "args": ["-o", "ControlMaster=yes", "-o", "ControlPersist=yes",
+             "-o", format!("ControlPath={control}"), "-fN", "hpc-a"],
+}))?;
+// In the view: the question while it asks; an older chimaera draws the fallback.
+ui::signin(&id, Some("Sign in to hpc-a"),
+    ui::text("Run `ssh hpc-a` in a terminal to sign in."))
+```
 
 **Pictures in a tool's answer.** A line of the answer's text that is exactly
 `![alt](output:<path>)`, naming a PNG, JPEG, WebP or GIF the plugin wrote into its

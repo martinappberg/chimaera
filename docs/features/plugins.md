@@ -880,6 +880,9 @@ login node up to three agents are asked side by side
     the **Can** list.
   - Nothing polls: a screen renders on open, on an action and on the plugin's `invalidate`; the
     watch sweep runs only while one of its views was open in the last 10 minutes.
+  - Drawing a screen again never takes text you are typing: a form's field you changed and
+    have not sent keeps your text (by its `name`) when the view redraws, until the form is
+    sent.
   - `watch` needs `[access] files = "read"`: when a path changes is what reading it would tell.
   - A guest call that began before an update, a removal or a block can't write its output
     folder, keep state, publish or post a note once its build is no longer current; a tool
@@ -1051,6 +1054,26 @@ A 0.3 plugin may ship its own HTML/JS page for a drawing area (a `web` node), an
   the PATH alone, such as an app bundle ("Looks for soffice in
   /Applications/LibreOffice.app/Contents/MacOS too"); those are looked in after the PATH and
   before the plugin's own tools.
+- **A program that asks you to sign in.** A program whose manifest entry says `asks = true`
+  (ssh) may ask you a question while it runs as a job: a password, a second-factor code, a
+  passphrase, or whether to trust a host key. A job has no terminal, so the question shows
+  in the plugin's own view, where the plugin placed a `signin` node for that job: the
+  question's text, a masked field and **Submit** / **Cancel** (for a host key or another
+  yes/no question, the text unmasked and **Yes** / **No**). Focus moves to the field when the
+  question appears, unless you are typing elsewhere (a terminal, an editor); Enter submits.
+  Your answer goes to the program and nowhere else: not to the plugin (its `job_status` says
+  only `asking`), not to any log, the job's output or the Activity log, not on a WebSocket
+  frame. **Cancel** ends the program that asked, so ssh fails at once instead of asking
+  again. The question lasts as long as the job and goes with it. The card says so under
+  **Can**: "ssh may ask you to sign in (a password, a code or a host key), in this plugin's
+  view; your answer goes only to ssh".
+- **A program that leaves a connection open.** A program whose entry says `keeps = "…"` may
+  leave something running after its job ends, said on the card ("ssh may leave a
+  connection open after it ends, outside chimaera's time and CPU limits"). A job that asks
+  for it (`keep`) runs without the CPU limit and low priority, and when it exits by itself
+  with status 0 within its time its process group is left alone (an ssh master and its
+  `ProxyJump` child). What it leaves is then outside chimaera's control: no time limit, not
+  stopped when the plugin is switched off or the daemon stops.
 - **A tool as the agent browser's Chromium.** A plugin whose manifest says
   `provides.browser = "<program>"` (one of its tools' programs) supplies the
   [agent browser](agent-browser.md)'s headless browser on a host with none: its card's Can list
@@ -1072,12 +1095,21 @@ A 0.3 plugin may ship its own HTML/JS page for a drawing area (a `web` node), an
     `toolchain.rs` (the https download with its streamed sha256 and size cap, the safe
     unpacker, setup steps, the `current` link, Install / Update / Remove); `platform.rs`
     validates `[[programs]]` and `[[tools]]`; `capabilities.rs` makes them `program` and
-    `download` atoms (privileged); `runtime.rs` holds a tool call that answered `wait` and asks
-    `tool_resume`; switching the plugin off or a block cancels its jobs.
+    `download` atoms (privileged; `asks` and `keeps` add `program-asks` and `program-keeps`);
+    `runtime.rs` holds a tool call that answered `wait` and asks
+    `tool_resume`; switching the plugin off or a block cancels its jobs. `asks.rs` is a
+    job's question: the askpass helper (the `chimaera` binary run by the name
+    `chimaera-plugin-askpass`, a link in the daemon's runtime dir), its loopback route, the
+    one pending question per job, and the answer route.
   - **Routes** (bearer-authed): `GET /plugins/{pid}/tools`, `POST
     /plugins/{pid}/tools/{tool}/install`, `DELETE /plugins/{pid}/tools/{tool}`, `GET` / `DELETE
-    /workspaces/{id}/jobs/{job}`. `/ws/events` carries `job` frames to that workspace's windows.
-  - **UI**: `PluginTools.svelte` (the Tools section, with a progress bar while one
+    /workspaces/{id}/jobs/{job}`, `GET` / `POST
+    /workspaces/{id}/plugins/{pid}/jobs/{job}/question` (a job's question, and the answer to
+    it). `/ws/events` carries `job` frames to that workspace's windows, with the pending
+    `question` (`{id, kind, text, program}`, never an answer). `POST
+    /api/v1/plugin-askpass/{job}` is the helper's, authorized by the job's own random key,
+    not the daemon token.
+  - **UI**: `ui/SigninNode.svelte` + `ui/signin.ts` (the `signin` node), `PluginTools.svelte` (the Tools section, with a progress bar while one
     installs) and a
     screen's `install-tool` button (the same install, its progress at the top of the
     screen).
