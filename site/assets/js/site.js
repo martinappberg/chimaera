@@ -80,6 +80,16 @@
     });
   }
 
+  /* ---- Top bar download ---------------------------------------------------- */
+  // One download button on screen at a time: the top bar's waits until the
+  // hero's has scrolled out of view.
+  var heroCta = document.getElementById("hero-dl");
+  if (nav && heroCta && "IntersectionObserver" in window) {
+    new IntersectionObserver(function (entries) {
+      nav.classList.toggle("nav--hero-cta", entries[0].isIntersecting);
+    }).observe(heroCta);
+  }
+
   /* ---- Footer year -------------------------------------------------------- */
   var year = document.getElementById("year");
   if (year) year.textContent = String(new Date().getFullYear());
@@ -103,6 +113,26 @@
   function setHref(id, url) {
     var el = document.getElementById(id);
     if (el && url) el.setAttribute("href", url);
+  }
+
+  /* ---- Star count, shown in the GitHub button when GitHub answers -------- */
+  var starEls = document.querySelectorAll("[data-stars]");
+  if (starEls.length) {
+    fetch("https://api.github.com/repos/" + REPO, { headers: { Accept: "application/vnd.github+json" } })
+      .then(function (r) { if (!r.ok) throw new Error("no repo"); return r.json(); })
+      .then(function (repo) {
+        var n = repo.stargazers_count;
+        if (typeof n !== "number" || n < 1) return;
+        var label = n >= 1000 ? (n / 1000).toFixed(1).replace(/\.0$/, "") + "k" : String(n);
+        Array.prototype.forEach.call(starEls, function (el) {
+          el.textContent = label;
+          el.hidden = false;
+          // The link has its own name, which would hide the count from a screen reader.
+          var link = el.closest("a");
+          if (link) link.setAttribute("aria-label", "Chimaera on GitHub, " + label + (n === 1 ? " star" : " stars"));
+        });
+      })
+      .catch(function () {});
   }
 
   var appList = document.getElementById("asset-list");

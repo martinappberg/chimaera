@@ -6,7 +6,7 @@ constraints) and three competing architecture proposals, each adversarially crit
 
 ## Current orientation — October 2026
 
-**Chimaera is an agent workbench: a workspace for everything you do with agents.**
+**Chimaera is an agent workbench: the agentic workspace for your whole project.**
 Open a project folder and bring agents, outputs, tools, and project context together.
 The current product includes structured chats and agent terminals, coordination and
 an attention dashboard, broad document and file viewing, lightweight editing,

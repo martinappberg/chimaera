@@ -1,11 +1,10 @@
 /* ============================================================================
-   Homepage sections under the hero: the capture tour, the agent list, the
-   file wall, the extension cards and the three hosts. One claim, one picture,
-   two lines at most.
+   The homepage: the hero and its scripted workspace, one section per
+   highlighted word, the extension cards and the summary cards. One claim, one
+   picture, two lines at most.
    ============================================================================ */
 
-.section-head h2,
-.split__copy h2 {
+.section-head h2 {
   font-size: clamp(25px, 3.1vw, 34px);
   line-height: 1.14;
   letter-spacing: -0.026em;
@@ -22,213 +21,8 @@
   font-size: 14px;
 }
 
-/* A capture belongs to one theme; the other one is not loaded into layout. */
-:root[data-theme="dark"] .only-light,
-:root:not([data-theme="dark"]) .only-dark {
-  display: none;
-}
-
-/* --- Tour: four kinds of work, one capture of the whole app ------------------ */
-.tour__tabs {
-  display: flex;
-  gap: 6px;
-  overflow-x: auto;
-  scrollbar-width: none;
-  padding: 2px;
-  margin: -2px;
-}
-.tour__tabs::-webkit-scrollbar {
-  display: none;
-}
-.tour__tabs button {
-  appearance: none;
-  flex: none;
-  cursor: pointer;
-  border: 0;
-  border-radius: 8px;
-  background: none;
-  padding: 10px 14px;
-  font: 500 14.5px/1 var(--sans);
-  color: var(--muted);
-  white-space: nowrap;
-  box-shadow: 0 0 0 1px var(--edge);
-  transition: background-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
-}
-.tour__tabs button:hover {
-  color: var(--fg);
-}
-.tour__tabs button[aria-selected="true"] {
-  color: var(--fg);
-  background: var(--overlay-bg);
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 55%, var(--edge));
-}
-.tour__tabs button:focus-visible {
-  outline: 2px solid var(--focus-ring);
-  outline-offset: 2px;
-}
-.tour__panels {
-  margin-top: 18px;
-}
-.tour__panel {
-  margin: 0;
-}
-.tour__shot {
-  border: 1px solid var(--edge);
-  border-radius: 12px;
-  overflow: hidden;
-  background: var(--overlay-bg);
-  box-shadow: var(--shadow);
-}
-.tour__shot img {
-  display: block;
-  width: 100%;
-  height: auto;
-}
-/* The capture's line, in the hero caption's voice. Two lines are reserved so
-   the page below never moves. */
-.tour__panel figcaption {
-  margin: 20px auto 0;
-  max-width: 640px;
-  min-height: 2.9em;
-  text-align: center;
-  font-size: 16px;
-  line-height: 1.45;
-  color: var(--muted);
-  text-wrap: balance;
-}
-/* Without JS every capture shows, one under the other. With it they share
-   one place and cross-fade. */
-.tour__panel + .tour__panel {
-  margin-top: 32px;
-}
-.tour--js .tour__panels {
-  display: grid;
-}
-.tour--js .tour__panel {
-  grid-area: 1 / 1;
-  margin-top: 0;
-  opacity: 0;
-  visibility: hidden;
-  transition: opacity 0.25s ease, visibility 0s linear 0.25s;
-}
-.tour--js .tour__panel.is-active {
-  opacity: 1;
-  visibility: visible;
-  transition: opacity 0.25s ease;
-}
-@media (max-width: 700px) {
-  .tour__panel figcaption {
-    font-size: 15px;
-    min-height: 4.4em;
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .tour--js .tour__panel,
-  .tour--js .tour__panel.is-active {
-    transition: none;
-  }
-}
-
-/* --- Split: copy beside a quiet visual --------------------------------------- */
-.split {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  gap: clamp(32px, 6vw, 72px);
-  align-items: center;
-}
-.split--flip .split__copy {
-  order: 1;
-}
-.split__copy h2,
 .section-head h2 {
   margin-top: 0;
-}
-.split__copy > p {
-  margin-top: 14px;
-  font-size: 16px;
-  color: var(--muted);
-  max-width: 460px;
-  text-wrap: pretty;
-}
-.split__copy > a {
-  display: inline-block;
-  margin-top: 22px;
-  font-size: 14px;
-}
-.points {
-  list-style: none;
-  padding: 0;
-  margin: 18px 0 0;
-  display: grid;
-  gap: 10px;
-  max-width: 460px;
-  font-size: 14.5px;
-  color: var(--muted);
-}
-.points li {
-  position: relative;
-  padding-left: 18px;
-}
-.points li::before {
-  content: "";
-  position: absolute;
-  left: 2px;
-  top: 0.62em;
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: var(--accent);
-}
-
-.agent-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  border: 1px solid var(--edge);
-  border-radius: 12px;
-  background: var(--overlay-bg);
-  overflow: hidden;
-}
-.agent-list li {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 15px 18px;
-  font-size: 15px;
-  font-weight: 500;
-}
-.agent-list li + li {
-  border-top: 1px solid var(--edge);
-}
-.agent-list .glyph {
-  width: 16px;
-  height: 16px;
-  color: var(--accent);
-}
-.agent-list small {
-  margin-left: auto;
-  font-size: 13px;
-  font-weight: 400;
-  color: var(--faint);
-  white-space: nowrap;
-}
-
-.file-wall {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 8px;
-}
-.file-wall li {
-  border: 1px solid var(--edge);
-  border-radius: 8px;
-  background: var(--overlay-bg);
-  padding: 15px 4px;
-  text-align: center;
-  font: 500 13px/1 var(--mono);
-  color: var(--muted);
 }
 
 /* --- Hosts ------------------------------------------------------------------- */
@@ -253,10 +47,6 @@
   display: flex;
   flex-direction: column;
 }
-.hosts .workspace-host__detail {
-  margin-top: auto;
-  padding-top: 16px;
-}
 
 @media (max-width: 900px) {
   .hosts {
@@ -266,17 +56,420 @@
     flex-direction: row;
   }
 }
-@media (max-width: 760px) {
-  .split {
+
+/* --- Two-tone headings: the claim, then what it means in a quieter voice ----- */
+.dim {
+  color: var(--muted);
+}
+.section-head--wide {
+  max-width: 800px;
+}
+.section-head--wide p {
+  max-width: 660px;
+}
+
+/* --- Hero on the page edge: the headline as the large type, the sentence
+   under it, and the download beside its note. Everything starts at the same
+   left edge as the top bar and the window under it. */
+.hero .hero__head--lead {
+  display: block;
+  max-width: none;
+  margin: 0;
+  text-align: left;
+}
+.hero .hero__head--lead h1 {
+  font-size: clamp(34px, 4.6vw, 58px);
+  line-height: 1.05;
+  letter-spacing: -0.035em;
+  margin: 0;
+}
+.hero .hero__head--lead .hero__lead--verbs {
+  margin: 22px 0 0;
+  max-width: 900px;
+  font-size: clamp(18px, 1.75vw, 23px);
+  line-height: 1.45;
+  letter-spacing: -0.01em;
+  color: var(--muted);
+  text-wrap: pretty;
+}
+.hero .hero__head--lead .hero__actions {
+  order: 0;
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 14px 20px;
+  margin-top: 30px;
+  padding: 0;
+}
+.hero .hero__head--lead .hero__cta {
+  justify-content: flex-start;
+  margin: 0;
+}
+.hero .hero__head--lead .hero__note {
+  margin: 0;
+  text-align: left;
+  color: var(--muted);
+}
+.hero .ask-stage {
+  margin-top: clamp(36px, 4.6vw, 56px);
+}
+
+/* --- Pillars: what the one window takes over, each with a small picture ------ */
+.pillars {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+.pillar {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--edge);
+  border-radius: 14px;
+  background: var(--overlay-bg);
+  overflow: hidden;
+  color: inherit;
+  transition: border-color 0.15s ease;
+}
+.pillar:hover {
+  text-decoration: none;
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--edge));
+}
+.pillar:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+.pillar h3 {
+  margin: 20px 22px 0;
+  font-size: 17px;
+  letter-spacing: -0.015em;
+}
+.pillar p {
+  margin: 7px 22px 24px;
+  font-size: 14.5px;
+  line-height: 1.5;
+  color: var(--muted);
+  text-wrap: pretty;
+}
+.pillar__art {
+  height: 148px;
+  display: grid;
+  place-items: center;
+  padding: 16px 20px;
+  background: var(--rail-bg);
+  border-bottom: 1px solid var(--edge);
+  overflow: hidden;
+}
+
+.art-agents {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 7px;
+}
+.art-agents li {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 11px 6px 9px;
+  border: 1px solid var(--edge);
+  border-radius: 999px;
+  background: var(--overlay-bg);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.art-agents .glyph {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: var(--accent);
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.art-code {
+  width: 100%;
+  max-width: 290px;
+  display: grid;
+  gap: 5px;
+  padding: 13px 15px;
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+  background: var(--overlay-bg);
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+.art-code code,
+.art-code span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.art-code {
+  gap: 2px;
+  padding: 10px 0 11px;
+}
+.art-code span {
+  padding: 0 13px 6px;
+  font: 500 11px/1.3 var(--mono);
+  color: var(--faint);
+}
+.art-code code {
+  display: block;
+  padding: 1px 13px;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  font: 400 11px/1.5 var(--mono);
+  color: var(--muted);
+  white-space: pre;
+}
+.art-code code.is-add {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--fg);
+}
+.art-code code.is-del {
+  background: color-mix(in srgb, #d0605a 14%, transparent);
+  color: var(--faint);
+}
+.art-code--term {
+  background: var(--term-bg);
+}
+.art-code--term i {
+  font-style: normal;
+  color: var(--accent);
+}
+
+.art-svg {
+  width: 100%;
+  max-width: 290px;
+  height: auto;
+}
+.art-card rect {
+  fill: var(--overlay-bg);
+  stroke: var(--edge);
+}
+.art-line {
+  fill: none;
+  stroke: var(--edge);
+  stroke-width: 1.5;
+  stroke-linecap: round;
+}
+.art-line--tick {
+  stroke: var(--faint);
+}
+.art-mute {
+  fill: color-mix(in srgb, var(--faint) 55%, transparent);
+}
+.art-fill {
+  fill: var(--accent);
+}
+.art-hit {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1.5;
+  stroke-linecap: round;
+}
+.art-cov {
+  fill: color-mix(in srgb, var(--accent) 22%, transparent);
+  stroke: var(--accent);
+  stroke-width: 1.2;
+  stroke-linejoin: round;
+}
+.art-pick {
+  fill: color-mix(in srgb, var(--accent) 10%, transparent);
+  stroke: var(--accent);
+  stroke-width: 1.2;
+  stroke-dasharray: 3 3;
+}
+
+@media (max-width: 900px) {
+  .pillars {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 600px) {
+  .pillars {
     grid-template-columns: minmax(0, 1fr);
   }
-  .split--flip .split__copy {
-    order: 0;
+}
+
+/* --- Quiet actions: one ink button in the hero, outlines in the top bar ------ */
+.btn--ink {
+  background: var(--fg);
+  border-color: var(--fg);
+  color: var(--bg);
+  font-weight: 600;
+}
+.btn--ink:hover {
+  background: color-mix(in srgb, var(--fg) 86%, var(--bg));
+  border-color: color-mix(in srgb, var(--fg) 86%, var(--bg));
+  color: var(--bg);
+}
+
+.art-tree {
+  width: 100%;
+  max-width: 230px;
+  display: grid;
+  gap: 4px;
+  padding: 12px 14px;
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+  background: var(--overlay-bg);
+  font: 400 12px/1.4 var(--mono);
+  color: var(--muted);
+}
+.art-tree b {
+  margin-bottom: 3px;
+  font: 600 12.5px/1.3 var(--sans);
+  color: var(--fg);
+}
+.art-tree span {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.art-tree svg {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: var(--faint);
+  stroke-width: 1.3;
+  stroke-linejoin: round;
+}
+.art-tree .is-note {
+  color: var(--fg);
+}
+.art-tree .is-note svg {
+  stroke: var(--accent);
+}
+
+/* --- Hero sentence: five words, each with a section below and a scene ------- */
+.hero__lead--verbs button {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  letter-spacing: inherit;
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--fg);
+  text-decoration: none;
+  transition: color 0.2s ease;
+}
+.hero__lead--verbs button:hover,
+.hero__lead--verbs button[aria-pressed="true"] {
+  color: var(--accent);
+  text-decoration: none;
+}
+
+/* --- Show: one verb, a few words, and the app doing it ----------------------- */
+.show {
+  display: grid;
+  grid-template-columns: minmax(0, 0.42fr) minmax(0, 1fr);
+  gap: clamp(28px, 4vw, 64px);
+  align-items: center;
+}
+.show__copy h2 {
+  font-size: clamp(28px, 3.3vw, 42px);
+  line-height: 1.08;
+  letter-spacing: -0.03em;
+  text-wrap: balance;
+}
+.show__copy p {
+  margin-top: 18px;
+  font-size: 17px;
+  line-height: 1.55;
+  color: var(--muted);
+  text-wrap: pretty;
+}
+.show__copy a {
+  display: inline-block;
+  margin-top: 20px;
+  font-size: 15px;
+  font-weight: 500;
+}
+.show__shot {
+  margin: 0;
+}
+
+/* The top bar's Download appears once the hero's own button has scrolled away. */
+.nav--hero-cta .nav__get {
+  display: none;
+}
+
+/* --- Verb sections whose picture is a set of cards ---------------------------- */
+.show__side {
+  min-width: 0;
+}
+.features--2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.show__side .feature {
+  padding: 26px 24px;
+}
+.show__side .feature h3 {
+  font-size: 16px;
+}
+.show__side .workspace-host {
+  padding: 22px;
+  border: 1px solid var(--edge);
+  border-radius: 12px;
+  background: var(--overlay-bg);
+  grid-template-columns: 34px minmax(0, 1fr);
+}
+@media (max-width: 520px) {
+  .features--2 {
+    grid-template-columns: minmax(0, 1fr);
   }
-  .file-wall {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+/* --- One page width: every section, the top bar and the demo share an edge --- */
+.wrap--wide {
+  max-width: var(--maxw);
+}
+/* The whole window fits under the headline on a laptop screen. */
+@media (min-width: 981px) {
+  .hero {
+    padding-top: clamp(36px, 4.4vw, 60px);
   }
-  .agent-list small {
-    display: none;
+  .hero .ask-win {
+    height: clamp(340px, calc(100svh - 400px), 500px);
+  }
+}
+
+/* --- Drawn windows in the verb sections: the hero demo's parts, held still --- */
+@media (min-width: 981px) {
+  .show__shot--still .ask-win {
+    grid-template-columns: 168px minmax(0, 0.72fr) minmax(0, 1fr);
+    height: clamp(380px, 34vw, 440px);
+  }
+}
+@media (max-width: 700px) {
+  .show__shot--still .ask-win {
+    grid-template-rows: auto 260px auto;
+  }
+  .show__shot--still .ask-chat__log {
+    height: auto;
+    -webkit-mask-image: none;
+    mask-image: none;
+  }
+}
+.show__shot--still .ask-chat__log {
+  justify-content: flex-end;
+}
+.show__shot--still .ask-msg {
+  animation: none;
+}
+@media (max-width: 1100px) {
+  .show {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
