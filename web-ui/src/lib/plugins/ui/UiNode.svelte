@@ -331,6 +331,10 @@
   const level = $derived(Math.min(3, Math.max(1, Number(node.level) || 2)));
   const progress = $derived(typeof node.value === "number" ? Math.min(1, Math.max(0, node.value)) : null);
   const severityWord = { error: "error", warning: "warning", info: "note", hint: "hint" } as const;
+
+  // WebKit's own attribute (not in the DOM types): without it the macOS app
+  // rewrites a host name or a flag as the user types it.
+  const NO_AUTOCORRECT = { autocorrect: "off" };
 </script>
 
 {#snippet kids(list: { type: string; [k: string]: unknown }[])}
@@ -728,6 +732,10 @@
     {#if node.multiline === true}
       <textarea
         rows="5"
+        spellcheck="false"
+        autocapitalize="off"
+        {...NO_AUTOCORRECT}
+        autocomplete="off"
         placeholder={str(node.placeholder)}
         value={str(inputValue)}
         oninput={(e) => form !== undefined && setInput((e.currentTarget as HTMLTextAreaElement).value)}
@@ -736,6 +744,10 @@
     {:else}
       <input
         type="text"
+        spellcheck="false"
+        autocapitalize="off"
+        {...NO_AUTOCORRECT}
+        autocomplete="off"
         placeholder={str(node.placeholder)}
         value={str(inputValue)}
         oninput={(e) => form !== undefined && setInput((e.currentTarget as HTMLInputElement).value)}
