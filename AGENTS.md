@@ -76,7 +76,7 @@ Node 26 (`.nvmrc`). The Rust toolchain is pinned in
 npm --prefix web-ui run check      # svelte-check
 npm --prefix web-ui run test       # targeted Vitest suites (not browser/component tests)
 npm --prefix web-ui run build      # build before Rust checks: the daemon embeds web-ui/dist (rust-embed)
-just check                         # plugin test assets + fmt/clippy/test in daemon and plugin workspaces
+just check                         # plugin test assets + fmt/clippy/test in daemon and plugin workspaces, and the app's fmt
 just win-check                     # cargo check for x86_64-pc-windows-gnu (the native Windows build); needs mingw-w64 + the rustup target
 bash scripts/build-plugins.sh      # tests only: the fixture + the locked releases → plugins/dist-test; not needed to build or run the daemon; `just plugins`
 node scripts/check-doc-links.mjs   # every relative markdown link + #anchor resolves
@@ -150,6 +150,13 @@ pane and no HPC access; a SessionStart hook installs the web-UI deps and builds
   puts it back before the test ends. Nor in the developer's runtime dir: daemon
   code reaches it through `state.runtime_dir()`, which a test's state keeps
   under its own data dir.
+- **Windows is a native host; its conventions apply in every crate.** Spawn through
+  `chimaera_core::proc::command` and start trees with `proc::spawn_tree`; send paths to the UI
+  through `paths::wire_path`; use `paths::canonicalize` and `paths::home_dir`; check paths taken
+  from text with `paths::may_touch`; keep Win32 helpers in `chimaera_core::win` and confined file
+  access in the server's `confined` module. Clippy refuses `Command::new`, std's
+  `canonicalize` and `home_dir`. The full list, with the reasons, is the rule
+  [windows.md](.claude/rules/windows.md), which covers every crate.
 - **Comments state constraints and *why*, not narration.** `cargo +1.99.1 fmt` and
   `clippy -D warnings` must pass clean.
 - Area-specific constraints live in `.claude/rules/*.md`; read every rule whose

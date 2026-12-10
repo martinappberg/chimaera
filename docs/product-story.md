@@ -182,7 +182,7 @@ Write from this list and the linked pages, not from older public copy.
 **Where it runs** ([remote](features/remote-connect.md), [clusters](features/compute.md),
 [browser panes](features/browser-pane.md), [environment](features/environment.md))
 
-- Local folders on macOS, Linux and Windows (beta, native).
+- Local folders on macOS, Linux and Windows (native).
 - A remote host through the person's existing SSH configuration. Chimaera
   installs its server there with no root access and no containers, and opens the
   workspace through a tunnel. Files, agents and tools run on that host.

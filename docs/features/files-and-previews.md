@@ -521,7 +521,7 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
       lookup more). On Windows a network share is looked at only on a server the document's
       folder, a base or the workspace stands on; any other (`![x](file:////srv/s/a.png)`,
       `\\srv\s\a.png`, `\\srv@80\…`, escaped or not) is `missing` without a connection, since a
-      look signs in to that server ([native app](native-app.md#windows-the-native-daemon-beta)).
+      look signs in to that server ([native app](native-app.md#windows)).
       What the daemon leaves unanswered (unreachable, out of time) is asked
       again with a bounded backoff, and at once when the daemon link returns — never while
       the page is hidden. A drawn-again block reuses its answer, so nothing flashes; an answer

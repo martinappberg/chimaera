@@ -242,8 +242,8 @@
         "crates/chimaera-server/src/git_bash.rs",
         "crates/chimaera-server/src/runtimes.rs",
         "crates/chimaera-server/src/runtimes/**",
-      "crates/chimaera-server/shim/**",
-      "crates/chimaera-server/build.rs",
+        "crates/chimaera-server/shim/**",
+        "crates/chimaera-server/build.rs",
         "crates/chimaera-server/src/doc_check.rs",
         "crates/chimaera-server/src/agent_docs.rs",
         "crates/chimaera-server/src/agents.rs",
@@ -264,7 +264,8 @@
         "web-ui/src/lib/workspace/agentSandbox.ts",
         "web-ui/src/lib/workspace/SandboxSetupConfirm.svelte",
         "crates/chimaera-server/src/agent_probe/sandbox.rs",
-        "web-ui/src/lib/shared/SessionGlyph.svelte"
+        "web-ui/src/lib/shared/SessionGlyph.svelte",
+        "crates/chimaera-agent/src/cursor_launcher.rs"
       ],
       "maps": [
         "crates/chimaera-server/AGENTS.md",
@@ -694,7 +695,10 @@
         ".github/ISSUE_TEMPLATE/bug_report.yml",
         "web-ui/src/lib/workspace/WindowNameCard.svelte",
         "web-ui/src/lib/workspace/WslBetaNotice.svelte",
-        "web-ui/src/lib/workspace/update.svelte.ts"
+        "web-ui/src/lib/workspace/update.svelte.ts",
+        "scripts/check-spawn-flags.mjs",
+        "scripts/check-spawn-flags.test.mjs",
+        ".claude/rules/windows.md"
       ],
       "maps": [
         "crates/chimaera-app/AGENTS.md",
@@ -771,7 +775,8 @@
         "plugins/test-api-0.5/**",
         "plugins/test-privileged/**",
         "crates/chimaera-server/src/tests/plugin_packs.rs",
-        "crates/chimaera-server/src/tests/plugin_jobs.rs"
+        "crates/chimaera-server/src/tests/plugin_jobs.rs",
+        "crates/chimaera-server/src/confined.rs"
       ],
       "maps": [
         "crates/chimaera-server/AGENTS.md",
@@ -930,7 +935,8 @@
         "crates/chimaera-server/src/terminal_shell.rs",
         "web-ui/src/lib/settings/TerminalShellPicker.svelte",
         "web-ui/src/lib/settings/terminalShells.ts",
-        "web-ui/src/lib/net/reconnect.ts"
+        "web-ui/src/lib/net/reconnect.ts",
+        "crates/chimaera-core/src/proc/suspended.rs"
       ],
       "maps": [
         "crates/chimaera-server/AGENTS.md",

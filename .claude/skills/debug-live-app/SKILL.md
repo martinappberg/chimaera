@@ -9,8 +9,9 @@ Chimaera's runtime bugs (terminal state, reconnect, resize, previews, agent
 launch) reproduce **against the real daemon + UI**, not in unit tests. This skill
 is how you observe one. Bring the app up with the **develop** skill
 (`chimaerad-isolated` preview), then read it with the available inspection tools.
-On Windows that preview needs `bash` (Git Bash); the develop skill's preflight says what to
-run without it.
+On Windows that preview needs `bash` (Git for Windows' Git Bash); the develop skill's
+preflight says what to run without it. A daemon started by hand logs to its own terminal; in
+PowerShell, `Get-Content <file> -Tail 200` reads the end of a log (`tail -n 200` in Git Bash).
 
 ## Use safe fixtures and bounded diagnostics
 

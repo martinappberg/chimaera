@@ -205,9 +205,9 @@
         }
         if (note) {
           var wsz = sizeOf("-setup.exe");
-          // Honest label: the Windows app is native and still beta.
+          // The Windows app is native.
           note.textContent =
-            "x64 · installer" + (wsz ? " · " + wsz : "") + " · native · beta";
+            "x64 · installer" + (wsz ? " · " + wsz : "") + " · native";
         }
       } else if (isLinux && appimage) {
         setHref("dl-app", appimage);

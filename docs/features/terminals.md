@@ -444,7 +444,7 @@ official `@xterm/addon-search`; shared routing is described in
   the tab, unless it exits when its parent's pipes close, as most such helpers do.
 - **Where it lives.** `session.rs::kill` (`KILL_ESCALATION_GRACE = 2s`; Windows: `hang_up`, also run
   when a session whose shell exited is dropped), `lib.rs::kill_all`, `lib.rs::hang_up_all_for_exit`
-  (called last in `lifecycle.rs`' graceful stop), `chimaera_core::proc::ProcessTree::outlive_owner`,
+  (called last in `lifecycle.rs`' graceful stop), `chimaera_core::proc::ProcessTree::set_end_with_owner(false)`,
   `lib.rs` (`LastWords`, `LAST_WORDS_MAX_BYTES = 2 MiB`). CLI daemon-stop is a different path
   (`crates/chimaera/src/kill.rs`).
 - **Acceptance checks.** Windows: `cargo test -p chimaera-pty --lib tests::windows`

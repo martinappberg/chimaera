@@ -17,7 +17,7 @@
 <p align="center">
   <a href="https://github.com/martinappberg/chimaera/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/martinappberg/chimaera"></a>
   <a href="LICENSE"><img alt="License: AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg"></a>
-  <img alt="Platforms: macOS, Linux, Windows beta" src="https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows%20(beta)-lightgrey.svg">
+  <img alt="Platforms: macOS, Linux, Windows" src="https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg">
 </p>
 
 **The agentic workspace for your whole project.**
@@ -53,7 +53,7 @@ remote server over SSH, or inside a Slurm cluster job.
 |---|---|
 | macOS | Apple Silicon, `.dmg` |
 | Linux | x86_64, AppImage, `.deb`, or `.rpm` |
-| Windows | x64 installer, with a native daemon; beta |
+| Windows | x64 installer, with a native daemon |
 
 [Installation and platform setup](https://chimaera.sh/docs.html#platforms) ·
 [All releases](https://github.com/martinappberg/chimaera/releases)
@@ -160,7 +160,7 @@ agents' own plugins, skills, and connections.
 
 ### Run Chimaera where the work lives
 
-Open local folders on macOS, Linux, or Windows (beta, native), or pick
+Open local folders on macOS, Linux, or Windows (native), or pick
 any host from your SSH configuration. Chimaera deploys a static binary in your
 home directory with no root access and no containers, and opens the workspace
 through an SSH tunnel so files, agents, and tools run on that host.
