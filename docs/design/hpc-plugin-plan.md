@@ -1,7 +1,8 @@
 # HPC plugin — the compute a workspace can use, and what agents know about it
 
-> **Built 2026-12-09, not released** (the plugin's repository:
-> `martinappberg/chimaera-plugin-hpc`). Written 2026-12-08 from a design conversation
+> **Built 2026-12-09, released as v0.1.0** (the plugin's public repository:
+> `martinappberg/chimaera-plugin-hpc`); not yet in the curated list, which
+> follows the Chimaera release that carries the host changes it needs. Written 2026-12-08 from a design conversation
 > with the maintainer; revision 2 the same day, after he described the shape
 > he had in mind (§2), revisions 3 and 4 after his limits on it (§6, §7), revision 5 on 2026-12-09
 > (connections are masters, §6; all of it a plugin, §7 and §8). Section 10 lists the decisions, section 11 what has
@@ -187,7 +188,7 @@ masters", through the UI so signing in is easy.
   alone; disconnecting ends it for both.
 - **Connecting is the user's act.** **Connect** in the view, or an agent's
   `hpc_connect`, which only asks. A password or second-factor question is
-  answered by the user in a workspace terminal (§8); the agent never sees
+  answered by the user in the view's sign-in box (§8); the agent never sees
   the answer.
 - **The master is opened where the project runs,** because that is where its
   agents are.
@@ -330,7 +331,8 @@ Proposed, not yet confirmed by him:
 - Two notes: one shared per HPC, one per project (§4, §7).
 - The shared note is a file in the user's home on the HPC (§7), replacing
   the earlier plan of the app keeping it.
-- A host that asks for a password is signed in to from a terminal (§8).
+- A host that asks for a password is signed in to from the view's sign-in
+  box, which hands the answer to the user's own ssh (§8).
 
 ## 11. To check
 

@@ -258,7 +258,7 @@ impl Walk {
         }
         // A form's way out beside its submit: a label and an action.
         if kind == "form" {
-            if let Some(cancel) = fields.get("cancel") {
+            if let Some(cancel) = fields.get("cancel").filter(|c| !c.is_null()) {
                 let cat = format!("{at}.cancel");
                 if cancel
                     .get("label")
@@ -303,6 +303,21 @@ impl Walk {
                 match row.get("action").and_then(Value::as_str) {
                     Some(_) => self.action(&format!("{mat}.action"), row.get("action")),
                     None => self.problem(&mat, "a menu row has an action"),
+                }
+            }
+            for (j, badge) in fields
+                .get("badges")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                if badge
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .is_none_or(|t| t.trim().is_empty())
+                {
+                    self.problem(&format!("{at}.badges[{j}]"), "a badge has text");
                 }
             }
         }
@@ -958,6 +973,9 @@ mod tests {
             let problems = check_tree(&bad.to_string()).unwrap_err();
             assert!(problems.iter().any(|p| p == want), "{problems:?}");
         }
+        // null is absent, as for a card's `menu` or `actions`
+        let ok = json!({"ui": "1", "root": {"type": "form", "action": "save", "cancel": null}});
+        check_tree(&ok.to_string()).unwrap();
         let bad = json!({"ui": "1", "root": {"type": "form", "action": "save",
             "cancel": {"label": "Cancel", "action": "no spaces"}}});
         let problems = check_tree(&bad.to_string()).unwrap_err();
@@ -985,12 +1003,23 @@ mod tests {
         check_tree(&ok.to_string()).unwrap();
         let bad = json!({"ui": "1", "root": {"type": "card", "title": "alpha",
             "actions": [{"type": "button", "label": "Go"}],
+            "badges": [{"text": "ok"}, {"text": " "}],
             "menu": [{"label": "", "action": "x"}, {"label": "Edit"}, {"label": "Bad", "action": "no spaces"}]}});
         let problems = check_tree(&bad.to_string()).unwrap_err();
         assert!(
             problems
                 .iter()
                 .any(|p| p.starts_with("root.actions[0].action:")),
+            "{problems:?}"
+        );
+        assert!(
+            problems
+                .iter()
+                .any(|p| p == "root.badges[1]: a badge has text"),
+            "{problems:?}"
+        );
+        assert!(
+            !problems.iter().any(|p| p.starts_with("root.badges[0]")),
             "{problems:?}"
         );
         assert!(

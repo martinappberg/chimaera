@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { cardStatus, formSecondary, stateDot, diffLines, disclosureOpen, menuRows, nodes, optionValues, richCard, rowMark, seedField, str, tone, type FormCtx } from "./screen";
+import { cardBadges, cardStatus, childKeys, formSecondary, stateDot, diffLines, disclosureOpen, menuRows, nodes, optionValues, richCard, rowMark, seedField, str, tone, type FormCtx } from "./screen";
 
 describe("a screen's small rules", () => {
   it("reads tones and nodes defensively", () => {
@@ -79,11 +79,11 @@ describe("a form field across redraws", () => {
 
 describe("cards, rows and menus", () => {
   it("marks a row by its state, and nothing for anything else", () => {
-    expect(rowMark({ state: "idle" })).toEqual({ kind: "dot", dot: "off" });
-    expect(rowMark({ state: "busy" })).toEqual({ kind: "dot", dot: "on" });
-    expect(rowMark({ state: "ok" })).toEqual({ kind: "icon", icon: "check", tone: "accent" });
-    expect(rowMark({ state: "warn" })).toEqual({ kind: "dot", dot: "warn" });
-    expect(rowMark({ state: "bad" })).toEqual({ kind: "icon", icon: "x", tone: "bad" });
+    expect(rowMark({ state: "idle" })).toEqual({ kind: "dot", dot: "off", word: "waiting" });
+    expect(rowMark({ state: "busy" })).toEqual({ kind: "dot", dot: "on", word: "running" });
+    expect(rowMark({ state: "ok" })).toEqual({ kind: "icon", icon: "check", tone: "accent", word: "finished" });
+    expect(rowMark({ state: "warn" })).toEqual({ kind: "dot", dot: "warn", word: "needs attention" });
+    expect(rowMark({ state: "bad" })).toEqual({ kind: "icon", icon: "x", tone: "bad", word: "failed" });
     expect(rowMark({ state: "running" })).toBeNull();
     expect(rowMark({})).toBeNull();
     expect(rowMark(null)).toBeNull();
@@ -157,5 +157,28 @@ describe("a form's way out", () => {
     expect(formSecondary({ action: "stop" })).toBeNull();
     expect(formSecondary("Cancel")).toBeNull();
     expect(formSecondary(undefined)).toBeNull();
+  });
+});
+
+describe("a node's identity", () => {
+  it("keys children by their own id, else by position", () => {
+    const keys = childKeys([
+      { type: "card", id: "beta" },
+      { type: "card", id: "alpha" },
+      { type: "text" },
+      { type: "card", id: "alpha" },
+      { type: "form", id: "alpha" },
+      { type: "card", id: 7 },
+    ]);
+    expect(keys).toEqual(["#beta:card", "#alpha:card", "2:text", "3:card", "#alpha:form", "5:card"]);
+    // a card added above keeps the others' keys
+    expect(childKeys([{ type: "card", id: "new" }, { type: "card", id: "beta" }])[1]).toBe("#beta:card");
+  });
+
+  it("drops a badge without text", () => {
+    expect(cardBadges([{ text: "here", tone: "accent" }, { text: "" }, { text: "  " }, "x", null])).toEqual([
+      { text: "here", tone: "accent" },
+    ]);
+    expect(cardBadges(undefined)).toEqual([]);
   });
 });

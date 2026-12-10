@@ -914,13 +914,20 @@ window sees it (≤ 256 KiB, ≤ 5,000 nodes, ≤ 200 rows a list or table); a b
 is not drawn, and the view says so with each problem's JSON path (also in the
 daemon log).
 
+What a node holds on screen (a card or section opened or closed, a form's typed
+text) stays with its place among its siblings, so a node added or moved above
+would take it over. Give a node that can come and go or move (one card a host,
+one form an item) an `id` string and its state follows the `id` instead; a
+repeated `id` among siblings, or none, goes by place. A node whose `id`
+changes is a new node (a `web` page loads again).
+
 | Node | Props (required in bold) |
 |---|---|
 | `stack`, `row`, `grid`, `card` | `children`; `gap`; row `align` (`center`, `end`, `between`); grid `columns` (1–6); card `title` |
-| `card` with a head | any of `subtitle` (quiet, after the title), `badges` `[{text, tone?}]`, `status` `{text, state?}` (its words, after the app's state dot when it has a `state`: `ok`/`busy` the accent dot, `warn`, `bad`, `idle` a hollow ring), `actions` (buttons in the head, small unless they say a `size`), `menu` `[{label, action, payload?, tone?}]` (a "…" button with the app's menu; `tone: "bad"` marks a destructive row), `collapsible` (a chevron and the title open and close it), `collapsed` (start closed; the user's toggle holds while you keep sending the same value, a different one wins) — one thing you manage: a host, a connection, a dataset. The head stays one line while the title, cut short, keeps room for about seven characters (its kind and badges drop first); past that its state and buttons take a line of their own. Without them a card stays the plain titled box |
+| `card` with a head | any of `subtitle` (quiet, after the title), `badges` `[{text, tone?}]`, `status` `{text, state?}` (its words, after the app's state dot when it has a `state`: `ok`/`busy` the accent dot, `warn`, `bad`, `idle` a hollow ring), `actions` (buttons in the head, small unless they say a `size`), `menu` `[{label, action, payload?, tone?}]` (a "…" button with the app's menu; `tone: "bad"` marks a destructive row), `collapsible` (a chevron and the title open and close it), `collapsed` (start closed, only with `collapsible`; the user's toggle holds while you keep sending the same value, a different one wins), `id` (keeps it open or closed through a reorder, above) — a badge without `text` is refused, and a long `status` is cut short with an ellipsis — one thing you manage: a host, a connection, a dataset. The head stays one line while the title, cut short, keeps room for about seven characters (its kind and badges drop first); past that its state and buttons take a line of their own. Without them a card stays the plain titled box |
 | `split` | **`children`** (two); `ratio` (0.1–0.9) — stacked in a narrow window |
 | `tabs` | **`tabs`**: `[{title, children}]` |
-| `section` | **`title`**, `children`, `collapsed`; `level: 2` draws it as a quiet line with a chevron after it ("and 31 more ›") |
+| `section` | **`title`**, `children`, `collapsed`, `id` (keeps it open or closed through a reorder, above); `level: 2` draws it as a quiet line with a chevron after it ("and 31 more ›") |
 | `divider` | — |
 | `text` | **`text`**, `tone`, `size`, `emphasis`, `mono` |
 | `heading` | **`text`**, `level` (1–3) |
@@ -933,7 +940,7 @@ daemon log).
 | `progress` | `value` (0–1; absent: indeterminate), `label` |
 | `empty` | **`title`**, `text`, `action` `{label, action, payload}` |
 | `callout` | **`text`**, `title`, `tone`, `actions` (buttons beside it: a notice with its fix) |
-| `list` | **`items`**: `[{title, subtitle?, meta?, mono?, state?, badges?, actions?: [nodes], action?, payload?, file?, line?}]` (`meta`: quiet words after the title, an id; `mono`: title and meta in the code face; `state` leads the row with a mark: `busy` the accent dot (running), `idle` a ring (waiting), `warn` its dot, `ok` a check (finished), `bad` an x (failed)); `label` (the app's section label above the rows, which are then ruled, their buttons going under the text in a narrow pane); `more` `{query, args}` pages through `query` (it answers `{items, more?}`). A row's title runs its `action`, or without one opens its `file`; with both, the title runs the action and the subtitle opens the file |
+| `list` | **`items`**: `[{title, subtitle?, meta?, mono?, state?, badges?, actions?: [nodes], action?, payload?, file?, line?}]` (`meta`: quiet words after the title, an id; `mono`: title and meta in the code face; `state` leads the row with a mark: `busy` the accent dot (running), `idle` a ring (waiting), `warn` its dot (needs attention), `ok` a check (finished), `bad` an x (failed); a screen reader hears the word); `label` (the app's section label above the rows, which are then ruled, their buttons going under the text in a narrow pane); `more` `{query, args}` pages through `query` (it answers `{items, more?}`). A row's title runs its `action`, or without one opens its `file`; with both, the title runs the action and the subtitle opens the file |
 | `table` | **`columns`** `[{key, title, align?}]`, **`rows`** `[{<key>: text}]`; `more` as for a list (`{rows, more?}`) |
 | `file` | **`path`** (a workspace path or `output:<path>`), `label`, `line` — a card that opens it |
 | `link` | **`text`**; `href` (http/https, opens outside) or `file` + `line` |
@@ -944,7 +951,7 @@ daemon log).
 | `select` | **`label`**, **`name`**, **`options`** (`[{value, label}]` or strings), `value`, `action` |
 | `segmented` | **`name`**, **`options`** (`[{value, label, icon?, title?}]` or strings), `value`, `action` (sends `{value}` beside the payload), `label` — the app's own switch (Split · Source · PDF) |
 | `textfield` | **`label`**, **`name`**, `value`, `placeholder`, `multiline` (takes the full width and grows with its text up to a cap, then scrolls) |
-| `form` | **`action`**, `children` (its fields), `submit`, `cancel` `{label, action, payload?}` (a quiet button beside the submit that runs its own action and sends no field values: Cancel, Discard); sends `{form: {name: value}}` beside the payload. A field the user changed keeps their text when the view draws again (by `name`) while the tree's `value` for it stays the same; a different `value` (a Reset or Fill button, a pushed update) wins, as does any action run from inside the form, and a kept `select` choice you no longer offer is dropped |
+| `form` | **`action`**, `children` (its fields), `submit`, `cancel` `{label, action, payload?}` (a quiet button beside the submit that runs its own action and sends no field values: Cancel, Discard); sends `{form: {name: value}}` beside the payload; `id` (keeps its typed text through a reorder, above). A field the user changed keeps their text when the view draws again (by `name`) while the tree's `value` for it stays the same; a different `value` (a Reset or Fill button, a pushed update) wins, as does any of your actions run from inside the form (a built-in such as `copy` or `open-url` leaves the text), and a kept `select` choice you no longer offer is dropped |
 | `editor` | **`path`** — the file in the app's own editor (saves, merges) |
 | `pdf` | **`src`** — the app's PDF viewer |
 | `log` | **`src`** — the app's viewer for that file (a `.log` streams from its tail) |

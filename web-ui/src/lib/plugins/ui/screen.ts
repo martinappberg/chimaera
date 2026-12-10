@@ -131,13 +131,55 @@ export function state(v: unknown): State | null {
 /** What leads a list row: its `state` in the app's dot vocabulary (idle a
  *  ring: waiting; busy the accent dot: running; warn the warn dot), with
  *  ok a check (finished) and bad an x (failed); else nothing. */
-export type Mark = { kind: "dot"; dot: DotState } | { kind: "icon"; icon: string; tone: Tone };
+export type Mark = ({ kind: "dot"; dot: DotState } | { kind: "icon"; icon: string; tone: Tone }) & {
+  /** The mark in words, for a screen reader: the mark itself is drawn only. */
+  word: string;
+};
+
+const STATE_WORD: Record<State, string> = {
+  idle: "waiting",
+  busy: "running",
+  ok: "finished",
+  warn: "needs attention",
+  bad: "failed",
+};
 
 export function rowMark(item: Record<string, unknown> | null | undefined): Mark | null {
   const s = state(item?.state);
-  if (s === "ok") return { kind: "icon", icon: "check", tone: "accent" };
-  if (s === "bad") return { kind: "icon", icon: "x", tone: "bad" };
-  return s === null ? null : { kind: "dot", dot: stateDot(s) };
+  if (s === null) return null;
+  const word = STATE_WORD[s];
+  if (s === "ok") return { kind: "icon", icon: "check", tone: "accent", word };
+  if (s === "bad") return { kind: "icon", icon: "x", tone: "bad", word };
+  return { kind: "dot", dot: stateDot(s), word };
+}
+
+/** A card's `badges` with words: one without text draws nothing. */
+export function cardBadges(v: unknown): { text: string; tone: Tone }[] {
+  if (!Array.isArray(v)) return [];
+  return v.flatMap((b) => {
+    const r = (typeof b === "object" && b !== null ? b : {}) as Record<string, unknown>;
+    const text = str(r.text).trim();
+    return text === "" ? [] : [{ text, tone: tone(r.tone) }];
+  });
+}
+
+/** The keys a node's children are drawn under. A child's own `id` (a
+ *  string) keeps its state (open or closed, typed text) with it when the
+ *  plugin adds, drops or reorders nodes around it; without one, or when an
+ *  earlier sibling already took that `id`, it goes by position. The type is
+ *  part of the key, so a node of another type there mounts afresh. */
+export function childKeys(list: readonly { type: string; [k: string]: unknown }[]): string[] {
+  const taken = new Set<string>();
+  return list.map((c, i) => {
+    if (typeof c.id === "string" && c.id !== "") {
+      const k = `#${c.id}:${c.type}`;
+      if (!taken.has(k)) {
+        taken.add(k);
+        return k;
+      }
+    }
+    return `${i}:${c.type}`;
+  });
 }
 
 /** A state as the shared dot draws it (`shared/ui/Dot.svelte`): ok and busy

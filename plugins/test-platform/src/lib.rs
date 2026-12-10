@@ -57,6 +57,27 @@ fn board(cx: &Context) -> Value {
         .map(|i| json!({"title": format!("Row {i}"), "subtitle": "a list row", "badges": [{"text": "new", "tone": "accent"}],
             "actions": [ui::button("Open", "open-file", json!({"file": "notes.fixture"}))]}))
         .collect();
+    // A managed thing: a card with a head, its list, note, section and form.
+    let rich = json!({"type": "card", "id": "host-alpha", "title": "alpha", "subtitle": "a managed thing",
+     "badges": [{"text": "here", "tone": "accent"}], "status": {"text": "connected", "state": "ok"},
+     "actions": [{"type": "button", "label": "Count", "action": "count", "payload": {"by": 1}, "size": "small"}],
+     "menu": [{"label": "Count", "action": "count", "payload": {"by": 1}},
+              {"label": "Keep nothing", "action": "keep", "payload": {"value": null}, "tone": "bad"}],
+     "collapsible": true, "children": [
+        {"type": "markdown", "label": "About alpha", "text": "Notes *about* it."},
+        {"type": "list", "label": "Jobs", "items": [
+            {"title": "align", "meta": "4101", "mono": true, "state": "busy",
+             "actions": [ui::button("Open", "open-file", json!({"file": "notes.fixture"}))]},
+            {"title": "merge", "meta": "4102", "mono": true, "state": "ok"},
+            {"title": "sort", "meta": "4103", "mono": true, "state": "bad"},
+        ]},
+        {"type": "section", "title": "and 2 more", "level": 2, "collapsed": true,
+         "children": [{"type": "text", "text": "Two more rows.", "size": "small"}]},
+        {"type": "form", "id": "alpha-note", "action": "submit", "submit": "Save",
+         "cancel": {"label": "Cancel", "action": "count", "payload": {"by": 0}},
+         "children": [{"type": "textfield", "label": "Note", "name": "note", "multiline": true}]},
+        {"type": "button", "label": "Count", "action": "count", "payload": {"by": 1}, "size": "small"},
+    ]});
     ui::tree(json!({"type": "stack", "children": [
         {"type": "heading", "text": format!("{greeting} ({mode})"), "level": 1},
         {"type": "row", "gap": "small", "children": [
@@ -110,6 +131,7 @@ fn board(cx: &Context) -> Value {
                 {"type": "link", "text": "example.com", "href": "https://example.com"},
             ]},
         ]},
+        rich,
         {"type": "split", "ratio": 0.5, "children": [
             {"type": "editor", "path": "notes.fixture", "base": "head"},
             {"type": "pdf", "src": "output:out.pdf"},

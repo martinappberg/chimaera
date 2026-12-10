@@ -42,6 +42,9 @@
     cardStatus,
     diffLines,
     disclosureOpen,
+    cardBadges,
+    childKeys,
+    BUILTIN_ACTIONS,
     formSecondary,
     menuRows,
     richCard,
@@ -79,9 +82,10 @@
   function run(action: unknown, payload: unknown, extra?: { form?: Record<string, unknown>; value?: unknown }): void {
     const a = str(action);
     if (a === "") return;
-    // Anything run from inside a form (its submit, a Reset or Fill button):
-    // the tree the plugin draws next is what its fields show.
-    if (form !== undefined) form.dirty = {};
+    // Anything the plugin runs from inside a form (its submit, a Reset or
+    // Fill button): the tree it draws next is what its fields show. A
+    // built-in (copy, open a file) draws nothing new, so typed text stays.
+    if (form !== undefined && !BUILTIN_ACTIONS.has(a)) form.dirty = {};
     void screen.act(a, payload ?? null, extra);
   }
 
@@ -211,7 +215,8 @@
   let open = $state(true);
   let wasCollapsed: unknown = undefined;
   $effect(() => {
-    const c = node.collapsed;
+    // A card the user cannot open never starts closed.
+    const c = kind === "card" && node.collapsible !== true ? undefined : node.collapsed;
     untrack(() => {
       open = disclosureOpen(open, wasCollapsed, c);
       wasCollapsed = c === true;
@@ -329,7 +334,8 @@
 </script>
 
 {#snippet kids(list: { type: string; [k: string]: unknown }[])}
-  {#each list as child, i (`${i}:${child.type}`)}
+  {@const keys = childKeys(list)}
+  {#each list as child, i (keys[i])}
     <UiNode node={child} depth={depth + 1} />
   {/each}
 {/snippet}
@@ -354,10 +360,12 @@
 {/snippet}
 
 {#snippet mark(m: ReturnType<typeof rowMark>)}
-  <span class="mark" aria-hidden="true">
-    {#if m?.kind === "dot"}<Dot state={m.dot} />{:else if m?.kind === "icon"}<span class="tone-{m.tone}"
-        >{@render icon(m.icon, undefined, 14)}</span
-      >{/if}
+  <span class="mark">
+    <span class="mark-draw" aria-hidden="true"
+      >{#if m?.kind === "dot"}<Dot state={m.dot} />{:else if m?.kind === "icon"}<span class="tone-{m.tone}"
+          >{@render icon(m.icon, undefined, 14)}</span
+        >{/if}</span
+    >{#if m !== null}<span class="sr-only">{m.word}</span>{/if}
   </span>
 {/snippet}
 
@@ -445,24 +453,34 @@
           <span class="xtitle">{str(node.title)}</span>
         {/if}
         {#if typeof node.subtitle === "string"}<span class="xsub"><span aria-hidden="true">·</span> {node.subtitle}</span>{/if}
-        {#each Array.isArray(node.badges) ? (node.badges as Record<string, unknown>[]) : [] as b, j (j)}
-          <Badge text={str(b?.text)} tone={tone(b?.tone)} />
+        {#each cardBadges(node.badges) as b, j (j)}
+          <Badge text={b.text} tone={b.tone} />
         {/each}
       </div>
       {#if headStatus !== null || nodes(node.actions).length > 0 || menu.length > 0}
         <div class="xside">
           {#if headStatus !== null}
-            <span class="xstatus"
-              >{#if headStatus.state !== null}<Dot state={stateDot(headStatus.state)} />{/if}{headStatus.text}</span
+            <span class="xstatus" title={headStatus.text}
+              >{#if headStatus.state !== null}<Dot state={stateDot(headStatus.state)} />{/if}<span class="xstatus-text"
+                >{headStatus.text}</span
+              ></span
             >
           {/if}
           {#each nodes(node.actions) as a, j (`${j}:${a.type}`)}<UiNode node={small(a)} depth={depth + 1} />{/each}
           {#if menu.length > 0}
+            <!-- Never disabled while the plugin works: a pick would leave focus
+                 on a dead button. A pick then is dropped instead. -->
             <MoreButton
               size={24}
               label="More for {str(node.title, 'this')}"
-              disabled={screen.busy}
-              entries={() => menu.map((r) => ({ label: r.label, danger: r.danger || undefined, onSelect: () => run(r.action, r.payload) }))}
+              entries={() =>
+                menu.map((r) => ({
+                  label: r.label,
+                  danger: r.danger || undefined,
+                  onSelect: () => {
+                    if (!screen.busy) run(r.action, r.payload);
+                  },
+                }))}
             />
           {/if}
         </div>
@@ -731,7 +749,7 @@
     onsubmit={(e) => {
       e.preventDefault();
       // Sent: the tree the plugin draws next is what the fields show.
-      formCtx.dirty = {};
+      if (!BUILTIN_ACTIONS.has(str(node.action))) formCtx.dirty = {};
       run(node.action, node.payload, { form: { ...formCtx.values } });
     }}
   >
@@ -746,7 +764,7 @@
           type="button"
           disabled={screen.busy}
           onclick={() => {
-            formCtx.dirty = {};
+            if (!BUILTIN_ACTIONS.has(formCancel.action)) formCtx.dirty = {};
             void screen.act(formCancel.action, formCancel.payload);
           }}>{formCancel.label}</button
         >
@@ -1019,8 +1037,16 @@
     align-items: center;
     min-height: 24px;
     gap: 6px;
-    flex: none;
+    /* only the status gives way (it ellipsizes); buttons keep their size */
+    flex: 0 1 auto;
+    min-width: 0;
     margin-left: auto;
+  }
+  .xside > :global(*) {
+    flex: none;
+  }
+  .xside > .xstatus {
+    flex: 0 1 auto;
   }
   .xstatus {
     display: inline-flex;
@@ -1030,6 +1056,12 @@
     color: var(--muted);
     white-space: nowrap;
     margin-right: 4px;
+    min-width: 0;
+  }
+  .xstatus-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
   }
   .xbody {
     gap: 14px;
@@ -1077,6 +1109,9 @@
     margin-top: 6px;
   }
   /* --- a list row's leading mark ------------------------------------------- */
+  .mark-draw {
+    display: inline-flex;
+  }
   .mark {
     flex: none;
     width: 14px;
