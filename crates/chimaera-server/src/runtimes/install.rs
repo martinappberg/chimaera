@@ -10,9 +10,12 @@
 //!   sends reaches a URL. HTTPS only, redirects included.
 //! - **Checks**: Claude's sha256 from its release manifest, Codex's from the
 //!   release's `codex-package_SHA256SUMS`, Antigravity's sha512 from its
-//!   manifest. Cursor and Grok publish none for these artifacts, so they are
+//!   manifest, the Antigravity chat runtime's sha256 from [`AGY_CHAT_SHA256`]
+//!   (Google publishes none; its version is pinned in source, so its hashes
+//!   are too). Cursor and Grok publish none for these artifacts, so they are
 //!   trusted as far as their own installers trust them: HTTPS from the
-//!   vendor's host. A version string builds paths and messages, so anything
+//!   vendor's host, and the install says so ([`NO_CHECKSUM`]), as it does for
+//!   a chat runtime zip with no pin. A version string builds paths and messages, so anything
 //!   outside `[0-9.A-Za-z-]` is refused before it is used or shown.
 //! - **Bounds**: a download stops past [`ARTIFACT_MAX`] (text past
 //!   [`TEXT_MAX`]) and after [`DOWNLOAD_TIMEOUT_S`]; archives go through the
@@ -83,6 +86,9 @@ pub(crate) struct Sources {
     pub(crate) cursor_installer: String,
     pub(crate) cursor_downloads: String,
     pub(crate) grok: String,
+    /// The sha256 of each Antigravity chat runtime zip, by file name
+    /// ([`AGY_CHAT_SHA256`] unless a fixture names its own).
+    pub(crate) agy_chat_sha256: std::collections::BTreeMap<String, String>,
     /// Plain http allowed: a fixture server on the loopback, never a pin.
     #[serde(skip)]
     pub(crate) insecure: bool,
@@ -98,10 +104,41 @@ impl Default for Sources {
             cursor_installer: super::CURSOR_INSTALLER.into(),
             cursor_downloads: "https://downloads.cursor.com/lab".into(),
             grok: "https://x.ai/cli".into(),
+            agy_chat_sha256: AGY_CHAT_SHA256
+                .iter()
+                .filter(|(_, sha)| !sha.is_empty())
+                .map(|(name, sha)| (name.to_string(), sha.to_string()))
+                .collect(),
             insecure: false,
         }
     }
 }
+
+/// The sha256 of each Antigravity chat runtime zip at
+/// `chimaera_agent::acp::TESTED_AGY_VERSION`, by the file name under
+/// `<agy_chat>/<macos|linux>/`. Google publishes no checksum for these, but
+/// the version is pinned, so the bytes are too: these were taken from the
+/// vendor's files when the version was pinned, and change with it (a test
+/// holds the names to the version). An empty value is not pinned: the
+/// install says the download is unchecked, as Cursor's and Grok's do.
+const AGY_CHAT_SHA256: [(&str, &str); 4] = [
+    (
+        "agy-acp-server-1.4.5-darwin-arm64.zip",
+        "886fff7767d08994ca39eb02c3d01a7532c7325a94aa33aaf52d52068733284f",
+    ),
+    (
+        "agy-acp-server-1.4.5-darwin-x86_64.zip",
+        "b39f3573c03b9acb9df028853f647527f1f3133f32bd77e78b796e48a205114a",
+    ),
+    (
+        "agy-acp-server-1.4.5-linux-arm64.zip",
+        "7d64246633ae094f67e3bbcd2d679e89048f91346d5339313336e7483f40f056",
+    ),
+    (
+        "agy-acp-server-1.4.5-linux-x86_64.zip",
+        "923923a0d7dc8073f66cc6f78647a3107e3a7ee2b7e1a24df8b3927b5188013b",
+    ),
+];
 
 /// The variable a DEBUG build reads a fixture server's addresses from.
 #[cfg(debug_assertions)]
@@ -321,7 +358,8 @@ impl Ctx {
 }
 
 /// Said by an install whose vendor publishes nothing to check the download
-/// against (Cursor, Grok): the progress must not read as if it was checked.
+/// against (Cursor, Grok, an Antigravity chat runtime with no pin): the
+/// progress must not read as if it was checked.
 const NO_CHECKSUM: &str =
     "no checksum is published for this download; it is trusted as the vendor's own installer trusts it (HTTPS from the vendor's host)";
 
@@ -571,6 +609,12 @@ async fn agy(ctx: &Ctx, scratch: &Scratch) -> Result<(), String> {
     print_version(ctx, kind, &version).await
 }
 
+/// The Antigravity chat runtime's zip for a version, OS (`darwin`, `linux`)
+/// and architecture (`arm64`, `x86_64`).
+fn agy_chat_zip(version: &str, os: &str, arch: &str) -> String {
+    format!("agy-acp-server-{version}-{os}-{arch}.zip")
+}
+
 /// The standalone chat server an agy older than `agy acp` needs.
 async fn agy_chat(ctx: &Ctx, scratch: &Scratch, package: &str) -> Result<(), String> {
     let (acp_os, os) = match ctx.platform.os {
@@ -582,12 +626,33 @@ async fn agy_chat(ctx: &Ctx, scratch: &Scratch, package: &str) -> Result<(), Str
         Arch::X86_64 => "x86_64",
     };
     let acp_version = chimaera_agent::acp::TESTED_AGY_VERSION;
-    let url = format!(
-        "{}/{acp_os}/agy-acp-server-{acp_version}-{os}-{acp_arch}.zip",
-        ctx.sources.agy_chat
-    );
+    let name = agy_chat_zip(acp_version, os, acp_arch);
+    let url = format!("{}/{acp_os}/{name}", ctx.sources.agy_chat);
+    let pinned = ctx
+        .sources
+        .agy_chat_sha256
+        .get(&name)
+        .filter(|sha| hex_of(sha, 64));
+    ctx.say(format!(
+        "fetching the Antigravity chat runtime {acp_version}"
+    ));
+    if pinned.is_none() {
+        ctx.say(NO_CHECKSUM);
+    }
     let zip = scratch.dir.join("chat.zip");
-    fetch_file(ctx, &url, &zip, Hash::None).await?;
+    let hash = if pinned.is_some() {
+        Hash::Sha256
+    } else {
+        Hash::None
+    };
+    let actual = fetch_file(ctx, &url, &zip, hash).await?;
+    if let Some(expected) = pinned {
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err(format!(
+                "sha256 mismatch for {name} (expected {expected}, got {actual})"
+            ));
+        }
+    }
     let chat = ctx
         .agent_dir(AgentKind::Antigravity)
         .join(package)

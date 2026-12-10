@@ -49,10 +49,12 @@
 //!   Package writes are serialized daemon-wide (`Writes::writer`), so two
 //!   plugin writes never interleave on one file.
 //! - **On Windows** the same steps go through cap-std beneath the parent's
-//!   handle (`create_temp`, `rename_into`): no modes or owners to carry, a
-//!   read-only target is refused, a version is its size, write time and
-//!   creation time (no stable file id), and a new file is checked for just
-//!   before the move (no no-replace rename).
+//!   handle (`create_temp`): no modes or owners to carry, a read-only target
+//!   is refused, the link count and a version's file id (volume serial and
+//!   file index) come from the open handle, and the move renames the temp
+//!   by its handle (`rename_into`) to a full path taken from the parent's
+//!   handle, with replacing off for a new file, so one that appeared
+//!   meanwhile is never replaced there either.
 //! - **What may be written.** A zip `zip_splice::read_archive` accepts, with
 //!   `[Content_Types].xml`; never a CFB file (an encrypted or legacy Office
 //!   file), a macro-enabled package or Strict Open XML, and never an edit
@@ -210,8 +212,9 @@ const ROOT_RELS: &str = "_rels/.rels";
 /// ctime ns).
 type FileKey = (u64, u64, u64, i128, i128);
 
+/// The version of the open `file` whose metadata is `meta`.
 #[cfg(unix)]
-fn file_key(meta: &std::fs::Metadata) -> FileKey {
+fn file_key(_file: &File, meta: &std::fs::Metadata) -> FileKey {
     let ns = |s: i64, n: i64| i128::from(s) * 1_000_000_000 + i128::from(n);
     (
         meta.dev(),
@@ -222,14 +225,22 @@ fn file_key(meta: &std::fs::Metadata) -> FileKey {
     )
 }
 
-/// Windows `Metadata` carries no stable file id (that needs an open
-/// handle's query), so a version is its size, write time and creation time.
+/// Windows: the handle's volume serial and file index stand in for device
+/// and inode (a replace makes a new index), the write time for mtime, and
+/// the creation time for ctime, which Windows doesn't keep. A handle that
+/// can't be asked keeps a zero id, so the times and size still decide.
 #[cfg(windows)]
-fn file_key(meta: &std::fs::Metadata) -> FileKey {
+fn file_key(file: &File, meta: &std::fs::Metadata) -> FileKey {
     use std::os::windows::fs::MetadataExt;
+    let (volume, index) = crate::fs::handle_info(file).map_or((0, 0), |info| {
+        (
+            u64::from(info.dwVolumeSerialNumber),
+            (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        )
+    });
     (
-        0,
-        0,
+        volume,
+        index,
         meta.len(),
         i128::from(meta.last_write_time()),
         i128::from(meta.creation_time()),
@@ -767,7 +778,7 @@ pub(super) fn read_blocking(
         let meta = file
             .metadata()
             .map_err(|e| format!("{}: {e}", shown(rel)))?;
-        let key = file_key(&meta);
+        let key = file_key(&file, &meta);
         let sha256 = match writes.cached(&key) {
             Some(hash) => hash,
             None => {
@@ -780,7 +791,7 @@ pub(super) fn read_blocking(
         let after = file
             .metadata()
             .map_err(|e| format!("{}: {e}", shown(rel)))?;
-        if file_key(&after) == key {
+        if file_key(&file, &after) == key {
             return Ok(view);
         }
     }
@@ -1293,8 +1304,9 @@ fn open_target(parent: &File, name: &OsStr, what: &str) -> Result<Option<File>, 
     }
 }
 
-/// A target that may be replaced: a regular file with one link.
-fn check_target(meta: &std::fs::Metadata, what: &str) -> Result<(), String> {
+/// A target that may be replaced: a regular file with one link (`file` is
+/// the open target `meta` came from).
+fn check_target(file: &File, meta: &std::fs::Metadata, what: &str) -> Result<(), String> {
     if !meta.is_file() {
         return Err(format!("{what}: not a regular file"));
     }
@@ -1303,7 +1315,7 @@ fn check_target(meta: &std::fs::Metadata, what: &str) -> Result<(), String> {
     if meta.permissions().readonly() {
         return Err(format!("{what}: read-only; refused"));
     }
-    if crate::fs::hard_linked(meta) {
+    if crate::fs::file_hard_linked(file).map_err(|e| format!("{what}: {e}"))? {
         return Err(format!(
             "{what}: has other hard links, which a write would split from it; refused"
         ));
@@ -1341,22 +1353,27 @@ pub(super) fn write_blocking(job: &WriteJob, checks: &Checks<'_>) -> Result<Done
     // The target now, and the version check against `expect`.
     let mut target = open_target(&parent, name, &what)?;
     let mut seen: Option<(std::fs::Metadata, String)> = None;
+    // The version `seen` was taken at, kept apart from the handle it came
+    // from: the late check compares a fresh open against it.
+    let mut seen_key: Option<FileKey> = None;
     if let Some(file) = target.as_mut() {
         let meta = file.metadata().map_err(|e| format!("{what}: {e}"))?;
-        check_target(&meta, &what)?;
+        check_target(file, &meta, &what)?;
         if job.source.is_some() && job.expect.is_none() {
             // A new file was asked for, and one is there.
             return Ok(Done::Changed(None));
         }
+        let key = file_key(file, &meta);
         let hash = hash_or(file, &what)?;
         let after = file.metadata().map_err(|e| format!("{what}: {e}"))?;
-        if file_key(&after) != file_key(&meta) {
+        if file_key(file, &after) != key {
             return Ok(Done::Changed(Some(hash_or(file, &what)?)));
         }
         if job.expect.as_deref() != Some(hash.as_str()) {
             return Ok(Done::Changed(Some(hash)));
         }
         seen = Some((meta, hash));
+        seen_key = Some(key);
     } else if job.expect.is_some() {
         return Ok(Done::Changed(None));
     } else if let Some(c) = job.target.to_string_lossy().chars().find(|c| !plain(*c)) {
@@ -1472,7 +1489,7 @@ pub(super) fn write_blocking(job: &WriteJob, checks: &Checks<'_>) -> Result<Done
     let source_now = source_file
         .metadata()
         .map_err(|e| format!("{source_what}: {e}"))?;
-    if file_key(&source_now) != file_key(&source_meta) {
+    if file_key(&source_file, &source_now) != file_key(&source_file, &source_meta) {
         if job.source.is_none() {
             return Ok(Done::Changed(Some(hash_or(&mut source_file, &what)?)));
         }
@@ -1509,10 +1526,10 @@ pub(super) fn write_blocking(job: &WriteJob, checks: &Checks<'_>) -> Result<Done
     match (&seen, open_target(&parent, name, &what)?) {
         (Some(_), None) => return Ok(Done::Changed(None)),
         (None, Some(_)) => return Ok(Done::Changed(None)),
-        (Some((meta, _)), Some(mut now)) => {
+        (Some(_), Some(mut now)) => {
             let now_meta = now.metadata().map_err(|e| format!("{what}: {e}"))?;
-            if file_key(&now_meta) != file_key(meta) {
-                check_target(&now_meta, &what)?;
+            if Some(file_key(&now, &now_meta)) != seen_key {
+                check_target(&now, &now_meta, &what)?;
                 let hash = hash_or(&mut now, &what)?;
                 if job.expect.as_deref() != Some(hash.as_str()) {
                     return Ok(Done::Changed(Some(hash)));
@@ -1598,16 +1615,96 @@ fn rename_into(parent: &File, from: &OsStr, to: &OsStr, new_file: bool) -> std::
     Ok(true)
 }
 
-/// Windows has no no-replace rename here: a new file is checked for just
-/// before the move, as on a Unix filesystem without `RENAME_NOREPLACE`.
+/// Windows: the temp, opened beneath `parent` without following a link, is
+/// renamed by its handle (`FileRenameInfo`) to `to` in the folder `parent`
+/// names now. A new file is renamed with `ReplaceIfExists` off, which fails
+/// with `ERROR_ALREADY_EXISTS` on one that appeared since the check, as
+/// `RENAME_NOREPLACE` does on Unix. The destination is a full path taken from
+/// `parent`'s handle: kernel32 resolves a bare name against the process's
+/// current folder and refuses a name relative to a `RootDirectory` handle.
 #[cfg(windows)]
 fn rename_into(parent: &File, from: &OsStr, to: &OsStr, new_file: bool) -> std::io::Result<bool> {
-    let dir = crate::download::cap_dir(parent)?;
-    if new_file && dir.symlink_metadata(to).is_ok() {
-        return Ok(false);
+    use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+    use cap_std::fs::OpenOptionsExt;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileRenameInfo, SetFileInformationByHandle, DELETE, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO,
+    };
+
+    // Read-attributes: cap-std stats the handle to refuse a link.
+    let mut options = cap_std::fs::OpenOptions::new();
+    options
+        .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+        .follow(FollowSymlinks::No);
+    let temp = crate::download::cap_dir(parent)?
+        .open_with(from, &options)?
+        .into_std();
+    let mut dest: Vec<u16> = final_path(parent)?;
+    dest.push(u16::from(b'\\'));
+    dest.extend(to.encode_wide());
+    let name_bytes = dest.len() * 2;
+    let size = std::mem::offset_of!(FILE_RENAME_INFO, FileName) + name_bytes;
+    // u64 words keep the struct's handle field aligned; the extra word
+    // leaves room for a terminator the call doesn't need but tolerates.
+    let mut buf = vec![0u64; size.div_ceil(8) + 1];
+    let info = buf.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    // SAFETY: `buf` is zeroed, aligned for FILE_RENAME_INFO and holds its
+    // header plus `dest`; the name is copied in bounds, and the handle is
+    // the open temp's for the whole call.
+    let ok = unsafe {
+        (*info).Anonymous.ReplaceIfExists = !new_file;
+        (*info).FileNameLength = name_bytes as u32;
+        std::ptr::copy_nonoverlapping(
+            dest.as_ptr(),
+            std::ptr::addr_of_mut!((*info).FileName).cast::<u16>(),
+            dest.len(),
+        );
+        SetFileInformationByHandle(
+            temp.as_raw_handle(),
+            FileRenameInfo,
+            info.cast(),
+            (buf.len() * 8) as u32,
+        )
+    };
+    if ok == 0 {
+        let err = std::io::Error::last_os_error();
+        if new_file && err.raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32) {
+            return Ok(false);
+        }
+        return Err(err);
     }
-    dir.rename(from, &dir, to)?;
     Ok(true)
+}
+
+/// The folder `dir` names now, as a `\\?\` path in UTF-16 (no terminator).
+#[cfg(windows)]
+fn final_path(dir: &File) -> std::io::Result<Vec<u16>> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, VOLUME_NAME_DOS};
+    let mut buf = vec![0u16; 512];
+    loop {
+        // SAFETY: the handle is `dir`'s for the call, and the buffer's
+        // length is passed with it.
+        let n = unsafe {
+            GetFinalPathNameByHandleW(
+                dir.as_raw_handle(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                VOLUME_NAME_DOS,
+            )
+        } as usize;
+        if n == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if n < buf.len() {
+            buf.truncate(n);
+            return Ok(buf);
+        }
+        // Too small: `n` is the length needed, terminator included.
+        buf.resize(n, 0);
+    }
 }
 
 fn clip(text: &str, max: usize) -> String {
@@ -2353,7 +2450,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    // Symlinks need privileges on Windows, which also reports no link count.
+    // Symlinks need privileges on Windows (`refuses_a_hard_linked_target`
+    // covers the hard link there).
     #[cfg(unix)]
     #[test]
     fn refuses_symlinks_and_hard_links() {
@@ -2380,10 +2478,64 @@ mod tests {
         let _ = std::fs::remove_dir_all(real);
     }
 
+    /// Every platform, Windows included: the link count comes from the
+    /// open target's handle.
+    #[test]
+    fn refuses_a_hard_linked_target() {
+        let root = tree("hardlink");
+        let real = tree("hardlink-real");
+        let before = deck();
+        std::fs::write(real.join("a.pptx"), &before).unwrap();
+        std::fs::hard_link(real.join("a.pptx"), root.join("h.pptx")).unwrap();
+        let err = run(&job(&root, "h.pptx", Some(sha(&before)), one_edit()).unwrap()).unwrap_err();
+        assert!(err.contains("hard links"), "{err}");
+        assert_eq!(std::fs::read(real.join("a.pptx")).unwrap(), before);
+        assert_eq!(entries(&root), ["h.pptx"]);
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(real);
+    }
+
+    /// The move itself: a new file never replaces one already there, and an
+    /// update does. A parent renamed after it was opened keeps the write on
+    /// Unix (the rename follows the descriptor); on Windows the open handle,
+    /// which doesn't share delete, keeps the parent from being renamed at
+    /// all, so the final path read from it stays the folder that was opened.
+    #[test]
+    fn the_move_never_replaces_a_file_that_appeared() {
+        let root = tree("move");
+        std::fs::create_dir(root.join("d")).unwrap();
+        let parent = crate::download::open_dir_path(&root.join("d")).unwrap();
+        std::fs::write(root.join("d/.t1"), b"new").unwrap();
+        std::fs::write(root.join("d/a.pptx"), b"theirs").unwrap();
+        let moved = rename_into(&parent, OsStr::new(".t1"), OsStr::new("a.pptx"), true).unwrap();
+        assert!(!moved, "a new file never replaces one that appeared");
+        assert_eq!(std::fs::read(root.join("d/a.pptx")).unwrap(), b"theirs");
+        assert_eq!(std::fs::read(root.join("d/.t1")).unwrap(), b"new");
+        assert!(rename_into(&parent, OsStr::new(".t1"), OsStr::new("a.pptx"), false).unwrap());
+        assert_eq!(std::fs::read(root.join("d/a.pptx")).unwrap(), b"new");
+        std::fs::write(root.join("d/.t2"), b"fresh").unwrap();
+        #[cfg(unix)]
+        let now = {
+            std::fs::rename(root.join("d"), root.join("e")).unwrap();
+            root.join("e")
+        };
+        #[cfg(windows)]
+        let now = {
+            std::fs::rename(root.join("d"), root.join("e"))
+                .expect_err("an opened parent can't be renamed on Windows");
+            root.join("d")
+        };
+        assert!(rename_into(&parent, OsStr::new(".t2"), OsStr::new("b.pptx"), true).unwrap());
+        assert_eq!(std::fs::read(now.join("b.pptx")).unwrap(), b"fresh");
+        assert_eq!(entries(&now), ["a.pptx", "b.pptx"]);
+        drop(parent);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// The parent swapped for a symlink after it was opened: the write
     /// stays in the directory it opened (now moved aside), never the link's
     /// target.
-    // Symlinks need privileges on Windows, which also reports no link count.
+    // Symlinks need privileges on Windows.
     #[cfg(unix)]
     #[test]
     fn a_parent_swapped_for_a_symlink_mid_write_cannot_redirect_it() {
@@ -2780,7 +2932,7 @@ mod tests {
         run(&j)
     }
 
-    // Symlinks need privileges on Windows, which also reports no link count.
+    // Symlinks need privileges on Windows.
     #[cfg(unix)]
     #[test]
     fn the_late_check_refuses_what_replaced_the_target() {

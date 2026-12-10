@@ -169,18 +169,27 @@ fn tools_dir_setting(state: &AppState) -> Option<Result<PathBuf, String>> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)?;
-    Some(expand_dir(&raw, |name| std::env::var(name).ok()))
+    Some(expand_dir(
+        &raw,
+        chimaera_core::paths::home_dir().as_deref(),
+        |name| std::env::var(name).ok(),
+    ))
 }
 
-/// `raw` as an absolute folder: a leading `~`, and `$NAME` or `${NAME}`
-/// anywhere, expanded with `var`.
-fn expand_dir(raw: &str, var: impl Fn(&str) -> Option<String>) -> Result<PathBuf, String> {
+/// `raw` as an absolute folder: a leading `~` expanded to `home` (the
+/// daemon's `paths::home_dir`, as every other `~` path: on Windows the
+/// profile folder, never `HOME`), and `$NAME` or `${NAME}` anywhere,
+/// expanded with `var`.
+fn expand_dir(
+    raw: &str,
+    home: Option<&Path>,
+    var: impl Fn(&str) -> Option<String>,
+) -> Result<PathBuf, String> {
     let mut out = String::new();
     let mut rest = raw;
     if rest == "~" || rest.starts_with("~/") || (cfg!(windows) && rest.starts_with("~\\")) {
-        // Windows keeps the home folder in USERPROFILE; HOME is usually unset.
-        let home = var("HOME").or_else(|| cfg!(windows).then(|| var("USERPROFILE")).flatten());
-        out.push_str(&home.ok_or("HOME isn't set, so ~ can't be expanded")?);
+        let home = home.ok_or("there is no home folder, so ~ can't be expanded")?;
+        out.push_str(&home.to_string_lossy());
         rest = &rest[1..];
     }
     while let Some(at) = rest.find('$') {
@@ -222,32 +231,7 @@ fn unpack_limit(free: Option<u64>) -> u64 {
     })
 }
 
-/// Bytes free to this user on the filesystem holding `dir` (blocking).
-#[cfg(unix)]
-pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
-    let st = rustix::fs::statvfs(dir).ok()?;
-    Some(st.f_bavail.saturating_mul(st.f_frsize))
-}
-
-/// Bytes free to this user (quotas applied) on the volume holding `dir`
-/// (blocking).
-#[cfg(windows)]
-pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
-    use std::os::windows::ffi::OsStrExt;
-    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
-    let mut avail = 0u64;
-    // SAFETY: `wide` is NUL-terminated and outlives the call; the out
-    // pointer is a live u64 and the two optional ones are null.
-    let ok = unsafe {
-        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
-            wide.as_ptr(),
-            &mut avail,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
-    };
-    (ok != 0).then_some(avail)
-}
+pub(crate) use crate::fs::free_bytes;
 
 fn tool_dir(state: &AppState, plugin: &str, tool: &str) -> PathBuf {
     tools_root(state).join(plugin).join(tool)
@@ -363,8 +347,9 @@ pub(crate) async fn installed_bin(state: &AppState, plugin: &str, tool: &str) ->
 /// every platform, but Windows runs a file only by its extension: a lone
 /// download is saved as `jq.exe` (`install`), and a Windows archive ships
 /// `jq.exe`. So there the name is tried as written, then with each
-/// `PATHEXT` extension appended (also after a dot already in the name,
-/// `python3.11` → `python3.11.exe`). Nothing found, or on Unix: the plain
+/// `PATHEXT` extension appended unless it already ends in one (also after
+/// a dot that is no such extension, `python3.11` → `python3.11.exe`; never
+/// `jq.exe.exe`). Nothing found, or on Unix: the plain
 /// join, which the caller checks as before.
 pub(crate) async fn tool_program(bin: &Path, program: &str) -> PathBuf {
     let exe = bin.join(program);
@@ -384,22 +369,12 @@ pub(crate) async fn tool_program(bin: &Path, program: &str) -> PathBuf {
     exe
 }
 
-/// `exe`, or `exe` plus a `PATHEXT` extension, whichever is an executable
-/// file first (blocking).
+/// `exe`, or `exe` plus a `PATHEXT` extension unless it already ends in one,
+/// whichever is an executable file first (blocking): core's own lookup of a
+/// name with a folder, as a terminal would run it.
 #[cfg(windows)]
 fn program_file(exe: &Path) -> Option<PathBuf> {
-    if chimaera_core::paths::is_executable(exe) {
-        return Some(exe.to_path_buf());
-    }
-    chimaera_core::paths::executable_extensions()
-        .iter()
-        .map(|ext| {
-            let mut with = exe.as_os_str().to_owned();
-            with.push(".");
-            with.push(ext.to_ascii_lowercase());
-            PathBuf::from(with)
-        })
-        .find(|p| chimaera_core::paths::is_executable(p))
+    chimaera_core::paths::find_on_path(exe.to_str()?, None)
 }
 
 /// A slot's install state: whether it is installing, how far, and its
@@ -513,6 +488,17 @@ fn entry_rel(raw: &[u8]) -> Result<Option<PathBuf>, String> {
     let mut out = PathBuf::new();
     for part in Path::new(text).components() {
         match part {
+            // NTFS reads `bin:x` as the stream `x` of `bin`, hidden from
+            // listings and sizes, and a name ending in a dot or a space is
+            // one Windows programs can't open: no archive for Windows has
+            // either, and the same archive must unpack to the same tree.
+            #[cfg(windows)]
+            Component::Normal(p)
+                if p.to_str()
+                    .is_some_and(|p| p.contains(':') || p.ends_with('.') || p.ends_with(' ')) =>
+            {
+                return Err(format!("{text}: a name Windows can't hold as written"));
+            }
             Component::Normal(p) => out.push(p),
             Component::CurDir => {}
             Component::ParentDir => return Err(format!("{text}: `..` leaves the folder")),
@@ -673,8 +659,13 @@ struct Budget {
     entries: usize,
     max_bytes: u64,
     max_entries: usize,
-    /// Every link made, checked once the whole tree is there.
+    /// Every link made (on Windows, every link entry, which is checked but
+    /// never made), checked once the whole tree is there.
     links: Vec<PathBuf>,
+    /// Windows: each link entry's target, so a chain is followed through
+    /// the archive's own links as Unix follows the ones on disk.
+    #[cfg(windows)]
+    link_targets: HashMap<PathBuf, String>,
     /// A data pack: no link of any kind, no execute bit, no file over
     /// `max_file`, and no path over `PACK_DEPTH_MAX` components.
     data: bool,
@@ -703,6 +694,8 @@ impl Budget {
             max_bytes,
             max_entries,
             links: Vec::new(),
+            #[cfg(windows)]
+            link_targets: HashMap::new(),
             data: false,
             max_file: u64::MAX,
             stopped: None,
@@ -852,10 +845,22 @@ fn link_entry(root: &File, rel: &Path, target: &str, budget: &mut Budget) -> Res
             .map_err(|e| format!("{}: {e}", rel.display()))?;
         budget.links.push(rel.to_path_buf());
     }
-    // Checked like any link, never made: a symbolic link needs Developer
-    // Mode or an administrator on Windows.
+    // Checked like any link and recorded (a web bundle refuses it, and a
+    // chain through it is judged at the end as on Unix), never made: a
+    // symbolic link needs Developer Mode or an administrator on Windows.
     #[cfg(windows)]
-    let _ = (root, budget);
+    {
+        let _ = root;
+        // A second entry of one name fails on Unix, where the first is there.
+        if budget
+            .link_targets
+            .insert(rel.to_path_buf(), target.to_string())
+            .is_some()
+        {
+            return Err(format!("{}: already in the archive", rel.display()));
+        }
+        budget.links.push(rel.to_path_buf());
+    }
     Ok(())
 }
 
@@ -864,7 +869,28 @@ fn link_entry(root: &File, rel: &Path, target: &str, budget: &mut Budget) -> Res
 /// lexical check at creation can't see a chain: `d/e -> ..` is inside, and
 /// so, read alone, is `f -> d/e/../..`, which lands above the folder. A
 /// missing name is walked as written; more than 40 hops is refused.
+#[cfg(unix)]
 fn resolves_inside(root: &Path, rel: &Path) -> bool {
+    resolves_inside_with(rel, |at| {
+        let here = root.join(at);
+        let meta = std::fs::symlink_metadata(&here).ok()?;
+        meta.file_type()
+            .is_symlink()
+            .then(|| std::fs::read_link(&here).ok())
+    })
+}
+
+/// Windows: the same walk through the archive's own link entries, which
+/// are never made on disk.
+#[cfg(windows)]
+fn resolves_inside(links: &HashMap<PathBuf, String>, rel: &Path) -> bool {
+    resolves_inside_with(rel, |at| links.get(at).map(|t| Some(PathBuf::from(t))))
+}
+
+/// The walk behind [`resolves_inside`]: `target_of(path)` (relative to the
+/// folder) is None when the path is no link, `Some(None)` when it is one
+/// that can't be read, else its target.
+fn resolves_inside_with(rel: &Path, target_of: impl Fn(&Path) -> Option<Option<PathBuf>>) -> bool {
     use std::collections::VecDeque;
     use std::ffi::OsString;
     let mut at: Vec<OsString> = Vec::new();
@@ -884,21 +910,22 @@ fn resolves_inside(root: &Path, rel: &Path) -> bool {
             continue;
         }
         at.push(part);
-        let here: PathBuf = at.iter().fold(root.to_path_buf(), |p, c| p.join(c));
-        let Ok(meta) = std::fs::symlink_metadata(&here) else {
+        let here: PathBuf = at.iter().collect();
+        let Some(target) = target_of(&here) else {
             continue;
         };
-        if !meta.file_type().is_symlink() {
-            continue;
-        }
         hops += 1;
         if hops > 40 {
             return false;
         }
-        let Ok(target) = std::fs::read_link(&here) else {
+        let Some(target) = target else {
             return false;
         };
-        if target.is_absolute() {
+        // A root or a drive (`/x`, `C:x`, `\\host`) is never inside.
+        if target
+            .components()
+            .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+        {
             return false;
         }
         at.pop();
@@ -1053,6 +1080,8 @@ pub(crate) fn unpack_tar_bytes(
             None => Ok(budget.bytes),
         }
     });
+    // Windows can't remove a folder while a handle to it is open.
+    drop(root);
     if unpacked.is_err() {
         let _ = std::fs::remove_dir_all(dest);
     }
@@ -1217,8 +1246,15 @@ fn unpack_with(
 
 /// The links, checked once the whole tree is there; the bytes unpacked.
 fn finish_links(dest: &Path, budget: Budget) -> Result<u64, String> {
+    #[cfg(unix)]
+    let inside = |link: &Path| resolves_inside(dest, link);
+    #[cfg(windows)]
+    let inside = |link: &Path| {
+        let _ = dest;
+        resolves_inside(&budget.link_targets, link)
+    };
     for link in &budget.links {
-        if !resolves_inside(dest, link) {
+        if !inside(link) {
             return Err(format!(
                 "{}: a link that leaves the folder through another link",
                 link.display()
@@ -2423,31 +2459,34 @@ mod tests {
     #[test]
     fn a_tools_folder_setting_expands_home_and_variables() {
         let var = |name: &str| match name {
-            "HOME" => Some("/home/me".to_string()),
             "SCRATCH" => Some("/scratch/users/me".to_string()),
             _ => None,
         };
+        let home = Some(Path::new("/home/me"));
         assert_eq!(
-            expand_dir("~/tools", var).unwrap(),
+            expand_dir("~/tools", home, var).unwrap(),
             PathBuf::from("/home/me/tools")
         );
+        assert!(expand_dir("~/tools", None, var).is_err());
         assert_eq!(
-            expand_dir("$SCRATCH/chimaera-tools", var).unwrap(),
+            expand_dir("$SCRATCH/chimaera-tools", home, var).unwrap(),
             PathBuf::from("/scratch/users/me/chimaera-tools")
         );
         assert_eq!(
-            expand_dir("${SCRATCH}/t", var).unwrap(),
+            expand_dir("${SCRATCH}/t", home, var).unwrap(),
             PathBuf::from("/scratch/users/me/t")
         );
         assert_eq!(
-            expand_dir("/opt/tools", var).unwrap(),
+            expand_dir("/opt/tools", home, var).unwrap(),
             PathBuf::from("/opt/tools")
         );
-        assert!(expand_dir("$GROUP_HOME/t", var)
+        assert!(expand_dir("$GROUP_HOME/t", home, var)
             .unwrap_err()
             .contains("GROUP_HOME"));
-        assert!(expand_dir("tools", var).unwrap_err().contains("absolute"));
-        assert!(expand_dir("${SCRATCH/t", var).is_err());
+        assert!(expand_dir("tools", home, var)
+            .unwrap_err()
+            .contains("absolute"));
+        assert!(expand_dir("${SCRATCH/t", home, var).is_err());
     }
 
     #[cfg(unix)]
@@ -3153,10 +3192,48 @@ mod tests {
                 tar_of(&[("p", tar::EntryType::Fifo, b"", "")]),
                 "Fifo",
             ),
+            (
+                "stream",
+                tar_of(&[("bin:x", tar::EntryType::Regular, b"x", "")]),
+                "can't hold",
+            ),
+            (
+                "trailing-dot",
+                tar_of(&[("bin./x", tar::EntryType::Regular, b"x", "")]),
+                "can't hold",
+            ),
+            // Each link is inside read alone; the chain leaves, as Unix
+            // finds by following the links it made.
+            (
+                "link-chain",
+                tar_of(&[
+                    ("d/", tar::EntryType::Directory, b"", ""),
+                    ("d/e", tar::EntryType::Symlink, b"", ".."),
+                    ("f", tar::EntryType::Symlink, b"", "d/e/../.."),
+                ]),
+                "through another link",
+            ),
+            (
+                "link-twice",
+                tar_of(&[
+                    ("a", tar::EntryType::Symlink, b"", "b"),
+                    ("a", tar::EntryType::Symlink, b"", "c"),
+                ]),
+                "already in the archive",
+            ),
         ] {
             let err = unpack_bytes(&bytes, label).unwrap_err();
             assert!(err.contains(why), "{label}: {err}");
         }
+        // A web bundle refuses a link anywhere, as on Unix.
+        let bundle = tar_of(&[
+            ("index.html", tar::EntryType::Regular, b"<p>", ""),
+            ("alias.html", tar::EntryType::Symlink, b"", "index.html"),
+        ]);
+        let web = temp("win-web").join("bundle");
+        let err = unpack_tar_bytes(&bundle, &web, 1 << 20, 10).unwrap_err();
+        assert!(err.contains("a web bundle holds files"), "{err}");
+        assert!(!web.exists());
         let zip = zip_of(&[
             ("bin/tool.cmd", b"@echo hi", 0o100755),
             ("bin/alias", b"tool.cmd", 0o120777),
@@ -3219,10 +3296,15 @@ mod tests {
             assert!(current(&dir).is_none(), "{escape}");
         }
         assert!(free_bytes(&dir).is_some_and(|b| b > 0));
-        let home = |name: &str| (name == "USERPROFILE").then(|| r"C:\Users\me".to_string());
+        // `HOME` (Git Bash often sets it, as `/c/Users/me`) is not the home.
+        let var = |name: &str| (name == "HOME").then(|| "/c/Users/me".to_string());
         assert_eq!(
-            expand_dir("~/tools", home).unwrap(),
+            expand_dir("~/tools", Some(Path::new(r"C:\Users\me")), var).unwrap(),
             PathBuf::from(r"C:\Users\me/tools")
+        );
+        assert_eq!(
+            expand_dir(r"~\tools", Some(Path::new(r"C:\Users\me")), var).unwrap(),
+            PathBuf::from(r"C:\Users\me\tools")
         );
     }
 

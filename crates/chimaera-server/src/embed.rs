@@ -252,7 +252,7 @@ pub(crate) fn percent_decode(s: &str) -> String {
 /// `~`), else joined onto each base in order; a root-relative `/x` that
 /// misses is tried under the workspace root.
 ///
-/// Every lookup passes [`crate::fs::ladder_may_touch`] first: a document or
+/// Every lookup passes [`chimaera_core::paths::may_touch`] first: a document or
 /// an agent reply names the target, and the renderers ask as soon as it is
 /// shown, so on Windows a share on a server neither the bases nor the
 /// workspace stand on (`\\srv\s\x`, `file:////srv/s/x`, `\\srv@80\…`) is
@@ -261,7 +261,7 @@ fn resolve(target: &str, bases: &[PathBuf], root: Option<&Path>) -> Option<PathB
     let mut near = bases.to_vec();
     near.extend(root.map(Path::to_path_buf));
     let look = |path: PathBuf| -> Option<PathBuf> {
-        if !crate::fs::ladder_may_touch(&path, &near) {
+        if !chimaera_core::paths::may_touch(&path, &near) {
             return None;
         }
         lookup(&path)
@@ -839,10 +839,18 @@ mod tests {
             attempted(r"\\localhost\C$\x\a.png", &["C:/w"], None),
             ["//localhost/C$/x/a.png"]
         );
+        // WSL's server only from a base on it (a lookup can boot a distro).
         assert_eq!(
             attempted(r"\\wsl.localhost\Ubuntu\home\a.png", &["C:/w"], None),
-            ["//wsl.localhost/Ubuntu/home/a.png"]
+            [] as [String; 0]
         );
+        assert!(attempted(
+            r"\\wsl.localhost\Ubuntu\home\a.png",
+            &["//wsl.localhost/Ubuntu/w"],
+            None
+        )
+        .iter()
+        .any(|p| p == "//wsl.localhost/Ubuntu/home/a.png"));
     }
 
     /// Off Windows nothing changes: a backslash is a file-name byte, and

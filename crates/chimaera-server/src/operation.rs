@@ -146,18 +146,7 @@ impl<P: Progress> Operation<P> {
         let mut lines = lock(&self.lines).take();
         let mut reads = Some(reads);
         let exit = {
-            // The reader handle stays in `reads` (borrowed, never moved): a
-            // cancel that drops this future mid-drain must still find it, to
-            // give the pipes their grace before the group is killed.
-            let wait = async {
-                if let OutputEnd::Drained = run.output {
-                    if let Some(handle) = reads.as_mut() {
-                        let _ = handle.await;
-                    }
-                    reads = None;
-                }
-                child.wait().await
-            };
+            let wait = child.wait();
             tokio::pin!(wait);
             let stopped = async {
                 if !*cancel.borrow() {
@@ -198,8 +187,8 @@ impl<P: Progress> Operation<P> {
                     // grace past the exit, and its last words (a failure's
                     // cause) come in that window: wait for the end, bounded.
                     settle_reads(&mut reads, CONSOLE_END).await;
-                } else if let OutputEnd::Grace(grace) = run.output {
-                    settle_reads(&mut reads, grace).await;
+                } else {
+                    settle_reads(&mut reads, run.output_grace).await;
                 }
                 Exit::Exited(code)
             }
@@ -236,8 +225,7 @@ impl<P: Progress> Operation<P> {
 
     /// Start `run`'s process with the stdio its [`Stdin`] asks for, in its
     /// own kill tree, and its output already being read on a task of its
-    /// own (so a chunk never waits on the exit, whichever `OutputEnd` the
-    /// operation chose).
+    /// own (so a chunk never waits on the exit).
     fn spawn(
         self: &Arc<Self>,
         run: &mut Run,
@@ -621,7 +609,11 @@ pub(crate) struct Run {
     pub(crate) command: tokio::process::Command,
     pub(crate) stdin: Stdin,
     pub(crate) deadline: Duration,
-    pub(crate) output: OutputEnd,
+    /// The operation's result is read as soon as the leader exits, its pipes
+    /// given this long to land what they still hold: the verdict comes from
+    /// elsewhere (a status command), and a helper the process left holding
+    /// stdout must not turn a success into a deadline failure.
+    pub(crate) output_grace: Duration,
 }
 
 pub(crate) enum Stdin {
@@ -666,21 +658,6 @@ fn stdin_terminal() -> io::Result<(std::fs::File, std::os::fd::OwnedFd)> {
 #[cfg(not(unix))]
 fn stdin_terminal() -> io::Result<(std::fs::File, std::fs::File)> {
     Err(io::ErrorKind::Unsupported.into())
-}
-
-/// When the operation's result is read.
-pub(crate) enum OutputEnd {
-    /// Once the pipes close: the output IS the result (an installer script),
-    /// and the leader stays unreaped while descendants hold them, so a
-    /// cancel cannot signal a recycled group id.
-    // Unused since managed installs moved into the daemon (`runtimes::install`).
-    #[allow(dead_code)]
-    Drained,
-    /// As soon as the leader exits, the pipes given this long to land what
-    /// they still hold: the verdict comes from elsewhere (a status command),
-    /// and a helper the process left holding stdout must not turn a success
-    /// into a deadline failure.
-    Grace(Duration),
 }
 
 pub(crate) enum Exit {

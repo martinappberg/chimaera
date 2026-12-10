@@ -565,6 +565,18 @@ async fn login_env_cached(
     Ok(env)
 }
 
+/// Whether a Windows job gets the daemon's variable `name`. Windows' own
+/// names are not all identifiers (`ProgramFiles(x86)`,
+/// `CommonProgramFiles(x86)`), so only the per-drive `=C:` entries, the
+/// daemon's markers and the launcher context go.
+#[cfg(windows)]
+fn windows_job_keeps(name: &str, launcher: &[String]) -> bool {
+    !name.is_empty()
+        && !name.starts_with('=')
+        && !name.to_ascii_uppercase().starts_with("CHIMAERA_")
+        && !launcher.iter().any(|n| n.eq_ignore_ascii_case(name))
+}
+
 /// Windows has no login shell to ask: the daemon's own environment is the
 /// one its terminals and agents get, with what the PowerShell prelude set
 /// laid over it, so it is a job's too. A prelude that did not apply is an
@@ -578,12 +590,7 @@ async fn capture_env(
 ) -> Result<Vec<(String, String)>, String> {
     let launcher = crate::api::launcher_context_env();
     let mut env: Vec<(String, String)> = std::env::vars()
-        .filter(|(k, _)| {
-            !k.is_empty()
-                && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                && !k.to_ascii_uppercase().starts_with("CHIMAERA_")
-                && !launcher.iter().any(|n| n.eq_ignore_ascii_case(k))
-        })
+        .filter(|(k, _)| windows_job_keeps(k, &launcher))
         // One spelling: Windows names it `Path`, the job code looks up `PATH`.
         .map(|(k, v)| {
             if k.eq_ignore_ascii_case("PATH") {
@@ -597,8 +604,9 @@ async fn capture_env(
         return Err("the daemon has no environment".into());
     }
     let prelude = crate::agent_probe::ProbePrelude::write(state, ws).await;
-    if let Some(path) = prelude.path() {
-        let applied = crate::environment::applied_prelude(path)
+    if prelude.path().is_some() {
+        let applied = prelude
+            .applied()
             .ok_or("the environment prelude did not apply (the daemon log says why)")?;
         applied.apply_to(&mut env);
     }
@@ -748,6 +756,21 @@ fn on_path(name: &str, path: &str) -> Option<PathBuf> {
     chimaera_core::paths::find_on_path(name, Some(&absolute))
 }
 
+/// A program's `also` folders as one search list in this host's PATH form
+/// (`;` on Windows, `:` elsewhere), for [`on_path`]. A folder that holds the
+/// separator can't be in such a list and is left out. None when none is left.
+fn also_path(also: &[String]) -> Option<String> {
+    let dirs: Vec<PathBuf> = also
+        .iter()
+        .filter_map(|d| super::platform::also_dir(d))
+        .filter(|d| std::env::join_paths([d]).is_ok())
+        .collect();
+    if dirs.is_empty() {
+        return None;
+    }
+    std::env::join_paths(dirs).ok()?.into_string().ok()
+}
+
 /// `bin` first on `path`, a whole PATH value kept as it is.
 fn prepend_path(bin: &Path, path: &str) -> String {
     let separator = if cfg!(windows) { ';' } else { ':' };
@@ -790,20 +813,13 @@ async fn resolve(
         return Ok((exe, None));
     }
     // Where an installer that leaves the PATH alone puts it.
-    let also: Vec<String> = m
+    if let Some(dirs) = m
         .programs
         .iter()
         .find(|p| p.name == program)
-        .map(|p| {
-            p.also
-                .iter()
-                .filter_map(|d| super::platform::also_dir(d))
-                .map(|d| d.display().to_string())
-                .collect()
-        })
-        .unwrap_or_default();
-    if !also.is_empty() {
-        let (name, dirs) = (program.to_string(), also.join(":"));
+        .and_then(|p| also_path(&p.also))
+    {
+        let name = program.to_string();
         let found = tokio::task::spawn_blocking(move || on_path(&name, &dirs))
             .await
             .ok()
@@ -1246,10 +1262,14 @@ async fn run_process(
             .is_ok()
         });
         // A job the host can neither stop as a whole nor bound never runs.
-        let started = limited
-            && child
-                .id()
-                .is_some_and(|pid| crate::win_start::resume(pid).is_ok());
+        // The resume walks a snapshot of every thread on the machine: off
+        // the reactor.
+        let started = match child.id().filter(|_| limited) {
+            Some(pid) => tokio::task::spawn_blocking(move || crate::win_start::resume(pid))
+                .await
+                .is_ok_and(|resumed| resumed.is_ok()),
+            None => false,
+        };
         if !started {
             let _ = child.start_kill();
             let _ = child.wait().await;
@@ -1277,11 +1297,9 @@ async fn run_process(
     }
     tasks.push(copy_capped(child.stdout.take(), out_file));
     tasks.push(copy_capped(child.stderr.take(), err_file));
-    let terminate = || {
-        if let Some(g) = &group {
-            g.terminate();
-        }
-    };
+    // Whether the tree was asked to stop: never on Windows, which has no
+    // polite signal for it.
+    let terminate = || group.as_ref().is_some_and(|g| g.terminate());
     let kill = || {
         if let Some(g) = &group {
             g.kill();
@@ -1299,11 +1317,16 @@ async fn run_process(
     let status = match status {
         Some(s) => Some(s),
         None => {
-            // Windows: no SIGTERM, so the grace is only a chance to finish.
-            terminate();
-            match tokio::time::timeout(TERM_GRACE, child.wait()).await {
-                Ok(s) => s.ok(),
-                Err(_) => {
+            // A tree that was not asked (Windows) gets no grace: nothing
+            // would tell it to finish, and it holds one of the job slots.
+            let ended = if terminate() {
+                tokio::time::timeout(TERM_GRACE, child.wait()).await.ok()
+            } else {
+                None
+            };
+            match ended {
+                Some(s) => s.ok(),
+                None => {
                     kill();
                     child.wait().await.ok()
                 }
@@ -1572,6 +1595,57 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_job_keeps_the_systems_own_names() {
+        let launcher = ["CHIMAERA_SESSION".to_string(), "TERM_PROGRAM".to_string()];
+        for kept in [
+            "ProgramFiles(x86)",
+            "CommonProgramFiles(x86)",
+            "Path",
+            "TEMP",
+        ] {
+            assert!(windows_job_keeps(kept, &launcher), "{kept}");
+        }
+        for dropped in ["", "=C:", "CHIMAERA_HOME", "chimaera_x", "term_program"] {
+            assert!(!windows_job_keeps(dropped, &launcher), "{dropped}");
+        }
+    }
+
+    /// Windows: two `also` folders make one `;` list the search splits
+    /// again, so the program in the second is found; a `/` folder (no
+    /// drive) and a UNC one are never looked at.
+    #[cfg(windows)]
+    #[test]
+    fn a_program_is_found_in_its_second_usual_folder() {
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-also-{}-{}",
+            std::process::id(),
+            &chimaera_core::generate_token()[..8]
+        ));
+        let (first, second) = (dir.join("first"), dir.join("second"));
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(second.join("prog.exe"), b"MZ").unwrap();
+        let also = [
+            first.display().to_string(),
+            "/opt/nowhere".to_string(),
+            second.display().to_string(),
+        ];
+        let list = also_path(&also).unwrap();
+        assert_eq!(std::env::split_paths(&list).count(), 2, "{list}");
+        let found = on_path("prog", &list).unwrap();
+        assert!(
+            found.parent() == Some(second.as_path()) && found.ends_with("prog.exe"),
+            "{found:?}"
+        );
+        assert!(super::super::platform::also_dir(r"/\host\share\bin").is_none());
+        assert!(super::super::platform::also_dir("//host/share/bin").is_none());
+        assert!(super::super::platform::also_dir("/opt/x").is_none());
+        let home = super::super::platform::also_dir("~/AppData/Local/X").unwrap();
+        assert!(home.is_absolute(), "{home:?}");
+    }
+
     #[test]
     fn env_names_and_the_hosts_own() {
         assert!(valid_env_name("TEXINPUTS"));
@@ -1771,11 +1845,18 @@ mod tests {
         };
         assert!(chimaera_core::proc::pid_alive(grandchild));
         assert!(slot.lock().unwrap().is_some(), "kill_all can reach it");
+        let asked = Instant::now();
         cancel.notify_one();
         let outcome = tokio::time::timeout(TERM_GRACE + Duration::from_secs(20), run)
             .await
             .expect("the cancel ends the job");
         assert!(outcome.cancelled);
+        // Nothing asks a Windows job to finish, so there is no grace to wait.
+        assert!(
+            asked.elapsed() < TERM_GRACE,
+            "the stop waited {:?}",
+            asked.elapsed()
+        );
         assert!(
             slot.lock().unwrap().is_none(),
             "the job handle was released"

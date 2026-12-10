@@ -36,7 +36,7 @@ use serde_json::{json, Value};
 
 use crate::{
     agents::AgentKind,
-    operation::{self, CancelRefused, Exit, OutputEnd, Phase, Run, Stdin},
+    operation::{self, CancelRefused, Exit, Phase, Run, Stdin},
     AppState,
 };
 
@@ -327,7 +327,7 @@ impl StepRun<'_> {
                 ),
                 stdin: Stdin::Closed,
                 deadline: left,
-                output: OutputEnd::Grace(PIPE_GRACE),
+                output_grace: PIPE_GRACE,
             })
             .await
     }
@@ -506,7 +506,7 @@ pub(crate) async fn start(state: Arc<AppState>, s: Start) -> Response {
                     command: operation::command(&argv, &cwd, env, env_remove),
                     stdin: Stdin::Closed,
                     deadline,
-                    output: OutputEnd::Grace(PIPE_GRACE),
+                    output_grace: PIPE_GRACE,
                 })
                 .await
             }

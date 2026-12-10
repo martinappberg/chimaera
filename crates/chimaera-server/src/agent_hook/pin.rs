@@ -7,8 +7,7 @@
 //! remote host's or cluster's shared `~/.chimaera/bin/chimaera` is replaced
 //! by every connect from a machine on another version, older ones included.
 //! A build from before `agent-hook` existed fails every repaint and every
-//! SessionStart; one from before `--passthrough-file` drops the user's own
-//! status line. The copy here is this build for as long as anything uses it.
+//! SessionStart. The copy here is this build for as long as anything uses it.
 //!
 //! - **Placing it.** A hard link where the filesystem allows one (no bytes
 //!   copied, nothing held but the old inode once the shared path moves on),
@@ -17,8 +16,15 @@
 //!   Linux's `protected_hardlinks` on a file someone else owns). Either lands
 //!   under a temporary name and is renamed into place, so nobody ever runs a
 //!   half-written file. The result must run and say it is this build
-//!   (`agent-hook build-id`) before a command names it; otherwise sessions
-//!   name the daemon's own path, as before.
+//!   (`agent-hook build-id`) before a command names it; until then, and if
+//!   it never does, sessions name the daemon's own path. That check runs in
+//!   the background: the daemon serves meanwhile.
+//! - **Not for development builds.** A debug build, or an executable under
+//!   a cargo target folder (one holding cargo's `CACHEDIR.TAG`), is never
+//!   pinned: each commit's rebuild is another build id, and a pin of every
+//!   one would keep hundreds of megabytes per commit beside a worktree.
+//!   Its sessions name the executable's own path; old builds are swept all
+//!   the same.
 //! - **In use.** Each daemon touches its build's `used` stamp at start and
 //!   at least hourly while it runs (sessions live inside their daemon), and
 //!   puts its copy back if something removed it. Several daemons on one
@@ -48,11 +54,13 @@ const TEMP_PREFIX: &str = ".pin-";
 const GONE_PREFIX: &str = ".gone-";
 
 /// How long a build's stamp stands still before a sweep removes it. Every
-/// live daemon touches its own hourly, so only a build no daemon has run
-/// for this long goes: generous, for an agent that outlived its daemon or a
-/// host asleep for days. The disk it holds is one executable per build, and
-/// none while the shared path still names it (a hard link).
-pub(super) const UNUSED_FOR: Duration = Duration::from_secs(14 * 24 * 3600);
+/// live daemon touches its own hourly and sessions don't outlive their
+/// daemon, so a build no daemon ran for two days protects nothing; the
+/// margin is for a host that slept. Short, since each build it keeps is a
+/// whole executable once the shared path names a newer one, and a home
+/// that gets a release a day (a cluster's quota'd home) would keep one per
+/// day of this.
+pub(super) const UNUSED_FOR: Duration = Duration::from_secs(2 * 24 * 3600);
 
 /// How often a live daemon moves its stamp (a write on a shared
 /// filesystem, so not every check).
@@ -387,7 +395,7 @@ fn sweep_temps(dir: &Path, now: SystemTime) {
 
 /// Whether `exe` starts and says it is this build (`agent-hook build-id`),
 /// within [`PROBE_LIMIT`].
-fn runs_as_this_build(exe: &Path) -> bool {
+pub(crate) fn runs_as_this_build(exe: &Path) -> bool {
     use std::io::Read;
     use std::process::Stdio;
     let mut command = chimaera_core::proc::command(exe);
@@ -420,36 +428,55 @@ fn runs_as_this_build(exe: &Path) -> bool {
     said.trim() == chimaera_core::BUILD_ID
 }
 
-/// At daemon start: pin this build for the commands sessions will be
-/// written with, then keep it and sweep old builds in the background. On
-/// any failure the commands name the daemon's own path, as before (logged).
-pub(crate) async fn start() {
+/// Whether an executable at `exe` of a build with `debug_assertions` as
+/// given is pinned: never a debug build, never one a cargo build left in
+/// its target folder ([`under_cargo_target`]).
+fn pinnable(exe: &Path, debug_assertions: bool) -> bool {
+    !debug_assertions && !under_cargo_target(exe)
+}
+
+/// Whether `exe` sits under a cargo target folder: some folder above it
+/// holds the `CACHEDIR.TAG` cargo writes there (whatever the folder is
+/// named, `CARGO_TARGET_DIR` included).
+fn under_cargo_target(exe: &Path) -> bool {
+    use std::io::Read;
+    exe.ancestors().skip(1).any(|dir| {
+        let mut text = String::new();
+        File::open(dir.join("CACHEDIR.TAG"))
+            .and_then(|file| file.take(512).read_to_string(&mut text))
+            .is_ok_and(|_| text.contains("created by cargo"))
+    })
+}
+
+/// At daemon start, in the background: pin this build for the commands
+/// sessions are written with, then keep it, and sweep old builds. The daemon
+/// serves meanwhile; until the copy has proved itself, and on any failure,
+/// the commands name the daemon's own path (logged once).
+pub(crate) fn start() {
     let Some(live) = super::live_exe().map(Path::to_path_buf) else {
         return;
     };
-    let root = chimaera_core::builds_dir();
-    let placed = {
-        let root = root.clone();
-        tokio::task::spawn_blocking(move || -> io::Result<(OwnExe, io::Result<PathBuf>)> {
-            let own = OwnExe::current(&live)?;
-            let pinned = pin(&root, chimaera_core::BUILD_ID, &own, &runs_as_this_build);
-            Ok((own, pinned))
-        })
-        .await
-    };
-    let own = match placed {
-        Ok(Ok((own, pinned))) => {
-            settle(pinned);
-            Arc::new(own)
-        }
-        Ok(Err(error)) => {
-            tracing::warn!(%error, "own executable unreadable: hooks name its path");
-            return;
-        }
-        Err(_) => return,
-    };
     tokio::spawn(async move {
+        let root = chimaera_core::builds_dir();
+        let opened = tokio::task::spawn_blocking(move || {
+            if !pinnable(&live, cfg!(debug_assertions)) {
+                tracing::info!("a development build: hooks name the executable's own path");
+                return None;
+            }
+            match OwnExe::current(&live) {
+                Ok(own) => Some(Arc::new(own)),
+                Err(error) => {
+                    tracing::warn!(%error, "own executable unreadable: hooks name its path");
+                    None
+                }
+            }
+        })
+        .await;
+        let Ok(own) = opened else {
+            return;
+        };
         let mut last_sweep: Option<Instant> = None;
+        let mut said_why = false;
         loop {
             let sweep_now = last_sweep.is_none_or(|at| at.elapsed() >= SWEEP_EVERY);
             if sweep_now {
@@ -462,13 +489,15 @@ pub(crate) async fn start() {
                 let build = chimaera_core::BUILD_ID;
                 // Unpinned, only a copy that is checked again may be named:
                 // `keep` takes the file that is there as it is.
-                let kept = if pinned {
-                    keep(&root, build, &own, &runs_as_this_build, now)
-                } else {
-                    pin(&root, build, &own, &runs_as_this_build)
-                };
+                let kept = own.map(|own| {
+                    if pinned {
+                        keep(&root, build, &own, &runs_as_this_build, now)
+                    } else {
+                        pin(&root, build, &own, &runs_as_this_build)
+                    }
+                });
                 if sweep_now {
-                    let removed = sweep(&root, chimaera_core::BUILD_ID, now);
+                    let removed = sweep(&root, build, now);
                     if !removed.is_empty() {
                         tracing::info!(builds = ?removed, "removed builds no daemon used lately");
                     }
@@ -476,12 +505,14 @@ pub(crate) async fn start() {
                 kept
             })
             .await;
-            // A start that could not pin said why once; a later success
-            // is news.
-            if let Ok(Ok(path)) = kept {
-                if !pinned {
-                    settle(Ok(path));
+            // A pin that failed says why once; a later success is news.
+            match kept {
+                Ok(Some(Ok(path))) if !pinned => settle(Ok(path)),
+                Ok(Some(Err(error))) if !pinned && !said_why => {
+                    said_why = true;
+                    settle(Err(error));
                 }
+                _ => {}
             }
             tokio::time::sleep(CHECK_EVERY).await;
         }

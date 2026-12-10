@@ -340,8 +340,16 @@ impl ProbeState {
 }
 
 /// One probe's Environment prelude file. It lives exactly as long as the
-/// probe; removal is best effort and never on the reactor.
-pub(crate) struct ProbePrelude(Option<PathBuf>);
+/// probe; removal is best effort and never on the reactor. On Windows it
+/// also holds what running the file set, for the probe's commands.
+pub(crate) struct ProbePrelude {
+    path: Option<PathBuf>,
+    /// What the prelude (and the PowerShell profiles before it) set; None
+    /// when it did not apply, which is what the probe then gets: it is not
+    /// run again under another key.
+    #[cfg(windows)]
+    applied: Option<Arc<crate::environment::PreludeEnv>>,
+}
 
 impl ProbePrelude {
     /// `workspace` None = the host scope alone. A failed write is "no
@@ -352,20 +360,21 @@ impl ProbePrelude {
         // The guard is made where the file is: if this future is dropped
         // before the write lands, the finished task's output (the guard) is
         // dropped with it, and the file goes.
-        let prelude = tokio::task::spawn_blocking(move || {
-            ProbePrelude(crate::environment::materialize_probe_prelude(
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut prelude = tokio::task::spawn_blocking(move || {
+            ProbePrelude::at(crate::environment::materialize_probe_prelude(
                 &state,
                 workspace.as_deref(),
             ))
         })
         .await
-        .unwrap_or(ProbePrelude(None));
+        .unwrap_or_else(|_| ProbePrelude::none());
         // Windows runs it here, once per prelude text (reused after), for
         // `base_command` to lay over each command. Dropped mid-run, the
-        // guard forgets what was registered and removes the file.
+        // guard removes the file.
         #[cfg(windows)]
         if let Some(path) = prelude.path() {
-            crate::environment::apply_probe_prelude(path).await;
+            prelude.applied = crate::environment::run_probe_prelude(path).await;
         }
         // Every probe holds one of these before it builds its command, so
         // this is where the login shell's environment is made ready for
@@ -374,23 +383,49 @@ impl ProbePrelude {
         prelude
     }
 
+    fn at(path: Option<PathBuf>) -> Self {
+        ProbePrelude {
+            path,
+            #[cfg(windows)]
+            applied: None,
+        }
+    }
+
     /// No prelude file: a probe whose environment is reused needs none.
     pub(crate) fn none() -> Self {
-        ProbePrelude(None)
+        ProbePrelude::at(None)
     }
 
     pub(crate) fn path(&self) -> Option<&Path> {
-        self.0.as_deref()
+        self.path.as_deref()
+    }
+
+    /// What the prelude set (Windows), None when there is no file or it did
+    /// not apply.
+    #[cfg(windows)]
+    pub(crate) fn applied(&self) -> Option<&Arc<crate::environment::PreludeEnv>> {
+        self.applied.as_ref()
+    }
+
+    /// Lay what the prelude set over a spawn's additions `env`, as
+    /// `environment::overlay_prelude` does for a session, without running
+    /// the file again (Windows). Unix: nothing to do, the spawn's login
+    /// shell sources the file `CHIMAERA_PRELUDE` names.
+    pub(crate) fn overlay(&self, env: &mut Vec<(String, String)>) {
+        #[cfg(windows)]
+        if let Some(applied) = &self.applied {
+            applied.overlay(env, &std::env::var("PATH").unwrap_or_default());
+        }
+        #[cfg(not(windows))]
+        let _ = env;
     }
 }
 
 impl Drop for ProbePrelude {
     fn drop(&mut self) {
-        let Some(path) = self.0.take() else {
+        let Some(path) = self.path.take() else {
             return;
         };
-        #[cfg(windows)]
-        crate::environment::forget_applied(&path);
         match tokio::runtime::Handle::try_current() {
             Ok(rt) => {
                 rt.spawn_blocking(move || crate::environment::remove_prelude_path(&path));
@@ -409,7 +444,7 @@ pub(crate) fn wrapped(bin: &Path, args: &[&str]) -> Vec<String> {
 pub(crate) fn base_command(
     argv: &[String],
     cwd: Option<&Path>,
-    prelude: Option<&Path>,
+    prelude: Option<&ProbePrelude>,
 ) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::from(chimaera_core::proc::command(&argv[0]));
     cmd.args(&argv[1..])
@@ -428,6 +463,7 @@ pub(crate) fn base_command(
     // Windows: what the prelude set, captured when the `ProbePrelude` was
     // written; nothing there sources the file.
     let mut env: Vec<(String, String)> = prelude
+        .and_then(ProbePrelude::path)
         .filter(|_| cfg!(unix))
         .map(|path| ("CHIMAERA_PRELUDE".to_string(), path.display().to_string()))
         .into_iter()
@@ -436,9 +472,8 @@ pub(crate) fn base_command(
     // The same rc exports a chat gets (`CLAUDE_CONFIG_DIR`, a proxy): a probe
     // that read a different environment would answer for a different install.
     crate::shell_env::overlay_current(&mut env);
-    #[cfg(windows)]
-    if let Some(applied) = prelude.and_then(crate::environment::applied_prelude) {
-        applied.overlay(&mut env, &std::env::var("PATH").unwrap_or_default());
+    if let Some(prelude) = prelude {
+        prelude.overlay(&mut env);
     }
     for name in crate::api::spawn_env_remove(&env) {
         cmd.env_remove(name);
@@ -546,7 +581,6 @@ async fn run_until(mut cmd: tokio::process::Command, limit: Duration, login_shel
     // children are the calls (see `GroupKill`).
     own_tree(&mut cmd);
     // A detached daemon's ignored SIGHUP would make the hang-up a no-op.
-    #[cfg(unix)]
     if login_shell {
         crate::launcher::default_signals(&mut cmd);
     }
@@ -558,9 +592,7 @@ async fn run_until(mut cmd: tokio::process::Command, limit: Duration, login_shel
         }
     };
     // Declared after `child`, so on an abandoned probe they drop first; only
-    // one of them holds the group. Windows starts no login shell
-    // (`probe_env`), so a batch there is always killed outright.
-    #[cfg(unix)]
+    // one of them holds the group.
     let (kill, shell) = if login_shell {
         let pid = child.id().map(|pid| nix::unistd::Pid::from_raw(pid as i32));
         (GroupKill(None), crate::launcher::ShellProbeGroup(pid))
@@ -570,8 +602,6 @@ async fn run_until(mut cmd: tokio::process::Command, limit: Duration, login_shel
             crate::launcher::ShellProbeGroup(None),
         )
     };
-    #[cfg(not(unix))]
-    let kill = GroupKill::of(&child);
     let Some(mut stdout) = child.stdout.take() else {
         return String::new();
     };
@@ -580,19 +610,11 @@ async fn run_until(mut cmd: tokio::process::Command, limit: Duration, login_shel
     let mut chunk = vec![0u8; 64 * 1024];
     // `read` is cancel-safe: the deadline never loses bytes already read.
     let mut ended = read_until(&mut stdout, &mut out, &mut chunk, deadline).await;
-    #[cfg(unix)]
     let child = if login_shell {
         // Reaped by its own task after the grace; no caller waits on it.
         crate::launcher::end_shell_group(shell, child);
         None
     } else {
-        drop(kill);
-        let _ = child.start_kill();
-        Some(child)
-    };
-    #[cfg(not(unix))]
-    let child = {
-        let _ = login_shell;
         drop(kill);
         let _ = child.start_kill();
         Some(child)
@@ -653,7 +675,7 @@ struct CodexRpc {
 }
 
 impl CodexRpc {
-    async fn open(bin: &Path, cwd: &Path, prelude: Option<&Path>) -> Result<Self, String> {
+    async fn open(bin: &Path, cwd: &Path, prelude: Option<&ProbePrelude>) -> Result<Self, String> {
         let argv = wrapped(bin, &["app-server"]);
         Self::start(base_command(&argv, Some(cwd), prelude)).await
     }
@@ -890,21 +912,30 @@ async fn claude_details(
     }
     #[cfg(windows)]
     {
-        // No POSIX shell to batch them in: one call after another, under
-        // the same overall deadline.
-        let _ = batches;
+        use futures::stream::StreamExt as _;
+        // No POSIX shell to batch them in: one CLI per id, `batches` of them
+        // at a time (as many as Unix runs shells), in ask order, all under
+        // the same overall deadline. Each `run_bounded` owns its process
+        // (killed on drop), so one past the deadline is ended.
         let deadline = Instant::now() + DETAILS_TIMEOUT;
-        let mut sections = Vec::with_capacity(ids.len());
-        for id in ids {
-            let left = deadline.saturating_duration_since(Instant::now());
-            let cmd = launch.cli(bin, &["plugin", "details", id], Some(root));
-            let text = tokio::time::timeout(left, run_bounded(cmd, "claude plugin details"))
-                .await
-                .ok()
-                .and_then(Result::ok);
-            sections.push(text);
-        }
-        sections
+        // Built up front, not in a `Stream::map` closure: a closure over
+        // borrowed ids makes the boxed probe future fail the `Send` check
+        // (a higher-ranked lifetime the compiler can't name).
+        let asks: Vec<_> = ids
+            .iter()
+            .map(|&id| async move {
+                let left = deadline.saturating_duration_since(Instant::now());
+                let cmd = launch.cli(bin, &["plugin", "details", id], Some(root));
+                tokio::time::timeout(left, run_bounded(cmd, "claude plugin details"))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+            })
+            .collect();
+        futures::stream::iter(asks)
+            .buffered(batches.max(1))
+            .collect()
+            .await
     }
     #[cfg(unix)]
     {
@@ -1575,7 +1606,7 @@ pub(crate) async fn trust_hooks(
     let _permit = gate(&state).await;
     let prelude = ProbePrelude::write(&state, Some(&id)).await;
     let result = async {
-        let mut rpc = CodexRpc::open(&bin, &root, prelude.path()).await?;
+        let mut rpc = CodexRpc::open(&bin, &root, Some(&prelude)).await?;
         let cwd = root.to_string_lossy().into_owned();
         let listed = rpc.request("hooks/list", json!({"cwds": [cwd]})).await?;
         let current: Vec<Value> = listed
@@ -2158,6 +2189,28 @@ pub(crate) async fn skills(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A probe prelude that did not apply (a sign-in's) adds nothing to a
+    /// spawn and is never run again from another folder: the overlay only
+    /// reads what the probe already holds.
+    #[cfg(windows)]
+    #[test]
+    fn a_probe_prelude_that_did_not_apply_overlays_nothing() {
+        let probe = ProbePrelude {
+            path: Some(PathBuf::from("chimaera-no-such-probe-prelude.ps1")),
+            applied: None,
+        };
+        let mut env = vec![("A".to_string(), "1".to_string())];
+        probe.overlay(&mut env);
+        assert_eq!(env, [("A".to_string(), "1".to_string())]);
+        // An inherited `CHIMAERA_PRELUDE` is removed (`get_envs` lists that
+        // as `None`); nothing may set one.
+        let cmd = base_command(&["agy".into()], None, Some(&probe));
+        assert!(cmd
+            .as_std()
+            .get_envs()
+            .all(|(k, v)| k != "CHIMAERA_PRELUDE" || v.is_none()));
+    }
 
     /// codex 0.164's `plugin/installed`, trimmed to what is read: only an
     /// installed copy's `localVersion` counts.

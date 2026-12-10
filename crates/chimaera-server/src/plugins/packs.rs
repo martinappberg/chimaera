@@ -64,7 +64,9 @@
 //!   plugin's folder. A tree is removed entry by entry beneath its own
 //!   descriptor, a link in it unlinked and never followed, never across a
 //!   mount, at most `TREE_DEPTH_MAX` folders deep (an unpacked pack is at
-//!   most `toolchain::PACK_DEPTH_MAX`).
+//!   most `toolchain::PACK_DEPTH_MAX`). Windows takes the same steps by
+//!   handle (cap-std, `win::remove_tree`); a mounted volume there is a
+//!   reparse point, removed as the link it is.
 //! - **Never run.** Nothing here executes, hands a path to a job, or mints
 //!   a ticket or route that serves the folder.
 
@@ -102,12 +104,10 @@ const ALONE_WAIT: Duration = Duration::from_secs(30);
 /// this a sweep says so in the log and takes the rest next time).
 const SCAN_MAX: usize = 4096;
 /// Names read from a folder before they are removed and it is read again.
-#[cfg(unix)]
 const REMOVE_BATCH: usize = 256;
 /// Folders deep a removal goes, one descriptor a level: twice what the
 /// unpacker lets a pack be (`toolchain::PACK_DEPTH_MAX`), so everything an
 /// install made can be removed.
-#[cfg(unix)]
 const TREE_DEPTH_MAX: usize = 64;
 /// What Remove names a pack's slot, in the plugin's folder, while its
 /// files go: never a tool's id or a slot's name (both start with a letter
@@ -484,7 +484,7 @@ fn read_blocking(t: &Target, rel: &Path, offset: u64, cap: usize) -> Result<Vec<
     }
     // The unpacker never makes a hard link: one here was planted, and may
     // name a file outside the pack.
-    if crate::fs::hard_linked(&meta) {
+    if crate::fs::file_hard_linked(&file).map_err(io)? {
         return Err(format!(
             "{}: a hard link (never read through)",
             rel.display()
@@ -865,14 +865,78 @@ fn remove_tree<P: rustix::path::Arg + Copy>(
 /// through cap-std, which confines every name to the folder it is asked of
 /// and follows no link or junction out of it. `current` is a small file
 /// naming the version (as the toolchain writes it there: a link needs
-/// privileges), swapped in one rename as the link is on Unix; a folder goes
-/// with cap-std's `remove_dir_all`, which removes a link itself rather than
-/// what it names.
+/// privileges), swapped in one rename as the link is on Unix. A folder is
+/// removed beneath the handle that holds it (`remove_tree`), as on Unix:
+/// each folder opened by its parent's handle with no link followed, a link
+/// or junction (a mounted volume included) removed as itself, at most
+/// `TREE_DEPTH_MAX` folders deep.
 #[cfg(windows)]
 mod win {
     use super::*;
+    use cap_fs_ext::DirExt;
     use cap_std::fs::Dir;
+    use std::ffi::{OsStr, OsString};
     use std::io::ErrorKind;
+
+    /// Remove `name` in `dir` and all beneath it, never through a link:
+    /// Windows' `remove_tree`. Names are read in batches before they are
+    /// removed; a batch of which nothing could be found is an error, not
+    /// another pass. Whether `name` was there.
+    fn remove_tree(dir: &Dir, name: &OsStr, depth: usize) -> std::io::Result<bool> {
+        let gone = |r: std::io::Result<()>| match r {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        };
+        let meta = match dir.symlink_metadata(name) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        if meta.file_type().is_symlink() {
+            return gone(dir.remove_file_or_symlink(name));
+        }
+        if !meta.is_dir() {
+            return gone(dir.remove_file(name));
+        }
+        if depth >= TREE_DEPTH_MAX {
+            return Err(std::io::Error::other(format!(
+                "more than {TREE_DEPTH_MAX} folders deep"
+            )));
+        }
+        let sub = match dir.open_dir_nofollow(name) {
+            Ok(sub) => sub,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let mut last: Option<Vec<OsString>> = None;
+        loop {
+            let mut batch = Vec::new();
+            for entry in sub.entries()? {
+                batch.push(entry?.file_name());
+                if batch.len() >= REMOVE_BATCH {
+                    break;
+                }
+            }
+            if batch.is_empty() {
+                break;
+            }
+            let mut removed = false;
+            for entry in &batch {
+                removed |= remove_tree(&sub, entry, depth + 1)?;
+            }
+            if !removed && last.as_ref() == Some(&batch) {
+                return Err(std::io::Error::other("a folder that can't be emptied"));
+            }
+            last = Some(batch);
+        }
+        drop(sub);
+        gone(dir.remove_dir(name))
+    }
+
+    fn remove_beneath(dir: &Dir, name: &str) -> std::io::Result<()> {
+        remove_tree(dir, OsStr::new(name), 0).map(drop)
+    }
 
     fn plugin_dir(root: &Path, plugin: &str) -> std::io::Result<Dir> {
         let root = open_root(root)?;
@@ -1015,7 +1079,7 @@ mod win {
             }
         };
         for name in aside.iter().filter(|n| plain(n, ASIDE)) {
-            if let Err(err) = dir.remove_dir_all(name) {
+            if let Err(err) = remove_beneath(&dir, name) {
                 tracing::warn!(plugin, slot, name, %err, "old data pack version not removed");
             }
         }
@@ -1047,7 +1111,7 @@ mod win {
             return Err(format!("{gone:?} is not a removed pack's folder"));
         }
         let dir = plugin_dir(root, plugin).map_err(|e| e.to_string())?;
-        dir.remove_dir_all(gone).map_err(|e| e.to_string())
+        remove_beneath(&dir, gone).map_err(|e| e.to_string())
     }
 
     pub(crate) fn sweep_gone(root: &Path, plugin: &str) {
@@ -1058,7 +1122,7 @@ mod win {
             return;
         };
         for name in found.iter().filter(|n| plain(n, GONE)) {
-            if let Err(err) = dir.remove_dir_all(name) {
+            if let Err(err) = remove_beneath(&dir, name) {
                 tracing::warn!(plugin, name, %err, "removed data pack's files not removed");
             }
         }
@@ -1259,6 +1323,104 @@ mod tests {
         assert!(read_path(&t, "svg/a.svg", 0, 10)
             .unwrap_err()
             .contains("not one chimaera made"));
+    }
+
+    /// Every platform, Windows included (its link count comes from the open
+    /// file's handle): a hard link planted in the pack is never read.
+    #[test]
+    fn a_planted_hard_link_is_never_read() {
+        let outside = temp("hard-outside");
+        std::fs::write(outside.join("secret"), b"secret").unwrap();
+        let (t, slot) = installed("hard-any");
+        std::fs::hard_link(outside.join("secret"), slot.join("1.0.0/hard")).unwrap();
+        let err = read_path(&t, "hard", 0, 10).unwrap_err();
+        assert!(err.contains("a hard link"), "{err}");
+        assert_eq!(read_path(&t, "svg/a.svg", 0, 100).unwrap(), b"<svg/>");
+    }
+
+    /// Windows: junctions need no privilege, so the link cases run here as
+    /// junctions. Reads refuse one at every component; removals take the
+    /// junction itself and never what it points at, and stay in the slot.
+    #[cfg(windows)]
+    #[test]
+    fn windows_never_reads_or_removes_through_a_junction() {
+        let outside = temp("junction-outside");
+        std::fs::create_dir_all(outside.join("deep")).unwrap();
+        std::fs::write(outside.join("deep/keep"), b"x").unwrap();
+        std::fs::create_dir_all(outside.join("1.0.0")).unwrap();
+        std::fs::write(outside.join("1.0.0/secret"), b"secret").unwrap();
+        std::fs::write(
+            outside.join("1.0.0").join(super::super::toolchain::RECORD),
+            record("any", SHA),
+        )
+        .unwrap();
+
+        // The version folder, the slot, and a folder in the pack.
+        let (t, slot) = installed("version-junction");
+        std::fs::remove_dir_all(slot.join("1.0.0")).unwrap();
+        junction::create(outside.join("1.0.0"), slot.join("1.0.0")).unwrap();
+        let err = read_path(&t, "secret", 0, 10).unwrap_err();
+        assert!(err.contains("not one chimaera made"), "{err}");
+        let (t, slot) = installed("slot-junction");
+        let moved = slot.with_file_name("elsewhere");
+        std::fs::rename(&slot, &moved).unwrap();
+        junction::create(&moved, &slot).unwrap();
+        let err = read_path(&t, "svg/a.svg", 0, 10).unwrap_err();
+        assert!(err.contains("not one chimaera made"), "{err}");
+        let (t, slot) = installed("inside-junction");
+        junction::create(outside.join("deep"), slot.join("1.0.0/dir")).unwrap();
+        assert!(read_path(&t, "dir/keep", 0, 10).is_err());
+        assert!(read_path(&t, "dir", 0, 10).is_err());
+
+        // A set-aside version with a junction planted in it; many entries,
+        // so the listing is read in batches.
+        let (t, slot) = installed("remove-junction");
+        let old = slot.join(".old-n6");
+        std::fs::create_dir_all(old.join("a/b/c")).unwrap();
+        for i in 0..(REMOVE_BATCH + 10) {
+            std::fs::write(old.join(format!("a/f{i}")), b"x").unwrap();
+        }
+        junction::create(&outside, old.join("a/b/out")).unwrap();
+        remove_aside(
+            &t.root,
+            &t.plugin,
+            &t.slot,
+            &[
+                "1.0.0".to_string(),
+                "current".to_string(),
+                "../icons+lucide".to_string(),
+                ".old-x/../1.0.0".to_string(),
+                r".old-x\..\1.0.0".to_string(),
+                ".old-n6".to_string(),
+                ".old-gone".to_string(),
+            ],
+        );
+        assert_eq!(listing(&slot), ["1.0.0", "current"]);
+        assert!(
+            outside.join("deep/keep").exists(),
+            "a junction is removed itself"
+        );
+        // A set-aside name that is itself a junction.
+        junction::create(&outside, slot.join(".old-link")).unwrap();
+        remove_aside(&t.root, &t.plugin, &t.slot, &[".old-link".to_string()]);
+        assert_eq!(listing(&slot), ["1.0.0", "current"]);
+        assert!(outside.join("deep/keep").exists());
+        // Deeper than an install makes: refused, not followed down.
+        let mut deep = slot.join(".old-deep");
+        for _ in 0..(TREE_DEPTH_MAX + 2) {
+            deep.push("d");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        remove_aside(&t.root, &t.plugin, &t.slot, &[".old-deep".to_string()]);
+        assert!(slot.join(".old-deep").exists());
+        std::fs::remove_dir_all(slot.join(".old-deep")).unwrap();
+        // Remove: the whole slot goes, a junction in it as itself.
+        junction::create(&outside, slot.join("1.0.0/out")).unwrap();
+        let gone = uninstall(&t.root, &t.plugin, &t.slot).unwrap().unwrap();
+        assert!(!slot.exists(), "one rename takes the slot");
+        remove_gone(&t.root, &t.plugin, &gone).unwrap();
+        assert_eq!(listing(&t.root.join("demo")), Vec::<String>::new());
+        assert!(outside.join("deep/keep").exists());
     }
 
     #[test]

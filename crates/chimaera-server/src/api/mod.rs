@@ -27,13 +27,14 @@ pub(crate) use workspaces::{
     patch_workspace, put_mastermind,
 };
 
-/// Require `Authorization: Bearer {token}` on /api/v1 routes.
+/// Require `Authorization: Bearer {token}` on /api/v1 routes, compared in
+/// constant time ([`chimaera_core::tokens_equal`]).
 pub(crate) async fn auth(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
     let authorized = req
         .headers()
         .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v == format!("Bearer {}", state.token));
+        .and_then(|v| v.as_bytes().strip_prefix(b"Bearer "))
+        .is_some_and(|given| chimaera_core::tokens_equal(given, state.token.as_bytes()));
 
     if authorized {
         next.run(req).await

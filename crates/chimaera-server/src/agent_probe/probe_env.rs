@@ -23,7 +23,6 @@
 //! **Values are the user's secrets**: held in memory only, never logged
 //! (the key is a digest).
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -34,6 +33,7 @@ use sha2::Digest;
 use tokio::io::AsyncReadExt;
 
 use super::ProbePrelude;
+use crate::environment::kept::Key;
 use crate::AppState;
 
 /// How long one capture serves.
@@ -50,20 +50,31 @@ const CAPTURE_BUDGET: Duration = Duration::from_secs(20);
 const DUMP_CAP: usize = 512 * 1024;
 
 type Env = Arc<Vec<(String, String)>>;
-type Key = [u8; 32];
 
-struct Kept {
-    at: Instant,
-    /// None: the capture failed (fall back until [`FAILED_RETRY`]).
-    env: Option<Env>,
+/// How long a kept capture serves: None is a failure (fall back until
+/// [`FAILED_RETRY`]).
+fn serves(env: &Option<Env>) -> Duration {
+    if env.is_some() {
+        ENV_MAX_AGE
+    } else {
+        FAILED_RETRY
+    }
 }
 
 /// The daemon's kept captures (`ProbeState::envs`).
-#[derive(Default)]
 pub(crate) struct Envs {
-    kept: Mutex<HashMap<Key, Kept>>,
+    kept: Mutex<crate::environment::kept::Kept<Option<Env>>>,
     /// One capture at a time: probes racing for the same workspace share it.
     capturing: tokio::sync::Mutex<()>,
+}
+
+impl Default for Envs {
+    fn default() -> Self {
+        Envs {
+            kept: Mutex::new(crate::environment::kept::Kept::new(ENVS_MAX, serves)),
+            capturing: tokio::sync::Mutex::default(),
+        }
+    }
 }
 
 impl Envs {
@@ -76,32 +87,11 @@ impl Envs {
     /// A kept capture for `key` that still stands: Some(Some) reuse it,
     /// Some(None) a recent failure (fall back), None capture now.
     fn lookup(&self, key: &Key) -> Option<Option<Env>> {
-        let kept = crate::lock(&self.kept);
-        let kept = kept.get(key)?;
-        let limit = if kept.env.is_some() {
-            ENV_MAX_AGE
-        } else {
-            FAILED_RETRY
-        };
-        (kept.at.elapsed() < limit).then(|| kept.env.clone())
+        crate::lock(&self.kept).get(key, Instant::now()).cloned()
     }
 
     fn store(&self, key: Key, env: Option<Env>) {
-        let mut kept = crate::lock(&self.kept);
-        kept.retain(|_, k| k.at.elapsed() < ENV_MAX_AGE);
-        while kept.len() >= ENVS_MAX && !kept.contains_key(&key) {
-            let Some(oldest) = kept.iter().min_by_key(|(_, k)| k.at).map(|(k, _)| *k) else {
-                break;
-            };
-            kept.remove(&oldest);
-        }
-        kept.insert(
-            key,
-            Kept {
-                at: Instant::now(),
-                env,
-            },
-        );
+        crate::lock(&self.kept).insert(key, env);
     }
 }
 
@@ -150,7 +140,7 @@ fn spawn_owned(name: &str) -> bool {
 /// The markers decide success. A shell out of time is hung up on, never
 /// killed first (`launcher::end_shell_group`).
 #[cfg(unix)]
-async fn capture(shell: &str, prelude: Option<&Path>, cwd: &Path) -> Option<Env> {
+async fn capture(shell: &str, prelude: &ProbePrelude, cwd: &Path) -> Option<Env> {
     let nonce = chimaera_core::generate_token();
     let start = format!("chimaera-probe-env-{nonce}-start");
     let end = format!("chimaera-probe-env-{nonce}-end");
@@ -159,7 +149,7 @@ async fn capture(shell: &str, prelude: Option<&Path>, cwd: &Path) -> Option<Env>
         shell,
         vec!["/bin/sh".to_string(), "-c".to_string(), script],
     );
-    let mut cmd = super::base_command(&argv, Some(cwd), prelude);
+    let mut cmd = super::base_command(&argv, Some(cwd), Some(prelude));
     cmd.stderr(Stdio::null()).process_group(0);
     crate::launcher::default_signals(&mut cmd);
     let mut child = cmd.spawn().ok()?;
@@ -222,13 +212,13 @@ async fn capture(shell: &str, prelude: Option<&Path>, cwd: &Path) -> Option<Env>
 /// `ProbePrelude::write`), and run directly. A prelude that did not apply is
 /// a failed capture.
 #[cfg(windows)]
-async fn capture(_shell: &str, prelude: Option<&Path>, _cwd: &Path) -> Option<Env> {
+async fn capture(_shell: &str, prelude: &ProbePrelude, _cwd: &Path) -> Option<Env> {
     let mut env: Vec<(String, String)> = std::env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
         .filter(|(name, _)| !spawn_owned(name))
         .collect();
-    if let Some(prelude) = prelude {
-        crate::environment::applied_prelude(prelude)?.apply_to(&mut env);
+    if prelude.path().is_some() {
+        prelude.applied()?.apply_to(&mut env);
     }
     // Windows spells it `Path`.
     env.iter()
@@ -284,7 +274,7 @@ impl Launch {
                     None => {
                         how = "captured";
                         let prelude = ProbePrelude::write(state, workspace).await;
-                        let env = capture(&shell, prelude.path(), cwd).await;
+                        let env = capture(&shell, &prelude, cwd).await;
                         envs.store(key, env.clone());
                         env
                     }
@@ -317,7 +307,7 @@ impl Launch {
     pub(crate) fn command(&self, argv: Vec<String>, cwd: Option<&Path>) -> tokio::process::Command {
         let Some(env) = &self.env else {
             let wrapped = crate::launcher::wrap_login_shell(&crate::launcher::login_shell(), argv);
-            return super::base_command(&wrapped, cwd, self.prelude.path());
+            return super::base_command(&wrapped, cwd, Some(&self.prelude));
         };
         let mut cmd = tokio::process::Command::from(chimaera_core::proc::command(&argv[0]));
         cmd.args(&argv[1..])
@@ -354,7 +344,7 @@ mod tests {
 
     #[cfg(unix)]
     fn temp_dir(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-probe-env-{tag}-{}-{}",
             std::process::id(),
             chimaera_core::generate_token()
@@ -400,9 +390,8 @@ mod tests {
             "export PROBE_ENV_TEST=first\nexport CHIMAERA_PRELUDE_EXTRA=x\n",
         )
         .unwrap();
-        let env = capture("/bin/sh", Some(&prelude), &dir)
-            .await
-            .expect("captured");
+        let probe = ProbePrelude::at(Some(prelude.clone()));
+        let env = capture("/bin/sh", &probe, &dir).await.expect("captured");
         assert!(env
             .iter()
             .any(|(k, v)| k == "PROBE_ENV_TEST" && v == "first"));
@@ -437,7 +426,7 @@ mod tests {
             envs.lookup(&key_second).is_none(),
             "a changed prelude is read again"
         );
-        let again = capture("/bin/sh", Some(&prelude), &dir).await.unwrap();
+        let again = capture("/bin/sh", &probe, &dir).await.unwrap();
         assert!(again
             .iter()
             .any(|(k, v)| k == "PROBE_ENV_TEST" && v == "second"));
@@ -461,7 +450,8 @@ mod tests {
         let dir = temp_dir("silent");
         let prelude = dir.join("prelude.sh");
         std::fs::write(&prelude, "exit 3\n").unwrap();
-        assert!(capture("/bin/sh", Some(&prelude), &dir).await.is_none());
+        let probe = ProbePrelude::at(Some(prelude));
+        assert!(capture("/bin/sh", &probe, &dir).await.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

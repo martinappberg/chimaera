@@ -21,11 +21,12 @@
 //! process tree ended through `chimaera_core::proc::ProcessTree` when either
 //! runs out. The prelude's own output is discarded: the dump sits between
 //! nonce lines, base64 so no console code page can mangle it. A prelude that
-//! throws never reaches the second dump and applies nothing; an ordinary
-//! error (a missing command, a failed cmdlet) is reported to its stderr,
-//! which nobody reads, and the next line runs, as in a shell. `exit` in a
-//! dot-sourced script leaves that script only, so it ends the prelude there
-//! and what ran before it applies.
+//! throws applies nothing of its own, but what the profiles set still
+//! applies (the shell dumps its environment after them too), and the throw
+//! is logged; an ordinary error (a missing command, a failed cmdlet) is
+//! reported to its stderr, which nobody reads, and the next line runs, as in
+//! a shell. `exit` in a dot-sourced script leaves that script only, so it
+//! ends the prelude there and what ran before it applies.
 //!
 //! **The user's profile runs first**, as a Unix prelude runs after the rc
 //! files: the PowerShell profiles a terminal of this shell loads
@@ -108,9 +109,11 @@ impl std::fmt::Debug for PreludeEnv {
     }
 }
 
-fn same_dir(a: &str, b: &str) -> bool {
-    let trim = |d: &str| d.trim_end_matches(['\\', '/']).to_string();
-    trim(a).eq_ignore_ascii_case(&trim(b))
+/// Two PATH entries name one folder: Windows compares names without case,
+/// and a trailing separator changes nothing.
+pub(super) fn same_dir(a: &str, b: &str) -> bool {
+    a.trim_end_matches(['\\', '/'])
+        .eq_ignore_ascii_case(b.trim_end_matches(['\\', '/']))
 }
 
 fn position(env: &[(String, String)], name: &str) -> Option<usize> {
@@ -215,24 +218,30 @@ pub(crate) fn powershell() -> Option<String> {
     if name == "pwsh" || name == "powershell" {
         return Some(shell);
     }
-    let root = std::env::var_os("SystemRoot")?;
+    let inbox = inbox_powershell()?;
+    Path::new(&inbox).is_file().then_some(inbox)
+}
+
+/// Windows PowerShell 5.1, which every Windows ships, by its full path
+/// under `%SystemRoot%`: never a `powershell.exe` some folder on PATH holds.
+/// None without `SystemRoot`. Does not look whether the file is there.
+pub(crate) fn inbox_powershell() -> Option<String> {
+    let root = std::env::var_os("SystemRoot").filter(|r| !r.is_empty())?;
     let inbox = Path::new(&root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    inbox
-        .is_file()
-        .then(|| inbox.to_string_lossy().into_owned())
+    Some(inbox.to_string_lossy().into_owned())
 }
 
 /// Which profiles a capture dot-sources before the prelude.
-#[derive(Clone, Copy)]
-enum Profiles<'a> {
+enum Profiles {
     /// The ones a terminal of this shell loads: `$PROFILE`'s four, read by
     /// the shell itself so they are the very files a terminal runs.
+    #[cfg_attr(test, allow(dead_code))]
     User,
     /// These files, in order (tests: never the developer's own profile).
-    #[cfg_attr(not(test), allow(dead_code))]
-    Files(&'a [PathBuf]),
+    #[cfg(test)]
+    Files(Vec<PathBuf>),
     /// None at all.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     Skip,
 }
 
@@ -295,29 +304,37 @@ pub(crate) fn profile_present() -> bool {
 /// the prelude start from and which follows the registry while the daemon
 /// runs (`environment::registry`). Blocking: it stats the profiles.
 pub(crate) fn capture_inputs(shell: &str) -> Vec<u8> {
+    // Tests never read the developer's own profile.
+    let profiles = if cfg!(test) {
+        Vec::new()
+    } else {
+        profile_files(shell)
+    };
+    inputs_of(&profiles, std::env::vars_os().collect())
+}
+
+/// [`capture_inputs`] for these profile files and this environment.
+fn inputs_of(profiles: &[PathBuf], mut vars: Vec<(OsString, OsString)>) -> Vec<u8> {
     let mut out = Vec::new();
     let mut push = |part: &[u8]| {
         out.extend_from_slice(&(part.len() as u64).to_le_bytes());
         out.extend_from_slice(part);
     };
-    if !cfg!(test) {
-        for file in profile_files(shell) {
-            push(file.as_os_str().as_encoded_bytes());
-            match std::fs::metadata(&file) {
-                Ok(meta) if meta.is_file() => {
-                    let modified = meta
-                        .modified()
-                        .ok()
-                        .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map_or(0, |d| d.as_nanos());
-                    push(&modified.to_le_bytes());
-                    push(&meta.len().to_le_bytes());
-                }
-                _ => push(b"-"),
+    for file in profiles {
+        push(file.as_os_str().as_encoded_bytes());
+        match std::fs::metadata(file) {
+            Ok(meta) if meta.is_file() => {
+                let modified = meta
+                    .modified()
+                    .ok()
+                    .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos());
+                push(&modified.to_le_bytes());
+                push(&meta.len().to_le_bytes());
             }
+            _ => push(b"-"),
         }
     }
-    let mut vars: Vec<(OsString, OsString)> = std::env::vars_os().collect();
     vars.sort();
     let mut env = sha2::Sha256::new();
     for (name, value) in vars {
@@ -331,8 +348,9 @@ pub(crate) fn capture_inputs(shell: &str) -> Vec<u8> {
     out
 }
 
-fn markers(nonce: &str) -> [String; 4] {
-    ["start", "mid", "profiles", "end"].map(|m| format!("chimaera-prelude-{nonce}-{m}"))
+fn markers(nonce: &str) -> [String; 6] {
+    ["start", "mid", "profiles", "prelude", "after", "end"]
+        .map(|m| format!("chimaera-prelude-{nonce}-{m}"))
 }
 
 /// The prelude file the capturing shell dot-sources, handed over in its
@@ -347,12 +365,16 @@ const PROFILES_VAR: &str = "CHIMAERA_PRELUDE_PROFILES";
 /// terminal. `CHIMAERA_` like every name a capture never carries over.
 pub(crate) const PROFILE_CAPTURE_VAR: &str = "CHIMAERA_PROFILE_CAPTURE";
 
-/// The script the capturing PowerShell runs: dump, the profiles and the
-/// prelude (dot-sourced, their output discarded), dump, then the profiles
-/// that threw (base64, one path per line). The hand-over variables leave
-/// the environment before the first dump.
+/// The script the capturing PowerShell runs: dump, the profiles, dump and
+/// the profiles that threw (base64, one path per line), all printed before
+/// the prelude runs; then the prelude (dot-sourced, its output discarded)
+/// and the last dump. The prelude runs outside any `try` or `trap`: either
+/// would make a missing command or a failed cmdlet end the whole prelude,
+/// where a terminal goes on to the next line. A `throw` there ends the
+/// shell instead, before the last dump, which is how [`parse`] tells it.
+/// The hand-over variables leave the environment before the first dump.
 fn script(nonce: &str) -> String {
-    let [start, mid, profiles, end] = markers(nonce);
+    let [start, mid, profiles, prelude, after, end] = markers(nonce);
     format!(
         "$ErrorActionPreference = 'Continue'\n\
          $ProgressPreference = 'SilentlyContinue'\n\
@@ -384,8 +406,11 @@ fn script(nonce: &str) -> String {
          \x20 }}\n\
          }}\n\
          Remove-Item -Path Env:{PROFILE_CAPTURE_VAR} -ErrorAction SilentlyContinue\n\
+         $__chimaera_profiled = __chimaera_env\n\
+         [Console]::Out.Write(\"`n{start}`n\" + $__chimaera_before + \"`n{mid}`n\" + $__chimaera_profiled + \"`n{profiles}`n\" + (__chimaera_b64 ($__chimaera_threw -join \"`n\")) + \"`n{prelude}`n\")\n\
+         [Console]::Out.Flush()\n\
          $null = . $__chimaera_file\n\
-         [Console]::Out.Write(\"`n{start}`n\" + $__chimaera_before + \"`n{mid}`n\" + (__chimaera_env) + \"`n{profiles}`n\" + (__chimaera_b64 ($__chimaera_threw -join \"`n\")) + \"`n{end}`n\")\n\
+         [Console]::Out.Write(\"`n{after}`n\" + (__chimaera_env) + \"`n{end}`n\")\n\
          [Console]::Out.Flush()\n\
          exit 0\n",
     )
@@ -394,7 +419,7 @@ fn script(nonce: &str) -> String {
 /// `-EncodedCommand`'s argument: base64 of the UTF-16LE script. A plain
 /// `-Command` would go through PowerShell's own command-line re-parsing,
 /// which eats quotes.
-fn encoded(script: &str) -> String {
+pub(crate) fn encoded(script: &str) -> String {
     let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
@@ -418,30 +443,42 @@ fn decode_block(block: &[u8]) -> Option<Vec<(String, String)>> {
     )
 }
 
-/// What a capture found: the environment, and the profiles that threw.
+/// What a capture found: the environment, the profiles that threw, and
+/// whether the prelude threw (then `env` is what the profiles set alone).
 /// `Debug` like [`PreludeEnv`]'s: counts, no values.
 #[derive(Debug)]
 struct Found {
     env: PreludeEnv,
     threw: Vec<String>,
+    prelude_threw: bool,
 }
 
-/// The two dumps and the list of profiles that threw, between the markers.
-/// Everything before the start line is the profiles' and the prelude's
-/// chatter and ignored.
+/// The dumps and the list of profiles that threw, between the markers.
+/// Everything before the start line is the profiles' chatter, and
+/// everything between the prelude and after lines the prelude's: ignored.
+/// Output that stops after the prelude line, with no complete last dump, is
+/// a prelude that threw (the shell ended there): the dump taken after the
+/// profiles stands for it.
 fn parse(bytes: &[u8], nonce: &str) -> Option<Found> {
-    let [start, mid, profiles, end] = markers(nonce).map(|m| format!("\n{m}\n"));
+    let [start, mid, profiles, prelude, after_line, end] =
+        markers(nonce).map(|m| format!("\n{m}\n"));
     let from = find(bytes, start.as_bytes())? + start.len();
     let rest = &bytes[from..];
     let mid_at = find(rest, mid.as_bytes())?;
-    let after = &rest[mid_at + mid.len()..];
-    let profiles_at = find(after, profiles.as_bytes())?;
-    let threw = &after[profiles_at + profiles.len()..];
-    let end_at = find(threw, end.as_bytes())?;
+    let profiled = &rest[mid_at + mid.len()..];
+    let profiles_at = find(profiled, profiles.as_bytes())?;
+    let threw = &profiled[profiles_at + profiles.len()..];
+    let prelude_at = find(threw, prelude.as_bytes())?;
+    let ran = &threw[prelude_at + prelude.len()..];
+    let last = find(ran, after_line.as_bytes()).and_then(|at| {
+        let dump = &ran[at + after_line.len()..];
+        find(dump, end.as_bytes()).map(|end_at| &dump[..end_at])
+    });
+    let prelude_threw = last.is_none();
     let before = decode_block(&rest[..mid_at])?;
-    let after = decode_block(&after[..profiles_at])?;
+    let after = decode_block(last.unwrap_or(&profiled[..profiles_at]))?;
     let threw = base64::engine::general_purpose::STANDARD
-        .decode(threw[..end_at].trim_ascii())
+        .decode(threw[..prelude_at].trim_ascii())
         .ok()?;
     let threw = String::from_utf8(threw)
         .ok()?
@@ -453,6 +490,7 @@ fn parse(bytes: &[u8], nonce: &str) -> Option<Found> {
     (!before.is_empty() && !after.is_empty()).then(|| Found {
         env: PreludeEnv::diff(before, after),
         threw,
+        prelude_threw,
     })
 }
 
@@ -468,7 +506,7 @@ enum Failure {
     Write(std::io::ErrorKind),
     Timeout,
     TooLarge,
-    /// The prelude threw (or the shell exited) before the second dump.
+    /// The shell ended before its last dump.
     Stopped(Option<i32>),
     /// The daemon is stopping (`end_all`): not started, or ended mid-run.
     DaemonStopping,
@@ -520,7 +558,7 @@ fn capture_blocking(
     shell: &str,
     prelude: &Path,
     cwd: &Path,
-    profiles: Profiles<'_>,
+    profiles: Profiles,
     budget: Duration,
 ) -> Result<Found, Failure> {
     use std::os::windows::process::CommandExt;
@@ -553,10 +591,12 @@ fn capture_blocking(
     cmd.env_remove(PROFILE_CAPTURE_VAR);
     match profiles {
         Profiles::User => cmd.env(PROFILES_VAR, "*"),
+        #[cfg(test)]
         Profiles::Files(files) => {
             let lines: Vec<String> = files.iter().map(|f| f.display().to_string()).collect();
             cmd.env(PROFILES_VAR, lines.join("\n"))
         }
+        #[cfg(test)]
         Profiles::Skip => cmd.env_remove(PROFILES_VAR),
     };
     if STOPPING.load(Ordering::Acquire) {
@@ -580,13 +620,23 @@ fn capture_blocking(
         }
     };
     let _live = LiveTree::enter(Arc::clone(&tree));
+    // An `end_all` between the check above and `enter` found no tree to
+    // end: this run ends itself rather than hold the stop for its budget.
+    // (`enter` and `end_all` both take `LIVE`'s lock, so one of the two
+    // sees the other.)
+    if STOPPING.load(Ordering::Acquire) {
+        tree.kill();
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(Failure::DaemonStopping);
+    }
     let Some(stdout) = child.stdout.take() else {
         tree.kill();
         let _ = child.kill();
         let _ = child.wait();
         return Err(Failure::Stopped(None));
     };
-    let end_line = format!("\n{}\n", markers(&nonce)[3]).into_bytes();
+    let end_line = format!("\n{}\n", markers(&nonce)[5]).into_bytes();
     let (tx, rx) = std::sync::mpsc::channel();
     // Its own thread, so the budget bounds a prelude that never prints; it
     // ends when the pipe closes, which ending the tree makes sure of.
@@ -688,7 +738,7 @@ fn read_capped(path: &Path) -> Option<String> {
     (bytes.len() as u64 <= PRELUDE_READ_CAP).then(|| String::from_utf8_lossy(&bytes).into_owned())
 }
 
-type Key = [u8; 32];
+use super::kept::Key;
 
 /// What a capture depends on, as a digest (the text may carry secrets):
 /// `inputs` is [`capture_inputs`].
@@ -735,11 +785,6 @@ impl Outcome {
     }
 }
 
-struct Kept {
-    at: Instant,
-    outcome: Outcome,
-}
-
 /// What a run's waiters see: `Some` once it ended (its environment, or
 /// None when it did not apply).
 type Waiter = tokio::sync::watch::Receiver<Option<Option<Arc<PreludeEnv>>>>;
@@ -756,7 +801,7 @@ struct Running {
 }
 
 struct Captures {
-    kept: Mutex<HashMap<Key, Kept>>,
+    kept: Mutex<super::kept::Kept<Outcome>>,
     /// One capture per key at a time, each owned by its own task: unrelated
     /// preludes never wait on each other, spawns racing on one prelude share
     /// its PowerShell, and a caller that goes away (a client disconnect)
@@ -770,11 +815,6 @@ struct Captures {
     generation: AtomicU64,
     /// Run ids, for [`Running::run`].
     runs: AtomicU64,
-    /// A probe's prelude file → what it applied, None when it did not
-    /// (`agent_probe::ProbePrelude` holds the entry for its own life), for
-    /// command builders that get only the file's path and can't await, and
-    /// so a failed probe capture is not run again under another key.
-    applied: Mutex<HashMap<PathBuf, Option<Arc<PreludeEnv>>>>,
     /// Tests: how many spawns joined a run under way.
     #[cfg(test)]
     joined: std::sync::atomic::AtomicUsize,
@@ -783,12 +823,11 @@ struct Captures {
 impl Default for Captures {
     fn default() -> Self {
         Captures {
-            kept: Mutex::default(),
+            kept: Mutex::new(super::kept::Kept::new(KEPT_MAX, Outcome::keep)),
             running: Mutex::default(),
             at_once: Arc::new(tokio::sync::Semaphore::new(AT_ONCE)),
             generation: AtomicU64::new(0),
             runs: AtomicU64::new(0),
-            applied: Mutex::default(),
             #[cfg(test)]
             joined: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -818,9 +857,7 @@ impl Captures {
     /// What is kept for `key` as of `now`: Some(None) is a failure still
     /// waited out.
     fn lookup(&self, key: &Key, now: Instant) -> Option<Option<Arc<PreludeEnv>>> {
-        let kept = crate::lock(&self.kept);
-        let kept = kept.get(key)?;
-        (now.saturating_duration_since(kept.at) < kept.outcome.keep()).then(|| kept.outcome.env())
+        crate::lock(&self.kept).get(key, now).map(Outcome::env)
     }
 
     /// Keep `outcome` for `key`, unless a re-check came since the run began
@@ -832,20 +869,7 @@ impl Captures {
         if self.generation.load(Ordering::Acquire) != generation {
             return;
         }
-        kept.retain(|_, k| k.at.elapsed() < k.outcome.keep());
-        while kept.len() >= KEPT_MAX && !kept.contains_key(&key) {
-            let Some(oldest) = kept.iter().min_by_key(|(_, k)| k.at).map(|(k, _)| *k) else {
-                break;
-            };
-            kept.remove(&oldest);
-        }
-        kept.insert(
-            key,
-            Kept {
-                at: Instant::now(),
-                outcome,
-            },
-        );
+        kept.insert(key, outcome);
     }
 
     /// The user asked to look again: nothing kept serves, no run under way
@@ -992,11 +1016,10 @@ pub(crate) async fn captured(prelude: &Path, cwd: &Path) -> Option<Arc<PreludeEn
             let copy = dir.join(format!("capture-{}.ps1", chimaera_core::generate_token()));
             std::fs::write(&copy, &text).map_err(|e| Failure::Write(e.kind()))?;
             // Tests never run the developer's own profile.
-            let profiles = if cfg!(test) {
-                Profiles::Skip
-            } else {
-                Profiles::User
-            };
+            #[cfg(test)]
+            let profiles = Profiles::Skip;
+            #[cfg(not(test))]
+            let profiles = Profiles::User;
             let found = capture_blocking(&shell, &copy, &cwd, profiles, BUDGET);
             super::remove_prelude_path(&copy);
             let found = found?;
@@ -1005,6 +1028,12 @@ pub(crate) async fn captured(prelude: &Path, cwd: &Path) -> Option<Arc<PreludeEn
                 tracing::warn!(
                     %profile,
                     "a PowerShell profile stopped with an error; what it set before that, and the prelude, still apply"
+                );
+            }
+            if found.prelude_threw {
+                // Not the error's words: they may quote a value.
+                tracing::warn!(
+                    "the environment prelude stopped with an error; sessions get what the PowerShell profiles set, without the prelude"
                 );
             }
             Ok(found.env)
@@ -1016,34 +1045,6 @@ pub(crate) async fn captured(prelude: &Path, cwd: &Path) -> Option<Arc<PreludeEn
 /// the prelude afresh — it may compute values.
 pub(crate) fn forget() {
     CAPTURES.forget();
-}
-
-/// What a probe's prelude file applied: `env` None when it did not.
-pub(crate) fn register(path: &Path, env: Option<Arc<PreludeEnv>>) {
-    crate::lock(&CAPTURES.applied).insert(path.to_path_buf(), env);
-}
-
-pub(crate) fn unregister(path: &Path) {
-    crate::lock(&CAPTURES.applied).remove(path);
-}
-
-/// What was registered for `path`: None when nothing was (not a probe's
-/// file, or not run yet), Some(None) when its prelude did not apply.
-pub(crate) fn applied_entry(path: &Path) -> Option<Option<Arc<PreludeEnv>>> {
-    crate::lock(&CAPTURES.applied).get(path).cloned()
-}
-
-pub(crate) fn applied(path: &Path) -> Option<Arc<PreludeEnv>> {
-    applied_entry(path).flatten()
-}
-
-/// Tests: how many applied entries are for files under `dir`.
-#[cfg(all(test, windows))]
-pub(crate) fn applied_under(dir: &Path) -> usize {
-    crate::lock(&CAPTURES.applied)
-        .keys()
-        .filter(|p| p.starts_with(dir))
-        .count()
 }
 
 #[cfg(test)]
@@ -1089,20 +1090,37 @@ mod tests {
     #[test]
     fn the_dump_is_read_between_the_markers_only() {
         let nonce = "n1";
-        let [start, mid, profiles, end] = markers(nonce);
+        let [start, mid, profiles, prelude, after, end] = markers(nonce);
         let threw = base64::engine::general_purpose::STANDARD.encode("C:\\p\\a.ps1\nC:\\p\\b.ps1");
-        let out = format!(
-            "chatter {end}\nWrite-Host noise\n\n{start}\n{}\n{mid}\n{}\n{profiles}\n{threw}\n{end}\n",
+        let head = format!(
+            "chatter {end}\nWrite-Host noise\n\n{start}\n{}\n{mid}\n{}\n{profiles}\n{threw}\n{prelude}\n",
             dump(&[("A", "1"), ("Path", r"C:\w"), ("=C:", r"C:\x")]),
-            dump(&[("A", "2"), ("Path", r"C:\p;C:\w"), ("V", "x=y\nz")]),
+            dump(&[("A", "2"), ("Path", r"C:\p;C:\w")]),
+        );
+        let out = format!(
+            "{head}prelude says {after} hi\n\n{after}\n{}\n{end}\n",
+            dump(&[("A", "3"), ("Path", r"C:\q;C:\p;C:\w"), ("V", "x=y\nz")]),
         );
         let found = parse(out.as_bytes(), nonce).expect("parsed");
-        assert_eq!(found.env.vars, pairs(&[("A", "2"), ("V", "x=y\nz")]));
-        assert_eq!(found.env.path.as_deref(), Some(r"C:\p;C:\w"));
+        assert_eq!(found.env.vars, pairs(&[("A", "3"), ("V", "x=y\nz")]));
+        assert_eq!(found.env.path.as_deref(), Some(r"C:\q;C:\p;C:\w"));
         assert_eq!(found.threw, [r"C:\p\a.ps1", r"C:\p\b.ps1"]);
+        assert!(!found.prelude_threw);
+        // The shell ended in the prelude (a throw), or mid-way through the
+        // last dump: what the profiles set stands, and the throw is said.
+        for cut in [
+            head.clone(),
+            format!("{head}noise\n{after}\n{}", dump(&[("A", "3")])),
+        ] {
+            let cut = parse(cut.as_bytes(), nonce).expect("parsed");
+            assert_eq!(cut.env.vars, pairs(&[("A", "2")]));
+            assert_eq!(cut.env.path.as_deref(), Some(r"C:\p;C:\w"));
+            assert!(cut.prelude_threw);
+        }
         // None threw: an empty list.
         let calm = format!(
-            "\n{start}\n{}\n{mid}\n{}\n{profiles}\n\n{end}\n",
+            "\n{start}\n{}\n{mid}\n{}\n{profiles}\n\n{prelude}\n\n{after}\n{}\n{end}\n",
+            dump(&[("A", "1")]),
             dump(&[("A", "1")]),
             dump(&[("A", "1")]),
         );
@@ -1110,14 +1128,22 @@ mod tests {
             .expect("parsed")
             .threw
             .is_empty());
-        // No end marker: a prelude that threw.
-        let cut = format!("\n{start}\n{}\n{mid}\n", dump(&[("A", "1")]));
-        assert!(parse(cut.as_bytes(), nonce).is_none());
+        // Ended before the profiles' dump was out: nothing to go on.
+        let early = format!("\n{start}\n{}\n{mid}\n", dump(&[("A", "1")]));
+        assert!(parse(early.as_bytes(), nonce).is_none());
         // Another run's markers are not this one's.
         assert!(parse(out.as_bytes(), "n2").is_none());
         // Not base64: a shell that printed something else between them.
-        let junk = format!("\n{start}\nnot base64!\n{mid}\nx\n{profiles}\n\n{end}\n");
+        let junk = format!(
+            "\n{start}\nnot base64!\n{mid}\nx\n{profiles}\n\n{prelude}\n\n{after}\nx\n{end}\n"
+        );
         assert!(parse(junk.as_bytes(), nonce).is_none());
+        let junk_last = format!(
+            "\n{start}\n{}\n{mid}\n{}\n{profiles}\n\n{prelude}\n\n{after}\nnot base64!\n{end}\n",
+            dump(&[("A", "1")]),
+            dump(&[("A", "1")]),
+        );
+        assert!(parse(junk_last.as_bytes(), nonce).is_none());
     }
 
     #[test]
@@ -1170,9 +1196,15 @@ mod tests {
         // run after it (what they set carries over) and before the prelude.
         let before = s.find("$__chimaera_before = ").unwrap();
         let profiles = s.find("$null = . $__chimaera_profile").unwrap();
+        let profiled = s.find("$__chimaera_profiled = ").unwrap();
         let prelude = s.find("$null = . $__chimaera_file").unwrap();
         assert!(s.find("Remove-Item -Path Env:").unwrap() < before);
-        assert!(before < profiles && profiles < prelude);
+        assert!(before < profiles && profiles < profiled && profiled < prelude);
+        // The profiles' dump is out before the prelude runs, and nothing
+        // traps the prelude's errors: one would end it at its first.
+        let first_write = s.find("[Console]::Out.Write(").unwrap();
+        assert!(profiled < first_write && first_write < prelude);
+        assert!(!s.contains("trap") && !s.contains("try { $null = . $__chimaera_file"));
         assert!(!s.contains("conda"), "no tool has code of its own");
         // UTF-16LE, as -EncodedCommand reads it.
         let decoded = base64::engine::general_purpose::STANDARD
@@ -1320,7 +1352,7 @@ mod tests {
         let captures = Captures::default();
         let at = Instant::now();
         for (key, outcome) in [([5; 32], Outcome::Failed), ([6; 32], Outcome::TimedOut)] {
-            crate::lock(&captures.kept).insert(key, Kept { at, outcome });
+            crate::lock(&captures.kept).insert_at(key, outcome, at);
         }
         assert!(matches!(captures.lookup(&[5; 32], at), Some(None)));
         let later = at + Duration::from_secs(120);
@@ -1346,7 +1378,10 @@ mod tests {
             .await
             .is_none());
         let kept = crate::lock(&captures.kept);
-        assert!(matches!(kept[&[7; 32]].outcome, Outcome::TimedOut));
+        assert!(matches!(
+            kept.get(&[7; 32], Instant::now()),
+            Some(Outcome::TimedOut)
+        ));
     }
 
     type Gate = Arc<(Mutex<usize>, std::sync::Condvar)>;
@@ -1474,14 +1509,34 @@ mod tests {
         );
         assert_ne!(base, key("pwsh.exe", cwd, "$env:A = 2", b"p1"));
         assert_ne!(base, key("pwsh.exe", cwd, "$env:A = 1", b"p2"));
-        // The daemon's environment is an input: a variable that changes
-        // (the registry followed while it runs) is another capture.
-        let inputs = capture_inputs("pwsh.exe");
-        assert_eq!(inputs, capture_inputs("pwsh.exe"));
-        std::env::set_var("CHIMAERA_TEST_CAPTURE_INPUT", "1");
-        let changed = capture_inputs("pwsh.exe");
-        std::env::remove_var("CHIMAERA_TEST_CAPTURE_INPUT");
-        assert_ne!(inputs, changed);
+    }
+
+    /// The daemon's environment is an input: a variable that changes (the
+    /// registry followed while it runs) is another capture; the order the
+    /// environment lists them in is not.
+    #[test]
+    fn the_daemons_environment_is_a_capture_input() {
+        let env = |list: &[(&str, &str)]| -> Vec<(OsString, OsString)> {
+            list.iter()
+                .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+                .collect()
+        };
+        let base = inputs_of(&[], env(&[("A", "1"), ("B", "2")]));
+        assert_eq!(base, inputs_of(&[], env(&[("B", "2"), ("A", "1")])));
+        assert_ne!(base, inputs_of(&[], env(&[("A", "1"), ("B", "3")])));
+        assert_ne!(
+            base,
+            inputs_of(&[], env(&[("A", "1"), ("B", "2"), ("C", "")]))
+        );
+        // Names and values are framed: moving a byte across is another key.
+        assert_ne!(
+            inputs_of(&[], env(&[("AB", "")])),
+            inputs_of(&[], env(&[("A", "B")]))
+        );
+        // A profile that is missing is an input too (its later creation is
+        // another capture).
+        let missing = PathBuf::from("chimaera-no-such-profile.ps1");
+        assert_ne!(base, inputs_of(&[missing], env(&[("A", "1"), ("B", "2")])));
     }
 
     /// The profile files a terminal loads, in its order, for both shells.
@@ -1503,15 +1558,14 @@ mod tests {
             docs.join("PowerShell")
                 .join("Microsoft.PowerShell_profile.ps1")
         );
-        let inbox = profile_files(&inbox_powershell());
+        let inbox = profile_files(&inbox());
         assert_eq!(inbox[2], docs.join("WindowsPowerShell").join("profile.ps1"));
         assert_eq!(inbox.len(), 4);
     }
 
     #[cfg(windows)]
-    fn inbox_powershell() -> String {
-        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-        format!(r"{root}\System32\WindowsPowerShell\v1.0\powershell.exe")
+    fn inbox() -> String {
+        inbox_powershell().expect("SystemRoot is set")
     }
 
     #[cfg(windows)]
@@ -1544,7 +1598,7 @@ mod tests {
              Get-Item 'C:\\chimaera-no-such-item'\n\
              $env:PRELUDE_TEST = 'grüß'\n$env:Path = 'C:\\prelude-bin;' + $env:Path\n",
         );
-        let env = capture_blocking(&inbox_powershell(), &prelude, &dir, Profiles::Skip, BUDGET)
+        let env = capture_blocking(&inbox(), &prelude, &dir, Profiles::Skip, BUDGET)
             .expect("captured")
             .env;
         assert_eq!(env.vars, pairs(&[("PRELUDE_TEST", "grüß")]));
@@ -1554,8 +1608,9 @@ mod tests {
             .is_some_and(|p| p.starts_with(r"C:\prelude-bin;")));
     }
 
-    /// A prelude that throws, prints without end, or never ends applies
-    /// nothing, within the budget's bound; `exit` ends it where it stands.
+    /// A prelude that throws applies nothing of its own; one that prints
+    /// without end, or never ends, is no capture, within the budget's bound;
+    /// `exit` ends it where it stands.
     #[cfg(windows)]
     #[test]
     fn a_prelude_that_fails_or_hangs_is_no_capture() {
@@ -1563,10 +1618,12 @@ mod tests {
             "chimaera-prelude-fails-{}",
             std::process::id()
         ));
-        let shell = inbox_powershell();
+        let shell = inbox();
         let prelude = prelude_file(&dir, "$env:A = 1\nthrow 'boom'\n");
-        let failed = capture_blocking(&shell, &prelude, &dir, Profiles::Skip, BUDGET);
-        assert!(matches!(failed, Err(Failure::Stopped(_))), "{failed:?}");
+        let threw =
+            capture_blocking(&shell, &prelude, &dir, Profiles::Skip, BUDGET).expect("captured");
+        assert!(threw.prelude_threw);
+        assert!(threw.env.vars.is_empty() && threw.env.path.is_none());
         let prelude = prelude_file(&dir, "$env:A = 1\nexit 3\n$env:B = 2\n");
         let ended = capture_blocking(&shell, &prelude, &dir, Profiles::Skip, BUDGET)
             .expect("captured")
@@ -1638,10 +1695,10 @@ mod tests {
         );
         let started = Instant::now();
         let found = capture_blocking(
-            &inbox_powershell(),
+            &inbox(),
             &prelude,
             &dir,
-            Profiles::Files(&files),
+            Profiles::Files(files.to_vec()),
             BUDGET,
         )
         .expect("captured");
@@ -1649,6 +1706,7 @@ mod tests {
             started.elapsed() < Duration::from_secs(25),
             "nothing waited"
         );
+        assert!(!found.prelude_threw);
         let mut vars = found.env.vars.clone();
         vars.sort();
         assert_eq!(
@@ -1672,17 +1730,41 @@ mod tests {
 
         // Without profiles nothing of them runs, and the prelude's call to
         // what a profile would have defined is an ordinary error.
-        let bare = capture_blocking(&inbox_powershell(), &prelude, &dir, Profiles::Skip, BUDGET)
-            .expect("captured");
+        let bare =
+            capture_blocking(&inbox(), &prelude, &dir, Profiles::Skip, BUDGET).expect("captured");
         assert_eq!(bare.env.vars, pairs(&[("FROM_PRELUDE", "-then-prelude")]));
         assert!(bare.threw.is_empty());
+
+        // A prelude that throws loses what it set, never what the profiles
+        // set: the agents keep the profile's environment a terminal has.
+        let prelude = prelude_file(
+            &dir,
+            "$env:FROM_PRELUDE = 'half'\n$env:Path = 'C:\\half-prelude;' + $env:Path\nthrow 'prelude boom'\n",
+        );
+        let threw = capture_blocking(
+            &inbox(),
+            &prelude,
+            &dir,
+            Profiles::Files(files.to_vec()),
+            BUDGET,
+        )
+        .expect("captured");
+        assert!(threw.prelude_threw);
+        assert!(threw
+            .env
+            .vars
+            .iter()
+            .any(|(k, v)| k == "FROM_PROFILE" && v == "set"));
+        assert!(threw.env.vars.iter().all(|(k, _)| k != "FROM_PRELUDE"));
+        let path = threw.env.path.expect("the profile's PATH");
+        assert!(path.starts_with(r"C:\profile-bin;"), "{path}");
     }
 
     /// `$PROFILE` as the shell itself reports it is what the key stamps.
     #[cfg(windows)]
     #[test]
     fn profile_files_match_what_the_shell_loads() {
-        let shell = inbox_powershell();
+        let shell = inbox();
         let out = std::process::Command::new(&shell)
             .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"])
             .arg(

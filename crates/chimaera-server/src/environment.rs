@@ -55,11 +55,17 @@ use crate::AppState;
 
 // Built everywhere so its pure parts are tested on every CI host; only
 // Windows runs it.
+pub(crate) mod kept;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod powershell;
 /// The daemon's own environment follows the registry while it runs.
 #[cfg(windows)]
 pub(crate) mod registry;
+
+/// What a Windows prelude set; Windows PowerShell's full path; a script as
+/// `-EncodedCommand` takes it.
+#[cfg(windows)]
+pub(crate) use powershell::{encoded as encoded_command, inbox_powershell, PreludeEnv};
 
 /// Per-scope text cap: generous for "commands you'd type into a fresh
 /// terminal", tiny next to the daemon's budgets. Also the cap on the
@@ -426,6 +432,36 @@ pub(crate) fn materialize_prelude(
     )
 }
 
+/// [`materialize_prelude`] from async code, on the blocking pool: on
+/// Windows the write first looks for a PowerShell profile (a PATH search and
+/// stats of the Documents folder, which a network share on PATH or a
+/// redirected Documents folder can stall for seconds).
+pub(crate) async fn materialize_prelude_off_reactor(
+    state: &Arc<AppState>,
+    session_id: &str,
+    workspace_id: &str,
+    launch: Option<&str>,
+    startup: Option<&str>,
+) -> Option<PathBuf> {
+    let state = Arc::clone(state);
+    let (session_id, workspace_id) = (session_id.to_string(), workspace_id.to_string());
+    let (launch, startup) = (launch.map(str::to_string), startup.map(str::to_string));
+    tokio::task::spawn_blocking(move || {
+        materialize_prelude(
+            &state,
+            &session_id,
+            &workspace_id,
+            launch.as_deref(),
+            startup.as_deref(),
+        )
+    })
+    .await
+    .unwrap_or_else(|err| {
+        tracing::warn!(%err, "writing the prelude did not finish; spawning without it");
+        None
+    })
+}
+
 /// [`materialize_prelude`] for an agent probe (`agent_probe`): the startup
 /// and host scopes, plus the workspace's when the answer is per-workspace.
 /// The name is unique per call — concurrent probes and sessions never share
@@ -463,18 +499,11 @@ pub(crate) async fn overlay_prelude(
         let Some(path) = prelude else {
             return;
         };
-        // A probe's prelude (`agent_probe::ProbePrelude`) already ran, and
-        // one that did not apply is not run again under another key.
-        let captured = match powershell::applied_entry(path) {
-            Some(env) => env,
-            None => {
-                // The file has done its work once the capture has its text;
-                // it goes even when this spawn is abandoned mid-capture.
-                let _remove = RemoveOnDrop(path.to_path_buf());
-                powershell::captured(path, cwd).await
-            }
-        };
-        if let Some(captured) = captured {
+        // The file has done its work once the capture has its text; it goes
+        // even when this spawn is abandoned mid-capture. (A probe's prelude,
+        // which already ran, is laid over by `ProbePrelude::overlay`.)
+        let _remove = RemoveOnDrop(path.to_path_buf());
+        if let Some(captured) = powershell::captured(path, cwd).await {
             captured.overlay(env, &std::env::var("PATH").unwrap_or_default());
         }
     }
@@ -500,18 +529,16 @@ impl Drop for RemoveOnDrop {
     }
 }
 
-/// Run a probe's prelude file (from the home folder) and keep what it set
-/// for [`applied_prelude`] until [`forget_applied`]. That it did not apply is
-/// kept too, so a later [`overlay_prelude`] of the same file (a sign-in's)
-/// does not run it again from another folder. (Unix needs none of this: the
-/// probe's login shell sources the file.)
+/// Run a probe's prelude file (from the home folder) and return what it set,
+/// None when it did not apply; the caller (`agent_probe::ProbePrelude`) keeps
+/// it for the probe's life. (Unix needs none of this: the probe's login shell
+/// sources the file.)
 #[cfg(windows)]
-pub(crate) async fn apply_probe_prelude(path: &Path) {
+pub(crate) async fn run_probe_prelude(path: &Path) -> Option<Arc<PreludeEnv>> {
     let cwd = chimaera_core::paths::home_dir()
         .or_else(|| path.parent().map(Path::to_path_buf))
         .unwrap_or_default();
-    let env = powershell::captured(path, &cwd).await;
-    powershell::register(path, env);
+    powershell::captured(path, &cwd).await
 }
 
 /// The folder a Windows prelude runs from for a session of `workspace_id`:
@@ -534,25 +561,6 @@ pub(crate) fn prelude_folder(state: &AppState, workspace_id: &str, fallback: &Pa
 #[cfg(windows)]
 pub(crate) fn end_captures() {
     powershell::end_all();
-}
-
-/// What [`apply_probe_prelude`] kept for `path`.
-#[cfg(windows)]
-pub(crate) fn applied_prelude(path: &Path) -> Option<Arc<powershell::PreludeEnv>> {
-    powershell::applied(path)
-}
-
-/// Drop what [`apply_probe_prelude`] kept for `path`.
-#[cfg(windows)]
-pub(crate) fn forget_applied(path: &Path) {
-    powershell::unregister(path);
-}
-
-/// Tests: how many probe preludes under `dir` still have what they applied
-/// kept.
-#[cfg(all(test, windows))]
-pub(crate) fn applied_under(dir: &Path) -> usize {
-    powershell::applied_under(dir)
 }
 
 /// The user asked to look again: a Windows prelude runs afresh at the next
@@ -894,26 +902,6 @@ mod tests {
         assert!(other.exists());
         assert!(dir.join(format!("folder.{PRELUDE_EXT}")).is_dir());
         assert_eq!(sweep_stale_preludes(&runtime.join("absent"), later), 0);
-    }
-
-    /// A probe's prelude file whose capture failed (a sign-in's
-    /// `ProbePrelude`) is not run again by the overlay under another folder:
-    /// the failure is what it gets. Had it run, `env` would carry `AGAIN`.
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn a_failed_probe_prelude_is_not_run_again_by_the_overlay() {
-        let dir = chimaera_core::test_support::temp_path(format!(
-            "chimaera-prelude-failed-probe-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("probe-failed.ps1");
-        std::fs::write(&path, "\u{FEFF}$env:AGAIN = '1'\n").unwrap();
-        powershell::register(&path, None);
-        let mut env = Vec::new();
-        overlay_prelude(Some(&path), &dir, &mut env).await;
-        powershell::unregister(&path);
-        assert!(env.is_empty(), "the overlay ran the failed prelude again");
     }
 
     #[test]

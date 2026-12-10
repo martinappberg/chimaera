@@ -133,8 +133,42 @@ fn only_a_copy_that_runs_as_this_build_is_named() {
 
     let refused = pin(&root, "dev.2", &own, &|_| false);
     assert!(refused.is_err());
-    // Nothing half-made is left behind.
+    // No temporary file is left behind. The refused copy itself stays under
+    // the build's name, which no command names: a later start replaces it,
+    // or a sweep takes the build.
     assert_eq!(names(&root.join("dev.2")), ["chimaera", STAMP]);
+}
+
+/// A debug build, or an executable cargo left in its target folder (found
+/// by the `CACHEDIR.TAG` cargo writes there, whatever the folder's name), is
+/// never pinned; an installed release build is.
+#[test]
+fn development_builds_are_not_pinned() {
+    let home = chimaera_core::test_support::temp_path("chimaera-pin-dev");
+    let installed = exe(&home.join("app/bin/chimaera"), b"release");
+    assert!(pinnable(&installed, false));
+    assert!(!pinnable(&installed, true));
+
+    let target = home.join("worktree/target-x");
+    let built = exe(&target.join("release/chimaera"), b"built");
+    assert!(pinnable(&built, false));
+    std::fs::write(
+        target.join("CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n\
+         # This file is a cache directory tag created by cargo.\n",
+    )
+    .unwrap();
+    assert!(!pinnable(&built, false));
+    assert!(under_cargo_target(&built));
+    // Another tool's cache tag is not cargo's.
+    let other = home.join("cache");
+    let cached = exe(&other.join("bin/chimaera"), b"cached");
+    std::fs::write(
+        other.join("CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    )
+    .unwrap();
+    assert!(pinnable(&cached, false));
 }
 
 /// The sweep removes a build no daemon has used for [`UNUSED_FOR`] and what

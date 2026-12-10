@@ -615,7 +615,16 @@ mod run_tests {
         };
         assert!(aside());
         running.wait().unwrap();
-        f.write(&HashMap::new());
+        // Windows releases an image a moment after the process is reaped
+        // (`activation::IN_USE_SETTLE`): sweep again until it lets go.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            f.write(&HashMap::new());
+            if !aside() || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
         assert!(!aside());
     }
 }

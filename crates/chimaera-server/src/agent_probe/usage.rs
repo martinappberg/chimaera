@@ -100,10 +100,10 @@ async fn read(state: &Arc<AppState>, kind: AgentKind, agent: &str, refresh: bool
     let generation = state.probes.generation.load(Ordering::Relaxed);
     let prelude = ProbePrelude::write(state, None).await;
     let answer = match kind {
-        AgentKind::Claude => claude_usage(&bin, &home, prelude.path()).await,
-        AgentKind::Grok => grok_usage(&bin, &home, prelude.path()).await,
-        AgentKind::Antigravity => agy_usage(&bin, &home, prelude.path()).await,
-        _ => codex_usage(&bin, &home, prelude.path()).await,
+        AgentKind::Claude => claude_usage(&bin, &home, Some(&prelude)).await,
+        AgentKind::Grok => grok_usage(&bin, &home, Some(&prelude)).await,
+        AgentKind::Antigravity => agy_usage(&bin, &home, Some(&prelude)).await,
+        _ => codex_usage(&bin, &home, Some(&prelude)).await,
     };
     match answer {
         Ok((windows, limit_reached)) => {
@@ -121,7 +121,7 @@ async fn read(state: &Arc<AppState>, kind: AgentKind, agent: &str, refresh: bool
 async fn claude_usage(
     bin: &Path,
     home: &Path,
-    prelude: Option<&Path>,
+    prelude: Option<&ProbePrelude>,
 ) -> Result<(Vec<UsageWindow>, bool), String> {
     let settings = json!({ "disableAllHooks": true }).to_string();
     let argv = wrapped(
@@ -210,7 +210,7 @@ async fn control_response<R: tokio::io::AsyncBufRead + Unpin>(
 async fn codex_usage(
     bin: &Path,
     home: &Path,
-    prelude: Option<&Path>,
+    prelude: Option<&ProbePrelude>,
 ) -> Result<(Vec<UsageWindow>, bool), String> {
     let mut rpc = CodexRpc::open(bin, home, prelude).await?;
     let read = rpc
@@ -226,7 +226,7 @@ async fn codex_usage(
 async fn grok_usage(
     bin: &Path,
     home: &Path,
-    prelude: Option<&Path>,
+    prelude: Option<&ProbePrelude>,
 ) -> Result<(Vec<UsageWindow>, bool), String> {
     let argv = wrapped(bin, &["agent", "--no-leader", "stdio"]);
     let mut cmd = base_command(&argv, Some(home), prelude);
@@ -303,7 +303,7 @@ async fn rpc_result<R: tokio::io::AsyncBufRead + Unpin>(
 async fn agy_usage(
     bin: &Path,
     home: &Path,
-    prelude: Option<&Path>,
+    prelude: Option<&ProbePrelude>,
 ) -> Result<(Vec<UsageWindow>, bool), String> {
     let argv = wrapped(bin, &["-p", "/usage", "--output-format", "json"]);
     let mut cmd = base_command(&argv, Some(home), prelude);

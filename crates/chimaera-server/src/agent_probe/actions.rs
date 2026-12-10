@@ -126,11 +126,6 @@ fn action_command(
     bin: &Path,
     args: Vec<String>,
 ) -> Result<ActionCommand, &'static str> {
-    use base64::Engine as _;
-    let utf16: Vec<u8> = SCRIPT_PS
-        .encode_utf16()
-        .flat_map(u16::to_le_bytes)
-        .collect();
     let subject = args.last().cloned().unwrap_or_default();
     let mut command = vec![bin.display().to_string()];
     command.extend(args);
@@ -140,13 +135,17 @@ fn action_command(
     let line = windows_command_line(&command, batch)?;
     command.push("--trust".into());
     let line_trust = windows_command_line(&command, batch)?;
+    // Windows PowerShell by its System32 path, as the script is written
+    // for: never a `powershell.exe` an earlier PATH folder holds.
+    let shell =
+        crate::environment::inbox_powershell().unwrap_or_else(|| "powershell.exe".to_string());
     let argv = vec![
-        "powershell.exe".to_string(),
+        shell,
         "-NoProfile".to_string(),
         "-ExecutionPolicy".to_string(),
         "Bypass".to_string(),
         "-EncodedCommand".to_string(),
-        base64::engine::general_purpose::STANDARD.encode(utf16),
+        crate::environment::encoded_command(SCRIPT_PS),
     ];
     let env = vec![
         (
@@ -175,12 +174,13 @@ fn is_batch(program: &Path) -> bool {
 /// For a batch file (`batch`) every argument is quoted, so `&`, `|`, `<`,
 /// `>`, `^` and parentheses stay literal under `cmd.exe`, and one carrying
 /// what `cmd.exe` still acts on inside quotes is refused: `"` ends the
-/// quoting, `%` and `!` expand.
+/// quoting, `%` and `!` expand, and a line break ends the command there
+/// (the rest would be dropped, or run as another command).
 #[cfg_attr(not(windows), allow(dead_code))]
 fn windows_command_line(args: &[String], batch: bool) -> Result<String, &'static str> {
     let mut line = String::new();
     for arg in args {
-        if batch && arg.contains(['"', '%', '!']) {
+        if batch && arg.contains(['"', '%', '!', '\r', '\n']) {
             return Err("This agent's launcher can't take that name on Windows.");
         }
         if !line.is_empty() {
@@ -375,7 +375,7 @@ mod command_line_tests {
             line(&["plugin", "a&b|c"], true).unwrap(),
             r#""plugin" "a&b|c""#
         );
-        for refused in [r#"a"b"#, "%PATH%", "a!b"] {
+        for refused in [r#"a"b"#, "%PATH%", "a!b", "a\nb", "a\rb", "a\r\n& calc"] {
             assert!(line(&["plugin", refused], true).is_err(), "{refused}");
         }
     }

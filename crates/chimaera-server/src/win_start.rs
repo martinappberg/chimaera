@@ -31,6 +31,9 @@ impl Drop for Handle {
 /// Let a child spawned with [`CREATE_SUSPENDED`] run: resume every thread
 /// of process `pid` (a suspended start has one). An error when none could
 /// be: the caller ends the child, which never ran.
+///
+/// Blocking: it walks a snapshot of every thread on the machine (thousands
+/// on a desktop), so an async caller runs it on the blocking pool.
 pub(crate) fn resume(pid: u32) -> io::Result<()> {
     // SAFETY: plain call; INVALID_HANDLE_VALUE is the failure case.
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };

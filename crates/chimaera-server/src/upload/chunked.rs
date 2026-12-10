@@ -340,7 +340,7 @@ async fn begin_upload(state: Arc<AppState>, req: Begin) -> Response {
     // A filesystem that cannot hold the file says so now. Best effort: a
     // quota is not visible here and surfaces at the next sync instead.
     let probe = dir.clone();
-    let free = tokio::task::spawn_blocking(move || crate::plugins::toolchain::free_bytes(&probe))
+    let free = tokio::task::spawn_blocking(move || crate::fs::free_bytes(&probe))
         .await
         .ok()
         .flatten();

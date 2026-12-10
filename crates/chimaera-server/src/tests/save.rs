@@ -211,7 +211,6 @@ async fn fs_put_file_keeps_mode_and_owner() {
     assert!(strays(&root, &["shared.sh"]).is_empty());
 }
 
-#[cfg(unix)]
 /// A hard-linked file is rewritten in place: every name sees the new bytes
 /// and the link count survives (a rename would have split the links).
 #[tokio::test]
@@ -222,6 +221,7 @@ async fn fs_put_file_rewrites_hard_links_in_place() {
     let other = root.join("b.txt");
     std::fs::write(&path, "a much longer original body").unwrap();
     std::fs::hard_link(&path, &other).unwrap();
+    #[cfg(unix)]
     let ino = std::fs::metadata(&path).unwrap().ino();
 
     let expect = format!(
@@ -232,8 +232,9 @@ async fn fs_put_file_rewrites_hard_links_in_place() {
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert_eq!(header_str(&headers, "x-content-hash"), sha256_hex(b"short"));
     assert_eq!(std::fs::read(&other).unwrap(), b"short");
-    let meta = std::fs::metadata(&path).unwrap();
-    assert_eq!((meta.ino(), meta.nlink()), (ino, 2));
+    assert!(crate::fs::file_hard_linked(&std::fs::File::open(&path).unwrap()).unwrap());
+    #[cfg(unix)]
+    assert_eq!(std::fs::metadata(&path).unwrap().ino(), ino);
 
     // The same precondition guards the in-place path.
     let (status, _, _) = put_raw(&state, &file_uri(&path, &expect), b"late".to_vec()).await;

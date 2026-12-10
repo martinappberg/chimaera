@@ -1048,13 +1048,14 @@ async fn switch_to_pty(
     // A view-switch respawn is a real spawn too — same prelude as the chat
     // process it replaces (the recipe carries the launch scope).
     let startup = crate::environment::job_startup().await;
-    let prelude = crate::environment::materialize_prelude(
+    let prelude = crate::environment::materialize_prelude_off_reactor(
         state,
         id,
         &recipe.workspace_id,
         recipe.prelude.as_deref(),
         startup.as_deref(),
-    );
+    )
+    .await;
     let mut env = crate::api::session_env(state, id, &recipe.theme, prelude.as_deref());
     // The same managed-binary environment as a fresh terminal (agy's updater
     // off for Chimaera's own install), before the overlay so the user's rc
@@ -4190,13 +4191,14 @@ pub(crate) async fn spawn_chat_session(
         .map(|setup| setup.gate.clone());
     // A driver respawn is a real spawn: re-materialize the environment
     // prelude (picks up config edits; the login-wrapper sources it).
-    let prelude = crate::environment::materialize_prelude(
+    let prelude = crate::environment::materialize_prelude_off_reactor(
         state,
         &id,
         &recipe.workspace_id,
         recipe.prelude.as_deref(),
         startup.as_deref(),
-    );
+    )
+    .await;
     spec.env = crate::api::session_env(state, &id, &recipe.theme, prelude.as_deref());
     spec.pinned_native_id = pinned;
     if recipe.kind.is_acp() {

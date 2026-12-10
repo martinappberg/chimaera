@@ -142,6 +142,9 @@ pub(crate) fn boot(state: Arc<AppState>) {
         }
         let root = state.managed_root.clone();
         let _ = tokio::task::spawn_blocking(move || {
+            // An uninstall's leftover whole-agent folder, which a cleanup of
+            // the agent's own folder never sees.
+            crate::runtimes::activation::sweep_gone_root(&root, None);
             for kind in AgentKind::ALL {
                 cleanup(&root, kind);
             }

@@ -72,6 +72,19 @@ pub(crate) fn spawn_shell_watch(state: Arc<AppState>, session_id: String) {
 
             let mut changed = false;
 
+            // The cwd below is the shell's OSC 7 report, which `Marks` keeps
+            // only when it stays on this machine or on a share the session's
+            // folders stand on; the workspace root is one of those. Every
+            // tick, since the session may join its workspace after the spawn
+            // (`trust` is bounded and keeps one copy).
+            #[cfg(windows)]
+            if let (Some(marks), Some(ws)) = (
+                state.sessions.marks(&session_id),
+                crate::mcp::workspace_of(&state, &session_id),
+            ) {
+                marks.trust(ws.root);
+            }
+
             // The shell's cwd, polled once per tick: feeds both the idle name
             // and the `cwd_current` field on session JSON (context bridge).
             // The probe is a handful of /proc reads plus a tty ioctl — cheap,

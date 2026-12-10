@@ -1295,13 +1295,43 @@ fn sync_dir(dir: &Path) {
     }
 }
 
+/// Bytes free to this user on the filesystem holding `dir` (blocking): an
+/// upload's and a plugin tool unpack's room to land.
+#[cfg(unix)]
+pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
+    let st = rustix::fs::statvfs(dir).ok()?;
+    Some(st.f_bavail.saturating_mul(st.f_frsize))
+}
+
+/// Bytes free to this user (quotas applied) on the volume holding `dir`
+/// (blocking): an upload's and a plugin tool unpack's room to land.
+#[cfg(windows)]
+pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut avail = 0u64;
+    // SAFETY: `wide` is NUL-terminated and outlives the call; the out
+    // pointer is a live u64 and the two optional ones are null.
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut avail,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(avail)
+}
+
 /// Write `bytes` to the file at `raw` under `pre`.
 ///
 /// Normally atomic: a hidden temp sibling (never visible in listings, even
 /// transiently) is created with the target's permission bits (never more
 /// permissive, even before the exact `fchmod`), given its owner/group where
 /// allowed, written, fsynced, and renamed over the target; then the directory
-/// is fsynced. A live symlink is written THROUGH (its target is replaced; the
+/// is fsynced. On Windows an existing target is replaced with `ReplaceFileW`
+/// instead, which keeps its attributes, ACL and alternate data streams
+/// ([`rename_into_place`]); a read-only one is refused. A live symlink is written THROUGH (its target is replaced; the
 /// link stays). Refuses directories, non-regular files, dangling symlinks
 /// (replacing the link with a regular file would silently detach it) and paths
 /// whose parent directory does not exist.
@@ -1317,7 +1347,10 @@ fn write_file(raw: &str, bytes: &[u8], pre: Precondition<'_>) -> anyhow::Result<
         return Ok(outcome);
     }
 
-    if existing.as_ref().is_some_and(hard_linked) {
+    if existing
+        .as_ref()
+        .is_some_and(|meta| hard_linked(&target, meta))
+    {
         return write_in_place(&target, bytes, pre, body_hash);
     }
 
@@ -1433,32 +1466,180 @@ fn create_temp(
     Ok((file, guard))
 }
 
-/// Whether the file behind `meta` has other hard links, which renaming a temp
-/// over one name would split it from. Windows metadata carries no link
-/// count (that needs an open handle), so a Windows save always renames.
-pub(crate) fn hard_linked(meta: &std::fs::Metadata) -> bool {
+/// Whether the file at `path` (its metadata `meta`) has other hard links,
+/// which renaming a temp over one name would split it from. Windows metadata
+/// carries no link count, so there the file is opened and its handle asked
+/// ([`file_hard_linked`]); a file that cannot be opened counts as having one
+/// name, and its save renames.
+pub(crate) fn hard_linked(path: &Path, meta: &std::fs::Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        let _ = path;
         meta.nlink() > 1
     }
     #[cfg(not(unix))]
     {
         let _ = meta;
-        false
+        std::fs::File::open(path)
+            .and_then(|file| file_hard_linked(&file))
+            .unwrap_or(false)
+    }
+}
+
+/// Whether the open `file` has other hard links: a planted link may name a
+/// file outside the folder it was found in, and renaming over one name
+/// splits it from the others. Unlike [`hard_linked`] this holds on Windows
+/// too, where the count comes from the handle.
+pub(crate) fn file_hard_linked(file: &std::fs::File) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(file.metadata()?.nlink() > 1)
+    }
+    #[cfg(windows)]
+    {
+        Ok(handle_info(file)?.nNumberOfLinks > 1)
+    }
+}
+
+/// What Windows keeps about an open file beyond `Metadata`: its link count,
+/// and its volume serial and file index, which together name the file the
+/// way a device and inode do on Unix.
+#[cfg(windows)]
+pub(crate) fn handle_info(
+    file: &std::fs::File,
+) -> std::io::Result<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    // SAFETY: the handle is the open file's for the whole call, and `info`
+    // is a plain-data out parameter the call fills.
+    unsafe {
+        let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+        if GetFileInformationByHandle(file.as_raw_handle(), &mut info) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(info)
+    }
+}
+
+#[cfg(test)]
+mod hard_link_tests {
+    #[test]
+    fn an_open_file_with_a_second_name_is_hard_linked() {
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-hardlink-{}-{}",
+            std::process::id(),
+            crate::timeline::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let one = dir.join("one.txt");
+        std::fs::write(&one, b"x").unwrap();
+        let file = std::fs::File::open(&one).unwrap();
+        assert!(!super::file_hard_linked(&file).unwrap(), "one name");
+        std::fs::hard_link(&one, dir.join("two.txt")).unwrap();
+        assert!(
+            super::file_hard_linked(&file).unwrap(),
+            "the same open handle, now with two names"
+        );
+        let reopened = std::fs::File::open(dir.join("two.txt")).unwrap();
+        assert!(super::file_hard_linked(&reopened).unwrap());
+        drop((file, reopened));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod replace_tests {
+    use super::{write_file, Precondition, WriteOutcome};
+
+    /// A save keeps what the saved file was besides its bytes: a hidden
+    /// attribute, an alternate data stream (a download's Zone.Identifier,
+    /// say). A read-only file is refused and stays as it was. A new file is
+    /// still created.
+    #[test]
+    fn a_save_keeps_the_files_attributes_and_streams() {
+        use std::io::Write;
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        const HIDDEN: u32 = 0x2;
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-replace-save-{}-{}",
+            std::process::id(),
+            crate::timeline::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("notes.txt");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .attributes(HIDDEN)
+            .open(&path)
+            .unwrap()
+            .write_all(b"old")
+            .unwrap();
+        let stream = dir.join("notes.txt:meta");
+        std::fs::write(&stream, "stream data").unwrap();
+        assert_ne!(
+            std::fs::metadata(&path).unwrap().file_attributes() & HIDDEN,
+            0
+        );
+
+        let raw = path.to_string_lossy().into_owned();
+        let outcome = write_file(&raw, b"new", Precondition::None).unwrap();
+        assert!(matches!(outcome, WriteOutcome::Written { wrote: true, .. }));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        assert_ne!(
+            std::fs::metadata(&path).unwrap().file_attributes() & HIDDEN,
+            0,
+            "still hidden"
+        );
+        assert_eq!(std::fs::read_to_string(&stream).unwrap(), "stream data");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .filter(|n| n != "notes.txt")
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+
+        let locked = dir.join("locked.txt");
+        std::fs::write(&locked, "kept").unwrap();
+        let mut perms = std::fs::metadata(&locked).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&locked, perms.clone()).unwrap();
+        assert!(write_file(&locked.to_string_lossy(), b"x", Precondition::None).is_err());
+        assert_eq!(std::fs::read_to_string(&locked).unwrap(), "kept");
+        assert!(std::fs::metadata(&locked).unwrap().permissions().readonly());
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        std::fs::set_permissions(&locked, perms).unwrap();
+
+        let fresh = dir.join("fresh.txt");
+        write_file(&fresh.to_string_lossy(), b"made", Precondition::None).unwrap();
+        assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "made");
     }
 }
 
 /// Rename a written, synced temp over `target`, then fsync the directory so
-/// the rename survives a crash. `hash` is the temp's content hash.
+/// the rename survives a crash. `hash` is the temp's content hash. On
+/// Windows an existing target is replaced in place of the rename
+/// ([`replace_keeping_identity`]).
 fn rename_into_place(
     guard: &mut TempFile,
     target: &Path,
     hash: String,
 ) -> anyhow::Result<WriteOutcome> {
     let tmp = guard.path().to_path_buf();
-    std::fs::rename(&tmp, target)
-        .with_context(|| format!("failed to rename into {}", target.display()))?;
+    #[cfg(windows)]
+    let replaced = replace_keeping_identity(&tmp, target);
+    #[cfg(not(windows))]
+    let replaced = false;
+    if !replaced {
+        std::fs::rename(&tmp, target)
+            .with_context(|| format!("failed to rename into {}", target.display()))?;
+    }
     guard.disarm();
     if let Some(parent) = target.parent() {
         sync_dir(parent);
@@ -1470,6 +1651,55 @@ fn rename_into_place(
         hash,
         wrote: true,
     })
+}
+
+/// Windows: put the written temp in place of an existing `target` with
+/// `ReplaceFileW`, which keeps what a rename of a fresh file would drop:
+/// the target's attributes (hidden, system), its explicit ACL, its
+/// alternate data streams, creation time and object id. The content and
+/// the last-write time are the temp's. `false` when it did nothing (a new
+/// file, or a filesystem without it, such as FAT or some shares): the
+/// caller renames as on Unix. On failure both files keep their names
+/// (no backup file is asked for), so the rename that follows is safe.
+#[cfg(windows)]
+fn replace_keeping_identity(tmp: &Path, target: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        ReplaceFileW, REPLACEFILE_IGNORE_ACL_ERRORS, REPLACEFILE_IGNORE_MERGE_ERRORS,
+        REPLACEFILE_WRITE_THROUGH,
+    };
+    if !std::fs::symlink_metadata(target).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let wide = |p: &Path| -> Vec<u16> {
+        p.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+    let (replaced, replacement) = (wide(target), wide(tmp));
+    // SAFETY: both names are NUL-terminated UTF-16 that outlive the call;
+    // the backup name and the two reserved pointers are null as documented.
+    let ok = unsafe {
+        ReplaceFileW(
+            replaced.as_ptr(),
+            replacement.as_ptr(),
+            std::ptr::null(),
+            REPLACEFILE_WRITE_THROUGH
+                | REPLACEFILE_IGNORE_MERGE_ERRORS
+                | REPLACEFILE_IGNORE_ACL_ERRORS,
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    } != 0;
+    if !ok {
+        tracing::debug!(
+            path = %target.display(),
+            err = %std::io::Error::last_os_error(),
+            "ReplaceFileW failed; renaming instead"
+        );
+    }
+    ok
 }
 
 /// Rewrite a hard-linked file in place. Renaming a temp over one name would
@@ -1807,7 +2037,7 @@ pub(crate) async fn stream_file(
 /// same cost (a reader can see a torn file mid-copy). The temp is gone after
 /// either.
 fn commit_temp(mut guard: TempFile, target: &Path, hash: String) -> anyhow::Result<WriteOutcome> {
-    if !std::fs::metadata(target).is_ok_and(|meta| hard_linked(&meta)) {
+    if !std::fs::metadata(target).is_ok_and(|meta| hard_linked(target, &meta)) {
         return rename_into_place(&mut guard, target, hash);
     }
     let ctx = || format!("failed to write {} in place", target.display());
@@ -4329,7 +4559,9 @@ fn resolve_direct(
     strict: bool,
 ) -> Option<(PathBuf, &'static str)> {
     let touch = |path: &Path| {
-        if ladder_may_touch(path, bases) {
+        // Candidates come from text a terminal, a document or an agent
+        // wrote; on Windows a stat of a UNC path signs in to its server.
+        if chimaera_core::paths::may_touch(path, bases) {
             resolve_entry(path)
         } else {
             None
@@ -4350,14 +4582,6 @@ fn resolve_direct(
         .or_else(|| candidate.strip_prefix("b/"))
         .filter(|rest| !rest.is_empty())?;
     bases.iter().find_map(|base| touch(&base.join(rest)))
-}
-
-/// Whether the link ladder (or an embed lookup, `embed::resolve`) may stat
-/// `path`: its candidates come from text a terminal, a document or an agent
-/// wrote, and on Windows a stat of a UNC path signs in to the server it names.
-/// See [`chimaera_core::paths::may_touch`].
-pub(crate) fn ladder_may_touch(path: &Path, bases: &[PathBuf]) -> bool {
-    chimaera_core::paths::may_touch(path, bases)
 }
 
 /// What the workspace index says about one candidate.
@@ -4939,7 +5163,7 @@ impl LinkReport {
         } else {
             rel
         };
-        let name = name.to_string_lossy().into_owned();
+        let name = chimaera_core::paths::wire_path(name);
         let (count, names) = if copied_target {
             (&mut self.copied_targets, &mut self.copied_target_paths)
         } else {
@@ -5218,10 +5442,8 @@ mod copy_link_tests {
         Some((root, src))
     }
 
+    /// The names as the wire carries them, sorted: never a backslash.
     fn sorted(mut names: Vec<String>) -> Vec<String> {
-        for name in &mut names {
-            *name = name.replace('\\', "/");
-        }
         names.sort();
         names
     }
@@ -5571,52 +5793,6 @@ impl TicketStore {
         if let Some(t) = self.tickets.get_mut(ticket) {
             t.expires = Instant::now() - Duration::from_secs(1);
         }
-    }
-}
-
-#[cfg(all(test, windows))]
-mod ladder_touch_tests {
-    use super::*;
-
-    fn may(path: &str, bases: &[&str]) -> bool {
-        let bases: Vec<PathBuf> = bases.iter().map(PathBuf::from).collect();
-        ladder_may_touch(Path::new(path), &bases)
-    }
-
-    #[test]
-    fn drives_and_relative_paths_are_local() {
-        assert!(may("C:/Users/me/x.rs", &[]));
-        assert!(may(r"C:\Users\me\x.rs", &[]));
-        assert!(may(r"\\?\C:\Users\me\x.rs", &[]));
-        assert!(may("src/x.rs", &[]));
-    }
-
-    #[test]
-    fn device_paths_are_never_touched() {
-        for path in [
-            r"\\.\pipe\chimaera",
-            "//./pipe/chimaera",
-            r"\\.\PhysicalDrive0",
-            r"\\?\GLOBALROOT\Device\HarddiskVolume3\x",
-            r"\\?\Volume{0b1c2d3e-0000-0000-0000-100000000000}\x",
-            "//?/C:/x",
-        ] {
-            assert!(!may(path, &["C:/w"]), "{path}");
-        }
-        // Not even when a base is one.
-        assert!(!may(r"\\.\pipe\x\y", &[r"\\.\pipe\x"]));
-    }
-
-    #[test]
-    fn a_share_is_touched_only_on_a_server_the_request_stands_on() {
-        assert!(!may("//evil.example/share/x.txt", &["C:/w"]));
-        assert!(!may(r"\\?\UNC\evil.example\share\x.txt", &["C:/w"]));
-        assert!(may("//FS/proj/x.txt", &["C:/w", "//fs/share/w"]));
-        assert!(may(r"\\fs\other\x.txt", &["//fs/share/w"]));
-        assert!(!may("//fs2/share/x.txt", &["//fs/share/w"]));
-        assert!(may("//localhost/C$/x.txt", &[]));
-        assert!(may(r"\\wsl.localhost\Ubuntu\home\me", &[]));
-        assert!(may(r"\\wsl$\Ubuntu\home\me", &[]));
     }
 }
 

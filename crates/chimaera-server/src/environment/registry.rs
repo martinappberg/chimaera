@@ -27,44 +27,152 @@
 
 use std::collections::HashMap;
 
-/// One variable as composed from the registry: system, then the user's,
-/// the user's PATH appended to the system's (what Explorer does).
+use super::powershell::same_dir;
+
+/// Variables as composed from the registry, expanded.
 type Vars = Vec<(String, String)>;
+
+/// One value as the registry stores it: `expand` for `REG_EXPAND_SZ`,
+/// whose `%NAME%` references are resolved when it is read.
+#[derive(Clone, Debug, PartialEq)]
+struct Raw {
+    name: String,
+    value: String,
+    expand: bool,
+}
 
 fn upper(name: &str) -> String {
     name.to_ascii_uppercase()
 }
 
-fn same_dir(a: &str, b: &str) -> bool {
-    a.trim_end_matches(['\\', '/'])
-        .eq_ignore_ascii_case(b.trim_end_matches(['\\', '/']))
-}
-
-/// The user's environment as Explorer composes it from the machine's and
-/// the user's variables: the user's win, except PATH, which is the
-/// machine's followed by the user's.
-fn compose(system: Vars, user: Vars) -> Vars {
-    let mut out: Vec<(String, String)> = Vec::new();
-    let mut at: HashMap<String, usize> = HashMap::new();
-    for (name, value) in system.into_iter().chain(user) {
-        let key = upper(&name);
-        match at.get(&key) {
-            Some(&i) if key == "PATH" => {
-                let joined = [out[i].1.as_str(), value.as_str()]
-                    .into_iter()
-                    .filter(|p| !p.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(";");
-                out[i].1 = joined;
+/// `value` with each `%NAME%` replaced by `lookup(NAME)`, as
+/// `ExpandEnvironmentStringsW` does: an unknown or empty name is left as
+/// written and the scan goes on at its closing `%`, a lone `%` stays.
+fn expand_with(value: &str, mut lookup: impl FnMut(&str) -> Option<String>) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(open) = rest.find('%') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('%') else {
+            out.push_str(&rest[open..]);
+            return out;
+        };
+        let name = &after[..close];
+        let found = if name.is_empty() { None } else { lookup(name) };
+        match found {
+            Some(found) => {
+                out.push_str(&found);
+                rest = &after[close + 1..];
             }
-            Some(&i) => out[i].1 = value,
             None => {
-                at.insert(key, out.len());
-                out.push((name, value));
+                out.push('%');
+                out.push_str(name);
+                rest = &after[close..];
             }
         }
     }
+    out.push_str(rest);
     out
+}
+
+/// The user's environment as Explorer composes it from the machine's and
+/// the user's variables, expanded: the user's win, except PATH, which is
+/// the machine's followed by the user's.
+///
+/// References resolve against the registry's own new values first, then
+/// `base` (the daemon's environment), never `base` alone: an installer that
+/// adds `JAVA_HOME` and a `%JAVA_HOME%\bin` PATH entry in one change gets
+/// the entry resolved, in whatever order the values are stored. A value
+/// that names itself, or a loop of them, takes `base`'s value for the name
+/// being resolved. PATH is resolved last, against all of them.
+fn resolve(base: &[(String, String)], system: Vec<Raw>, user: Vec<Raw>) -> Vars {
+    let mut vars: Vec<Raw> = Vec::new();
+    let mut path: Vec<Raw> = Vec::new();
+    let mut path_name: Option<String> = None;
+    let mut path_at: Option<usize> = None;
+    let mut at: HashMap<String, usize> = HashMap::new();
+    for raw in system.into_iter().chain(user) {
+        let key = upper(&raw.name);
+        if key == "PATH" {
+            path_name.get_or_insert_with(|| raw.name.clone());
+            path_at.get_or_insert(vars.len());
+            path.push(raw);
+            continue;
+        }
+        match at.get(&key) {
+            Some(&i) => vars[i] = raw,
+            None => {
+                at.insert(key, vars.len());
+                vars.push(raw);
+            }
+        }
+    }
+    let mut resolver = Resolver {
+        base: base.iter().map(|(k, v)| (upper(k), v.clone())).collect(),
+        at,
+        done: vec![None; vars.len()],
+        busy: vec![false; vars.len()],
+        vars: &vars,
+    };
+    let values: Vec<String> = (0..vars.len()).map(|i| resolver.value(i)).collect();
+    let joined = path
+        .iter()
+        .map(|p| {
+            if p.expand {
+                expand_with(&p.value, |name| resolver.lookup(name))
+            } else {
+                p.value.clone()
+            }
+        })
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join(";");
+    let mut out: Vars = vars.iter().map(|r| r.name.clone()).zip(values).collect();
+    if let (Some(name), Some(i)) = (path_name, path_at) {
+        out.insert(i, (name, joined));
+    }
+    out
+}
+
+/// [`resolve`]'s values, each expanded once, on demand.
+struct Resolver<'a> {
+    vars: &'a [Raw],
+    /// Upper-cased name → index in `vars`.
+    at: HashMap<String, usize>,
+    /// The daemon's environment, by upper-cased name.
+    base: HashMap<String, String>,
+    done: Vec<Option<String>>,
+    /// Being expanded now: a reference back to it takes `base`'s value.
+    busy: Vec<bool>,
+}
+
+impl Resolver<'_> {
+    fn value(&mut self, i: usize) -> String {
+        if let Some(done) = &self.done[i] {
+            return done.clone();
+        }
+        let vars = self.vars;
+        let raw = &vars[i];
+        let value = if raw.expand {
+            self.busy[i] = true;
+            let value = expand_with(&raw.value, |name| self.lookup(name));
+            self.busy[i] = false;
+            value
+        } else {
+            raw.value.clone()
+        };
+        self.done[i] = Some(value.clone());
+        value
+    }
+
+    fn lookup(&mut self, name: &str) -> Option<String> {
+        let key = upper(name);
+        match self.at.get(&key) {
+            Some(&i) if !self.busy[i] => Some(self.value(i)),
+            _ => self.base.get(&key).cloned(),
+        }
+    }
 }
 
 /// What to do to the daemon's environment.
@@ -143,21 +251,93 @@ fn merge(
     changes
 }
 
+/// A `REG_SZ` (or `REG_EXPAND_SZ`, unexpanded) value under
+/// `HKEY_LOCAL_MACHINE\{path}`, up to 64 KiB.
+#[cfg(windows)]
+pub(crate) fn machine_string(path: &str, name: &str) -> Option<String> {
+    use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        RegGetValueW, HKEY_LOCAL_MACHINE, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+    };
+    let (path, name) = (win::wide(path), win::wide(name));
+    let mut buf = vec![0u16; 256];
+    loop {
+        let mut bytes = (buf.len() * 2) as u32;
+        // SAFETY: the key and value names are NUL-terminated; `bytes` is the
+        // buffer's size in bytes, which RegGetValueW never writes past.
+        let rc = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                path.as_ptr(),
+                name.as_ptr(),
+                RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        };
+        let need = (bytes as usize).div_ceil(2);
+        if rc == ERROR_MORE_DATA && need > buf.len() && need <= 32 * 1024 {
+            buf.resize(need, 0);
+            continue;
+        }
+        if rc != ERROR_SUCCESS {
+            return None;
+        }
+        let units = &buf[..need.min(buf.len())];
+        let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+        return Some(String::from_utf16_lossy(&units[..end]));
+    }
+}
+
+/// A `REG_DWORD` value under `HKEY_LOCAL_MACHINE\{path}`.
+#[cfg(windows)]
+pub(crate) fn machine_dword(path: &str, name: &str) -> Option<u32> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD,
+    };
+    let (path, name) = (win::wide(path), win::wide(name));
+    let mut value = 0u32;
+    let mut bytes = 4u32;
+    // SAFETY: as in `machine_string`, into one DWORD.
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            path.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut value as *mut u32).cast(),
+            &mut bytes,
+        )
+    };
+    (rc == ERROR_SUCCESS).then_some(value)
+}
+
 #[cfg(windows)]
 mod win {
-    use super::Vars;
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, WAIT_FAILED};
-    use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
+    use super::{Raw, Vars};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE, WAIT_OBJECT_0,
+    };
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegEnumValueW, RegNotifyChangeKeyValue, RegOpenKeyExW, HKEY,
         HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_NOTIFY, KEY_READ, REG_EXPAND_SZ,
         REG_NOTIFY_CHANGE_LAST_SET, REG_NOTIFY_CHANGE_NAME, REG_SZ,
     };
-    use windows_sys::Win32::System::Threading::{CreateEventW, WaitForMultipleObjects, INFINITE};
+    use windows_sys::Win32::System::Threading::{
+        CreateEventW, WaitForMultipleObjects, WaitForSingleObject, INFINITE,
+    };
 
-    fn wide(s: &str) -> Vec<u16> {
+    pub(super) fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(Some(0)).collect()
     }
+
+    /// The largest value read. Windows caps one environment variable at
+    /// 32,767 characters, so a larger value can never be one; it is skipped,
+    /// and the values after it are still read.
+    const DATA_MAX: usize = 1024 * 1024;
 
     const USER: &str = "Environment";
     const SYSTEM: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
@@ -176,15 +356,19 @@ mod win {
             (rc == ERROR_SUCCESS).then_some(Key(key))
         }
 
-        /// Every string value: `REG_EXPAND_SZ` expanded against the daemon's
-        /// own environment, as Explorer expands them.
-        fn values(&self) -> Vars {
+        /// Every string value as stored (`REG_EXPAND_SZ` unexpanded: the
+        /// caller resolves them, [`super::resolve`]). None when the list
+        /// could not be read to its end: a partial list would make the
+        /// values after the failure look removed.
+        fn values(&self) -> Option<Vec<Raw>> {
             let mut out = Vec::new();
-            for index in 0.. {
-                let mut name = vec![0u16; 16_384];
+            // The longest value name is 16,383 characters.
+            let mut name = vec![0u16; 16_384];
+            let mut data = vec![0u8; 64 * 1024];
+            let mut index = 0u32;
+            loop {
                 let mut name_len = name.len() as u32;
                 let mut kind = 0u32;
-                let mut data = vec![0u8; 64 * 1024];
                 let mut data_len = data.len() as u32;
                 // SAFETY: every buffer is as long as the length passed with it.
                 let rc = unsafe {
@@ -199,11 +383,25 @@ mod win {
                         &mut data_len,
                     )
                 };
-                if rc != ERROR_SUCCESS {
-                    // ERROR_NO_MORE_ITEMS ends the list; a value too large
-                    // for 64 KiB (no environment variable is) ends it too.
-                    break;
+                if rc == ERROR_NO_MORE_ITEMS {
+                    return Some(out);
                 }
+                if rc == ERROR_MORE_DATA {
+                    // `data_len` now holds the size the value needs: read the
+                    // same index again with room for it, or past
+                    // [`DATA_MAX`] skip it and go on with the next.
+                    let need = data_len as usize;
+                    if need > data.len() && need <= DATA_MAX {
+                        data.resize(need, 0);
+                    } else {
+                        index += 1;
+                    }
+                    continue;
+                }
+                if rc != ERROR_SUCCESS {
+                    return None;
+                }
+                index += 1;
                 if kind != REG_SZ && kind != REG_EXPAND_SZ {
                     continue;
                 }
@@ -215,15 +413,14 @@ mod win {
                     .map(|c| u16::from_le_bytes(*c))
                     .take_while(|&u| u != 0)
                     .collect();
-                let mut value = String::from_utf16_lossy(&units);
-                if kind == REG_EXPAND_SZ {
-                    value = expand(&value);
-                }
                 if !name.is_empty() {
-                    out.push((name, value));
+                    out.push(Raw {
+                        name,
+                        value: String::from_utf16_lossy(&units),
+                        expand: kind == REG_EXPAND_SZ,
+                    });
                 }
             }
-            out
         }
 
         /// Ask for `event` to be set at the key's next change (one-shot).
@@ -250,24 +447,6 @@ mod win {
         }
     }
 
-    fn expand(value: &str) -> String {
-        let src = wide(value);
-        let mut buf = vec![0u16; 4096];
-        loop {
-            // SAFETY: `src` is NUL-terminated; `buf` is as long as passed.
-            let n = unsafe {
-                ExpandEnvironmentStringsW(src.as_ptr(), buf.as_mut_ptr(), buf.len() as u32)
-            };
-            if n == 0 {
-                return value.to_string();
-            }
-            if (n as usize) <= buf.len() {
-                return String::from_utf16_lossy(&buf[..n as usize - 1]);
-            }
-            buf.resize(n as usize, 0);
-        }
-    }
-
     pub(super) struct Keys {
         system: Option<Key>,
         user: Option<Key>,
@@ -281,30 +460,49 @@ mod win {
             }
         }
 
-        pub(super) fn read(&self) -> Vars {
-            let read = |k: &Option<Key>| k.as_ref().map(Key::values).unwrap_or_default();
-            super::compose(read(&self.system), read(&self.user))
+        /// The user's environment as the registry composes it now, its
+        /// references resolved over `base` (the daemon's environment). None
+        /// when a key could not be read to its end. A key that could not be
+        /// opened adds nothing.
+        pub(super) fn read(&self, base: &[(String, String)]) -> Option<Vars> {
+            let read = |k: &Option<Key>| k.as_ref().map_or(Some(Vec::new()), Key::values);
+            Some(super::resolve(base, read(&self.system)?, read(&self.user)?))
         }
 
-        /// Block until either key changes. False when no notification can
-        /// be armed (then the caller stops watching).
-        pub(super) fn wait(&self, events: &[HANDLE; 2]) -> bool {
-            let mut armed = Vec::new();
-            for (key, event) in [&self.system, &self.user].into_iter().zip(events) {
-                if let Some(key) = key {
-                    if key.notify(*event) {
-                        armed.push(*event);
-                    }
+        /// Arm the one-shot change notification of each key `which` names
+        /// (system, user), setting its event; which ones are armed now.
+        pub(super) fn arm(&self, events: &[HANDLE; 2], which: [bool; 2]) -> [bool; 2] {
+            let mut armed = [false; 2];
+            for (i, key) in [&self.system, &self.user].into_iter().enumerate() {
+                if let Some(key) = key.as_ref().filter(|_| which[i]) {
+                    armed[i] = key.notify(events[i]);
                 }
             }
-            if armed.is_empty() {
-                return false;
-            }
-            // SAFETY: every handle in `armed` is an open event.
-            let rc =
-                unsafe { WaitForMultipleObjects(armed.len() as u32, armed.as_ptr(), 0, INFINITE) };
-            rc != WAIT_FAILED
+            armed
         }
+    }
+
+    /// Block until an armed key changes; which ones did. None when nothing
+    /// is armed or the wait fails (then the caller stops watching).
+    pub(super) fn wait(events: &[HANDLE; 2], armed: [bool; 2]) -> Option<[bool; 2]> {
+        let handles: Vec<HANDLE> = (0..2).filter(|&i| armed[i]).map(|i| events[i]).collect();
+        if handles.is_empty() {
+            return None;
+        }
+        // SAFETY: every handle in `handles` is an open event.
+        let rc =
+            unsafe { WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, INFINITE) };
+        let signalled = rc.checked_sub(WAIT_OBJECT_0).map(|i| i as usize)?;
+        let first = *handles.get(signalled)?;
+        let mut fired = [false; 2];
+        for i in (0..2).filter(|&i| armed[i]) {
+            // The other event may be set too; a zero wait takes (and resets)
+            // it, so both keys are re-armed.
+            // SAFETY: `events[i]` is an open event.
+            fired[i] =
+                events[i] == first || unsafe { WaitForSingleObject(events[i], 0) } == WAIT_OBJECT_0;
+        }
+        Some(fired)
     }
 
     /// Two auto-reset events, one per key; never closed (the watch lasts the
@@ -350,31 +548,75 @@ fn watch() {
         tracing::warn!("cannot follow environment changes in the registry");
         return;
     };
-    let mut old = keys.read();
-    while keys.wait(&events) {
+    // Each key is armed before it is read: a write that lands after a read
+    // sets its event and is read at the next turn, never missed.
+    let mut armed = keys.arm(&events, [true, true]);
+    let mut old = keys.read(&daemon_env());
+    while let Some(fired) = win::wait(&events, armed) {
         // One change in Settings writes several values; let it finish.
         std::thread::sleep(std::time::Duration::from_millis(300));
-        let new = keys.read();
-        let current: Vec<(String, String)> = std::env::vars_os()
-            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-            .collect();
-        let changes = merge(&current, &old, &new);
-        if !changes.set.is_empty() || !changes.remove.is_empty() {
-            for (name, value) in &changes.set {
+        let rearmed = keys.arm(&events, fired);
+        for i in 0..2 {
+            if fired[i] {
+                armed[i] = rearmed[i];
+            }
+        }
+        let current = daemon_env();
+        let Some(new) = keys.read(&current) else {
+            tracing::debug!("the environment in the registry could not be read; trying again at its next change");
+            continue;
+        };
+        let Some(before) = old.replace(new) else {
+            continue;
+        };
+        let new = old.as_deref().unwrap_or_default();
+        let changes = merge(&current, &before, new);
+        let (set, skipped) = settable(changes.set);
+        if !set.is_empty() || !changes.remove.is_empty() {
+            for (name, value) in &set {
                 std::env::set_var(name, value);
             }
             for name in &changes.remove {
                 std::env::remove_var(name);
             }
             tracing::info!(
-                set = changes.set.len(),
+                set = set.len(),
                 removed = changes.remove.len(),
                 "environment variables changed in Windows settings; new sessions get them"
             );
         }
-        old = new;
+        if skipped > 0 {
+            tracing::warn!(
+                skipped,
+                "registry environment values no process environment can hold were left out"
+            );
+        }
     }
     tracing::warn!("stopped following environment changes in the registry");
+}
+
+/// The daemon's own environment, the names and values that are text.
+#[cfg(windows)]
+fn daemon_env() -> Vec<(String, String)> {
+    std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect()
+}
+
+/// The longest value a Windows environment variable holds, in UTF-16 units.
+const VALUE_MAX: usize = 32_767;
+
+/// The variables of `set` a process environment can hold, and how many it
+/// can't (a name with `=` or a value past [`VALUE_MAX`]): `set_var` would
+/// panic on them, or Windows refuse them.
+fn settable(set: Vec<(String, String)>) -> (Vec<(String, String)>, usize) {
+    let (ok, refused): (Vec<_>, Vec<_>) = set.into_iter().partition(|(name, value)| {
+        !name.is_empty()
+            && !name.contains(['=', '\0'])
+            && !value.contains('\0')
+            && value.encode_utf16().count() <= VALUE_MAX
+    });
+    (ok, refused.len())
 }
 
 #[cfg(test)]
@@ -387,15 +629,35 @@ mod tests {
             .collect()
     }
 
+    /// Plain (`REG_SZ`) values.
+    fn plain(list: &[(&str, &str)]) -> Vec<Raw> {
+        list.iter()
+            .map(|(k, v)| Raw {
+                name: k.to_string(),
+                value: v.to_string(),
+                expand: false,
+            })
+            .collect()
+    }
+
+    /// Expandable (`REG_EXPAND_SZ`) values.
+    fn expandable(list: &[(&str, &str)]) -> Vec<Raw> {
+        plain(list)
+            .into_iter()
+            .map(|r| Raw { expand: true, ..r })
+            .collect()
+    }
+
     #[test]
     fn the_user_path_follows_the_system_path_and_user_values_win() {
-        let env = compose(
-            vars(&[
+        let env = resolve(
+            &[],
+            plain(&[
                 ("Path", r"C:\Windows;C:\sys"),
                 ("TEMP", r"C:\Windows\Temp"),
                 ("OS", "Windows_NT"),
             ]),
-            vars(&[("PATH", r"C:\Users\me\bin"), ("TEMP", r"C:\Users\me\Temp")]),
+            plain(&[("PATH", r"C:\Users\me\bin"), ("TEMP", r"C:\Users\me\Temp")]),
         );
         assert_eq!(
             env,
@@ -405,6 +667,105 @@ mod tests {
                 ("OS", "Windows_NT"),
             ])
         );
+    }
+
+    /// An installer adds `JAVA_HOME` and a PATH entry that uses it in one
+    /// change: the entry is resolved against the new value, never left as
+    /// a literal `%JAVA_HOME%\bin` because the daemon had no `JAVA_HOME`
+    /// yet; a changed `JAVA_HOME` wins over the daemon's old one.
+    #[test]
+    fn a_path_entry_resolves_a_variable_added_in_the_same_change() {
+        let base = vars(&[
+            ("SystemRoot", r"C:\Windows"),
+            ("USERPROFILE", r"C:\Users\me"),
+        ]);
+        let mut user = expandable(&[("Path", r"%USERPROFILE%\bin;%JAVA_HOME%\bin")]);
+        user.extend(plain(&[("JAVA_HOME", r"C:\jdk21")]));
+        let env = resolve(
+            &base,
+            expandable(&[("Path", r"%SystemRoot%\system32")]),
+            user.clone(),
+        );
+        assert_eq!(
+            env,
+            vars(&[
+                ("Path", r"C:\Windows\system32;C:\Users\me\bin;C:\jdk21\bin"),
+                ("JAVA_HOME", r"C:\jdk21"),
+            ])
+        );
+        // The daemon still holds the old JAVA_HOME: the registry's new one
+        // is what the entry names.
+        let mut stale = base.clone();
+        stale.push(("JAVA_HOME".into(), r"C:\jdk17".into()));
+        let env = resolve(&stale, Vec::new(), user);
+        assert_eq!(env[0].1, r"C:\Users\me\bin;C:\jdk21\bin");
+    }
+
+    /// Expandable values may name each other in any order; a value that
+    /// names itself takes the daemon's value; an unknown name stays as
+    /// written, as `ExpandEnvironmentStringsW` leaves it.
+    #[test]
+    fn expandable_values_name_each_other_in_any_order() {
+        let base = vars(&[("PYTHONPATH", r"C:\old")]);
+        let env = resolve(
+            &base,
+            Vec::new(),
+            expandable(&[
+                ("TOOLS", r"%ROOT%\tools"),
+                ("ROOT", r"C:\sdk"),
+                ("PYTHONPATH", r"%PYTHONPATH%;%ROOT%\py"),
+                ("A", "%B%"),
+                ("B", "%A%"),
+                ("ODD", "100% %NO_SUCH% %root%"),
+            ]),
+        );
+        let get = |n: &str| env.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str());
+        assert_eq!(get("TOOLS"), Some(r"C:\sdk\tools"));
+        assert_eq!(get("PYTHONPATH"), Some(r"C:\old;C:\sdk\py"));
+        // A loop ends at the first name revisited, left as written.
+        assert_eq!(get("A"), Some("%A%"));
+        assert_eq!(get("ODD"), Some(r"100% %NO_SUCH% C:\sdk"));
+    }
+
+    /// The expansion matches `ExpandEnvironmentStringsW`'s handling of `%`
+    /// (observed: `%NOPE%CHB%` with CHB=bee gives `%NOPEbee`).
+    #[test]
+    fn percent_signs_follow_expand_environment_strings() {
+        let lookup = |name: &str| name.eq_ignore_ascii_case("chb").then(|| "bee".to_string());
+        assert_eq!(expand_with("%NOPE_X%CHB%", lookup), "%NOPE_Xbee");
+        assert_eq!(expand_with("%%|%CHB|a%chb%z", lookup), "%%|%CHB|abeez");
+        assert_eq!(expand_with("50%", lookup), "50%");
+        assert_eq!(expand_with("", lookup), "");
+    }
+
+    #[test]
+    fn values_no_environment_can_hold_are_left_out() {
+        let long = "x".repeat(VALUE_MAX + 1);
+        let (ok, skipped) = settable(vec![
+            ("A".into(), "1".into()),
+            ("B=C".into(), "1".into()),
+            ("LONG".into(), long),
+            ("FITS".into(), "y".repeat(VALUE_MAX)),
+        ]);
+        assert_eq!(skipped, 2);
+        assert_eq!(
+            ok.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            ["A", "FITS"]
+        );
+    }
+
+    /// The real registry reads to its end: `HKCU\Environment` names at
+    /// least `TEMP` on every Windows profile, and a machine value comes back.
+    #[test]
+    fn reads_the_registry_to_its_end() {
+        let keys = win::Keys::open();
+        let env = keys.read(&[]).expect("read to the end");
+        assert!(env.iter().any(|(k, _)| k.eq_ignore_ascii_case("PATH")));
+        assert!(machine_string(
+            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+            "CurrentBuildNumber"
+        )
+        .is_some_and(|b| b.parse::<u32>().is_ok()));
     }
 
     #[test]
