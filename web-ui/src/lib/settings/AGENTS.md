@@ -81,13 +81,12 @@ wakes row always shows. A **Browser** block (`browser.path`, the Chrome or Chrom
 [agent browser](../../../../docs/features/agent-browser.md) launches when no app window is connected; empty finds one on the host, else a plugin's, such as the Chromium plugin's download)
 sits between Context and Agent communication; `SettingsView` picks it out by id (`isBrowserDef`).
 
-**The Mastermind is retired behind `mastermind.enabled`** (default off, daemon-read),
-its code kept for a later return: off, `App.svelte` mounts no panel (even one a window
-remembered open), reports the chrome unavailable (so `layout/PaneTabs` draws no icon),
-lets the ⌘J chord pass through, drops the Quick Open entry and hands the dashboard no
-Mastermind; Settings hides both the `mastermind.enabled` switch and the `keys.mastermind` row
-(`gates.ts` `settingRowHidden`; the key is still read from the settings file, and both rows show
-where it is on).
+**`mastermind.enabled` is kai, the workspace assistant** (default on since 2026-12-08,
+daemon-read; [feature](../../../../docs/features/assistant.md)). Off: `App.svelte` mounts neither
+the card nor the docked pane (even one a window remembered open), draws no χ, lets the ⌘J chord
+pass through and drops the Quick Open entry; Settings hides the `keys.mastermind` row
+(`gates.ts` `settingRowHidden`; the key is still read from the settings file). The switch itself
+always shows, and kai's own "…" menu opens Settings at it (`jump.ts` `openSettingsAt`).
 Rosters keep filtering out a bound Mastermind session either way.
 
 ## File map
