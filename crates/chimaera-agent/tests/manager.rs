@@ -3602,6 +3602,51 @@ async fn an_idle_session_sleeps_and_its_next_send_wakes_it() {
     assert!(fx.manager.kill("s-z"));
 }
 
+/// A message sent while the sleep's stop is still running is not lost: the
+/// session already reads as asleep, the message is held, and it asks for a
+/// process. The carryover a restart would write is the one taken at the
+/// sleep.
+#[tokio::test]
+async fn a_send_during_the_stop_is_held_and_asks_for_a_wake() {
+    let mut fx = fixture();
+    let (wake_tx, mut wakes) = mpsc::unbounded_channel();
+    fx.manager.on_wake(Box::new(move |id| {
+        let _ = wake_tx.send(id.to_string());
+    }));
+    fx.manager
+        .spawn(&ClaudeAdapter, spec("s-race", &fx.cwd, "normal"))
+        .expect("spawn");
+    let att = fx.manager.attach("s-race", 0).expect("attach");
+    let (mut seen, mut rx) = (att.replay.clone(), att.live);
+    if !seen.iter().any(|e| matches!(e.ev, AgentEvent::Init { .. })) {
+        wait_for(&mut rx, &mut seen, "Init", |ev| {
+            matches!(ev, AgentEvent::Init { .. })
+        })
+        .await;
+    }
+    fx.manager.sleep("s-race").await.expect("sleep");
+    // No await between the sleep and these: the old process is still going.
+    let info = fx.manager.get("s-race").expect("registered");
+    assert!(info.alive && info.asleep && !info.has_process());
+    assert!(fx.manager.carryover("s-race").is_some());
+    send_text(&fx, "s-race", "right away").await;
+    assert_eq!(wakes.recv().await.as_deref(), Some("s-race"));
+
+    assert_eq!(fx.exits.recv().await.as_deref(), Some("s-race:Slept"));
+    assert!(fx.manager.is_asleep("s-race") && !fx.manager.is_stopping("s-race"));
+    let mut again = spec("s-race", &fx.cwd, "normal");
+    again.resumes = true;
+    fx.manager.spawn(&ClaudeAdapter, again).expect("wake");
+    wait_for(
+        &mut rx,
+        &mut seen,
+        "the held send",
+        |ev| matches!(ev, AgentEvent::UserMessage { text, .. } if text == "right away"),
+    )
+    .await;
+    assert!(fx.manager.kill("s-race"));
+}
+
 /// A session that will resume itself is never put to sleep: a job fires
 /// only while its process runs.
 #[tokio::test]
