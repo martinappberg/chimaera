@@ -101,6 +101,9 @@ if [ "$(uname -s)" = "Darwin" ]; then
   # app on `<label>.localhost`, which ATS blocks over http without it.
   ATS_XML="$(plutil -extract NSAppTransportSecurity xml1 -o - "$ROOT/crates/chimaera-app/Info.plist")"
   plutil -insert NSAppTransportSecurity -xml "$ATS_XML" "$DEV_PLIST"
+  # Mailed codes go only to code fields, not to every focused text field.
+  OTP_ONLY="$(plutil -extract NSAutoFillRequiresTextContentTypeForOneTimeCodeOnMac raw "$ROOT/crates/chimaera-app/Info.plist")"
+  plutil -insert NSAutoFillRequiresTextContentTypeForOneTimeCodeOnMac -bool "$OTP_ONLY" "$DEV_PLIST"
   # The notification sounds (tauri.conf.json `bundle.resources`): the source
   # `notify::install_sounds` copies into ~/Library/Sounds at launch, where
   # macOS looks a notification's named sound up. Named after their bytes, so
