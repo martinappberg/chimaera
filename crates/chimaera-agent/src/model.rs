@@ -656,6 +656,12 @@ pub enum AgentEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         status: Option<i32>,
     },
+    /// The agent process was stopped because the chat sat idle; the chat
+    /// stays open and the next command starts a process that resumes the
+    /// native conversation ([`crate::ChatManager::sleep`]). Journaled in
+    /// place of that process's `Exited`, and again when a daemon restart
+    /// leaves a chat asleep. An `Init` ends it.
+    Asleep,
     /// Delivery resolution for a `queued` UserMessage, matched by `id`:
     /// claude flushes its held FIFO after the current turn settles; codex
     /// resolves when the FIFO opens its next turn or the steer RPC answers.
@@ -1435,7 +1441,69 @@ fn check_command_len(field: &str, actual: usize, max: usize) -> Result<(), Comma
     }
 }
 
+/// What a command does to a session whose process was stopped for being
+/// idle ([`AgentCommand::while_asleep`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WhileAsleep {
+    /// It needs the agent: held, and a process is started for it.
+    Wake,
+    /// The thinking switch: held for the next process without starting
+    /// one. A client sends it by itself whenever it connects, and that must
+    /// not wake every sleeping chat a window shows.
+    Hold,
+    /// It answers or steers something only a running process has.
+    Drop,
+}
+
 impl AgentCommand {
+    /// See [`WhileAsleep`]. Exhaustive on purpose: a new command decides.
+    pub fn while_asleep(&self) -> WhileAsleep {
+        match self {
+            Self::Send { .. }
+            | Self::SendAfterTurn { .. }
+            | Self::GetUsage
+            | Self::Compact
+            | Self::Rewind { .. }
+            | Self::GetMcp
+            | Self::ReconnectMcp { .. }
+            | Self::SetRemoteControl { .. }
+            | Self::SetGoal { .. }
+            | Self::PauseGoal
+            | Self::ResumeGoal
+            | Self::ClearGoal
+            // A pick the user made in the header: its chip follows the
+            // agent's acknowledgement, so it must not wait for a message.
+            | Self::SetMode { .. }
+            | Self::SetModel { .. }
+            | Self::SetEffort { .. }
+            | Self::SetUltracode { .. }
+            | Self::SetAutoCompact { .. }
+            | Self::SetMcpEnabled { .. } => WhileAsleep::Wake,
+            Self::SetThinking { .. } => WhileAsleep::Hold,
+            Self::Permission { .. }
+            | Self::Elicitation { .. }
+            | Self::Interrupt
+            | Self::Answer { .. }
+            | Self::BackgroundTool { .. }
+            | Self::StopTask { .. }
+            | Self::CancelQueued { .. }
+            | Self::SteerQueued { .. }
+            | Self::SendNow { .. }
+            | Self::SendIfRunning { .. } => WhileAsleep::Drop,
+        }
+    }
+
+    /// Whether `other` sets the same thing as this setting command, so the
+    /// later one replaces the earlier.
+    pub fn same_setting(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::SetMcpEnabled { server: a, .. }, Self::SetMcpEnabled { server: b, .. }) => {
+                a == b
+            }
+            _ => std::mem::discriminant(self) == std::mem::discriminant(other),
+        }
+    }
+
     /// Drop a send's blocks that carry nothing for the agent: whitespace-only
     /// text and images without data. An agent reads an empty block as a
     /// message that "came through empty", so no client's leftover may reach

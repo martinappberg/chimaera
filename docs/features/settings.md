@@ -36,7 +36,7 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
   `autoCompactEnabled` into each new Claude session's generated `--settings` file; a conversation's own
   pick wins over it), `agents.autoCompactAt` (Agent default writes nothing; 50–90% in 5s goes
   into a new or resumed Claude session's `--settings` `env` as `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`
-  and a Codex thread's `model_post_turn_compact_threshold_percent`), `chat.remoteControlAtStart`,
+  and a Codex thread's `model_post_turn_compact_threshold_percent`), `agents.sleepAfterMinutes` (how long an idle chat keeps its agent process: [sleeping chats](lifecycle-and-persistence.md#sleeping-chats)), `chat.remoteControlAtStart`,
   `chat.toolSummaries`, `chat.codexSteering`, `chat.resumeAfterRestart`, `update.autoCheck`,
   `quickOpen.ignoreDirs` and `browser.path` (the Chrome or Chromium the
   [agent browser](agent-browser.md)'s Chromium engine launches; empty finds one on the host, else the browser of a plugin switched on in the workspace, such as the Chromium plugin's download); unknown keys are opaque and preserved verbatim (forward-compat — a newer

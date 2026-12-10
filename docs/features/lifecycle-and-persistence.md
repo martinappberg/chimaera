@@ -113,6 +113,45 @@ PTY snapshot-on-attach ([terminals.md](terminals.md)) and the chat seq-journal g
   retires to Recents, the journal budget waits for the next boot, and the successor restores each
   entry once. A crash meanwhile leaves the old file: nothing writes the ledger before restore ends.
 
+## Sleeping chats
+
+- **What & when.** An open chat that sat idle for an hour has its agent process stopped and stays
+  exactly where it was: the same row in the rail, the same tab, the same transcript. A Claude Code
+  process holds about 260 MB and a Codex one about 420 MB, so a rail of idle chats no longer costs a
+  process each. The next thing said to the chat starts the process again on the same conversation:
+  a message you send, the first key typed in its composer, a header pick (model, mode, effort), or
+  another agent's message. Nothing marks a sleeping chat; a message sent to one shows at once, with
+  the quiet "Starting…" line where "Thinking…" would be until the agent answers (about a quarter of
+  a second for Claude Code, half a second for Codex, a second and a half for Antigravity). Closing a
+  sleeping chat retires it to Recents like any other.
+- **What keeps a chat awake.** A turn in progress, a message waiting to be delivered, an open
+  permission or question card, background work, a scheduled wakeup or job, a goal that is not
+  paused, the Remote Control bridge, a view switch, a worktree still being checked out. Codex and
+  Antigravity report no background work, so for them a command that was started and has not
+  finished keeps the chat awake while its process still runs.
+- **What a woken chat keeps.** The conversation, its model, effort, mode, auto-compact pick,
+  ultracode and thinking switch, the MCP servers you switched off, and what you allowed "for this
+  session": Claude Code's session rules and added folders are handed back to the new process, a
+  Codex "Allow for this session" answers the same request again without a card, and Chimaera's own
+  "Allow for this session" on an Antigravity tool holds. Your own MCP servers start again with the
+  process, and Claude Code's `SessionStart` hooks run again as for a resumed conversation.
+- **Which chats.** Claude Code, Codex and Antigravity sleep by themselves. Cursor and Grok Build do
+  not (a Cursor resume takes several seconds); the rail's right-click **Sleep** works for
+  every chat and says why when a chat has to stay awake.
+- **Setting.** `agents.sleepAfterMinutes` (Settings → Agents; default 60, 0 = never). The hour is
+  how long Claude's prompt cache lasts on a subscription, so a chat woken later would have paid to
+  read its context again either way.
+- **After a daemon restart.** A restored chat with nothing to pick up comes back asleep: its row
+  and transcript are there at once and its process starts with the first thing said to it, so a
+  restart no longer starts every open chat's agent together. A chat the restart cut off mid-work,
+  or one holding scheduled work, a running goal or the Remote Control bridge, starts at once as
+  before ([Restart carryover](#restart-carryover-chat-sessions)).
+- **Where wired.** `crates/chimaera-server/src/chat/sleep.rs` (the idle sweep, the wake,
+  `POST /api/v1/sessions/{id}/sleep`), `ChatManager::{sleep, wake, busy}` in
+  `crates/chimaera-agent/src/lib.rs`, each driver's session grants, and the chat store's `asleep`
+  state in `web-ui/src/lib/chat/store.svelte.ts`. Contract:
+  [cross-agent.md](../../crates/chimaera-agent/protocol/cross-agent.md#sleep-and-wake).
+
 ## Reopening keeps the conversation's view
 
 The default view applies only to new conversations. Saved chats reopen in chat, saved terminal
@@ -215,6 +254,18 @@ conversation. All five chat providers retain their native resume handle through 
 > skill when a `feat:` ships in this area. **Never** inferred from code. Everything above
 > this line is derived and may be regenerated; everything below is deliberate and must not
 > be "helpfully" changed without asking.
+
+### Sleeping chats — why they exist
+_Captured 2026-12-10 from the maintainer's messages while it was designed and built, answering issue #577. The questionnaire was not run._
+
+- **Problem it solves.** Every open chat held a full agent process, and the only way to give the memory back was to close the chat, which also put it out of reach of other agents.
+- **It must be automatic and invisible.** Open chats stay open and go idle by themselves; nothing in the rail or the pane says so, and nothing has to be set up. "No new UI by default." The right-click **Sleep** exists because the issue's author asked for a switch, not because the feature needs one.
+- **Waking must not be felt.** Coming back to a sleeping chat never reloads the pane; the transcript stays on screen, and a slow start hides behind the same quiet line that "Thinking…" uses. Typing is enough to start it.
+- **A sleeping chat stays reachable.** Other agents can message and wake it; only a chat the user closed, in Recents, is out of reach.
+- **Never while something would be lost.** The agent must not be waiting for anything, and nothing it scheduled may fail because it slept.
+- **Approvals survive.** Losing "allow for this session" on a wake would be "horrible", so what the user allowed is carried into the new process. Losing the state of the user's own MCP servers is acceptable.
+- **Cursor stays awake by itself** because its resume is slow; sharing one Codex or Antigravity process between chats was set aside, since a crash would then take every chat with it.
+- **Next.** Compacting a large conversation before it sleeps, with each agent's own compaction only, so a late wake does not pay to re-read a full context.
 
 ### Why persistence is the central bet
 _Captured 2026-07-09 — drafted from docs/design/README.md + code, confirmed live with the maintainer._

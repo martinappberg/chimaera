@@ -2357,6 +2357,35 @@ The trigger: a Claude chat ran a `run_in_background` command, the daemon restart
 
 - `CHIMAERA_TEST_AGY_ACP=~/.chimaera/agents/agy/1.5.26/bin/agy cargo test -p chimaera-agent --test acp_live antigravity_session_allow_covers_later_mcp_calls -- --ignored --test-threads=1 --nocapture` — passed (`agy 1.5.26`, 11 s): a stand-in `probe` MCP server, two `ping` calls in one turn, one card answered with Allow for this session, the second call ran with no card. `antigravity_stream_replay_and_resume` (stream, replay, resume, approvals, controls) — passed on the same build (58 s). `grok_stream_replay_and_resume` (grok 1.0.70) and `cursor_stream_replay_and_resume` (cursor-agent 2026.10.14-941492e) — passed, unchanged by this path (their asks offer `allow_always`).
 
+
+
+## Pass 75 — 2026-12-10 — Sleep and wake: what a resume drops, how fast each agent comes back
+
+### Findings
+
+- Start-to-ready times for a resumed process, per agent, and the cache read of a resumed 498k-token Claude conversation: [cross-agent.md](cross-agent.md#sleep-and-wake).
+- Claude 2.1.337: a `destination: "session"` permission rule is gone after `--resume`; `apply_flag_settings {settings: {permissions}}` restores rules and additional directories, merged over the `--settings` file ([claude-code.md](claude-code.md#models-effort-ultracode-and-fallbacks)). `SessionStart` hooks fire on every resume.
+- One Codex app-server can hold several threads and unloads an unsubscribed one after about a minute (four threads: about 630 MB loaded, about 190 MB after 70 s), and one `agy acp` process can hold several sessions. Not adopted: a process per chat keeps a crash to one chat, and stopping it frees everything.
+- Neither Codex nor the ACP agents report work a tool left running, and stopping the process ends it. Codex 0.164.0 does leave the sign in its items: a command it was told not to wait for (`sleep 600`) is a `commandExecution` that started and has no completion when the turn ends, a direct child of the app-server in its own process group. Its `codex-code-mode-host` helper starts with the first command and stays, and the MCP servers it launches are its children too, so a child's age alone says nothing.
+- Codex 0.164.0 and gpt-6-luna, live in the app: a command answered `acceptForSession` is asked for again by the resumed process, and with the session's grant handed back the same command runs unasked after a sleep. `agy acp` 1.5.26: `session/resume` works for a session no turn ran in, and a woken chat answers from the earlier turn.
+- `agy acp` 1.5.26 and Gemini 4 Neon, live in the app: a command it was told not to wait for (`sleep 600`) is an `execute` tool call still `in_progress` when the turn ends (`in_progress`, `pending`, `in_progress`, then the turn's end with no final status), running as a direct child of `agy acp` in a process group of its own. The same check as for Codex therefore covers it: the chat refused to sleep while the command ran.
+- Claude 2.1.337, live in the app under a one-minute idle setting: a turn whose only activity was one silent 150 s command stayed awake throughout, a pending permission ask refused a sleep ("it is working"), and a `run_in_background` task refused it ("it has work running in the background") until the task ended.
+- Claude 2.1.337 with a project `SessionStart` / `Stop` / `SessionEnd` hook and a project stdio MCP server, live in the app: a sleep fires `SessionEnd` (reason `other`) and ends the server's process; a wake fires `SessionStart` with source `resume` and starts the server anew, so state it kept in memory is gone (a counter was back at 1). The permission mode picked in the header (Auto) held across the sleep and the server's tool ran with no ask.
+- Codex 0.164.0: `thread/resume` of a thread no turn ran in fails, "no rollout found" ([codex.md](codex.md)).
+
+### Adopted
+
+- `lib.rs`: a session outlives its process (`Process::{Live, Stopping, Asleep}`), `ChatManager::{sleep, wake, busy, adopt_asleep, fail_wake}`, `AgentEvent::Asleep`, `DriverExit::Slept`, `ChatInfo.asleep`, held commands and `AgentCommand::while_asleep`, `SessionGrants` and the remembered process-only settings.
+- `claude.rs`, `codex.rs`, `acp.rs`: each records its session grants and gives them to the next process.
+- Server: `chat/sleep.rs` (the idle sweep, the wake, `POST /sessions/{id}/sleep`, the check for a command still running under Codex and ACP agents), and a restart that leaves chats with nothing to pick up asleep.
+
+### Gate (Pass 75)
+
+- `just chat-smoke` on Claude 2.1.337: every Claude test passed (36 of 44 in the run). The 8 that failed were the Codex tests that use the default model, on Codex 0.164.0, whose turns the service refused (`model_not_found`: that CLI version did not know the account's default model); `codex exec` failed the same way outside Chimaera.
+- The Codex tests again on Codex 0.176.0: 15 of 16 passed. `driver_codex_developer_note_reaches_fresh_and_resumed_threads` failed on the test's own question: the default model answered "I can’t share hidden developer instructions." in place of the code word. Left to the next drift pass, which owns the move to 0.176.0.
+- After the second review's fixes, live in the app on Claude 2.1.341: a message sent 30 ms after a sleep was asked for was held through the stop and answered by the woken process; a view switch asked for during a wake was refused (409) while the message went through; a sleeping chat switched to a terminal and back, then answered.
+- `just chat-smoke-acp`: 4 of 4 passed (`agy acp` 1.5.26 twice, Grok Build, Cursor CLI).
+
 ## Pass 76 — 2026-12-10 — drift pass for every driven CLI (claude 2.1.341, codex 0.176.0, grok 1.0.106, agy acp 1.5.28, cursor 2026.12.10)
 
 Method: each CLI updated to its latest release, then three raw-client probes (stream-json, app-server JSON-RPC, ACP) with the drivers' own argv and handshake params in throwaway workspaces, the Codex schema diff (`generate-ts`, `generate-json-schema`, 0.172.0 against 0.176.0), each CLI's changelog for the range, and both live gates. No breaking drift in any driver.

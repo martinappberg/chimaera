@@ -754,6 +754,7 @@ impl Driver for ClaudeDriver {
         // first turn, and the header chip must not claim the catalog default
         // until then when a remembered `--model` was passed.
         mapper.model = spec.initial_model.clone();
+        mapper.grants = spec.session_grants.clone();
         // What `--resume` restored (the manager journaled the same at spawn).
         mapper
             .schedule
@@ -790,6 +791,11 @@ impl Driver for ClaudeDriver {
         // the remembered effort second would undo it.
         if spec.initial_ultracode {
             initial.push(mapper.on_command(AgentCommand::SetUltracode { enabled: true }));
+        }
+        // What the user allowed for this session before its last process
+        // was stopped: the CLI keeps such rules in memory only.
+        if let Some(step) = mapper.restore_session_grants() {
+            initial.push(step);
         }
         mapper.bootstrapping = false;
         // Remote Control at start — the embedder's standing choice, honored
@@ -1347,6 +1353,8 @@ struct ClaudeMapper {
     /// then a `cancelled` frame with `idle: true` says no result is owed.
     lifecycle_idle_capable: bool,
     next_ctl: u64,
+    /// The session's "for this session" grants (`SpawnSpec.session_grants`).
+    grants: crate::driver::SessionGrants,
 }
 
 impl ClaudeMapper {
@@ -1497,6 +1505,7 @@ impl ClaudeMapper {
             turn_messages: Vec::new(),
             unread_opener: None,
             next_ctl: 0,
+            grants: Default::default(),
         }
     }
 
@@ -5071,6 +5080,9 @@ impl ClaudeMapper {
                     }
                 }
                 let allowed = option_id.starts_with("allow");
+                if option_id == "allow_always" {
+                    self.record_session_grants(&suggestions);
+                }
                 // Plan-approval comments ride updatedInput.{userFeedback,
                 // userComments} (the extension's fields). ONLY ExitPlanMode
                 // input takes injected keys — for real tools updatedInput is
@@ -5569,6 +5581,82 @@ impl ClaudeMapper {
             &id,
             json!({ "subtype": "interrupt", "send_now": true, "message_uuid": message_id }),
         ));
+    }
+
+    /// Keep what an "always allow" answer saves to the session: the CLI
+    /// holds a `destination: "session"` update in memory, where the other
+    /// destinations are settings files it writes itself. A `setMode` is
+    /// not kept here: the mode comes back with the conversation.
+    fn record_session_grants(&mut self, updates: &[Value]) {
+        for update in updates.iter().filter(|u| u["destination"] == "session") {
+            match update["type"].as_str() {
+                Some("addRules") => {
+                    let Some(behavior) = update["behavior"].as_str() else {
+                        continue;
+                    };
+                    for rule in update["rules"].as_array().into_iter().flatten() {
+                        let Some(tool) = rule["toolName"].as_str() else {
+                            continue;
+                        };
+                        let rule = match rule["ruleContent"].as_str() {
+                            Some(content) => format!("{tool}({content})"),
+                            None => tool.to_string(),
+                        };
+                        self.grants
+                            .add(json!({ "behavior": behavior, "rule": rule }));
+                    }
+                }
+                Some("addDirectories") => {
+                    for dir in update["directories"].as_array().into_iter().flatten() {
+                        if let Some(dir) = dir.as_str() {
+                            self.grants.add(json!({ "directory": dir }));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Hand a new process the session's grants as flag settings, which
+    /// the CLI lays over the settings it started with (live 2.1.337: the
+    /// `--settings` file's own rules stay, and so do these through later
+    /// applies). `None` when there are none.
+    fn restore_session_grants(&mut self) -> Option<DriverStep> {
+        let grants = self.grants.all();
+        if grants.is_empty() {
+            return None;
+        }
+        let mut permissions = serde_json::Map::new();
+        for grant in &grants {
+            let (list, value) = match (grant["rule"].as_str(), grant["directory"].as_str()) {
+                (Some(rule), _) => (grant["behavior"].as_str()?, rule),
+                (None, Some(dir)) => ("additionalDirectories", dir),
+                (None, None) => continue,
+            };
+            permissions
+                .entry(list)
+                .or_insert_with(|| json!([]))
+                .as_array_mut()?
+                .push(json!(value));
+        }
+        let id = self.ctl_id();
+        self.pending_controls.insert(
+            id.clone(),
+            PendingControl::ApplyFlags {
+                chosen: false,
+                auto_compact: None,
+            },
+        );
+        let mut step = DriverStep::default();
+        step.outbound.push(control_request_frame(
+            &id,
+            json!({
+                "subtype": "apply_flag_settings",
+                "settings": { "permissions": permissions },
+            }),
+        ));
+        Some(step)
     }
 
     fn ctl_id(&mut self) -> String {
@@ -9461,6 +9549,59 @@ pub(crate) mod tests {
             }
             other => panic!("expected TurnCompleted, got {other:?}"),
         }
+    }
+
+    /// What "always allow" saves to the session is kept for the session's
+    /// next process and handed to it as flag settings; a rule saved to a
+    /// settings file is the CLI's to keep.
+    #[test]
+    fn session_grants_are_kept_and_handed_to_the_next_process() {
+        let grants = crate::driver::SessionGrants::default();
+        let mut first = mapper();
+        first.grants = grants.clone();
+        assert!(
+            first.restore_session_grants().is_none(),
+            "nothing to hand over"
+        );
+        for (id, destination) in [("req-1", "session"), ("req-2", "localSettings")] {
+            first.on_frame(&json!({
+                "type": "control_request",
+                "request_id": id,
+                "request": {
+                    "subtype": "can_use_tool",
+                    "tool_name": "Bash",
+                    "input": { "command": "make" },
+                    "tool_use_id": id,
+                    "permission_suggestions": [
+                        { "type": "addRules", "behavior": "allow", "destination": destination,
+                          "rules": [{ "toolName": "Bash", "ruleContent": format!("make {id}") },
+                                    { "toolName": "WebSearch" }] },
+                        { "type": "addDirectories", "directories": [format!("/data/{id}")],
+                          "destination": destination },
+                        { "type": "setMode", "mode": "acceptEdits", "destination": "session" },
+                    ],
+                },
+            }));
+            first.on_command(AgentCommand::Permission {
+                request_id: id.into(),
+                option_id: "allow_always".into(),
+                destination: None,
+                feedback: None,
+            });
+        }
+
+        let mut woken = mapper();
+        woken.grants = grants;
+        let step = woken.restore_session_grants().expect("grants to hand over");
+        let request = &step.outbound[0]["request"];
+        assert_eq!(request["subtype"], "apply_flag_settings");
+        assert_eq!(
+            request["settings"],
+            json!({ "permissions": {
+                "allow": ["Bash(make req-1)", "WebSearch"],
+                "additionalDirectories": ["/data/req-1"],
+            }})
+        );
     }
 
     #[test]

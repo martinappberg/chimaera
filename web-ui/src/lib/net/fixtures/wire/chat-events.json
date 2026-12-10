@@ -981,12 +981,23 @@
     {
       "frame": {
         "ev": {
+          "type": "asleep"
+        },
+        "seq": 56,
+        "ts": 1700000000055
+      },
+      "name": "asleep",
+      "note": "the idle chat's process was stopped; the chat stays open"
+    },
+    {
+      "frame": {
+        "ev": {
           "id": "u1",
           "state": "sent",
           "type": "user_message_update"
         },
-        "seq": 56,
-        "ts": 1700000000055
+        "seq": 57,
+        "ts": 1700000000056
       },
       "name": "user_message_update",
       "note": "a queued message was read"
@@ -1035,8 +1046,8 @@
           ],
           "type": "background_tasks"
         },
-        "seq": 57,
-        "ts": 1700000000056
+        "seq": 58,
+        "ts": 1700000000057
       },
       "name": "background_tasks",
       "note": "the background level-set: a workflow with agents, a monitor, a close"
@@ -1049,8 +1060,8 @@
           "needs_action": true,
           "type": "session_status"
         },
-        "seq": 58,
-        "ts": 1700000000057
+        "seq": 59,
+        "ts": 1700000000058
       },
       "name": "session_status",
       "note": "the agent's post-turn status line"
@@ -1063,8 +1074,8 @@
           "state": "error",
           "type": "remote_control"
         },
-        "seq": 59,
-        "ts": 1700000000058
+        "seq": 60,
+        "ts": 1700000000059
       },
       "name": "remote_control",
       "note": "the Remote Control bridge failed"
@@ -1079,8 +1090,8 @@
           ],
           "type": "tool_summary"
         },
-        "seq": 60,
-        "ts": 1700000000059
+        "seq": 61,
+        "ts": 1700000000060
       },
       "name": "tool_summary",
       "note": "a summary line over a batch of tools"
@@ -1095,8 +1106,8 @@
           "status": "completed",
           "type": "subagent_finished"
         },
-        "seq": 61,
-        "ts": 1700000000060
+        "seq": 62,
+        "ts": 1700000000061
       },
       "name": "subagent_finished",
       "note": "a subagent's closing words"
@@ -1110,8 +1121,8 @@
           "model": "claude-sonnet-5-5",
           "type": "subagent_info"
         },
-        "seq": 62,
-        "ts": 1700000000061
+        "seq": 63,
+        "ts": 1700000000062
       },
       "name": "subagent_info",
       "note": "a subagent's identity once known"
@@ -1122,8 +1133,8 @@
           "output": 1240,
           "type": "turn_tokens"
         },
-        "seq": 63,
-        "ts": 1700000000062
+        "seq": 64,
+        "ts": 1700000000063
       },
       "name": "turn_tokens",
       "note": "output tokens so far this turn"
@@ -1134,8 +1145,8 @@
           "detail": "Counting files",
           "type": "activity_line"
         },
-        "seq": 64,
-        "ts": 1700000000063
+        "seq": 65,
+        "ts": 1700000000064
       },
       "name": "activity_line",
       "note": "what the agent says it is doing"
@@ -1151,8 +1162,8 @@
           "text": "Tests are green.",
           "type": "agent_message"
         },
-        "seq": 65,
-        "ts": 1700000000064
+        "seq": 66,
+        "ts": 1700000000065
       },
       "name": "agent_message",
       "note": "a message from another agent, a reply to an earlier one"
@@ -1180,8 +1191,8 @@
             "scheduled_at_ms": 1700000000000
           }
         },
-        "seq": 66,
-        "ts": 1700000000065
+        "seq": 67,
+        "ts": 1700000000066
       },
       "name": "schedule",
       "note": "the loop level-set: a wakeup and a job"
@@ -1199,8 +1210,8 @@
           },
           "type": "goal"
         },
-        "seq": 67,
-        "ts": 1700000000066
+        "seq": 68,
+        "ts": 1700000000067
       },
       "name": "goal",
       "note": "a goal as it stands (codex, with a budget)"
@@ -1217,8 +1228,8 @@
           },
           "type": "goal"
         },
-        "seq": 68,
-        "ts": 1700000000067
+        "seq": 69,
+        "ts": 1700000000068
       },
       "name": "goal_ended",
       "note": "a goal ended (claude, achieved after three checks)"
@@ -1232,8 +1243,8 @@
           "turn_id": "t2",
           "type": "turn_cause"
         },
-        "seq": 69,
-        "ts": 1700000000068
+        "seq": 70,
+        "ts": 1700000000069
       },
       "name": "turn_cause",
       "note": "what resumed the agent on its own"
@@ -1245,8 +1256,8 @@
           "to": "chat",
           "type": "mode_switch"
         },
-        "seq": 70,
-        "ts": 1700000000069
+        "seq": 71,
+        "ts": 1700000000070
       },
       "name": "mode_switch_sign_in",
       "note": "the chat's process started again for a new sign-in"
@@ -1262,8 +1273,8 @@
           "type": "thread_suggestion",
           "why": "It is a side question; the main run can keep going."
         },
-        "seq": 71,
-        "ts": 1700000000070
+        "seq": 72,
+        "ts": 1700000000071
       },
       "name": "thread_suggestion",
       "note": "the agent proposes a thread (daemon-journaled from its suggest_thread tool), with the agent and model it would use"
@@ -1277,8 +1288,8 @@
           "title": "Benchmark the new aligner",
           "type": "thread_suggestion"
         },
-        "seq": 72,
-        "ts": 1700000000071
+        "seq": 73,
+        "ts": 1700000000072
       },
       "name": "thread_suggestion_standalone",
       "note": "an agent proposes work as a session of its own, not a thread under it"
@@ -1290,8 +1301,8 @@
           "started": "s-thread0",
           "type": "thread_suggestion"
         },
-        "seq": 73,
-        "ts": 1700000000072
+        "seq": 74,
+        "ts": 1700000000073
       },
       "name": "thread_suggestion_started",
       "note": "the user started that thread: the same id again, carrying only the new thread's origin"
@@ -1303,8 +1314,8 @@
           "id": "ts-2",
           "type": "thread_suggestion"
         },
-        "seq": 74,
-        "ts": 1700000000073
+        "seq": 75,
+        "ts": 1700000000074
       },
       "name": "thread_suggestion_closed",
       "note": "a suggestion settled without a thread: the user dismissed its card (or `here`: asked for the work in this conversation)"
@@ -1345,8 +1356,8 @@
           ],
           "type": "open_items"
         },
-        "seq": 75,
-        "ts": 1700000000074
+        "seq": 76,
+        "ts": 1700000000075
       },
       "name": "open_items",
       "note": "the agent's open items (daemon-journaled from its open_items tool): one with why, because and options, one only a question and its pick"
@@ -1395,8 +1406,8 @@
           ],
           "type": "open_items"
         },
-        "seq": 76,
-        "ts": 1700000000075
+        "seq": 77,
+        "ts": 1700000000076
       },
       "name": "open_items_closed",
       "note": "a call that settled items: one the agent decided itself, one it dropped"
