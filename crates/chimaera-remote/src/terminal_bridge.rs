@@ -195,19 +195,27 @@ where
     F: FnOnce(Size) -> Fut + Send + 'static,
     Fut: Future<Output = Result<RemotePty, String>> + Send + 'static,
 {
-    std::fs::create_dir_all(dir)?;
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
     let port = listener.local_addr()?.port();
     let token = chimaera_core::generate_token();
     let name = chimaera_core::generate_token()[..TICKET_HEX].to_string();
     let path = dir.join(&name);
-    write_ticket(&path, &token)?;
-    let ticket = TicketFile(path);
+    // The runtime dir may be a slow disk (a roaming profile): off the reactor.
+    let ticket = tokio::task::spawn_blocking({
+        let (dir, token) = (dir.to_path_buf(), token.clone());
+        move || {
+            std::fs::create_dir_all(&dir)?;
+            write_ticket(&path, &token)?;
+            Ok::<_, io::Error>(TicketFile(path))
+        }
+    })
+    .await
+    .map_err(io::Error::other)??;
     tokio::spawn(async move {
         let accepted = tokio::time::timeout(window, accept(&listener, &token)).await;
         // Single use, either way: nobody else connects, and the ticket goes.
         drop(listener);
-        drop(ticket);
+        let _ = tokio::task::spawn_blocking(move || drop(ticket)).await;
         match accepted {
             Ok(Some((sock, size))) => carry(sock, size, open).await,
             _ => tracing::info!(
@@ -250,19 +258,13 @@ async fn hello(mut sock: TcpStream, token: &str) -> Option<(TcpStream, Size)> {
     if kind != HELLO || payload.len() != TOKEN_HEX + 4 {
         return None;
     }
-    if !same(&payload[..TOKEN_HEX], token.as_bytes()) {
+    if !chimaera_core::tokens_equal(&payload[..TOKEN_HEX], token.as_bytes()) {
         tracing::warn!("a connection to a login-node terminal's endpoint gave a wrong token");
         return None;
     }
     let size = Size::of(&payload[TOKEN_HEX..])?;
     let _ = sock.set_nodelay(true);
     Some((sock, size))
-}
-
-/// Compare without stopping at the first difference: how a token is
-/// checked here and by the app's askpass relay.
-pub fn same(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 /// Carry the terminal between the bridge's socket and the remote end.

@@ -1,8 +1,11 @@
 //! The relay's terminal, for a `pty` stream: the user's login shell on a pty
-//! of its own, as `ssh -t host` gives it. The shell is a session leader with
-//! the pty as its controlling terminal, so the kernel's job control, `^C`,
-//! window-size changes and the hangup when the terminal goes all behave as
-//! they do under sshd.
+//! of its own, as `ssh -t host` gives it, or a command on one, as
+//! `ssh -tt host <command>` runs it. The shell (or the command's shell) is a
+//! session leader with the pty as its controlling terminal, so the kernel's
+//! job control, `^C`, window-size changes and the hangup when the terminal
+//! goes all behave as they do under sshd. That hangup needs nothing of the
+//! relay: when the relay is killed outright, the kernel closes the master
+//! and hangs the session up all the same.
 
 /// Run a terminal for `stream` until the shell ends (the stream closes with
 /// its exit status) or the stream does (the shell is hung up).
@@ -11,6 +14,7 @@ pub(super) async fn serve(
     stream: super::mux::Stream,
     _size: super::frame::Resize,
     _term: String,
+    _command: Option<String>,
     _trees: super::server::Trees,
     _key: u64,
 ) {
@@ -42,7 +46,8 @@ mod unix {
 
     use super::super::frame::{Kind, Resize};
     use super::super::mux::{Event, Stream, StreamTx};
-    use super::super::server::{close_of, lock, Trees, EXIT_DRAIN};
+    use super::super::server::{close_of, drain_after_exit, lock, Trees};
+    use super::super::{Output, Pumps};
 
     /// `TERM` when the client names none, or names one that is not a plain
     /// terminfo name.
@@ -132,8 +137,9 @@ mod unix {
     }
 
     /// Open a pty of `size` and start the login shell on it as a session
-    /// leader, the pty its controlling terminal.
-    fn spawn(size: Resize, term: &str) -> io::Result<(Master, Child)> {
+    /// leader, the pty its controlling terminal; with `command`, the shell
+    /// runs that command line (`-c`) instead of reading the profile.
+    fn spawn(size: Resize, term: &str, command: Option<&str>) -> io::Result<(Master, Child)> {
         let pty = openpty(&winsize(size), None)?;
         // Neither end may leak into another child the relay starts.
         cloexec(&pty.master)?;
@@ -147,9 +153,18 @@ mod unix {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "sh".to_string());
         let mut cmd = Command::from(chimaera_core::proc::command(&shell));
-        // A leading dash is how sshd starts a login shell: it reads the
-        // account's profile, as `ssh -t host` does.
-        cmd.arg0(format!("-{name}"));
+        match command {
+            // As sshd runs `ssh -tt host <command>`: the account's shell
+            // with `-c`, no login.
+            Some(command) => {
+                cmd.arg("-c").arg(command);
+            }
+            // A leading dash is how sshd starts a login shell: it reads the
+            // account's profile, as `ssh -t host` does.
+            None => {
+                cmd.arg0(format!("-{name}"));
+            }
+        }
         cmd.env("TERM", term_name(term));
         if let Ok(tty) = nix::unistd::ttyname(&pty.slave) {
             cmd.env("SSH_TTY", tty);
@@ -188,11 +203,12 @@ mod unix {
         mut stream: Stream,
         size: Resize,
         term: String,
+        command: Option<String>,
         trees: Trees,
         key: u64,
     ) {
         let tx = stream.tx();
-        let (master, mut child) = match spawn(size, &term) {
+        let (master, mut child) = match spawn(size, &term, command.as_deref()) {
             Ok(spawned) => spawned,
             Err(e) => {
                 tx.reset(&format!("could not start a terminal: {e}"));
@@ -210,7 +226,12 @@ mod unix {
         }
         tx.opened();
 
-        let mut output = tokio::spawn(pump_out(Arc::clone(&master), tx.clone()));
+        let output = Output::default();
+        let mut pumps = Pumps::default();
+        pumps.push(tokio::spawn({
+            let (master, tx, output) = (Arc::clone(&master), tx.clone(), output.clone());
+            async move { pump_out(master, tx, &output).await }
+        }));
         let (queue, queued) = mpsc::unbounded_channel::<Vec<u8>>();
         let feed = tokio::spawn(feed(queued, Arc::clone(&master), tx.clone()));
         let mut queue = Some(queue);
@@ -234,7 +255,7 @@ mod unix {
                             tree.hangup();
                         }
                         lock(&trees).remove(&key);
-                        output.abort();
+                        pumps.stop();
                         feed.abort();
                         tokio::spawn(async move {
                             let _ = child.wait().await;
@@ -248,21 +269,24 @@ mod unix {
         lock(&trees).remove(&key);
         feed.abort();
         // What the shell printed last is still in the pty. A job it left
-        // running may hold the terminal open: bounded, as an exec's pipes are.
-        if tokio::time::timeout(EXIT_DRAIN, &mut output).await.is_err() {
-            output.abort();
+        // running may hold the terminal open: bounded as an exec's pipes
+        // are, by how long nothing comes out, never while output is still
+        // on its way.
+        if !drain_after_exit(&mut stream, &output, &mut pumps).await {
+            return;
         }
         tx.close(&close_of(status)).await;
     }
 
     /// The pty's output into the stream until no process holds the
     /// terminal (Linux reads EIO then, macOS end-of-file).
-    async fn pump_out(master: Arc<Master>, tx: StreamTx) {
+    async fn pump_out(master: Arc<Master>, tx: StreamTx, output: &Output) {
         let mut buf = vec![0u8; tx.chunk()];
         loop {
             match master.read(&mut buf).await {
                 Ok(0) => break,
                 Ok(n) => {
+                    let _sending = output.sending();
                     if tx.data(Kind::Data, &buf[..n]).await.is_err() {
                         break;
                     }

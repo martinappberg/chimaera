@@ -557,11 +557,12 @@ fn ssh_base_via(host: &str, route: &Route) -> Command {
     c
 }
 
-/// The argv of an interactive `ssh` to `host` over chimaera's own
-/// ControlMaster (the user's terminal on a cluster's login node): the shared
-/// options along the host's current route, a forced tty, the host. No
-/// password prompt when the master is up; ssh's own prompt in the terminal
-/// when it isn't.
+/// The argv of an interactive `ssh` to `host` (the user's terminal on a
+/// cluster's login node): the shared options along the host's current
+/// route, a forced tty, the host. Over chimaera's own ControlMaster when the
+/// host's transport has one, so no password prompt while the master is up;
+/// otherwise (Direct, or a relay whose host predates terminals, and always on
+/// Windows) a login of its own, with ssh's prompts in the terminal.
 pub fn interactive_ssh_argv(host: &str) -> Vec<String> {
     let mut argv = vec!["ssh".to_string()];
     argv.extend(route_opts(host, &route_of(host)));
@@ -1042,6 +1043,9 @@ async fn cancel_master_forward(host: &str, route: &Route, spec: &str) {
 /// the connect first landed through) — and both are checked, the node's first
 /// so its `-W` leg is gone before the master it rides.
 pub async fn clear_wedged_master(host: &str, session_bound_secs: u64) -> bool {
+    // It may be this process's first call for the host (a launch-time
+    // restore), and it asks the host's transport before anything dials.
+    transport::warm_saved_kinds().await;
     let route = route_of(host);
     let mut cleared = clear_wedged_master_via(host, &route, session_bound_secs).await;
     if route != Route::Alias {
@@ -2069,7 +2073,10 @@ fn publickey_hint(host: &str) -> Option<String> {
             .unwrap_or_else(|p| p.into_inner())
             .get(host)
             .cloned();
-        key_agent::publickey_hint(&key_agent::detect(agent))
+        // A pipe listing and a registry read, from callers that are mostly
+        // async tasks.
+        let agents = transport::blocking(|| key_agent::detect(agent));
+        key_agent::publickey_hint(&agents)
     }
     #[cfg(not(windows))]
     {
@@ -3645,6 +3652,18 @@ fn node_proxy_command(host: &str, route: &Route) -> String {
 /// fast instead of prompting (a rung probe must never hang on interactive
 /// auth — a cluster that needs it reads as "rung unavailable" for now).
 fn node_ssh_base(host: &str, route: &Route) -> Command {
+    let mut c = node_leg(host);
+    c.arg("-o")
+        .arg(format!("ProxyCommand={}", node_proxy_command(host, route)));
+    c
+}
+
+/// What every node leg's ssh carries, whatever its first leg is (a `-W`
+/// ProxyCommand over the master here, a relay-carried hop in
+/// `transport::relay_node_ssh`): its own connection, no prompt, the host-key
+/// policy, the MAC option and the liveness bounds. A new option for the node
+/// leg goes here, once, for both transports.
+pub(crate) fn node_leg(host: &str) -> Command {
     let mut c = transport_command("ssh");
     c.env(ASKPASS_ALIAS_ENV, host);
     c.args(["-o", "ControlPath=none", "-o", "BatchMode=yes"]);
@@ -3657,9 +3676,7 @@ fn node_ssh_base(host: &str, route: &Route) -> Command {
         "ServerAliveInterval=15",
         "-o",
         "ServerAliveCountMax=3",
-        "-o",
     ]);
-    c.arg(format!("ProxyCommand={}", node_proxy_command(host, route)));
     c
 }
 
@@ -4660,7 +4677,7 @@ mod tests {
             &args(&node_ssh_base(host, &Route::Alias)),
             removed
         ));
-        // The relay rung's node ssh builds its own argv.
+        // The relay rung's node ssh: the same node leg, another first leg.
         assert!(follows_o(
             &args(&transport::relay_node_ssh(
                 host,

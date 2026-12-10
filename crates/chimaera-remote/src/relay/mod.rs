@@ -84,7 +84,17 @@ where
 }
 
 /// Copy `from` into the stream as data frames of `kind` until it ends.
-async fn pump<R>(mut from: R, tx: StreamTx, kind: Kind)
+async fn pump<R>(from: R, tx: StreamTx, kind: Kind)
+where
+    R: AsyncRead + Unpin,
+{
+    pump_watched(from, tx, kind, &Output::default()).await
+}
+
+/// [`pump`], telling `output` when it has bytes to send and when they are
+/// sent, so the wait after a command exits can tell output still on its way
+/// from a pipe nothing writes to.
+async fn pump_watched<R>(mut from: R, tx: StreamTx, kind: Kind, output: &Output)
 where
     R: AsyncRead + Unpin,
 {
@@ -93,11 +103,102 @@ where
         match from.read(&mut buf).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
+                let _sending = output.sending();
                 if tx.data(kind, &buf[..n]).await.is_err() {
                     break;
                 }
             }
         }
+    }
+}
+
+/// What the output pumps of one exec or terminal are doing: how many hold
+/// bytes they are still sending (waiting for credit or for the writer), and
+/// a wake-up at each change.
+#[derive(Clone, Default)]
+pub(crate) struct Output(std::sync::Arc<OutputState>);
+
+#[derive(Default)]
+struct OutputState {
+    sending: std::sync::atomic::AtomicUsize,
+    changed: tokio::sync::Notify,
+}
+
+/// Held while a pump sends what it read.
+struct Sending<'a>(&'a OutputState);
+
+impl Drop for Sending<'_> {
+    fn drop(&mut self) {
+        self.0
+            .sending
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.changed.notify_one();
+    }
+}
+
+impl Output {
+    fn sending(&self) -> Sending<'_> {
+        self.0
+            .sending
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.changed.notify_one();
+        Sending(&self.0)
+    }
+
+    /// Let `pumps` finish after the command has exited. Only the time every
+    /// pump spends waiting on its pipe counts toward `quiet`: a background
+    /// process that inherited the pipes (an agent a login profile started)
+    /// holds them with nothing coming, and the stream must not wait on it.
+    /// Output still on its way (a pump waiting for credit on a slow link)
+    /// is never cut off. `false` when the pumps were stopped at `quiet`; at
+    /// that point nothing was left unsent.
+    pub(crate) async fn drained(&self, pumps: &mut Pumps, quiet: std::time::Duration) -> bool {
+        loop {
+            // A change after the read below leaves its permit
+            // (`notify_one`), so this wait returns at once.
+            let changed = self.0.changed.notified();
+            tokio::pin!(changed);
+            let sending = self.0.sending.load(std::sync::atomic::Ordering::SeqCst) > 0;
+            tokio::select! {
+                () = pumps.done() => return true,
+                () = &mut changed => {}
+                () = tokio::time::sleep(quiet), if !sending => {
+                    pumps.stop();
+                    return false;
+                }
+            }
+        }
+    }
+}
+
+/// The output pumps of one exec or terminal. Dropping them stops them.
+#[derive(Default)]
+pub(crate) struct Pumps(Vec<tokio::task::JoinHandle<()>>);
+
+impl Pumps {
+    pub(crate) fn push(&mut self, pump: tokio::task::JoinHandle<()>) {
+        self.0.push(pump);
+    }
+
+    /// Wait for every pump to end. Cancel-safe: a pump that ended is
+    /// forgotten, the rest are waited on again next time.
+    async fn done(&mut self) {
+        while let Some(pump) = self.0.last_mut() {
+            let _ = pump.await;
+            self.0.pop();
+        }
+    }
+
+    pub(crate) fn stop(&mut self) {
+        for pump in self.0.drain(..) {
+            pump.abort();
+        }
+    }
+}
+
+impl Drop for Pumps {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
