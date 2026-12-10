@@ -53,6 +53,7 @@
 ## The switch
 
 - **`mastermind.enabled`** (Settings → Agents → **kai, the workspace assistant**, daemon scope, **default on** since 2026-12-08). Off: no χ, ⌘J passes through, no Quick Open entry, the `keys.mastermind` row is hidden (`settings/gates.ts`), and the daemon retires a bound session exactly as it retired the Mastermind (no tier, never respawned, the binding kept).
+- **Only with an agent that can be it.** kai runs on Claude Code or Codex (the daemon refuses the others: it cannot hold kai to its permissions through them). With neither installed on the host there is no χ and no other way in, the same as the setting off (`App.svelte` `kaiAgents`). With both, the "…" menu of the card and of the docked pane offers "Answer with Claude" / "Answer with Codex", which starts kai over on that agent; with one, the menu offers no choice.
 - **Needs agent communication.** The tier is `comms::enabled && mastermind_tier()`: with "Agents can see and message each other" off the assistant is off too: the window shows no χ (`App.svelte` `mastermindOn` reads both settings) and the setting's note says so.
 - **The old surfaces are unmounted, not deleted**: `dashboard/MastermindPanel.svelte`, `MastermindDock.svelte` and the pane bar's corner icon stay on disk; nothing opens them. The side pane reuses the old panel's width state (`dashboard/mastermindPanelState.svelte.ts`).
 

@@ -40,8 +40,12 @@
     onOpenPath: OpenPathFn;
     /** Start a new agent session from this brief. */
     onSpinOff: (brief: string, how?: { agent?: string; model?: string; worktree?: boolean }) => void;
+    /** The agents kai can run on here, and the switch to another of them
+     *  (a new conversation on that agent). */
+    agents: ("claude" | "codex")[];
+    onUseAgent: (agent: "claude" | "codex") => void;
   }
-  let { session, hostWidth, onOpenFile, onOpenPath, onSpinOff }: Props = $props();
+  let { session, hostWidth, onOpenFile, onOpenPath, onSpinOff, agents, onUseAgent }: Props = $props();
 
   /** What the panes keep beside a docked pane before it overlays instead. */
   const STAGE_MIN = 560;
@@ -136,6 +140,17 @@
       box.right,
       box.bottom + 4,
       [
+        // The same choice the card's menu gives, where there is one.
+        ...(agents.length > 1
+          ? (["claude", "codex"] as const).map((a) => ({
+              label: a === "claude" ? "Answer with Claude" : "Answer with Codex",
+              checked: session.agent_kind === a,
+              disabled: running,
+              onSelect: () => {
+                if (session.agent_kind !== a) onUseAgent(a);
+              },
+            }))
+          : []),
         {
           label: "Model and settings",
           checked: assistantControls.shown,

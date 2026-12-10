@@ -69,6 +69,7 @@
     isMastermind,
     needsAttention,
     scheduledWake,
+    putMastermind,
   } from "./lib/workspace/sessions";
   // Type-only: the panel (and the ChatView it embeds) loads on first open,
   // never in the always-loaded entry bundle.
@@ -398,6 +399,7 @@
     getSetting,
     loadSettings,
     settingsLoaded,
+    resolvedTheme,
     threadsEnabled,
   } from "./lib/settings/store.svelte";
   import type { DashCtx } from "./lib/dashboard/dash";
@@ -1162,9 +1164,37 @@
   // setting back on restores the window as it was.
   // The assistant's tools are agent communication's coordinator tier, so
   // with that off there is nothing for it to be: both switches gate it.
-  const mastermindOn = $derived(
-    getSetting("mastermind.enabled") && getSetting("agents.communication.enabled"),
+  /** The agents kai can run on, of those this host has: only Claude Code
+   *  and Codex (the daemon refuses the others for it), installed (or not yet
+   *  answered for) and new enough to chat. None: there is no kai to show. */
+  const kaiAgents = $derived(
+    (launcher.agents ?? [])
+      .filter((a) => (a.id === "claude" || a.id === "codex") && (a.installed || a.unchecked !== null) && a.chatCapable)
+      .map((a) => a.id as "claude" | "codex"),
   );
+  const mastermindOn = $derived(
+    getSetting("mastermind.enabled") && getSetting("agents.communication.enabled") && kaiAgents.length > 0,
+  );
+  /** kai answered by another agent: a new conversation on that one. */
+  async function useKaiAgent(agent: "claude" | "codex"): Promise<void> {
+    if (activeWsId === null) return;
+    try {
+      localStorage.setItem("chimaera.assistant.agent", agent);
+    } catch {
+      // unpersisted
+    }
+    try {
+      await putMastermind(activeWsId, {
+        agent,
+        mode: "auto",
+        theme: resolvedTheme(),
+        ...(agent === "claude" ? { model: "sonnet" } : {}),
+      });
+      await refreshWorkspaces();
+    } catch (err) {
+      console.error("kai could not switch agent", err);
+    }
+  }
   const mmCfg = $derived(workspace?.mastermind ?? null);
   const mmSession = $derived(
     mmCfg !== null ? (sessionsById.get(mmCfg.session_id) ?? null) : null,
@@ -6428,6 +6458,8 @@
         onOpenFile={(path) => openFileFromPane(layout.focusedPaneId, path, false)}
         onOpenPath={(path, kind, opts) => void openPath(path, kind, opts)}
         onSpinOff={(brief, how) => void spinOffChi(brief, how)}
+        agents={kaiAgents}
+        onUseAgent={(agent) => void useKaiAgent(agent)}
       />
     {/if}
   </div>
@@ -6697,6 +6729,7 @@
       refresh={refreshWorkspaces}
       onOpenPath={(path, kind, opts) => void openPath(path, kind, opts)}
       onSpinOff={(brief, how) => void spinOffChi(brief, how)}
+      agents={kaiAgents}
     />
   {/key}
 {/if}

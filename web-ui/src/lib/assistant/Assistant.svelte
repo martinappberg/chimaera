@@ -60,8 +60,10 @@
     onOpenPath?: OpenPathFn;
     /** Start a new agent session from this brief. */
     onSpinOff: (brief: string, how?: { agent?: string; model?: string; worktree?: boolean }) => void;
+    /** The agents kai can run on here (installed Claude Code and/or Codex). */
+    agents: ("claude" | "codex")[];
   }
-  let { wsId, cfg, session, refresh, onOpenPath, onSpinOff }: Props = $props();
+  let { wsId, cfg, session, refresh, onOpenPath, onSpinOff, agents }: Props = $props();
 
   type Agent = "claude" | "codex";
   const AGENT_KEY = "chimaera.assistant.agent";
@@ -71,16 +73,20 @@
   /** A card dropped this close to its home goes home. */
   const SNAP_HOME = 56;
 
+  /** The remembered pick, else the launcher's default, each only if this
+   *  host has it; else whichever of the two it does have. */
   function readAgent(): Agent {
+    const have = (a: string | null): a is Agent => (a === "claude" || a === "codex") && agents.includes(a);
     try {
       const v = localStorage.getItem(AGENT_KEY);
-      if (v === "claude" || v === "codex") return v;
+      if (have(v)) return v;
     } catch {
       // storage blocked: the launcher's default below
     }
-    return getAgentDefault().agent === "codex" ? "codex" : "claude";
+    const usual = getAgentDefault().agent;
+    return have(usual) ? usual : (agents[0] ?? "claude");
   }
-  let agent = $state<Agent>(readAgent());
+  let agent = $state<Agent>(untrack(readAgent));
 
   let creating = $state(false);
   let error = $state<string | null>(null);
@@ -597,8 +603,13 @@
     const box = (e.currentTarget as HTMLElement).getBoundingClientRect();
     const busy = waiting || running;
     const items: ContextMenuEntry[] = [
-      { label: "Answer with Claude", checked: shownAgent === "claude", disabled: busy, onSelect: () => useAgent("claude") },
-      { label: "Answer with Codex", checked: shownAgent === "codex", disabled: busy, onSelect: () => useAgent("codex") },
+      // A choice only where there is one: both on this host.
+      ...(agents.length > 1
+        ? [
+            { label: "Answer with Claude", checked: shownAgent === "claude", disabled: busy, onSelect: () => useAgent("claude") },
+            { label: "Answer with Codex", checked: shownAgent === "codex", disabled: busy, onSelect: () => useAgent("codex") },
+          ]
+        : []),
       {
         label: "Model and settings",
         disabled: chatId === null,
