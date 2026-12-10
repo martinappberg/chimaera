@@ -759,26 +759,34 @@
     return { w: WIDTHS[0], h: HEIGHTS[1] };
   }
   let dims = $state(readDims());
-  type Corner = { v: "top" | "bottom"; h: "left" | "right" };
-  const CORNERS: Corner[] = [
+  /** A side or a corner of the card: null on the axis it does not move. */
+  type Handle = { v: "top" | "bottom" | null; h: "left" | "right" | null };
+  const HANDLES: Handle[] = [
+    { v: "top", h: null },
+    { v: "bottom", h: null },
+    { v: null, h: "left" },
+    { v: null, h: "right" },
     { v: "top", h: "left" },
     { v: "top", h: "right" },
     { v: "bottom", h: "left" },
     { v: "bottom", h: "right" },
   ];
-  let sizing: { x: number; y: number; w: number; h: number; corner: Corner } | null = null;
+  let sizing: { x: number; y: number; w: number; h: number; corner: Handle } | null = null;
   let resizing = $state(false);
-  /** Any corner resizes it: the card is first pinned by the opposite
-   *  corner, where it stands, so that one stays put. */
-  function onSizeDown(e: PointerEvent, corner: Corner): void {
+  /** Any edge or corner resizes it: the card is first pinned by the side
+   *  opposite the one taken, where it stands, so that side stays put (an
+   *  axis the handle does not move keeps its pin). */
+  function onSizeDown(e: PointerEvent, corner: Handle): void {
     if (e.button !== 0 || root === null) return;
     e.preventDefault();
     const box = root.getBoundingClientRect();
+    const h = corner.h === null ? pin.h : corner.h === "left" ? "right" : "left";
+    const v = corner.v === null ? pin.v : corner.v === "top" ? "bottom" : "top";
     setAssistantPlace({
-      h: corner.h === "left" ? "right" : "left",
-      x: Math.round(corner.h === "left" ? window.innerWidth - box.right : box.left),
-      v: corner.v === "top" ? "bottom" : "top",
-      y: Math.round(corner.v === "top" ? window.innerHeight - box.bottom : box.top),
+      h,
+      x: Math.round(h === "right" ? window.innerWidth - box.right : box.left),
+      v,
+      y: Math.round(v === "bottom" ? window.innerHeight - box.bottom : box.top),
     });
     sizing = { x: e.clientX, y: e.clientY, w: dims.w, h: dims.h, corner };
     resizing = true;
@@ -786,8 +794,9 @@
   }
   function onSizeMove(e: PointerEvent): void {
     if (sizing === null) return;
-    const dx = (e.clientX - sizing.x) * (sizing.corner.h === "right" ? 1 : -1);
-    const dy = (e.clientY - sizing.y) * (sizing.corner.v === "bottom" ? 1 : -1);
+    const { h, v } = sizing.corner;
+    const dx = h === null ? 0 : (e.clientX - sizing.x) * (h === "right" ? 1 : -1);
+    const dy = v === null ? 0 : (e.clientY - sizing.y) * (v === "bottom" ? 1 : -1);
     const next = { w: nearest(WIDTHS, sizing.w + dx), h: nearest(HEIGHTS, sizing.h + dy) };
     if (next.w !== dims.w || next.h !== dims.h) dims = next;
   }
@@ -1010,19 +1019,18 @@
   {#if dictation.error !== null}
     <div class="err foot">{dictation.error}</div>
   {/if}
-  <!-- Every corner drags it to the next size (the bottom ones show a grip). -->
-  {#each CORNERS as corner (`${corner.v}${corner.h}`)}
+  <!-- Every edge and corner drags it to the next size; only the cursor
+       says so, and only there. -->
+  {#each HANDLES as handle (`${handle.v}${handle.h}`)}
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div
-      class="size {corner.v === 'top' ? 't' : 'b'} {corner.h === 'left' ? 'l' : 'r'}"
-      title="Drag to resize"
-      onpointerdown={(e) => onSizeDown(e, corner)}
+      class="size {handle.v === 'top' ? 't' : handle.v === 'bottom' ? 'b' : ''} {handle.h === 'left' ? 'l' : handle.h === 'right' ? 'r' : ''}"
+      class:edge={handle.v === null || handle.h === null}
+      onpointerdown={(e) => onSizeDown(e, handle)}
       onpointermove={onSizeMove}
       onpointerup={onSizeUp}
       onpointercancel={onSizeUp}
-    >
-      {#if corner.v === "bottom"}<svg viewBox="0 0 10 10" aria-hidden="true"><path d="M9 3 3 9M9 6.5 6.5 9" /></svg>{/if}
-    </div>
+    ></div>
   {/each}
 
 </div>
@@ -1083,34 +1091,23 @@
     height: 10px;
     z-index: 1;
     touch-action: none;
-    color: var(--muted);
-    opacity: 0;
-    transition: opacity 0.12s;
   }
-  .chi:hover .size,
-  .chi.resizing .size {
-    opacity: 0.7;
+  /* The sides: a thin strip between the corners. */
+  .size.edge.t,
+  .size.edge.b {
+    left: 10px;
+    right: 10px;
+    width: auto;
+    height: 4px;
+    cursor: ns-resize;
   }
-  .size svg {
-    position: absolute;
-    right: 2px;
-    bottom: 2px;
-    width: 8px;
-    height: 8px;
-    fill: none;
-    stroke: currentColor;
-    stroke-width: 1.2;
-    stroke-linecap: round;
-  }
-  /* The grip is drawn for the bottom-right corner and turned for the others. */
-  .size.b.l {
-    transform: scaleX(-1);
-  }
-  .size.t.r {
-    transform: scaleY(-1);
-  }
-  .size.t.l {
-    transform: scale(-1);
+  .size.edge.l,
+  .size.edge.r {
+    top: 10px;
+    bottom: 10px;
+    width: 4px;
+    height: auto;
+    cursor: ew-resize;
   }
   .size.t {
     top: 0;
