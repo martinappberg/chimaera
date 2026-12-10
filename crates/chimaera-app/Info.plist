@@ -7,6 +7,13 @@
          view; macOS terminates an app that touches the mic without this. -->
     <key>NSMicrophoneUsageDescription</key>
     <string>chimaera listens only while you dictate to an agent (/voice), and sends what you say to Claude's speech-to-text service.</string>
+    <!-- Without this, macOS offers every code that lands in Mail or
+         Messages ("Fill code … From Mail") on whatever text field has
+         focus: the chat composer, reply boxes, search. `autocomplete="off"`
+         does not stop it. With it, only a field marked
+         autocomplete="one-time-code" gets the offer. -->
+    <key>NSAutoFillRequiresTextContentTypeForOneTimeCodeOnMac</key>
+    <true/>
     <!-- Browser panes show each web app on its own origin,
          http://<label>.localhost:<daemon port> (docs/features/browser-pane.md).
          App Transport Security exempts IP addresses and bare `localhost`
