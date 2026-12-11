@@ -411,8 +411,10 @@ design record [windows-wsl-plan.md](../design/windows-wsl-plan.md) is superseded
     `Restricted` or `AllSigned` policy does not refuse it. Because a daemon's pinned build is a
     hard link to `chimaera.exe`, the installer renames the old exe aside
     (`chimaera.exe.old-<tick>`) before writing the new one instead of overwriting it, which would
-    hand the pin the new bytes or fail while the image runs; leftovers are swept on the next
-    install or uninstall.
+    hand the pin the new bytes or fail while the image runs. The old exe goes only once the new
+    one is written: a write that failed or was skipped, or an install aborted there
+    (`.onInstFailed`), puts it back under its own name. Leftovers are swept on the next install
+    or uninstall.
   - **The fork's upkeep.** `update.rs`'s tests fail when `package-lock.json` moves to another
     `@tauri-apps/cli` than the one the fork's header names, and when the fork stops reading an
     updater flag. To merge a new upstream, `node scripts/nsis-upstream.mjs` prints the template
