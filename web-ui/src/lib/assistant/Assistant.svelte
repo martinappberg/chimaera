@@ -1144,11 +1144,6 @@
     background: color-mix(in srgb, var(--accent) 12%, transparent);
     pointer-events: none;
   }
-  /* Windows: the docked pane starts under the window buttons
-     (`.body.title-row .chipanel` in App), and so does its preview. */
-  :global(html.windows-title-bar) .dock {
-    top: var(--title-bar-height);
-  }
   .chi.docking {
     opacity: 0.7;
   }

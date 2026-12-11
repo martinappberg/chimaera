@@ -116,6 +116,19 @@ pub(crate) fn stamp_paths(header: &Path) -> (PathBuf, PathBuf) {
     )
 }
 
+/// The file beside a status line's passthrough file that names the shell
+/// the user's settings entry gives their line (`"bash"` or `"powershell"`):
+/// `<id>-statusline.shell` beside `<id>-statusline.user`. Windows only; the
+/// daemon writes it (`agents::write_user_line_file`) when the entry names
+/// one, and [`user_line`] runs the line there whatever shell ran this
+/// command. A file, not a flag, so the command line keeps the shape older
+/// builds write and read: an older binary never looks for it, and a session
+/// an older daemon started has none, which means "the parent's shell", that
+/// build's behaviour.
+pub(crate) fn user_shell_path(passthrough: &Path) -> PathBuf {
+    passthrough.with_extension("shell")
+}
+
 /// The executable a session's settings name as the command: this build's
 /// own copy under the builds folder once the daemon placed it at start
 /// ([`pin`]), so a running agent's command keeps running this build when the
@@ -422,12 +435,12 @@ fn statusline(
             }
         }
     }
-    match call
+    let user = call
         .passthrough_file
         .as_deref()
-        .and_then(user_line::read_user_command)
-    {
-        Some(cmd) => user_line::user_line(&cmd, input, rest, out),
+        .and_then(|file| Some((file, user_line::read_user_command(file)?)));
+    match user {
+        Some((file, cmd)) => user_line::user_line(&cmd, file, input, rest, out),
         None => {
             if !input.whole {
                 drain(rest);

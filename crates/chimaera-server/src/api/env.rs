@@ -67,13 +67,20 @@ pub(crate) fn launcher_context_env() -> Vec<String> {
     // not once per spawn.
     static APP_SHIM: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
     let app_shim = APP_SHIM.get_or_init(|| chimaera_core::runtime_dir().join("askpass.sh"));
-    let mut names = claude_code_context(&vars);
+    #[cfg(windows)]
+    let saved = crate::environment::registry::saved(&vars);
+    // Unix: what the user saved comes back through the login-shell capture.
+    #[cfg(not(windows))]
+    let saved: Vec<(String, String)> = Vec::new();
+    let mut names = claude_code_context(&vars, &saved);
     names.extend(app_askpass_env(&vars, app_shim));
     names
 }
 
 /// The names in the daemon's environment `vars` that a Claude Code session
-/// around the daemon put there, on every OS. One rule:
+/// around the daemon put there, on every OS. `saved` is the environment
+/// saved in Windows' settings (`environment::registry::saved`; empty off
+/// Windows). One rule:
 ///
 /// - Always: `CLAUDECODE`, `CLAUDE_EFFORT`, `AI_AGENT` and every
 ///   `CLAUDE_CODE_*` / `CLAUDE_AGENT_*` name. Inherited, the session markers
@@ -96,17 +103,31 @@ pub(crate) fn launcher_context_env() -> Vec<String> {
 ///   capture does on Unix). `git_bash` reads the same variable to decide
 ///   which shell Chimaera's hooks name, so a claude started without it
 ///   would look for Git Bash somewhere else than Chimaera did.
+/// - Never, on Windows: a variable whose value in the daemon equals the
+///   value saved for it in Windows' environment settings (the user's
+///   `HKCU\Environment`, else the machine's), as `CLAUDE_CODE_USE_BEDROCK`
+///   or an `ANTHROPIC_*` value the user saved there. That is the user's own;
+///   nothing would bring it back, as the shell capture does on Unix. What a
+///   running Claude Code session added or changed has no saved value, or
+///   another one, and still goes.
 ///
 /// What the user set in their own profile comes back on Unix through the
 /// login-shell capture (`shell_env`), which a spawn's environment carries
 /// and this list then leaves alone (`spawn_env_remove`). A daemon not
 /// started from Claude Code keeps a user's own `ANTHROPIC_*` and other
 /// `CLAUDE*` variables.
-fn claude_code_context(vars: &[(String, String)]) -> Vec<String> {
+fn claude_code_context(vars: &[(String, String)], saved: &[(String, String)]) -> Vec<String> {
     let inside_claude_code = vars
         .iter()
         .any(|(name, _)| name == "CLAUDECODE" || name == "CLAUDE_CODE_SESSION_ID");
+    // Windows names are case-insensitive; `saved` is empty elsewhere.
+    let users_own = |name: &str, value: &str| {
+        saved
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case(name) && v == value)
+    };
     vars.iter()
+        .filter(|(name, value)| !users_own(name, value))
         .map(|(name, _)| name)
         .filter(|name| *name != "CLAUDE_CODE_GIT_BASH_PATH")
         .filter(|name| {
@@ -192,20 +213,23 @@ mod scrub_tests {
     /// and everything else it inherited, stay.
     #[test]
     fn outside_claude_code_only_the_markers_go() {
-        let scrub = super::claude_code_context(&vars(&[
-            "CLAUDE_CODE_CHILD_SESSION",
-            "CLAUDE_AGENT_SDK_VERSION",
-            "CLAUDE_EFFORT",
-            "AI_AGENT",
-            "CLAUDE_CONFIG_DIR",
-            "CLAUDE_CODE_GIT_BASH_PATH",
-            "CLAUDE_PID",
-            "ANTHROPIC_API_KEY",
-            "ANTHROPIC_BASE_URL",
-            "CHIMAERA_SCRUB_TEST_INNOCENT",
-            "PATH",
-            "HOME",
-        ]));
+        let scrub = super::claude_code_context(
+            &vars(&[
+                "CLAUDE_CODE_CHILD_SESSION",
+                "CLAUDE_AGENT_SDK_VERSION",
+                "CLAUDE_EFFORT",
+                "AI_AGENT",
+                "CLAUDE_CONFIG_DIR",
+                "CLAUDE_CODE_GIT_BASH_PATH",
+                "CLAUDE_PID",
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_BASE_URL",
+                "CHIMAERA_SCRUB_TEST_INNOCENT",
+                "PATH",
+                "HOME",
+            ]),
+            &[],
+        );
         assert_eq!(
             sorted(scrub),
             [
@@ -224,19 +248,22 @@ mod scrub_tests {
     #[test]
     fn inside_claude_code_its_whole_context_goes_but_the_config_dir() {
         for marker in ["CLAUDECODE", "CLAUDE_CODE_SESSION_ID"] {
-            let scrub = super::claude_code_context(&vars(&[
-                marker,
-                "CLAUDE_PID",
-                "CLAUDE_PREVIEW_CLASSIFIER_FLOOR",
-                "CLAUDE_CODE_SDK_HAS_HOST_AUTH_REFRESH",
-                "CLAUDE_CODE_GIT_BASH_PATH",
-                "CLAUDE_CONFIG_DIR",
-                "ANTHROPIC_BASE_URL",
-                "ANTHROPIC_API_KEY",
-                "CHIMAERA_SCRUB_TEST_INNOCENT",
-                "ANTHROPICX",
-                "PATH",
-            ]));
+            let scrub = super::claude_code_context(
+                &vars(&[
+                    marker,
+                    "CLAUDE_PID",
+                    "CLAUDE_PREVIEW_CLASSIFIER_FLOOR",
+                    "CLAUDE_CODE_SDK_HAS_HOST_AUTH_REFRESH",
+                    "CLAUDE_CODE_GIT_BASH_PATH",
+                    "CLAUDE_CONFIG_DIR",
+                    "ANTHROPIC_BASE_URL",
+                    "ANTHROPIC_API_KEY",
+                    "CHIMAERA_SCRUB_TEST_INNOCENT",
+                    "ANTHROPICX",
+                    "PATH",
+                ]),
+                &[],
+            );
             let mut want = vec![
                 marker,
                 "ANTHROPIC_API_KEY",
@@ -247,6 +274,62 @@ mod scrub_tests {
             ];
             want.sort();
             assert_eq!(sorted(scrub), want, "{marker}");
+        }
+    }
+
+    fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    /// A value the user saved in Windows' settings, held by the daemon
+    /// unchanged, is the user's and stays, inside a Claude Code session or
+    /// not; a marker with no saved value, or a daemon value that differs
+    /// from the saved one, is the session's and goes.
+    #[test]
+    fn a_value_saved_in_windows_settings_stays() {
+        let saved = pairs(&[
+            ("CLAUDE_CODE_USE_BEDROCK", "1"),
+            ("Claude_Code_Max_Output_Tokens", "4096"),
+            ("ANTHROPIC_BASE_URL", "https://gateway.example"),
+        ]);
+        let outside = pairs(&[
+            ("CLAUDE_CODE_USE_BEDROCK", "1"),
+            ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "8192"),
+            ("CLAUDE_CODE_CHILD_SESSION", "1"),
+            ("ANTHROPIC_BASE_URL", "https://gateway.example"),
+        ]);
+        assert_eq!(
+            sorted(super::claude_code_context(&outside, &saved)),
+            ["CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_MAX_OUTPUT_TOKENS"]
+        );
+
+        for marker in ["CLAUDECODE", "CLAUDE_CODE_SESSION_ID"] {
+            let mut inside = outside.clone();
+            inside.push((marker.to_string(), "1".to_string()));
+            let mut want = vec![
+                marker,
+                "CLAUDE_CODE_CHILD_SESSION",
+                "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+            ];
+            want.sort();
+            assert_eq!(
+                sorted(super::claude_code_context(&inside, &saved)),
+                want,
+                "{marker}"
+            );
+            // The session pointed ANTHROPIC_BASE_URL at its own endpoint:
+            // not the saved value, so it goes.
+            let mut moved = inside.clone();
+            moved.retain(|(k, _)| k != "ANTHROPIC_BASE_URL");
+            moved.push((
+                "ANTHROPIC_BASE_URL".to_string(),
+                "http://127.0.0.1:5000".to_string(),
+            ));
+            assert!(super::claude_code_context(&moved, &saved)
+                .iter()
+                .any(|n| n == "ANTHROPIC_BASE_URL"));
         }
     }
 

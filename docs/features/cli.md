@@ -40,7 +40,8 @@ same static binary is the daemon, the remote-connect client, and the operator's 
   Claude's SessionStart hook (`chimaera agent-hook statusline|session-start --port N --session ID
   --header FILE [--passthrough-file FILE]`, delegated to `chimaera_server::run_agent_hook`): stdin
   posted to the daemon with the key from the session's header file, never argv; the user's own
-  status line, read from its file, runs after it in the agent's shell and prints as before. It runs before logging or the async runtime
+  status line, read from its file, runs after it in its own shell (on Windows the `"shell"` its
+  entry names, else the one the agent ran the command in) and prints as before. It runs before logging or the async runtime
   start, so a status line repaint costs one small process, and the status line never waits for the
   daemon: a detached copy of the binary (`agent-hook statusline-post`) makes its post. Like `serve`,
   its argument shapes are load-bearing: running agents keep the line an older daemon wrote.

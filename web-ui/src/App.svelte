@@ -1358,8 +1358,8 @@
   const chiPane = $derived(
     assistantUi.attached && mmSession !== null && mmSession.ui === "chat" ? mmSession : null,
   );
-  /** kai docked as the side pane: the window's right edge, under the Windows
-   *  window buttons. The floating card holds no corner. */
+  /** kai docked as the side pane: the window's right edge, its header beside
+   *  the Windows window buttons. The floating card holds no corner. */
   const chiDocked = $derived(
     mastermindOn &&
       assistantUi.open &&
@@ -1376,8 +1376,9 @@
   );
   /** The Windows title bar row: the top panes whose tab strips are in it
    *  (none while the focus strip is the row). kai docked beside the panes
-   *  holds the corner under the window buttons and reserves its own top for
-   *  them; overlaid, it starts below the row and the corner stays a pane's. */
+   *  holds the corner under the window buttons: its header is in the row and
+   *  leaves their room; overlaid, it starts below the row and the corner
+   *  stays a pane's. */
   const titleBarSet = $derived.by(() => {
     if (!windowsShell || !layoutReady || activeWsId === null || layout.focusMode) return null;
     return titleBarPanes(zoomedPane ?? layout.root, chiBeside);
@@ -8837,32 +8838,67 @@
     padding-top: 0;
   }
 
-  /* kai's docked pane holds the corner under the buttons (`chiDocked`): it
-     starts below them, and the band above it drags like the rest of the row. */
+  /* kai's docked pane (`chiDocked`, beside the panes) holds the corner under
+     the window buttons and runs up to the window's top edge like the pane
+     cards beside it: its card has no top border or top corners (Pane's
+     `.pane-shell.title-row`), and its header is the row's height, so its
+     rule lines up with the tab bars'. The header is the corner pane's tab
+     bar in all but name: it leaves the buttons' room with the same padding
+     (PaneTabs' `.bar.title-bar.corner`; both cards end 8px + 1px from the
+     window's right edge), its free space, mark and name are the window's
+     caption, and its buttons take their clicks back. */
   .windows-title-bar .body.title-row :global(.chipanel) {
-    padding-top: var(--title-bar-height);
+    padding-top: 0;
+  }
+
+  .windows-title-bar .body.title-row :global(.chipanel:not(.overlay) > .card) {
+    border-top: none;
+    border-top-left-radius: 0;
+    border-top-right-radius: 0;
+  }
+
+  .windows-title-bar .body.title-row :global(.chipanel:not(.overlay) .head) {
+    height: var(--title-bar-height);
+    padding-right: calc(var(--title-controls-width) + 12px);
     -webkit-app-region: drag;
   }
 
-  .windows-title-bar .body.title-row :global(.chipanel > *) {
+  /* kai's own buttons sit by its name, not against the window's: its close
+     and float glyphs look like the window's close and restore, and a click
+     meant for one must not land on the other. The header's free space moves
+     between the two groups (the spacer goes last), and the padding above
+     keeps a gap at the narrowest width, where the name gives way. */
+  .windows-title-bar .body.title-row :global(.chipanel:not(.overlay) .head .grow) {
+    order: 1;
+  }
+
+  .windows-title-bar .body.title-row :global(.chipanel:not(.overlay) .head .name) {
+    margin-right: 6px;
+  }
+
+  @container chi-panel (max-width: 340px) {
+    .windows-title-bar .body.title-row :global(.chipanel:not(.overlay) .head .name) {
+      display: none;
+    }
+  }
+
+  .windows-title-bar .body.title-row :global(.chipanel:not(.overlay) .head button) {
     -webkit-app-region: no-drag;
   }
 
-  /* Its resize edge starts with its card, so the band stays all caption. */
+  /* The resize edge starts at the top too, as the divider between two top
+     panes does: in the row it is the gap beside the card, which is no
+     caption either way. WebView2 adds regions in document order, so the few
+     pixels it reaches over the card's edge stay the header's caption. */
   .windows-title-bar .body.title-row :global(.chipanel > .resize) {
-    top: var(--title-bar-height);
+    top: 0;
   }
 
   /* Over the panes (a narrow window) it holds no corner: it starts below the
-     row, whose tab strips and reserved corner stay the panes' to use. */
+     row, whose tab strips and reserved corner stay the panes' to use, and
+     its header is no part of the row (the rules above skip `.overlay`). */
   .windows-title-bar .body.title-row :global(.chipanel.overlay) {
     top: var(--title-bar-height);
-    padding-top: 0;
-    -webkit-app-region: no-drag;
-  }
-
-  .windows-title-bar .body.title-row :global(.chipanel.overlay > .resize) {
-    top: 0;
   }
 
   .windows-title-bar .strip {

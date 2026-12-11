@@ -762,12 +762,22 @@ mod windows_tests {
         .expect("spawn powershell")
     }
 
-    async fn pids(stream: &mut JsonlStream) -> (u32, u32) {
-        let frame = tokio::time::timeout(Duration::from_secs(60), stream.next())
-            .await
-            .expect("leader reported in time")
-            .expect("read")
-            .expect("a frame before EOF");
+    /// The leader's first JSON line; a leader that stays silent panics
+    /// with what it wrote to stderr.
+    async fn frame(stream: &mut JsonlStream, guard: &ChildGuard) -> serde_json::Value {
+        match tokio::time::timeout(Duration::from_secs(60), stream.next()).await {
+            Ok(frame) => frame
+                .expect("read")
+                .unwrap_or_else(|| panic!("EOF before a frame; stderr: {}", guard.stderr_tail())),
+            Err(_) => panic!(
+                "leader did not report within 60 s; stderr: {}",
+                guard.stderr_tail()
+            ),
+        }
+    }
+
+    async fn pids(stream: &mut JsonlStream, guard: &ChildGuard) -> (u32, u32) {
+        let frame = frame(stream, guard).await;
         let pid = |key: &str| u32::try_from(frame[key].as_u64().expect(key)).expect(key);
         (pid("leader"), pid("grandchild"))
     }
@@ -786,7 +796,7 @@ mod windows_tests {
     #[tokio::test]
     async fn shutdown_ends_the_leader_and_its_grandchild() {
         let (sink, mut stream, guard) = spawn_leader_with_grandchild().split();
-        let (leader, grandchild) = pids(&mut stream).await;
+        let (leader, grandchild) = pids(&mut stream, &guard).await;
         assert!(pid_alive(grandchild));
         guard.terminate().await;
         drop(sink);
@@ -814,12 +824,26 @@ mod windows_tests {
             "CreateObject(\"WScript.Shell\").Popup \"chimaera-agent test window\", 120\r\n",
         )
         .unwrap();
+        // Progress goes to stderr so a leader that never reports says how
+        // far it got; any failure still reports one JSON line (with
+        // `error`) instead of leaving the test to wait out its timeout.
         let command = format!(
-            "$w = Start-Process -PassThru wscript.exe -ArgumentList '\"{}\"'; \
+            "$ErrorActionPreference = 'Stop'; \
+             function Say($m) {{ [Console]::Error.WriteLine('leader: ' + $m) }}; \
+             try {{ \
+             Say 'starting wscript'; \
+             $w = Start-Process -PassThru wscript.exe -ArgumentList '\"{}\"'; \
+             Say ('wscript pid ' + $w.Id); \
              $until = (Get-Date).AddSeconds(30); \
-             while ($w.MainWindowHandle -eq 0 -and (Get-Date) -lt $until) {{ Start-Sleep -Milliseconds 50; $w.Refresh() }}; \
+             while ($w.MainWindowHandle -eq 0 -and -not $w.HasExited -and (Get-Date) -lt $until) {{ Start-Sleep -Milliseconds 50; $w.Refresh() }}; \
+             $shown = ($w.MainWindowHandle -ne 0); \
+             Say ('window shown: ' + $shown + ', exited: ' + $w.HasExited); \
              $g = Start-Process -PassThru -NoNewWindow -FilePath ping.exe -ArgumentList '-n','120','127.0.0.1'; \
-             [Console]::Out.WriteLine('{{\"leader\":' + $w.Id + ',\"grandchild\":' + $g.Id + '}}'); \
+             Say ('ping pid ' + $g.Id); \
+             [Console]::Out.WriteLine('{{\"leader\":' + $w.Id + ',\"grandchild\":' + $g.Id + ',\"window\":' + $shown.ToString().ToLower() + '}}') \
+             }} catch {{ \
+             [Console]::Out.WriteLine('{{\"error\":\"' + ($_.Exception.Message -replace '[\\\\\"\r\n]', ' ') + '\"}}') \
+             }}; \
              [Console]::Out.Flush(); [Console]::In.ReadToEnd() | Out-Null; Start-Sleep 120",
             script.display()
         );
@@ -838,7 +862,15 @@ mod windows_tests {
         .expect("spawn powershell");
         let (sink, mut stream, guard) = child.split();
         // `leader` carries the window's pid here.
-        let (window, grandchild) = pids(&mut stream).await;
+        let frame = frame(&mut stream, &guard).await;
+        assert!(
+            frame.get("error").is_none(),
+            "the leader failed: {frame}
+stderr: {}",
+            guard.stderr_tail()
+        );
+        let pid = |key: &str| u32::try_from(frame[key].as_u64().expect(key)).expect(key);
+        let (window, grandchild) = (pid("leader"), pid("grandchild"));
         struct Reap([u32; 2]);
         impl Drop for Reap {
             fn drop(&mut self) {
@@ -848,6 +880,12 @@ mod windows_tests {
             }
         }
         let _reap = Reap([window, grandchild]);
+        assert!(
+            frame["window"].as_bool() == Some(true),
+            "the window never showed in this session (a stand-in that shows no window proves nothing): {frame}
+stderr: {}",
+            guard.stderr_tail()
+        );
         drop(sink);
         guard.shutdown(Duration::from_millis(500)).await;
         assert!(gone(grandchild).await, "the console grandchild survived");
@@ -858,7 +896,7 @@ mod windows_tests {
     #[tokio::test]
     async fn dropping_the_guard_ends_the_tree() {
         let (_sink, mut stream, guard) = spawn_leader_with_grandchild().split();
-        let (leader, grandchild) = pids(&mut stream).await;
+        let (leader, grandchild) = pids(&mut stream, &guard).await;
         drop(guard);
         assert!(gone(leader).await, "leader survived the drop");
         assert!(gone(grandchild).await, "grandchild survived the drop");

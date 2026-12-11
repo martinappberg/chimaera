@@ -537,8 +537,15 @@ class OverlayWatch {
       // Whatever came and went while unwatched is re-collected.
       this.dirty = true;
       // `inert` flips park and un-park layers (a parked overlay stops
-      // counting; an embedded view's own layer hides it).
-      this.observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["inert"] });
+      // counting; an embedded view's own layer hides it). `data-overlay`
+      // set on an element that stays mounted (kai's side pane, once the
+      // window is too narrow to dock it) makes it a candidate.
+      this.observer.observe(document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["inert", "data-overlay"],
+      });
     } else {
       this.observer.disconnect();
     }

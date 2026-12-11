@@ -46,8 +46,9 @@ export type TitleBarRole = "top" | "corner" | null;
  * buttons. A row split's children both touch the top; a column split's
  * first child does. The corner is `topRightPane`, unless a side panel docked
  * at the window's right edge (kai's, `assistant/AssistantPanel.svelte`) holds
- * it: then no pane is under the buttons, and that panel reserves the row's
- * height at its own top.
+ * it: then no pane is under the buttons, and that panel's header is in the
+ * row and leaves the buttons' room as the corner pane's tab bar would (App's
+ * `.chipanel` title-row rules).
  */
 export function titleBarPanes(root: LayoutNode, sidePanelHoldsCorner = false): { top: Set<string>; corner: string } {
   const top = new Set<string>();

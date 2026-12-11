@@ -414,13 +414,9 @@ pub(crate) fn ancestors(state: &AppState, workspace_id: &str) -> HashMap<String,
     crate::lock(&state.recents).ancestors(workspace_id)
 }
 
-/// Retire a dead agent session: drop its record (and workspace mapping) and,
-/// when the conversation is recognizable, remember it in the workspace's
-/// recents. Called from the agent watch loop — the one place agent records
-/// die. `pinned` is the user-renamed session name, `osc` the last OSC title
-/// seen while the session was alive, `ui` the surface it last ran on (so the
-/// recents row reopens in the same mode). Broadcasts a change when anything
-/// moved.
+/// [`retire_own`] whatever key the record carries: what a test that plays the
+/// agent watch calls.
+#[cfg(test)]
 pub(crate) fn retire(
     state: &Arc<AppState>,
     session_id: &str,
@@ -429,6 +425,30 @@ pub(crate) fn retire(
     ui: SessionUi,
 ) {
     retire_with_resume(state, session_id, pinned, osc, ui, None);
+}
+
+/// Retire a dead agent session: drop its record (and workspace mapping) and,
+/// when the conversation is recognizable, remember it in the workspace's
+/// recents. Called from the agent watch loop — the one place agent records
+/// die. `pinned` is the user-renamed session name, `osc` the last OSC title
+/// seen while the session was alive, `ui` the surface it last ran on (so the
+/// recents row reopens in the same mode). Broadcasts a change when anything
+/// moved.
+///
+/// `key` is the key of the record the watch started with: a record under the
+/// same id that carries another key is a successor's (a parked Mastermind
+/// woken, a resurrection), which has a watch of its own, and is left alone.
+/// Checked under the agents lock, so a successor inserted after the watch's
+/// last look is never removed by it.
+pub(crate) fn retire_own(
+    state: &Arc<AppState>,
+    session_id: &str,
+    key: Option<&str>,
+    pinned: Option<&str>,
+    osc: Option<&str>,
+    ui: SessionUi,
+) {
+    retire_inner(state, session_id, key, pinned, osc, ui, None, true);
 }
 
 /// Retire a session while carrying the structured driver's native handle.
@@ -443,19 +463,31 @@ pub(crate) fn retire_with_resume(
     ui: SessionUi,
     resume_hint: Option<String>,
 ) {
-    retire_inner(state, session_id, pinned, osc, ui, resume_hint, true);
+    retire_inner(state, session_id, None, pinned, osc, ui, resume_hint, true);
 }
 
+/// `own_key`: retire only the record carrying it ([`retire_own`]).
+#[allow(clippy::too_many_arguments)]
 fn retire_inner(
     state: &Arc<AppState>,
     session_id: &str,
+    own_key: Option<&str>,
     pinned: Option<&str>,
     osc: Option<&str>,
     ui: SessionUi,
     resume_hint: Option<String>,
     remember: bool,
 ) {
-    let Some(record) = crate::lock(&state.agents).remove(session_id) else {
+    let record = {
+        let mut agents = crate::lock(&state.agents);
+        let successor =
+            own_key.is_some_and(|key| agents.get(session_id).is_some_and(|r| r.key != key));
+        if successor {
+            return;
+        }
+        agents.remove(session_id)
+    };
+    let Some(record) = record else {
         return;
     };
     let workspace_id = crate::lock(&state.session_workspaces).remove(session_id);

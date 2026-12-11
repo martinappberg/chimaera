@@ -141,7 +141,9 @@ PTY snapshot-on-attach ([terminals.md](terminals.md)) and the chat seq-journal g
   permission or question card, background work, a scheduled wakeup or job, a goal that is not
   paused, the Remote Control bridge, a view switch, a worktree still being checked out. Codex and
   Antigravity report no background work, so for them a command that was started and has not
-  finished keeps the chat awake while its process still runs.
+  finished keeps the chat awake while its process still runs. A program a command left running
+  after it returned (a detached server or job) is not seen: when the chat sleeps, the stop ends
+  it with the rest of the agent's process tree, so keep such a program in a terminal instead.
 - **What a woken chat keeps.** The conversation, its model, effort, mode, auto-compact pick,
   ultracode and thinking switch, the MCP servers you switched off, and what you allowed "for this
   session": Claude Code's session rules and added folders are handed back to the new process, a

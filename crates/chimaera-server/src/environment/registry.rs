@@ -528,6 +528,18 @@ fn watch() {
     tracing::warn!("stopped following environment changes in the registry");
 }
 
+/// The environment saved in Windows' settings as it reads now: the user's
+/// values over the machine's, `REG_EXPAND_SZ` expanded over `base` (the
+/// daemon's environment) as [`resolve`] does. Empty when it can't be read.
+///
+/// Read at each call, not once per daemon: [`watch`] lays a change the user
+/// makes in Settings over the daemon's environment, and a copy taken at start
+/// would then differ from the daemon's new value. A read is two registry key
+/// enumerations, no process and no file.
+pub(crate) fn saved(base: &[(String, String)]) -> Vec<(String, String)> {
+    win::Keys::open().read(base).unwrap_or_default()
+}
+
 /// The daemon's own environment, the names and values that are text.
 #[cfg(windows)]
 fn daemon_env() -> Vec<(String, String)> {
@@ -695,6 +707,19 @@ mod tests {
         let keys = win::Keys::open();
         let env = keys.read(&[]).expect("read to the end");
         assert!(env.iter().any(|(k, _)| k.eq_ignore_ascii_case("PATH")));
+    }
+
+    /// [`saved`] reads the real registry without writing to it: the machine
+    /// saves `ComSpec` (`%SystemRoot%\system32\cmd.exe`, an expandable value)
+    /// on every Windows, expanded here over the base's `SystemRoot`.
+    #[test]
+    fn saved_reads_the_machines_comspec_expanded() {
+        let saved = saved(&vars(&[("SystemRoot", r"X:\Win")]));
+        let comspec = saved
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("ComSpec"))
+            .map(|(_, v)| v.to_ascii_lowercase());
+        assert_eq!(comspec.as_deref(), Some(r"x:\win\system32\cmd.exe"));
     }
 
     #[test]

@@ -544,10 +544,13 @@ design record [windows-wsl-plan.md](../design/windows-wsl-plan.md) is superseded
   would read as a variable), a backtick or a double quote, a device path (`\\.\…`), or a path
   that isn't valid Unicode. A `!` is safe unless `cmd.exe` delayed expansion is switched on in
   the registry. A `statusLine` of your own keeps rendering: Chimaera's command runs it after its
-  post, in the shell the agent ran Chimaera's command through (its parent: Git Bash when Claude
-  Code finds one, else PowerShell with Claude Code's own arguments; `cmd.exe` otherwise), with your
-  command read from a file, so no quoting rule touches it. It is stopped, with its whole process
-  tree, after 30 s.
+  post, with your command read from a file, so no quoting rule touches it. It runs in the
+  `"shell"` your entry names (`"powershell"`, with Claude Code's own arguments, or `"bash"`, Git
+  Bash), whichever shell Claude Code started Chimaera's command in: Claude Code runs a status line
+  through Git Bash whenever it finds one, whatever the entry says. With no `"shell"`, or one this
+  PC lacks, it runs in the shell Claude Code used (Git Bash when it finds one, else PowerShell;
+  `cmd.exe` for an agent that starts the command some other way). It is stopped, with its whole
+  process tree, after 30 s.
 - **A stopped Claude terminal.** Esc in a Claude Code 2.1.335 or later terminal marks the turn
   finished, as on macOS and Linux. The hook that reports it is a web request, not a command, so
   it works the same with or without Git Bash.
@@ -750,8 +753,10 @@ beta landing), `notify/toast_identity.rs` (the AppUserModelID), `chimaera_core::
     minimum width a narrow corner pane's right-hand controls give way from the start, keeping its
     actions menu, rather than slide under the buttons; Home's narrow layout starts below the row); a tab drag starts on a
     tab, not the bar's free space (that is the caption now), and the pane menu is on Pane actions
-    there. kai attached as the side pane holds the corner instead, starting below the row with a
-    caption band above it; laid over the panes in a narrow window it holds no corner (the
+    there. kai attached as the side pane holds the corner instead and meets the top edge like the
+    panes: its header is the row's height, leaves the buttons' room as the corner pane's tab bar
+    would, and its free space, mark and name are caption (its resize edge starts at the top, as
+    the divider between two top panes does); laid over the panes in a narrow window it holds no corner (the
     top-right pane keeps the buttons' room and the row's tab strips stay in reach), and kai's
     floating card stays below the row. Focus mode and a
     detached window promote the strip into the row, as on macOS.

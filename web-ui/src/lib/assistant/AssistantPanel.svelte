@@ -218,9 +218,12 @@
   });
 </script>
 
+<!-- Over the stage (a window too narrow to dock it), the card is an overlay
+     to a pane view: a native page is drawn above the DOM and would cover it. -->
 <aside
   class="chipanel"
   class:overlay
+  data-overlay={overlay ? "" : undefined}
   class:resizing={dragWidth !== null}
   style:width="{width + (overlay ? 16 : 8)}px"
   aria-label="kai, the workspace assistant"
@@ -298,6 +301,9 @@
     padding: 8px 8px 8px 0;
     background: var(--bg);
     animation: chi-in 0.16s ease-out;
+    /* Its width is always set (the `width` prop), so the header can ask how
+       wide the pane is (App's Windows title-row rules). */
+    container: chi-panel / inline-size;
   }
   .chipanel.overlay {
     position: absolute;
@@ -390,7 +396,15 @@
     color: var(--accent-text);
     margin-right: 5px;
   }
+  /* The one part of the header that gives way: on Windows the header also
+     leaves the window buttons' room (App's `.chipanel` title-row rules), and
+     a large interface font can then squeeze it at the narrowest width; the
+     buttons never shrink. */
   .name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     font-family: var(--name-font);
     font-size: var(--text-sm);
     color: var(--muted);
