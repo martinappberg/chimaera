@@ -50,7 +50,11 @@ pub struct WslBetaStatus {
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum StopOutcome {
+    // Off Windows the command can only return Err. Tests cover the wire
+    // spelling and the exit-code mapping on every platform.
+    #[cfg(any(windows, test))]
     Stopped,
+    #[cfg(any(windows, test))]
     NotRunning,
 }
 
@@ -60,6 +64,7 @@ pub enum StopOutcome {
 struct BetaRecord {
     #[serde(default)]
     distro: Option<String>,
+    #[cfg(windows)]
     #[serde(default)]
     user: Option<String>,
 }
