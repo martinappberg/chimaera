@@ -249,14 +249,6 @@ impl JsonlChild {
         self.guard.child.id()
     }
 
-    /// Windows: a question-only handle on the child's Job Object, so the
-    /// host can ask what a stop would end. `None` when the tree was not
-    /// adopted or the handle could not be duplicated.
-    #[cfg(windows)]
-    pub fn tree_view(&self) -> Option<chimaera_core::proc::TreeView> {
-        self.guard.tree.as_ref()?.view().ok()
-    }
-
     /// Split into independently-owned halves so a driver can `select!` over
     /// inbound frames and outbound commands without fighting the borrow of a
     /// single struct.

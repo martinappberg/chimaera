@@ -298,6 +298,9 @@
     padding: 8px 8px 8px 0;
     background: var(--bg);
     animation: chi-in 0.16s ease-out;
+    /* Its width is always set (the `width` prop), so the header can ask how
+       wide the pane is (App's Windows title-row rules). */
+    container: chi-panel / inline-size;
   }
   .chipanel.overlay {
     position: absolute;

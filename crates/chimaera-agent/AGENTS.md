@@ -47,7 +47,7 @@ in the [reference](REFERENCE.md#file-map-in-full).
 
 | File | What it owns |
 |---|---|
-| `lib.rs` | `ChatManager`: the session registry, the pump (`absorb`), `spawn`/`attach`/`command`/`kill`/`remove`, the retained-Send budget, `annotate`, the folded `ChatInfo` and `Carryover`, `main_wait()`; a session outlives its process: `sleep`, `busy`, held commands and the wake hook; `first_turn_since_spawn` and `tree_view` are what the daemon's sleep rule reads ([detail](REFERENCE.md#a-session-outlives-its-process)). |
+| `lib.rs` | `ChatManager`: the session registry, the pump (`absorb`), `spawn`/`attach`/`command`/`kill`/`remove`, the retained-Send budget, `annotate`, the folded `ChatInfo` and `Carryover`, `main_wait()`; a session outlives its process: `sleep`, `busy`, held commands and the wake hook ([detail](REFERENCE.md#a-session-outlives-its-process)). |
 | `driver.rs` | The `AgentAdapter`/`Mapper` traits, `SpawnSpec`, `StartGate`, `DriverExit`, and the `run_driver` harness (version drift, startup failure, `tick`/`drain_pending`). |
 | `model.rs` | The normalized `AgentEvent`/`AgentCommand` types, `wire_paths` (every path an event carries in wire form `C:/x` on Windows: the live pump, seeded journals, imported and subagent transcripts), command-ingress validation, `Usage`, the delta `Coalescer`, every size cap, and `plan_reanchor_note` (the plan a compacted agent is handed back). Some events are journal-only, appended by the daemon and emitted by no driver (`OpenItems`, `ThreadSuggestion`: [cross-agent.md](protocol/cross-agent.md#thread-suggestions)). |
 | `native_ui.rs` | Claude Mod controls: a transient, bounded lane per window that never takes a journal seq ([Mods feature](../../docs/features/claude-mods.md)). |

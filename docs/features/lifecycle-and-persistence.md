@@ -139,12 +139,11 @@ PTY snapshot-on-attach ([terminals.md](terminals.md)) and the chat seq-journal g
   sleeping chat retires it to Recents like any other.
 - **What keeps a chat awake.** A turn in progress, a message waiting to be delivered, an open
   permission or question card, background work, a scheduled wakeup or job, a goal that is not
-  paused, the Remote Control bridge, a view switch, a worktree still being checked out, and a
-  program the agent started during a turn that is still running (a dev server it was asked to
-  leave up, a command it did not wait for), for every agent. A program counts while it is among
-  the processes the sleep would stop, even after the shell that started it has exited; the
-  agent's own helpers and MCP servers, which start with it before its first turn, do not. Sleep
-  on such a chat says "This chat stays awake because a program it started is still running."
+  paused, the Remote Control bridge, a view switch, a worktree still being checked out. Codex and
+  Antigravity report no background work, so for them a command that was started and has not
+  finished keeps the chat awake while its process still runs. A program a command left running
+  after it returned (a detached server or job) is not seen: when the chat sleeps, the stop ends
+  it with the rest of the agent's process tree, so keep such a program in a terminal instead.
 - **What a woken chat keeps.** The conversation, its model, effort, mode, auto-compact pick,
   ultracode and thinking switch, the MCP servers you switched off, and what you allowed "for this
   session": Claude Code's session rules and added folders are handed back to the new process, a
@@ -157,11 +156,10 @@ PTY snapshot-on-attach ([terminals.md](terminals.md)) and the chat seq-journal g
   does nothing and reports no error.
 - **On Windows.** A sleep stops the agent with its whole process tree (its Job Object), as
   closing the chat does: Claude Code first gets Ctrl+Break, and a window the agent opened, such
-  as a sign-in browser, stays open. The programs still running are read from that same Job
-  Object, so a program started with `Start-Process` keeps the chat awake after its PowerShell has
-  exited, and a window the agent opened does not. Antigravity chats sleep only when asked, and a
-  restart starts one that was awake at once: on Windows `agy` takes 29 to 75 seconds to start
-  while the computer is busy.
+  as a sign-in browser, stays open. Codex and Antigravity commands still running are read from
+  the Windows process table. Antigravity chats sleep only when asked, and a restart starts one
+  that was awake at once: on Windows `agy` takes 29 to 75 seconds to start while the computer is
+  busy.
 - **Setting.** `agents.sleepAfterMinutes` (Settings → Agents; default 60, 0 = never). The hour is
   how long Claude's prompt cache lasts on a subscription, so a chat woken later would have paid to
   read its context again either way.

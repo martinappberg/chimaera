@@ -8859,8 +8859,27 @@
 
   .windows-title-bar .body.title-row :global(.chipanel:not(.overlay) .head) {
     height: var(--title-bar-height);
-    padding-right: calc(var(--title-controls-width) - 4px);
+    padding-right: calc(var(--title-controls-width) + 12px);
     -webkit-app-region: drag;
+  }
+
+  /* kai's own buttons sit by its name, not against the window's: its close
+     and float glyphs look like the window's close and restore, and a click
+     meant for one must not land on the other. The header's free space moves
+     between the two groups (the spacer goes last), and the padding above
+     keeps a gap at the narrowest width, where the name gives way. */
+  .windows-title-bar .body.title-row :global(.chipanel:not(.overlay) .head .grow) {
+    order: 1;
+  }
+
+  .windows-title-bar .body.title-row :global(.chipanel:not(.overlay) .head .name) {
+    margin-right: 6px;
+  }
+
+  @container chi-panel (max-width: 340px) {
+    .windows-title-bar .body.title-row :global(.chipanel:not(.overlay) .head .name) {
+      display: none;
+    }
   }
 
   .windows-title-bar .body.title-row :global(.chipanel:not(.overlay) .head button) {

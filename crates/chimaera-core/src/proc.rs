@@ -530,41 +530,6 @@ impl ProcessTree {
             let _ = windows::keep_on_close(&self.job);
         }
     }
-
-    /// A second handle on the tree's Job Object, to ask what a stop would
-    /// end without holding the tree itself. Windows only: on Unix the
-    /// group's id (the leader's pid) already names it.
-    #[cfg(windows)]
-    pub fn view(&self) -> io::Result<TreeView> {
-        Ok(TreeView {
-            job: std::sync::Arc::new(self.job.try_clone()?),
-        })
-    }
-}
-
-/// What [`ProcessTree::view`] returns: the tree's Job Object, for questions
-/// only. It never ends anything, and it does not keep the tree running: a
-/// job's processes run on their own, and a stop or a kill through the
-/// [`ProcessTree`] reaches them all the same.
-#[cfg(windows)]
-#[derive(Clone)]
-pub struct TreeView {
-    job: std::sync::Arc<windows::OwnedHandle>,
-}
-
-#[cfg(windows)]
-impl TreeView {
-    /// The processes [`ProcessTree::end_except_windowed`] would end now:
-    /// every process in the job except programs showing windows of their
-    /// own and what they started. Each comes with its creation time in Unix
-    /// seconds, or `None` when this process may not open it (another
-    /// account's, such as a sandbox user's). `None` when the job can't be
-    /// asked. Membership is the job's own list, so a process whose parent
-    /// has exited is still in it. Blocking: it takes a process snapshot and
-    /// lists the desktop's windows, so async callers run it off the reactor.
-    pub fn ended_by_stop(&self) -> Option<Vec<(u32, Option<u64>)>> {
-        windows::ended_by_stop(&self.job)
-    }
 }
 
 #[cfg(unix)]
@@ -963,58 +928,6 @@ mod windows {
         }
     }
 
-    pub(super) fn ended_by_stop(job: &OwnedHandle) -> Option<Vec<(u32, Option<u64>)>> {
-        use std::collections::HashMap;
-        use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
-        let pids = read_job_pids(job)?;
-        let parents = parent_pids();
-        let shown = pids_with_visible_windows();
-        let mut members = HashMap::new();
-        let mut unopened = Vec::new();
-        for pid in pids {
-            let Some(process) = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION) else {
-                // Anything else: it ended between the list and the open.
-                if io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
-                    unopened.push(pid);
-                }
-                continue;
-            };
-            let Some(created) = created_ticks(process.as_handle()) else {
-                continue;
-            };
-            // As the sweep decides it; the header is read only for a
-            // process that shows a window, which few in a job do.
-            let windowed = shown.contains(&pid)
-                && image_path(process.as_handle()).is_some_and(|path| image_is_windowed(&path));
-            members.insert(
-                pid,
-                Member {
-                    process,
-                    created,
-                    parent: parents.get(&pid).copied(),
-                    windowed,
-                },
-            );
-        }
-        // One this process may not open is counted as ended: the sweep ends
-        // it with the job unless something is kept, and an unknown start is
-        // the careful answer for whoever asks.
-        let mut ended: Vec<(u32, Option<u64>)> =
-            unopened.into_iter().map(|pid| (pid, None)).collect();
-        ended.extend(
-            members
-                .iter()
-                .filter(|&(&pid, _)| !kept(pid, &members))
-                .map(|(&pid, member)| {
-                    (
-                        pid,
-                        (member.created / 10_000_000).checked_sub(FILETIME_UNIX_OFFSET_SECS),
-                    )
-                }),
-        );
-        Some(ended)
-    }
-
     /// The pids that own a visible top-level window on this desktop.
     pub(super) fn pids_with_visible_windows() -> std::collections::HashSet<u32> {
         use windows_sys::core::BOOL;
@@ -1135,14 +1048,8 @@ mod windows {
         unsafe { TerminateProcess(process.as_raw_handle(), 1) != 0 }
     }
 
-    /// The pids of the processes running in `job`, at most [`MAX_JOB_PIDS`];
-    /// empty when the job can't be asked.
+    /// The pids of the processes running in `job`, at most [`MAX_JOB_PIDS`].
     pub(super) fn job_pids(job: &OwnedHandle) -> Vec<u32> {
-        read_job_pids(job).unwrap_or_default()
-    }
-
-    /// [`job_pids`], `None` when the job can't be asked.
-    fn read_job_pids(job: &OwnedHandle) -> Option<Vec<u32>> {
         use windows_sys::Win32::System::JobObjects::{
             JobObjectBasicProcessIdList, JOBOBJECT_BASIC_PROCESS_ID_LIST,
         };
@@ -1175,15 +1082,13 @@ mod windows {
                 continue;
             }
             if ok == 0 && list.NumberOfProcessIdsInList == 0 {
-                return None;
+                return Vec::new();
             }
             let n = (list.NumberOfProcessIdsInList as usize).min(room);
-            return Some(
-                buf[ids..ids + n]
-                    .iter()
-                    .filter_map(|&pid| u32::try_from(pid).ok())
-                    .collect(),
-            );
+            return buf[ids..ids + n]
+                .iter()
+                .filter_map(|&pid| u32::try_from(pid).ok())
+                .collect();
         }
     }
 
@@ -2161,51 +2066,6 @@ mod windows_tests {
             Some(BELOW_NORMAL_PRIORITY_CLASS),
             "the later process's priority class"
         );
-    }
-
-    /// A program a shell started and left (`start /b`) is still what a stop
-    /// would end after the shell has exited: the view reads the job's own
-    /// list, which a walk from the shell's pid would no longer reach.
-    #[test]
-    fn a_view_sees_a_program_whose_shell_exited() {
-        let mut child = Command::new("cmd.exe")
-            // No quoted title: std escapes a quote as `\"`, which `start`
-            // would take for the program to run.
-            .args(["/d", "/q", "/c", "start /b ping -n 600 127.0.0.1 >NUL"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(TREE_CREATION_FLAGS)
-            .spawn()
-            .expect("spawn");
-        let leader = child.id();
-        let tree = ProcessTree::adopt(leader).expect("adopt");
-        let view = tree.view().expect("view");
-        let code = wait_within(&mut child, CHILD_DEADLINE);
-        let ended = view.ended_by_stop();
-        let ping: Vec<(u32, Option<u64>)> = ended
-            .iter()
-            .flatten()
-            .copied()
-            .filter(|&(pid, _)| {
-                windows::image_name(pid).is_some_and(|n| n.eq_ignore_ascii_case("ping.exe"))
-            })
-            .collect();
-        tree.kill();
-        assert_eq!(code, Some(0), "cmd ran and exited");
-        let ended = ended.expect("the job answers");
-        assert!(
-            ended.iter().all(|&(pid, _)| pid != leader),
-            "the exited shell is gone: {ended:?}"
-        );
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
-            .as_secs();
-        let [(_, Some(created))] = ping[..] else {
-            panic!("one ping, outliving its shell in the job: {ended:?}");
-        };
-        assert!(created <= now && created + CHILD_DEADLINE.as_secs() >= now);
     }
 
     /// A contained tree's root runs nothing before it is held: no child of
