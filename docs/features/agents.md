@@ -86,7 +86,9 @@ which the free plans still have. Once available, the host's account-specific cat
   look at once. `model`/`resume` are
   charset-validated (`safe_arg` refuses flag-shaped/control-byte values). The launcher env scrubs
   the daemon's own `CLAUDE_CODE_*`/`CLAUDE_AGENT_*` markers so a spawned claude doesn't think it's
-  a nested child. Terminal `resume` is accepted for Claude, Codex and Antigravity
+  a nested child; a daemon started from inside a Claude Code session (`CLAUDECODE` or
+  `CLAUDE_CODE_SESSION_ID` set) also drops every other `CLAUDE*` name but `CLAUDE_CONFIG_DIR`, and
+  every `ANTHROPIC_*` name (`api::env::claude_code_context`). `CLAUDE_CODE_GIT_BASH_PATH` is never dropped: it names a program, and it is the variable Chimaera itself reads to find Git Bash on Windows. Terminal `resume` is accepted for Claude, Codex and Antigravity
   (`AgentKind::terminal_resume`; 400 for other agents); all five chat adapters resume saved
   native sessions. Codex TUI resumes map to `codex resume <thread-id>`, Antigravity's to
   `agy --conversation <id>` (in agy since 1.2.16). Chat is gated to

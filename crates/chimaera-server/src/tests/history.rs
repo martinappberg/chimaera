@@ -269,6 +269,7 @@ async fn a_resurrected_chat_opens_a_restart_record() {
                 model: None,
                 carryover: None,
                 lineage: Default::default(),
+                asleep: false,
             }),
         }],
         links: std::collections::HashMap::new(),

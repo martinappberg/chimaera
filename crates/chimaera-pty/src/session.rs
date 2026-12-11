@@ -18,7 +18,7 @@ use anyhow::Context;
 use bytes::Bytes;
 #[cfg(unix)]
 use portable_pty::ChildKiller;
-use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
+use portable_pty::{native_pty_system, MasterPty, PtySize};
 use tokio::sync::{broadcast, mpsc};
 
 use crate::exec::ShellKind;
@@ -324,14 +324,14 @@ impl Session {
                 let mut cmd =
                     match chimaera_core::proc::launcher_redirect(std::ffi::OsStr::new(program)) {
                         Some(redirect) => {
-                            let mut cmd = CommandBuilder::new(&redirect.program);
+                            let mut cmd = crate::console::pty_command(&redirect.program);
                             cmd.args(&redirect.args);
                             for (name, value) in &redirect.env {
                                 cmd.env(name, value);
                             }
                             cmd
                         }
-                        None => CommandBuilder::new(program),
+                        None => crate::console::pty_command(program),
                     };
                 cmd.args(&argv[1..]);
                 (cmd, ShellKind::of(program))
@@ -343,7 +343,7 @@ impl Session {
                 let shell = chimaera_core::login_shell();
                 let kind = ShellKind::of(&shell);
                 // A shell whose stdin is a PTY starts in interactive mode.
-                (CommandBuilder::new(shell), kind)
+                (crate::console::pty_command(shell), kind)
             }
         };
         cmd.cwd(&cwd);

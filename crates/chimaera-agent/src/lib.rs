@@ -841,10 +841,10 @@ fn fold_session_metadata(info: &mut ChatInfo, ev: &AgentEvent) {
         AgentEvent::ModelSwitched { to, .. } if model::is_real_model(to) => {
             info.model = Some(to.clone());
         }
-        AgentEvent::ModeChanged {
-            mode_id,
-            chosen: false,
-        } => {
+        // A user's pick (`chosen`, the driver's ack of SetMode) is in effect
+        // as much as a mode the agent switched to itself; `chosen` matters
+        // only to the per-agent prefs.
+        AgentEvent::ModeChanged { mode_id, .. } => {
             info.current_mode = Some(mode_id.clone());
         }
         AgentEvent::Capabilities { capabilities } => {
@@ -2786,6 +2786,17 @@ mod tests {
             },
         );
         assert_eq!(info.current_mode.as_deref(), Some("auto-review"));
+
+        // The user's pick, once the driver acked it, is the mode the next
+        // turn runs in: the row shows it at once.
+        fold_session_metadata(
+            &mut info,
+            &AgentEvent::ModeChanged {
+                mode_id: "read-only".into(),
+                chosen: true,
+            },
+        );
+        assert_eq!(info.current_mode.as_deref(), Some("read-only"));
     }
 
     #[test]

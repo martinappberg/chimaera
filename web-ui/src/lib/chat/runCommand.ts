@@ -146,15 +146,23 @@ export function isRunButton(el: Element): boolean {
 }
 
 /** Add a Run button to every shell fence under `root` that lacks one and
- *  has something to run. APPEND-only inside the pre, like the copy button
- *  (`copyDecor.ts`). */
+ *  has something to run in `shell`, and take back a button of ours from a
+ *  fence that shell does not read (the chat's terminal changed since: a
+ *  `powershell` block must not offer to run in `cmd`). The block's own
+ *  nodes are never touched: a button is appended inside the pre, like the
+ *  copy button (`copyDecor.ts`), and only our own is removed. */
 export function decorateRunTargets(root: HTMLElement, shell: RunShell = null): void {
   for (const pre of root.querySelectorAll("pre")) {
     if (pre.closest(".embed-card") !== null) continue;
-    if ([...pre.querySelectorAll(":scope > button.md-run")].some(isRunButton)) continue;
+    const own = [...pre.querySelectorAll(":scope > button.md-run")].filter(isRunButton);
     const lang = fenceLanguage(pre);
-    if (!isShellFence(lang, shell)) continue;
-    if (commandText(pre.querySelector(":scope > code")?.textContent ?? "", lang) === "") continue;
+    const runs =
+      isShellFence(lang, shell) && commandText(pre.querySelector(":scope > code")?.textContent ?? "", lang) !== "";
+    if (!runs) {
+      for (const btn of own) btn.remove();
+      continue;
+    }
+    if (own.length > 0) continue;
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "md-run";

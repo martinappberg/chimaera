@@ -270,11 +270,14 @@
   }: Props = $props();
 
   // Every Markdown in this transcript reads it; set once, at init, and
-  // forwarding through `onRunCommand` keeps it current with the prop.
+  // forwarding through `onRunCommand` keeps it current with the prop. The
+  // shell is derived here, once per chat: each block's Run buttons follow
+  // it, and re-check only when the flavor itself changes.
+  const runShellNow = $derived(runShell?.() ?? null);
   if (untrack(() => onRunCommand) !== undefined) {
     setContext<RunTarget>(runCommandKey, {
       run: (command) => onRunCommand?.(command),
-      shell: () => runShell?.() ?? null,
+      shell: () => runShellNow,
     });
   }
 

@@ -1266,6 +1266,7 @@ impl Scratch {
         let (dir, clear) = match &ctx.scratch {
             Some(parent) => (parent.join(fresh), false),
             None if cfg!(windows) => (ctx.root.join(".downloads").join(kind.as_str()), true),
+            // temp-ok: production installer scratch, swept by the next install
             None => (std::env::temp_dir().join(fresh), false),
         };
         let make = dir.clone();

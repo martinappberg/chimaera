@@ -119,7 +119,14 @@
 <script lang="ts">
   import { copyText } from "../shared/clipboard";
   import { copyLabel, copyPayload, decorateCopyTargets } from "../shared/copyDecor";
-  import { decorateRunTargets, isRunButton, runCommandKey, runPayload, type RunTarget } from "./runCommand";
+  import {
+    decorateRunTargets,
+    isRunButton,
+    runCommandKey,
+    runPayload,
+    type RunShell,
+    type RunTarget,
+  } from "./runCommand";
   import { markScrollRegions, watchWidth } from "../shared/scrollRegion";
   import { getSetting } from "../settings/store.svelte";
   import { advanceSegments, type SegmenterState } from "./streamSegments";
@@ -1283,6 +1290,7 @@
   // A hidden parked block defers decoration (copy/run/path/table layout reads
   // and embed mounts) until it becomes visible again.
   let lastSettledHtml: string | null = null;
+  let lastRunShell: RunShell | undefined;
   $effect(() => {
     if (streaming) {
       lastSettledHtml = null; // the next settle re-decorates the fresh subtree
@@ -1292,12 +1300,22 @@
     if (!visible) return;
     resetStreamState();
     const current = html; // dep: the canonical parse (lazily computed here)
+    // dep: the shell a Run types into (a terminal opened or ended since).
+    const shell = runCommand?.shell();
     if (el === null) return;
-    if (current === lastSettledHtml) return;
+    if (current === lastSettledHtml) {
+      // Same content, another shell: only the Run buttons follow it.
+      if (shell !== lastRunShell) {
+        lastRunShell = shell;
+        if (shell !== undefined) decorateRunTargets(el, shell);
+      }
+      return;
+    }
     lastSettledHtml = current;
+    lastRunShell = shell;
     decorateCopyTargets(el);
     // Settled only: a block still streaming may be half a command.
-    if (runCommand !== undefined) decorateRunTargets(el, runCommand.shell());
+    if (shell !== undefined) decorateRunTargets(el, shell);
     stampPaths(el);
     linkRefs(el);
     markTableRegions(el);

@@ -55,6 +55,17 @@ describe("parseAnsi", () => {
     expect(stripAnsi("a\u0007b\tc\u0000")).toBe("ab\tc");
   });
 
+  // What Codex 0.176.0 reports for a command it ran on a Windows console
+  // (a chat tool row): ConPTY's mode, clear, cursor and title sequences
+  // ahead of the command's own CRLF lines.
+  it("leaves only the lines of a Windows console's output", () => {
+    const text =
+      `${ESC}[?9001h${ESC}[?1004h${ESC}[?25l${ESC}[2J${ESC}[m${ESC}[H` +
+      `${ESC}]0;C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\u0007${ESC}[?25h` +
+      "\r\nPinging 127.0.0.1 with 32 bytes of data:\r\nReply from 127.0.0.1\r\n";
+    expect(stripAnsi(text)).toBe("\nPinging 127.0.0.1 with 32 bytes of data:\nReply from 127.0.0.1\n");
+  });
+
   it("names run classes", () => {
     expect(runClass({ ...plainStyle(), fg: 1, bg: "fg", bold: true, underline: true })).toBe("af1 abfg a-b a-u");
   });

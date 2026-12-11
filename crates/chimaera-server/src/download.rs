@@ -332,7 +332,10 @@ async fn list_zip_directory(
     tokio::task::spawn_blocking(move || {
         let directory = match open_beneath(&root, &relative, Beneath::Dir) {
             Ok(directory) => directory,
-            Err(_) => return Ok(None),
+            Err(err) => {
+                left_out(&relative, &err);
+                return Ok(None);
+            }
         };
         let metadata = directory.metadata()?;
         let mut names = Vec::new();
@@ -362,6 +365,18 @@ async fn list_zip_directory(
     .map_err(|e| anyhow::anyhow!("zip directory task failed: {e}"))?
 }
 
+/// A folder download leaves out an entry it cannot open; say which, so a
+/// missing file is not a mystery (a Windows App Execution Alias fails here
+/// with os error 1920). A link (never followed) and a name gone since the
+/// listing are left out by design and go unsaid. `relative` is beneath the
+/// downloaded folder.
+fn left_out(relative: &std::path::Path, err: &std::io::Error) {
+    if err.kind() == std::io::ErrorKind::NotFound || crate::confined::is_link_refusal(err) {
+        return;
+    }
+    tracing::warn!(path = %relative.display(), %err, "folder download left out an entry it cannot read");
+}
+
 /// Safely classify and open one discovered name. O_NONBLOCK prevents a FIFO
 /// or device planted during the walk from stalling a blocking worker; only
 /// regular files and directories are retained.
@@ -372,7 +387,10 @@ async fn open_zip_entry(
     tokio::task::spawn_blocking(move || {
         let file = match open_beneath(&root, &relative, Beneath::Any) {
             Ok(file) => file,
-            Err(_) => return Ok(None),
+            Err(err) => {
+                left_out(&relative, &err);
+                return Ok(None);
+            }
         };
         let metadata = file.metadata()?;
         let file_type = metadata.file_type();

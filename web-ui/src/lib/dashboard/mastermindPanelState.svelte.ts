@@ -27,6 +27,15 @@ const WIDTH_KEY = "chimaera.mastermind.panelWidth";
 export const PANEL_MIN = 300;
 export const PANEL_DEFAULT = 380;
 export const PANEL_MAX = 640;
+/** What the panes keep beside a docked panel before it overlays instead. */
+export const STAGE_MIN = 560;
+
+/** A window too narrow for the panes and the panel side by side shows the
+ *  panel over the panes: they keep the window's full width, its top-right
+ *  corner included. */
+export function panelOverlays(hostWidth: number, panelWidth: number): boolean {
+  return hostWidth > 0 && hostWidth - panelWidth < STAGE_MIN;
+}
 
 function readOpen(): boolean {
   try {
@@ -51,6 +60,9 @@ class MastermindPanelState {
   open = $state(readOpen());
   /** Preferred width (px); the panel clamps it to what the window allows. */
   width = $state(readWidth());
+  /** The width under a resize drag, before it is saved. Shared because the
+   *  window decides who holds its top-right corner from the same width. */
+  dragWidth = $state<number | null>(null);
   /** A Mastermind is bound in this window's workspace (the icon's gate). */
   available = $state(false);
   /** The pane whose tab bar touches the window's top-right corner — the one
@@ -91,6 +103,11 @@ export function setMastermindPanelWidth(px: number): void {
   } catch {
     // unpersisted
   }
+}
+
+/** A resize drag's live width; null ends the drag. */
+export function setMastermindPanelDrag(px: number | null): void {
+  mastermindPanel.dragWidth = px;
 }
 
 /** The app publishes what the corner icon needs, once per change. */

@@ -668,7 +668,8 @@ fn frame(state: &AppState, job: &Job) {
 }
 
 /// The login environment for `ws` (the user's shell, `-l`, and the
-/// prelude), captured once per prelude text and `ENV_TTL`. The capture runs
+/// prelude), captured once per prelude text (on Windows also per daemon
+/// environment and PowerShell profiles) and `ENV_TTL`. The capture runs
 /// on its own task: a job start inside a guest call can be abandoned at the
 /// call's budget, and a slow login shell (module loads) must still finish
 /// and be cached for the next try instead of being killed with the caller.
@@ -715,6 +716,21 @@ fn jobs_generation(state: &AppState) -> u64 {
         .load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// The jobs cache's key: the login shell, the prelude's text and, when
+/// there are any, what else the capture depends on (`inputs`, as a digest:
+/// they carry the daemon's environment, secrets included).
+fn env_key(shell: &str, prelude_text: &str, inputs: &[u8]) -> String {
+    use sha2::Digest;
+    let mut key = format!("{shell}\u{0}{prelude_text}");
+    if !inputs.is_empty() {
+        key.push('\u{0}');
+        for byte in sha2::Sha256::digest(inputs) {
+            key.push_str(&format!("{byte:02x}"));
+        }
+    }
+    key
+}
+
 async fn login_env_cached(
     state: &Arc<AppState>,
     ws: Option<&str>,
@@ -731,7 +747,16 @@ async fn login_env_cached(
             None => preludes.data_cached().host_only(startup.as_deref()),
         }
     };
-    let key = format!("{}\u{0}{prelude_text}", crate::launcher::login_shell());
+    // Windows: a job's environment starts from the daemon's, which follows
+    // the registry while the daemon runs, and the PowerShell profiles run in
+    // its prelude capture; both are in the key, as a probe's reuse has them.
+    #[cfg(windows)]
+    let inputs = tokio::task::spawn_blocking(crate::environment::capture_inputs)
+        .await
+        .unwrap_or_default();
+    #[cfg(not(windows))]
+    let inputs: Vec<u8> = Vec::new();
+    let key = env_key(&crate::launcher::login_shell(), &prelude_text, &inputs);
     let envs = state.plugin_platform.jobs.envs.lock().await;
     if let Some(c) = envs.get(&key).filter(|c| c.at.elapsed() < ENV_TTL) {
         return Ok(c.env.clone());
@@ -1894,6 +1919,38 @@ mod tests {
             home.is_absolute() && home.ends_with("Applications/X.app"),
             "{home:?}"
         );
+    }
+
+    /// A change to what a capture depends on (the daemon's environment the
+    /// registry watcher just changed, a profile edit) is another key, so the
+    /// next job captures again instead of taking the old environment.
+    #[test]
+    fn the_jobs_env_key_follows_every_input() {
+        let base = env_key("pwsh.exe", "$env:A = 1", b"env-1");
+        assert_eq!(base, env_key("pwsh.exe", "$env:A = 1", b"env-1"));
+        assert_ne!(base, env_key("pwsh.exe", "$env:A = 1", b"env-2"));
+        assert_ne!(base, env_key("pwsh.exe", "$env:A = 2", b"env-1"));
+        assert_ne!(base, env_key("powershell.exe", "$env:A = 1", b"env-1"));
+        assert!(!base.contains("env-1"), "the inputs go in as a digest");
+        // Unix has no inputs: the key is the shell and the prelude.
+        assert_eq!(env_key("/bin/zsh", "x", b""), "/bin/zsh\u{0}x");
+    }
+
+    /// The key carries the daemon's environment as it is now: a variable
+    /// the registry watcher sets changes the key the next job start looks up.
+    #[cfg(windows)]
+    #[test]
+    fn a_changed_daemon_environment_is_another_jobs_key() {
+        let shell = crate::launcher::login_shell();
+        let before = env_key(&shell, "", &crate::environment::capture_inputs());
+        let name = format!(
+            "CHIMAERA_TEST_JOBS_ENV_{}",
+            &chimaera_core::generate_token()[..8]
+        );
+        std::env::set_var(&name, "1");
+        let after = env_key(&shell, "", &crate::environment::capture_inputs());
+        std::env::remove_var(&name);
+        assert_ne!(before, after);
     }
 
     #[cfg(windows)]

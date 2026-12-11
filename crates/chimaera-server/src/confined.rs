@@ -116,9 +116,7 @@ pub(crate) fn cap_dir(dir: &File) -> io::Result<cap_std::fs::Dir> {
 fn refuse_links(file: File, kind: Beneath) -> io::Result<File> {
     let meta = file.metadata()?;
     if meta.file_type().is_symlink() {
-        return Err(io::Error::other(
-            "a symbolic link or junction (links are never followed here)",
-        ));
+        return Err(io::Error::other(LinkRefused));
     }
     let file = if is_reparse_point(&meta) {
         reopen_through_filter(&file)?
@@ -133,6 +131,22 @@ fn refuse_links(file: File, kind: Beneath) -> io::Result<File> {
     }
     Ok(file)
 }
+
+/// The error a no-follow open gives for a link on Windows, typed so
+/// [`is_link_refusal`] can tell it from every other failure.
+#[cfg(windows)]
+#[derive(Debug)]
+struct LinkRefused;
+
+#[cfg(windows)]
+impl std::fmt::Display for LinkRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a symbolic link or junction (links are never followed here)")
+    }
+}
+
+#[cfg(windows)]
+impl std::error::Error for LinkRefused {}
 
 #[cfg(windows)]
 fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
@@ -219,11 +233,15 @@ fn open_beneath_cap(root: &cap_std::fs::Dir, relative: &Path, kind: Beneath) -> 
         };
         let directory = held.as_ref().unwrap_or(root);
         if components.peek().is_some() {
-            held = Some(directory.open_dir_nofollow(name)?);
+            let sub = directory.open_dir_nofollow(name);
+            held = Some(sub.map_err(|err| link_or(directory, name, err))?);
             continue;
         }
         let file = match kind {
-            Beneath::Dir => directory.open_dir_nofollow(name)?.into_std_file(),
+            Beneath::Dir => directory
+                .open_dir_nofollow(name)
+                .map_err(|err| link_or(directory, name, err))?
+                .into_std_file(),
             // A file open refuses a directory on Windows; retry as one,
             // keeping the first error for a name that is neither.
             Beneath::Any => {
@@ -233,7 +251,7 @@ fn open_beneath_cap(root: &cap_std::fs::Dir, relative: &Path, kind: Beneath) -> 
                     Ok(file) => file.into_std(),
                     Err(err) => match directory.open_dir_nofollow(name) {
                         Ok(sub) => sub.into_std_file(),
-                        Err(_) => return Err(err),
+                        Err(_) => return Err(link_or(directory, name, err)),
                     },
                 }
             }
@@ -241,6 +259,17 @@ fn open_beneath_cap(root: &cap_std::fs::Dir, relative: &Path, kind: Beneath) -> 
         return refuse_links(file, kind);
     }
     Err(non_normal())
+}
+
+/// `err`, or the link refusal when `name` is a symbolic link or junction:
+/// cap-std fails such an open in the system's words (a junction: "Access is
+/// denied") before [`refuse_links`] is given a handle to look at.
+#[cfg(windows)]
+fn link_or(directory: &cap_std::fs::Dir, name: &OsStr, err: io::Error) -> io::Error {
+    match directory.symlink_metadata(name) {
+        Ok(meta) if meta.file_type().is_symlink() => io::Error::other(LinkRefused),
+        _ => err,
+    }
 }
 
 fn non_normal() -> io::Error {
@@ -251,8 +280,8 @@ fn non_normal() -> io::Error {
 }
 
 /// Whether `err` is a no-follow open refusing a link (Unix: `ELOOP`, or
-/// `ENOTDIR` where a link or a file stood for a folder on the way). Windows
-/// says so in the error's own words ([`refuse_links`]).
+/// `ENOTDIR` where a link or a file stood for a folder on the way; Windows:
+/// the error [`refuse_links`] gives for a symbolic link or junction).
 pub(crate) fn is_link_refusal(err: &io::Error) -> bool {
     #[cfg(unix)]
     {
@@ -263,8 +292,7 @@ pub(crate) fn is_link_refusal(err: &io::Error) -> bool {
     }
     #[cfg(windows)]
     {
-        let _ = err;
-        false
+        err.get_ref().is_some_and(|inner| inner.is::<LinkRefused>())
     }
 }
 
@@ -1086,6 +1114,16 @@ mod tests {
             .open_beneath(Path::new("link/keep"), Beneath::Any)
             .is_err());
         assert!(dir.open_file("link").is_err());
+        // A refused link is told apart from every other failure: a folder
+        // download leaves one out unsaid, and says so for anything else.
+        let err = dir
+            .open_beneath(Path::new("link"), Beneath::Any)
+            .unwrap_err();
+        assert!(is_link_refusal(&err), "{err}");
+        let err = dir
+            .open_beneath(Path::new("missing"), Beneath::Any)
+            .unwrap_err();
+        assert!(!is_link_refusal(&err), "{err}");
     }
 
     #[test]

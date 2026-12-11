@@ -654,7 +654,9 @@ unused week reads 0%); an
   dropped, tabs become spaces, and a block with bidi controls gets no button (what it shows is not
   what it would run). The payload is the block as rendered, read at click time, like Copy; only a
   button the app made runs anything, never one an agent's raw HTML forged. Nothing runs without the
-  click, and a block still streaming has no button (`chat/runCommand.ts`; App's `runOnce`).
+  click, and a block still streaming has no button. The buttons follow the terminal a Run would
+  type into: when it changes (the chat's terminal ends, another shell starts), a `powershell` or
+  `cmd` block gains or loses its button at once (`chat/runCommand.ts`; App's `runOnce`).
 - **Quote part of a reply back to the agent.** Select any text in the transcript — a sentence of a
   reply, a few table rows, a line of tool output — and only a small round comment icon ("Reply to
   this") appears just under the selection's end, where the eye is

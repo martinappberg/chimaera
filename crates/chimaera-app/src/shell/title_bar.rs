@@ -12,7 +12,8 @@
 //! shadow and Windows 11's rounded corners there), Tauri lays a thin child
 //! window over the top edge for the top border, and a maximized window is
 //! fitted to the monitor's work area (one pixel short on an edge where an
-//! auto-hidden taskbar waits). WebView2's non-client region support (wry
+//! auto-hidden taskbar waits; full screen covers the whole monitor, from a
+//! maximized window too: `full_screen`). WebView2's non-client region support (wry
 //! turns it on) makes the page's `app-region: drag` areas real captions:
 //! drag, double-click to maximize, the system menu on right-click, and
 //! dragging to an edge to snap.
@@ -77,13 +78,18 @@ pub(crate) fn style<'a, M: Manager<Wry>>(
     }
 }
 
-/// After the window is built: the caption buttons' input sink (Windows),
-/// made on the event loop's thread whichever thread opened the window.
+/// After the window is built: the full-screen frame fix and the caption
+/// buttons' input sink (Windows), made on the event loop's thread whichever
+/// thread opened the window.
 pub(crate) fn install(window: &WebviewWindow) {
     #[cfg(windows)]
     {
         let target = window.clone();
-        if let Err(error) = window.run_on_main_thread(move || caption::install(&target)) {
+        let installed = window.run_on_main_thread(move || {
+            full_screen::install(&target);
+            caption::install(&target);
+        });
+        if let Err(error) = installed {
             tracing::warn!("caption buttons: {error}");
         }
     }
@@ -211,6 +217,103 @@ pub(crate) fn edit_command(window: &WebviewWindow, action: &str) -> Result<(), S
 
 #[cfg(windows)]
 use chimaera_core::win::wide;
+
+/// Full screen fills the whole monitor. tao enters full screen without
+/// leaving the maximized state (`WS_MAXIMIZE` stays, and its saved placement
+/// is what leaving full screen returns to), and its `WM_NCCALCSIZE` fits any
+/// maximized undecorated window to the monitor's work area before it looks
+/// at full screen: from a maximized window, full screen would leave the
+/// taskbar's band as a dead strip below the page. A full-screen window is the one
+/// state in which tao drops the caption style (`WS_OVERLAPPEDWINDOW`), so
+/// this subclass, which runs before tao's window procedure, answers the size
+/// calculation for such a window itself: no non-client area. Every way in
+/// goes through tao's `set_fullscreen` (F11 and View's item, a restore at
+/// launch, a page's fullscreen element), so each is covered; leaving puts the
+/// caption style back first, and tao's own answer applies again.
+#[cfg(windows)]
+mod full_screen {
+    use tauri::WebviewWindow;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongW, GWL_STYLE, WM_NCCALCSIZE, WM_NCDESTROY, WS_CAPTION,
+    };
+
+    const SUBCLASS_ID: usize = 0x6368_6673;
+
+    /// Whether a top-level window with `style` is in tao's full screen: tao
+    /// keeps `WS_CAPTION` on every other top-level window, undecorated too.
+    pub(super) fn is_full_screen(style: u32) -> bool {
+        style & WS_CAPTION == 0
+    }
+
+    /// On the event loop's thread only (`title_bar::install` sends it there).
+    pub(super) fn install(window: &WebviewWindow) {
+        let Ok(hwnd) = window.hwnd() else {
+            return;
+        };
+        // SAFETY: the window's own handle, on the thread that owns it.
+        if unsafe { SetWindowSubclass(hwnd.0 as HWND, Some(frame_proc), SUBCLASS_ID, 0) } == 0 {
+            tracing::warn!("full screen: the window could not be subclassed");
+        }
+    }
+
+    unsafe fn style_of(hwnd: HWND) -> u32 {
+        GetWindowLongW(hwnd, GWL_STYLE) as u32
+    }
+
+    unsafe extern "system" fn frame_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _id: usize,
+        _data: usize,
+    ) -> LRESULT {
+        match msg {
+            // 0 with the proposed rect untouched: the client area is the
+            // whole window, which tao has put on the monitor's full rect.
+            WM_NCCALCSIZE if wparam != 0 && is_full_screen(style_of(hwnd)) => 0,
+            // comctl32 requires a subclass gone before its window is.
+            WM_NCDESTROY => {
+                RemoveWindowSubclass(hwnd, Some(frame_proc), SUBCLASS_ID);
+                DefSubclassProc(hwnd, msg, wparam, lparam)
+            }
+            _ => DefSubclassProc(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::is_full_screen;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            WS_CAPTION, WS_CLIPSIBLINGS, WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+            WS_OVERLAPPEDWINDOW, WS_SIZEBOX, WS_SYSMENU, WS_VISIBLE,
+        };
+
+        #[test]
+        fn only_a_window_without_its_caption_style_is_full_screen() {
+            // tao's undecorated, resizable window, maximized: still framed
+            // by tao's own work-area fit.
+            let maximized = WS_CAPTION
+                | WS_SYSMENU
+                | WS_SIZEBOX
+                | WS_MAXIMIZEBOX
+                | WS_MINIMIZEBOX
+                | WS_CLIPSIBLINGS
+                | WS_VISIBLE
+                | WS_MAXIMIZE;
+            assert!(!is_full_screen(maximized));
+            assert!(!is_full_screen(maximized & !WS_MAXIMIZE));
+            // tao's full screen drops WS_OVERLAPPEDWINDOW and nothing else,
+            // so WS_MAXIMIZE stays when it was entered from maximized.
+            assert!(is_full_screen(maximized & !WS_OVERLAPPEDWINDOW));
+            assert!(is_full_screen(
+                maximized & !WS_OVERLAPPEDWINDOW & !WS_MAXIMIZE
+            ));
+        }
+    }
+}
 
 /// The caption buttons' input sink: a child window over the page's three
 /// buttons, above WebView2's window, that draws nothing (layered, with no
