@@ -333,8 +333,9 @@ official `@xterm/addon-search`; shared routing is described in
   (`shell_flavor`; `shared/reference.ts` `composeShellPathReference`): PowerShell's verbatim
   string in native form, cmd.exe's double quotes (a path holding `"`, `%` or `!` is refused with a
   flash, nothing typed), fish's quotes, POSIX single quotes for bash, zsh, sh and Git Bash. With no
-  known shell it is typed unquoted, minus control characters, since a guess could let a crafted
-  name run commands on Enter.
+  known shell a Mac or Linux host still gets POSIX single quotes (tcsh, nu and the rest take them);
+  a Windows host's path is typed unquoted, since a guess there could let a crafted name run
+  commands on Enter. Control characters are dropped either way.
 - **Key behaviors.** Bare Ctrl is never intercepted — it stays SIGINT/tmux/EOF for the PTY — except
   Ctrl+V on Windows, which pastes there, and Ctrl+C with a selection (above). A paste chord is the browser's own paste
   (`terminal/terminalKeys.ts` `pasteChord`: the key handler stops xterm from sending ^V and leaves

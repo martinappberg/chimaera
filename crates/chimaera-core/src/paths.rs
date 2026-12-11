@@ -217,6 +217,10 @@ const LOCAL_UNC_SERVERS: [&str; 2] = ["localhost", "127.0.0.1"];
 #[cfg(windows)]
 const DEVICE_SHARES: [&str; 3] = ["pipe", "mailslot", "ipc$"];
 
+/// WSL's file server's two names, lower-case; both reach the same distros.
+#[cfg(windows)]
+const WSL_SERVERS: [&str; 2] = ["wsl$", "wsl.localhost"];
+
 /// A Windows path's root, as far as [`may_touch`] cares.
 #[cfg(windows)]
 #[derive(PartialEq)]
@@ -224,6 +228,9 @@ enum WindowsRoot {
     /// A drive (`C:\`, `\\?\C:\`), or no prefix at all (relative, `\x`).
     Local,
     /// A UNC share's server, lower-cased (`\\srv\share`, `\\?\UNC\srv\share`).
+    /// WSL's server is one under both its names and each distro (its share)
+    /// a server of its own, `wsl$\ubuntu`: a lookup in one distro can boot
+    /// it, so a base in another does not let it.
     Unc(String),
     /// A device namespace (`\\.\pipe\x`), another verbatim path
     /// (`\\?\GLOBALROOT\…`, `\\?\Volume{…}\`), or an NT path (`\??\UNC\…`).
@@ -257,6 +264,8 @@ fn windows_root(path: &Path) -> WindowsRoot {
                 // UNC, yet Windows reads them as device paths.
                 if server == "." || server == "?" || DEVICE_SHARES.contains(&share) {
                     WindowsRoot::Device
+                } else if WSL_SERVERS.contains(&server.as_str()) {
+                    WindowsRoot::Unc(format!(r"wsl$\{share}"))
                 } else {
                     WindowsRoot::Unc(server)
                 }
@@ -368,7 +377,19 @@ mod tests {
             r"\\wsl.localhost\Ubuntu\home\me\x",
             &["//wsl.localhost/Ubuntu/home/me"]
         ));
-        assert!(may(r"\\wsl$\Debian\x", &[r"\\wsl$\Ubuntu\w"]));
+        // Either name of the server reaches the base's distro, in any case.
+        assert!(may(
+            r"\\wsl$\Ubuntu\home\me\x",
+            &["//wsl.localhost/Ubuntu/home/me"]
+        ));
+        assert!(may(r"\\WSL.LOCALHOST\ubuntu\x", &[r"\\wsl$\Ubuntu\w"]));
+        assert!(may(
+            r"\\?\UNC\wsl$\Ubuntu\x",
+            &[r"\\wsl.localhost\Ubuntu\w"]
+        ));
+        // Another distro is not the base's: looking in it could boot it.
+        assert!(!may(r"\\wsl$\Debian\x", &[r"\\wsl$\Ubuntu\w"]));
+        assert!(!may(r"\\wsl.localhost\Debian\x", &[r"\\wsl$\Ubuntu\w"]));
     }
 
     /// A pipe, mailslot or IPC share is a device on any server, this

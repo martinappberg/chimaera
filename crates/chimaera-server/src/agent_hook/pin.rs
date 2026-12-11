@@ -86,6 +86,38 @@ const PROBE_LIMIT: Duration = Duration::from_secs(20);
 /// The pinned path, once placed and proven.
 static PINNED: OnceLock<PathBuf> = OnceLock::new();
 
+/// Whether the first pin attempt has ended, either way. Set up by [`start`]:
+/// a process that never started the pin (a test, a CLI command) has nothing
+/// to wait for.
+static FIRST: OnceLock<tokio::sync::watch::Sender<bool>> = OnceLock::new();
+
+/// How long the restore of the last daemon's sessions waits for the first
+/// pin attempt ([`first_outcome`]). A pin takes well under a second where
+/// the copy is already there or the home is local; a cold shared home is what
+/// this is for.
+pub(crate) const RESTORE_WAITS: Duration = Duration::from_secs(5);
+
+/// Wait, at most `limit`, until the first pin attempt has ended. The restore
+/// calls this before it writes any session's settings: every agent is
+/// restored at start, in the same moment the pin runs, and one written first
+/// names the daemon's own path for as long as it lives, which is the path
+/// another build can replace. A daemon that pins nothing (a development
+/// build) answers at once. Sessions started by hand in that first moment are
+/// not held: they name the daemon's own path, as before.
+pub(crate) async fn first_outcome(limit: Duration) {
+    wait_ended(FIRST.get(), limit).await;
+}
+
+/// [`first_outcome`] over the flag it reads: `None` is a process that
+/// started no pin.
+async fn wait_ended(first: Option<&tokio::sync::watch::Sender<bool>>, limit: Duration) {
+    let Some(first) = first else {
+        return;
+    };
+    let mut ended = first.subscribe();
+    let _ = tokio::time::timeout(limit, ended.wait_for(|ended| *ended)).await;
+}
+
 /// The path sessions' commands name, if this daemon pinned its build.
 pub(super) fn pinned() -> Option<&'static Path> {
     PINNED.get().map(PathBuf::as_path)
@@ -451,11 +483,13 @@ fn under_cargo_target(exe: &Path) -> bool {
 /// At daemon start, in the background: pin this build for the commands
 /// sessions are written with, then keep it, and sweep old builds. The daemon
 /// serves meanwhile; until the copy has proved itself, and on any failure,
-/// the commands name the daemon's own path (logged once).
+/// the commands name the daemon's own path (logged once). The restore of the
+/// last daemon's sessions waits for the first attempt ([`first_outcome`]).
 pub(crate) fn start() {
     let Some(live) = super::live_exe().map(Path::to_path_buf) else {
         return;
     };
+    let first = FIRST.get_or_init(|| tokio::sync::watch::channel(false).0);
     tokio::spawn(async move {
         let root = chimaera_core::builds_dir();
         let opened = tokio::task::spawn_blocking(move || {
@@ -473,6 +507,7 @@ pub(crate) fn start() {
         })
         .await;
         let Ok(own) = opened else {
+            first.send_replace(true);
             return;
         };
         let mut last_sweep: Option<Instant> = None;
@@ -484,27 +519,22 @@ pub(crate) fn start() {
             }
             let (root, own) = (root.clone(), own.clone());
             let pinned = PINNED.get().is_some();
-            let kept = tokio::task::spawn_blocking(move || {
-                let now = SystemTime::now();
-                let build = chimaera_core::BUILD_ID;
-                // Unpinned, only a copy that is checked again may be named:
-                // `keep` takes the file that is there as it is.
-                let kept = own.map(|own| {
-                    if pinned {
-                        keep(&root, build, &own, &runs_as_this_build, now)
-                    } else {
-                        pin(&root, build, &own, &runs_as_this_build)
-                    }
-                });
-                if sweep_now {
-                    let removed = sweep(&root, build, now);
-                    if !removed.is_empty() {
-                        tracing::info!(builds = ?removed, "removed builds no daemon used lately");
-                    }
-                }
-                kept
-            })
-            .await;
+            let build = chimaera_core::BUILD_ID;
+            let kept = {
+                let root = root.clone();
+                tokio::task::spawn_blocking(move || {
+                    // Unpinned, only a copy that is checked again may be
+                    // named: `keep` takes the file that is there as it is.
+                    own.map(|own| {
+                        if pinned {
+                            keep(&root, build, &own, &runs_as_this_build, SystemTime::now())
+                        } else {
+                            pin(&root, build, &own, &runs_as_this_build)
+                        }
+                    })
+                })
+                .await
+            };
             // A pin that failed says why once; a later success is news.
             match kept {
                 Ok(Some(Ok(path))) if !pinned => settle(Ok(path)),
@@ -513,6 +543,19 @@ pub(crate) fn start() {
                     settle(Err(error));
                 }
                 _ => {}
+            }
+            // The restore waits on this ([`first_outcome`]), so it comes
+            // before the sweep: walking old builds on a cold shared home can
+            // take longer than the pin itself.
+            first.send_replace(true);
+            if sweep_now {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let removed = sweep(&root, build, SystemTime::now());
+                    if !removed.is_empty() {
+                        tracing::info!(builds = ?removed, "removed builds no daemon used lately");
+                    }
+                })
+                .await;
             }
             tokio::time::sleep(CHECK_EVERY).await;
         }

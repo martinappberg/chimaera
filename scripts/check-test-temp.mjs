@@ -16,7 +16,10 @@ import { join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { blankRust } from './check-spawn-flags.mjs';
 
-const BAD = /temp_dir\s*\(\s*\)\s*\.\s*join\b|\.\s*prefix\s*\(\s*"chimaera-/;
+// Over the blanked source, where a string is its two quotes and spaces: the
+// second form ends on the opening quote, and the raw text says what follows.
+const BAD = /temp_dir\s*\(\s*\)\s*\.\s*join\b|\.\s*prefix\s*\(\s*"/g;
+const PREFIX = 'chimaera-';
 const EXCUSE = /temp-ok:\s*\S/;
 const SKIP_DIRS = new Set(['target', 'node_modules', '.git', 'dist', 'dist-test']);
 const OWNER = 'crates/chimaera-core/src/test_support.rs';
@@ -24,16 +27,37 @@ const OWNER = 'crates/chimaera-core/src/test_support.rs';
 /** Problems in one file's text: `{ line, text }` per offending line. */
 export function checkSource(src) {
   const raw = src.split('\n');
-  // Blanking strips string contents, so the prefix literal is looked for in
-  // the raw line, and only where the blanked line still has code.
-  const code = blankRust(src).split('\n');
+  // Blanking empties strings and comments and keeps every offset and
+  // newline. The call is matched over the whole text, not a line at a time:
+  // rustfmt breaks a chain before `.join(` and `.prefix(`. The prefix literal
+  // is read from the raw text at the quote the match ended on.
+  const code = blankRust(src);
+  const starts = [0];
+  for (let k = 0; k < src.length; k++) if (src[k] === '\n') starts.push(k + 1);
+  const lineOf = (offset) => {
+    let lo = 0;
+    let hi = starts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (starts[mid] <= offset) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo;
+  };
   const problems = [];
-  code.forEach((line, i) => {
-    const hit = BAD.test(line) || (/\.\s*prefix\s*\(/.test(line) && /\.\s*prefix\s*\(\s*"chimaera-/.test(raw[i]));
-    if (!hit) return;
-    if (EXCUSE.test(raw[i]) || (i > 0 && EXCUSE.test(raw[i - 1]))) return;
-    problems.push({ line: i + 1, text: raw[i].trim() });
-  });
+  const seen = new Set();
+  for (const m of code.matchAll(BAD)) {
+    const end = m.index + m[0].length;
+    if (m[0].endsWith('"') && !src.startsWith(PREFIX, end)) continue;
+    const first = lineOf(m.index);
+    const last = lineOf(end - 1);
+    // Excused on any line of the call, or on the line above it.
+    let excused = false;
+    for (let i = Math.max(0, first - 1); i <= last; i++) excused ||= EXCUSE.test(raw[i]);
+    if (excused || seen.has(last)) continue;
+    seen.add(last);
+    problems.push({ line: last + 1, text: raw[last].trim() });
+  }
   return problems;
 }
 

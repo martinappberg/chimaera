@@ -30,8 +30,8 @@ pub async fn run() -> anyhow::Result<()> {
     // same home meanwhile (the app restarting its own, a second `serve`) has
     // written its own, which must stay.
     if !manifest.is_alive() {
-        manifest.remove_if_owned()?;
-        println!("stale manifest (pid {} dead), removed", manifest.pid);
+        let what = remove_record(&manifest)?;
+        println!("stale manifest (pid {} dead){}", manifest.pid, what.told());
         return Ok(());
     }
     // Windows recycles pids fast: after a daemon died without removing its
@@ -40,10 +40,11 @@ pub async fn run() -> anyhow::Result<()> {
     // says the daemon started is the daemon.
     #[cfg(windows)]
     if !daemon_alive(&manifest) {
-        manifest.remove_if_owned()?;
+        let what = remove_record(&manifest)?;
         println!(
-            "stale manifest (pid {} is now another process, left running), removed",
-            manifest.pid
+            "stale manifest (pid {} is now another process, left running){}",
+            manifest.pid,
+            what.told()
         );
         return Ok(());
     }
@@ -60,8 +61,11 @@ pub async fn run() -> anyhow::Result<()> {
     // manifest is the single source of truth for "is a local daemon running";
     // never remove it out from under a live daemon.
     if died {
-        manifest.remove_if_owned()?;
-        println!("stopped: pid {}", manifest.pid);
+        let what = remove_record(&manifest)?;
+        match what {
+            Record::Kept => println!("stopped: pid {}{}", manifest.pid, what.told()),
+            _ => println!("stopped: pid {}", manifest.pid),
+        }
     } else {
         #[cfg(unix)]
         println!(
@@ -75,6 +79,57 @@ pub async fn run() -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+/// What became of the manifest file once kill was done with its record.
+#[derive(Debug, PartialEq)]
+enum Record {
+    /// Kill's record, or a file no daemon wrote, was removed.
+    Removed,
+    /// Another daemon's record (a newer start on the same home) is there and
+    /// stays.
+    Kept,
+    /// The file was already gone.
+    Gone,
+    /// The file is there but does not read as a manifest.
+    Unreadable,
+}
+
+impl Record {
+    /// The tail of kill's message about the file.
+    fn told(&self) -> &'static str {
+        match self {
+            Record::Removed | Record::Unreadable => ", removed",
+            Record::Kept => "; a newer daemon's manifest is in its place and stays",
+            Record::Gone => ", already removed",
+        }
+    }
+}
+
+/// Remove `manifest`'s record, never another daemon's. A file that does
+/// not read as a manifest is no daemon's record (each is written whole and
+/// renamed into place), so it goes too, as it did before records were
+/// checked.
+fn remove_record(manifest: &Manifest) -> anyhow::Result<Record> {
+    let removed = manifest.remove_if_owned()?;
+    match after_removal(removed, Manifest::load()) {
+        Record::Unreadable => {
+            Manifest::remove()?;
+            Ok(Record::Removed)
+        }
+        what => Ok(what),
+    }
+}
+
+/// [`remove_record`]'s reading of what `remove_if_owned` answered and what
+/// the file holds after it.
+fn after_removal(removed: bool, now: anyhow::Result<Option<Manifest>>) -> Record {
+    match (removed, now) {
+        (true, _) => Record::Removed,
+        (false, Ok(Some(_))) => Record::Kept,
+        (false, Ok(None)) => Record::Gone,
+        (false, Err(_)) => Record::Unreadable,
+    }
 }
 
 /// Whether the manifest's daemon is still running. Unix: its pid is alive
@@ -314,6 +369,34 @@ mod tests {
             "kill removed a newer daemon's manifest"
         );
         Manifest::remove().ok();
+    }
+
+    /// Kill says "removed" only when the file went: another daemon's record
+    /// stays and is reported as kept, a file already gone is reported so,
+    /// and a file that does not parse is marked for removal.
+    #[test]
+    fn the_message_follows_what_happened_to_the_manifest() {
+        let record = Manifest {
+            hostname: "h".into(),
+            port: 1,
+            token: "t".into(),
+            pid: 1,
+            version: "0.0.0".into(),
+            started_at: 0,
+            build: None,
+            slurm_job_id: None,
+            runtime_leases: false,
+        };
+        assert_eq!(after_removal(true, Ok(None)), Record::Removed);
+        assert_eq!(after_removal(false, Ok(Some(record))), Record::Kept);
+        assert_eq!(after_removal(false, Ok(None)), Record::Gone);
+        assert_eq!(
+            after_removal(false, Err(anyhow::anyhow!("expected value"))),
+            Record::Unreadable
+        );
+        assert_eq!(Record::Removed.told(), ", removed");
+        assert!(Record::Kept.told().contains("stays"));
+        assert!(!Record::Gone.told().contains(", removed"));
     }
 
     /// A one-shot loopback daemon stand-in: answers the first request with

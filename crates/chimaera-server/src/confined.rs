@@ -737,9 +737,8 @@ impl Dir {
                 .access_mode(DELETE | FILE_READ_ATTRIBUTES)
                 .follow(FollowSymlinks::No);
             let temp = self.dir.open_with(from, &options)?.into_std();
-            let mut dest: Vec<u16> = final_path(&self.dir)?;
-            dest.push(u16::from(b'\\'));
-            dest.extend(to.encode_wide());
+            let to: Vec<u16> = to.encode_wide().collect();
+            let dest = join_final(final_path(&self.dir)?, &to);
             let name_bytes = dest.len() * 2;
             let size = std::mem::offset_of!(FILE_RENAME_INFO, FileName) + name_bytes;
             // u64 words keep the struct's handle field aligned; the extra
@@ -815,7 +814,7 @@ impl Dir {
         match stat.kind {
             Kind::Dir => {}
             Kind::Link => return gone(self.remove_link(name)),
-            Kind::File | Kind::Other => return gone(self.remove_file(name)),
+            Kind::File | Kind::Other => return gone(self.remove_file_in_tree(name)),
         }
         if stat.dev != top {
             return Err(errors::cross_device());
@@ -857,6 +856,74 @@ impl Dir {
         // Windows won't remove a folder a handle still holds.
         drop(sub);
         gone(self.remove_dir(name))
+    }
+
+    /// [`Dir::remove_file`] for [`Dir::remove_tree`]. Windows' `DeleteFileW`
+    /// refuses a read-only file, which packages unpack (std's
+    /// `remove_dir_all` removes them too): its attribute is cleared through a
+    /// no-follow handle and the removal tried once more.
+    fn remove_file_in_tree(&self, name: &OsStr) -> io::Result<()> {
+        let err = match self.remove_file(name) {
+            Ok(()) => return Ok(()),
+            Err(err) => err,
+        };
+        #[cfg(windows)]
+        if err.kind() == io::ErrorKind::PermissionDenied && self.clear_read_only(name)? {
+            return self.remove_file(name);
+        }
+        Err(err)
+    }
+
+    /// Clear `name`'s read-only attribute, by a handle opened beneath this
+    /// folder without following a link. Whether it was set.
+    #[cfg(windows)]
+    fn clear_read_only(&self, name: &OsStr) -> io::Result<bool> {
+        use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+        use cap_std::fs::OpenOptionsExt;
+        use std::os::windows::fs::MetadataExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FileBasicInfo, SetFileInformationByHandle, FILE_ATTRIBUTE_NORMAL,
+            FILE_ATTRIBUTE_READONLY, FILE_BASIC_INFO, FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES,
+        };
+
+        let mut options = cap_std::fs::OpenOptions::new();
+        options
+            .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+            .follow(FollowSymlinks::No);
+        let file = self.dir.open_with(name, &options)?.into_std();
+        let attributes = file.metadata()?.file_attributes();
+        if attributes & FILE_ATTRIBUTE_READONLY == 0 {
+            return Ok(false);
+        }
+        // Zero times leave them as they are; zero attributes would too, so
+        // a file with no other attribute is set to NORMAL.
+        let rest = attributes & !FILE_ATTRIBUTE_READONLY;
+        let info = FILE_BASIC_INFO {
+            CreationTime: 0,
+            LastAccessTime: 0,
+            LastWriteTime: 0,
+            ChangeTime: 0,
+            FileAttributes: if rest == 0 {
+                FILE_ATTRIBUTE_NORMAL
+            } else {
+                rest
+            },
+        };
+        // SAFETY: `info` is a whole FILE_BASIC_INFO, its size passed with
+        // it, and the handle is `file`'s for the call.
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileBasicInfo,
+                std::ptr::addr_of!(info).cast(),
+                std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(true)
     }
 
     /// Point `name` at `target` in one step: `tmp` (a name of the caller's;
@@ -961,6 +1028,63 @@ fn final_path(dir: &impl std::os::windows::io::AsRawHandle) -> io::Result<Vec<u1
         // Too small: `n` is the size needed, terminator included.
         buf = vec![0u16; n];
     }
+}
+
+/// `name` beneath the folder `base` names ([`final_path`]). A volume's root
+/// comes back as `\\?\D:\`, already ending in the separator, and a `\\?\`
+/// path is taken as written: a second separator would be an empty part the
+/// rename refuses.
+#[cfg(windows)]
+fn join_final(mut base: Vec<u16>, name: &[u16]) -> Vec<u16> {
+    let sep = u16::from(b'\\');
+    if base.last() != Some(&sep) {
+        base.push(sep);
+    }
+    base.extend_from_slice(name);
+    base
+}
+
+/// Whether `child` is `base` or beneath it, both from
+/// `chimaera_core::paths::canonicalize`. On Windows that keeps the `\\?\`
+/// prefix only on a path too long to write without it, so a long child and a
+/// short base are two spellings of one place: a verbatim drive or share is
+/// compared as the plain one. Unix: `starts_with`.
+pub(crate) fn canonical_beneath(child: &Path, base: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        without_verbatim(child).starts_with(without_verbatim(base))
+    }
+    #[cfg(unix)]
+    {
+        child.starts_with(base)
+    }
+}
+
+/// `path` with a `\\?\D:` or `\\?\UNC\srv\share` start written as `D:` or
+/// `\\srv\share`; any other path as it is.
+#[cfg(windows)]
+fn without_verbatim(path: &Path) -> std::path::PathBuf {
+    use std::path::Prefix;
+    let mut parts = path.components();
+    let start: OsString = match parts.next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::VerbatimDisk(drive) => format!("{}:", char::from(drive)).into(),
+            Prefix::VerbatimUNC(server, share) => {
+                let mut start = OsString::from(r"\\");
+                start.push(server);
+                start.push(r"\");
+                start.push(share);
+                start
+            }
+            _ => return path.to_path_buf(),
+        },
+        _ => return path.to_path_buf(),
+    };
+    let mut plain = std::path::PathBuf::from(start);
+    // The root (`\`), then each name: a canonical path's names hold no
+    // separator, so pushing one adds that one part.
+    plain.extend(parts);
+    plain
 }
 
 /// The names of a folder ([`Dir::entries`]).
@@ -1124,6 +1248,59 @@ mod tests {
             .open_beneath(Path::new("missing"), Beneath::Any)
             .unwrap_err();
         assert!(!is_link_refusal(&err), "{err}");
+    }
+
+    /// A volume's root names itself with the separator already on
+    /// (`\\?\D:\`); a doubled one is an empty part a `\\?\` rename refuses.
+    #[cfg(windows)]
+    #[test]
+    fn a_name_joins_a_volume_root_and_a_folder_with_one_separator() {
+        let wide = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        assert_eq!(
+            join_final(wide(r"\\?\D:\"), &wide("deck.pptx")),
+            wide(r"\\?\D:\deck.pptx")
+        );
+        assert_eq!(
+            join_final(wide(r"\\?\D:\folder"), &wide("deck.pptx")),
+            wide(r"\\?\D:\folder\deck.pptx")
+        );
+    }
+
+    /// A canonical path past 260 characters keeps its `\\?\` prefix while a
+    /// short one loses it; containment still holds across the two.
+    #[cfg(windows)]
+    #[test]
+    fn a_verbatim_child_is_beneath_its_plain_base() {
+        let beneath =
+            |child: &str, base: &str| canonical_beneath(Path::new(child), Path::new(base));
+        assert!(beneath(r"\\?\C:\work\deep\file", r"C:\work"));
+        assert!(beneath(r"\\?\C:\work", r"C:\work"));
+        assert!(beneath(r"C:\work\deep", r"\\?\C:\work"));
+        assert!(beneath(r"\\?\UNC\srv\share\work\deep", r"\\srv\share\work"));
+        assert!(beneath(r"C:\work\deep", r"C:\work"));
+        assert!(!beneath(r"\\?\C:\workshop\deep", r"C:\work"));
+        assert!(!beneath(r"\\?\D:\work\deep", r"C:\work"));
+        assert!(!beneath(r"\\?\UNC\srv\other\work", r"\\srv\share\work"));
+        assert!(!beneath(r"C:\elsewhere", r"\\?\C:\work"));
+    }
+
+    /// Windows' `DeleteFileW` refuses a read-only file; a tree holding one
+    /// (an unpacked package) still goes.
+    #[cfg(windows)]
+    #[test]
+    fn a_tree_holding_a_read_only_file_is_removed() {
+        let root = temp("read-only");
+        std::fs::create_dir_all(root.join("t/a")).unwrap();
+        for file in ["t/a/locked", "t/top"] {
+            let path = root.join(file);
+            std::fs::write(&path, b"x").unwrap();
+            let mut perms = std::fs::metadata(&path).unwrap().permissions();
+            perms.set_readonly(true);
+            std::fs::set_permissions(&path, perms).unwrap();
+        }
+        let dir = Dir::open(&root).unwrap();
+        assert!(dir.remove_tree("t", 64).unwrap());
+        assert!(!root.join("t").exists());
     }
 
     #[test]

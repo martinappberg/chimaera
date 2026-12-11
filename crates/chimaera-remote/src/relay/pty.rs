@@ -269,9 +269,8 @@ mod unix {
         lock(&trees).remove(&key);
         feed.abort();
         // What the shell printed last is still in the pty. A job it left
-        // running may hold the terminal open: bounded as an exec's pipes
-        // are, by how long nothing comes out, never while output is still
-        // on its way.
+        // running may hold the terminal open, quiet or printing: bounded as
+        // an exec's pipes are, never while its last output is on its way.
         if !drain_after_exit(&mut stream, &output, &mut pumps).await {
             return;
         }
@@ -286,7 +285,7 @@ mod unix {
             match master.read(&mut buf).await {
                 Ok(0) => break,
                 Ok(n) => {
-                    let _sending = output.sending();
+                    let _sending = output.sending(n);
                     if tx.data(Kind::Data, &buf[..n]).await.is_err() {
                         break;
                     }

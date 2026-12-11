@@ -1569,6 +1569,89 @@ async fn a_background_process_holding_the_pipes_does_not_hold_the_command() {
     );
 }
 
+/// A pump that reads `chunk` bytes every `every` and spends `sending` on
+/// each, forever: a background process that never stops printing.
+fn chatty(
+    output: &super::Output,
+    chunk: usize,
+    sending: Duration,
+    every: Duration,
+) -> tokio::task::JoinHandle<()> {
+    let output = output.clone();
+    tokio::spawn(async move {
+        loop {
+            {
+                let _sending = output.sending(chunk);
+                tokio::time::sleep(sending).await;
+            }
+            tokio::time::sleep(every).await;
+        }
+    })
+}
+
+#[tokio::test]
+async fn a_writer_that_never_goes_quiet_is_cut_at_the_exit_budget() {
+    // Prints more often than the budget: a timer restarted on each chunk
+    // would never fire.
+    let output = super::Output::default();
+    let mut pumps = super::Pumps::default();
+    pumps.push(chatty(
+        &output,
+        16,
+        Duration::from_millis(5),
+        Duration::from_millis(50),
+    ));
+    let started = Instant::now();
+    let drained = tokio::time::timeout(
+        Duration::from_secs(10),
+        output.drained(&mut pumps, Duration::from_millis(500), 1024 * 1024),
+    )
+    .await
+    .expect("a writer that never went quiet held the stream open");
+    assert!(!drained);
+    assert!(started.elapsed() >= Duration::from_millis(500));
+
+    // One that keeps the link full (always waiting for credit) is cut once
+    // it is past the tail.
+    let output = super::Output::default();
+    let mut pumps = super::Pumps::default();
+    pumps.push(chatty(
+        &output,
+        1024,
+        Duration::from_millis(50),
+        Duration::ZERO,
+    ));
+    let drained = tokio::time::timeout(
+        Duration::from_secs(10),
+        output.drained(&mut pumps, Duration::from_millis(500), 4 * 1024),
+    )
+    .await
+    .expect("a writer that kept the link full held the stream open");
+    assert!(!drained);
+}
+
+#[tokio::test]
+async fn the_last_output_waiting_for_credit_outlasts_the_exit_budget() {
+    // The command's own tail, held up by a slow link for longer than the
+    // budget, then sent: the pump ends by itself and nothing is cut.
+    let output = super::Output::default();
+    let mut pumps = super::Pumps::default();
+    let slow = output.clone();
+    pumps.push(tokio::spawn(async move {
+        let _sending = slow.sending(64 * 1024);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+    }));
+    // Let the pump take its bytes before the exit is seen.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let drained = tokio::time::timeout(
+        Duration::from_secs(10),
+        output.drained(&mut pumps, Duration::from_millis(500), 1024 * 1024),
+    )
+    .await
+    .expect("drained");
+    assert!(drained, "the tail was cut while it waited for credit");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn busy_interactive_streams_do_not_starve_a_copy() {
     // A tunnel stream keeps the client's 1 MiB/s uplink full of interactive

@@ -361,7 +361,10 @@ fn active_version(root: &Path, kind: AgentKind, executable: &str) -> anyhow::Res
     anyhow::ensure!(entry.is_file(), "activated agent package is missing");
     let canonical = chimaera_core::paths::canonicalize;
     anyhow::ensure!(
-        canonical(&entry)?.starts_with(canonical(&root.join(kind.as_str()).join(version))?),
+        crate::confined::canonical_beneath(
+            &canonical(&entry)?,
+            &canonical(&root.join(kind.as_str()).join(version))?
+        ),
         "agent activation link leaves its version directory"
     );
     Ok(version.to_string())

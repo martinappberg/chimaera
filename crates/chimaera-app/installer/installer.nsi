@@ -97,6 +97,9 @@ Var ChimaeraPassive
 Var ChimaeraDaemon
 ; chimaera: 1 when chimaera was already installed (a reinstall or an upgrade).
 Var Reinstall
+; chimaera: the old exe's aside name while the new one is not yet written;
+; ChimaeraRestoreAside puts it back.
+Var ChimaeraAside
 
 Name "${PRODUCTNAME}"
 BrandingText "${COPYRIGHT}"
@@ -919,7 +922,11 @@ Section Install
   ; file keeps its bytes under the pin's name and File makes a new one; a
   ; rename works while either name's image runs. The aside name goes right
   ; after; one still running from this folder's own name refuses its delete,
-  ; and the next install or the uninstall removes it.
+  ; and the next install or the uninstall removes it. It goes only once the
+  ; new exe is written: a write File skips (Ignore, which a /S run takes
+  ; unasked) or an install aborted mid-write (.onInstFailed) puts it back, so
+  ; the shortcuts, the Run key and the updater never point at a missing exe.
+  StrCpy $ChimaeraAside ""
   Delete "$INSTDIR\${MAINBINARYNAME}.exe.old-*"
   ${If} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
     System::Call "kernel32::GetTickCount() i .r0"
@@ -930,10 +937,18 @@ Section Install
   ${Else}
     StrCpy $R9 ""
   ${EndIf}
+  StrCpy $ChimaeraAside $R9
 
   ; Copy main executable
+  ClearErrors
   File "${MAINBINARYSRCPATH}"
-  ${IfThen} $R9 != "" ${|} Delete $R9 ${|}
+  ${If} ${Errors}
+  ${OrIfNot} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+    Call ChimaeraRestoreAside
+  ${Else}
+    StrCpy $ChimaeraAside ""
+    ${IfThen} $R9 != "" ${|} Delete $R9 ${|}
+  ${EndIf}
 
   ; Copy resources
   {{#each resources_dirs}}
@@ -1047,6 +1062,25 @@ Section Install
     SetAutoClose true
   ${EndIf}
 SectionEnd
+
+; chimaera: the old exe back under its own name when the new one was not
+; written. Only File can have made the name since the rename, so what is
+; there is the new exe cut short by a failed write (File's Abort leaves it).
+Function ChimaeraRestoreAside
+  ${If} $ChimaeraAside != ""
+    ${If} ${FileExists} "$ChimaeraAside"
+      Delete "$INSTDIR\${MAINBINARYNAME}.exe"
+      Rename "$ChimaeraAside" "$INSTDIR\${MAINBINARYNAME}.exe"
+    ${EndIf}
+    StrCpy $ChimaeraAside ""
+  ${EndIf}
+FunctionEnd
+
+; chimaera: an install that ends on Abort after File failed (a GUI run once
+; Cancel is clicked, a /S run at once) must not leave the exe renamed aside.
+Function .onInstFailed
+  Call ChimaeraRestoreAside
+FunctionEnd
 
 Function .onInstSuccess
   ; Check for `/R` flag only in silent and passive installers because

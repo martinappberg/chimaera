@@ -299,3 +299,32 @@ fn a_live_daemon_moves_its_stamp_hourly() {
     keep(&root, "t.1", &own, &runs, SystemTime::now()).unwrap();
     assert!(apart(SystemTime::now(), modified(&stamp).unwrap()) < Duration::from_secs(60));
 }
+
+/// The restore's wait for the first pin attempt: none where no pin was
+/// started, over as soon as the attempt ends (either way), and never longer
+/// than its limit.
+#[tokio::test]
+async fn the_restore_waits_for_the_first_pin_attempt_within_its_limit() {
+    let long = Duration::from_secs(60);
+    let began = Instant::now();
+    wait_ended(None, long).await;
+
+    let ended = tokio::sync::watch::channel(true).0;
+    wait_ended(Some(&ended), long).await;
+
+    let pending = Arc::new(tokio::sync::watch::channel(false).0);
+    let later = pending.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        later.send_replace(true);
+    });
+    wait_ended(Some(&pending), long).await;
+    assert!(*pending.borrow());
+    assert!(began.elapsed() < Duration::from_secs(30));
+
+    // An attempt that never ends holds the restore for the limit only.
+    let never = tokio::sync::watch::channel(false).0;
+    let began = Instant::now();
+    wait_ended(Some(&never), Duration::from_millis(100)).await;
+    assert!(began.elapsed() >= Duration::from_millis(100));
+}

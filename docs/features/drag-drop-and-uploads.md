@@ -28,7 +28,7 @@ Wire: `/api/v1/uploads` (begin, `PUT` a piece, `GET`
 the offset, `finish`, `DELETE`); the one-request `POST /api/v1/sessions/{id}/upload?name=` and
 `POST /api/v1/fs/upload` stay for scripts. Reuses `web-ui/src/lib/shared/reference.ts`
 (`composeAgentPathReference`/`composeShellPathReference`) — the same path-composition as terminal
-selection references (see [terminals.md](terminals.md)): a path dropped on a terminal is quoted for the shell the terminal row says it runs, and a path cmd.exe cannot quote is refused with a flash rather than typed. Uploads check the room on the target's volume with `fs::free_bytes`.
+selection references (see [terminals.md](terminals.md)): a path dropped on a terminal is quoted for the shell the terminal row says it runs, and a path cmd.exe cannot quote is refused with a flash rather than typed. A Mac or Linux terminal whose shell the row does not name (tcsh, nu) still gets POSIX single quotes. Uploads check the room on the target's volume with `fs::free_bytes`.
 
 ## Move and copy between folders
 

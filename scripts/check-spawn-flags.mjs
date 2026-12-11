@@ -6,7 +6,7 @@
 // (clippy.toml) makes every spawn start at chimaera_core::proc::command,
 // which sets the flag; but a later `creation_flags(X)` replaces the flags
 // rather than adding to them, so X must hold it again. This check fails on
-// any call whose argument names none of the flag sets that do:
+// any call whose argument does not OR in one of the flag sets that do:
 // CREATE_NO_WINDOW, proc::TREE_CREATION_FLAGS, proc::DETACHED_CREATION_FLAGS
 // or DETACHED_PROCESS (no console at all). A deliberate exception, such as a
 // visible console the user asked for, carries `console-ok: <reason>` in a
@@ -18,10 +18,59 @@ import { join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 /** Flags that leave no console window: one of these must be ORed into the
- *  argument, as a whole `|` operand (an optional `a::b::` path before it). A
- *  mention under `!` or `&`, as in `flags & !CREATE_NO_WINDOW`, removes it. */
-const HIDDEN =
-  /(?:^|[|,]|(?<![\w\s])\()\s*(?:[A-Za-z_]\w*\s*::\s*)*(?:CREATE_NO_WINDOW|TREE_CREATION_FLAGS|DETACHED_CREATION_FLAGS|DETACHED_PROCESS)\s*(?=$|[|),])/;
+ *  argument, as a whole top-level `|` operand (an optional `a::b::` path
+ *  before it, redundant parentheses around it). A mention under `!` or `&`,
+ *  as in `flags & !CREATE_NO_WINDOW`, removes it; one inside a call, as in
+ *  `f(x, CREATE_NO_WINDOW)`, says nothing about the result. */
+const HIDDEN_NAME =
+  /^(?:[A-Za-z_]\w*\s*::\s*)*(?:CREATE_NO_WINDOW|TREE_CREATION_FLAGS|DETACHED_CREATION_FLAGS|DETACHED_PROCESS)$/;
+
+/** `s` split at each `sep` outside parentheses, brackets and braces. */
+function splitTop(s, sep) {
+  const parts = [];
+  let depth = 0;
+  let from = 0;
+  for (let k = 0; k < s.length; k++) {
+    const c = s[k];
+    if ('([{'.includes(c)) depth++;
+    else if (')]}'.includes(c)) depth--;
+    else if (c === sep && depth === 0) (parts.push(s.slice(from, k)), (from = k + 1));
+  }
+  parts.push(s.slice(from));
+  return parts;
+}
+
+/** `s` trimmed, without parentheses that wrap all of it. */
+function unwrap(s) {
+  let t = s.trim();
+  while (t.startsWith('(') && t.endsWith(')')) {
+    let depth = 0;
+    let k = 0;
+    for (; k < t.length; k++) {
+      if (t[k] === '(') depth++;
+      else if (t[k] === ')' && --depth === 0) break;
+    }
+    if (k !== t.length - 1) break; // `(a) | (b)`: the first `(` closes early
+    t = t.slice(1, -1).trim();
+  }
+  return t;
+}
+
+/** Whether the expression `expr` ORs in a flag set from HIDDEN_NAME. */
+function holdsHidden(expr) {
+  const operands = splitTop(unwrap(expr), '|');
+  if (operands.length > 1) return operands.some(holdsHidden);
+  return HIDDEN_NAME.test(unwrap(operands[0]));
+}
+
+/** The flags argument of a call's argument list: the last one (a
+ *  `CommandExt::creation_flags(&mut cmd, flags)` call has two), a trailing
+ *  comma ignored. */
+function flagsArgument(args) {
+  const parts = splitTop(args, ',');
+  if (parts.length > 1 && parts[parts.length - 1].trim() === '') parts.pop();
+  return parts[parts.length - 1];
+}
 const EXCUSE = /console-ok:\s*\S/;
 const SKIP_DIRS = new Set(['target', 'node_modules', '.git', 'dist', 'dist-test']);
 
@@ -96,7 +145,7 @@ export function checkSource(src) {
       j++;
     }
     const args = code.slice(m.index + m[0].length, j - 1);
-    if (HIDDEN.test(args)) continue;
+    if (holdsHidden(flagsArgument(args))) continue;
     const line = code.slice(0, m.index).split('\n').length;
     if (EXCUSE.test(lines[line - 1] ?? '') || EXCUSE.test(lines[line - 2] ?? '')) continue;
     problems.push({ line, call: `creation_flags(${args.replace(/\s+/g, ' ').trim()})` });

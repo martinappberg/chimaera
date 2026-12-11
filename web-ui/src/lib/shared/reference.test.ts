@@ -310,11 +310,19 @@ describe("composeShellPathReference", () => {
     expect(cmdEscapePath('C:/a"b')).toBeNull();
   });
 
-  it("quotes for no shell when the shell is not known", () => {
+  it("quotes for no shell when a Windows host's shell is not known", () => {
     expect(typed("C:/w/a b.txt", "C:/w", null)).toBe("a b.txt ");
-    expect(typed("/w/it's.txt", "/w", null)).toBe("it's.txt ");
+    expect(typed("//srv/share/w/it's.txt", "//srv/share/w", null)).toBe("it's.txt ");
     // Nothing that would press Enter goes in.
-    expect(typed("/w/a\nb\rc.txt", "/w", null)).toBe("abc.txt ");
+    expect(typed("C:/w/a\nb\rc.txt", "C:/w", null)).toBe("abc.txt ");
+  });
+
+  it("keeps POSIX quotes on a POSIX host whose shell is not known (tcsh, nu)", () => {
+    expect(typed("/w/my file.tsv", "/w", null)).toBe("'my file.tsv' ");
+    expect(typed("/w/it's.txt", "/w", null)).toBe("'it'\\''s.txt' ");
+    expect(typed("/w/data/x.tsv", "/w", null)).toBe("data/x.tsv ");
+    // Nothing that would press Enter goes in, quoted or not.
+    expect(typed("/w/a\nb\rc d.txt", "/w", null)).toBe("'abc d.txt' ");
   });
 
   it("relates a Windows path to a cwd typed in another case", () => {

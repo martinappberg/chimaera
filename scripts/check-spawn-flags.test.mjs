@@ -43,10 +43,24 @@ test('a flag that is masked off, negated or only mentioned fails', () => {
     cmd.creation_flags(CREATE_NO_WINDOW_EXTRA);
     cmd.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
     cmd.creation_flags((CREATE_SUSPENDED | chimaera_core::CREATE_NO_WINDOW));
+    cmd.creation_flags(flags & !(CREATE_NO_WINDOW));
+    cmd.creation_flags(f(x, CREATE_NO_WINDOW));
 }`;
   assert.deepEqual(
     checkSource(src).map((p) => p.line),
-    [2, 3, 4, 5, 6],
+    [2, 3, 4, 5, 6, 9, 10],
+  );
+});
+
+test('a whole | operand passes inside redundant parentheses', () => {
+  const src = `fn a(cmd: &mut Command) {
+    cmd.creation_flags(a | (CREATE_NO_WINDOW));
+    cmd.creation_flags(a | (b | (chimaera_core::proc::TREE_CREATION_FLAGS)));
+    cmd.creation_flags((a) | (b));
+}`;
+  assert.deepEqual(
+    checkSource(src).map((p) => p.line),
+    [4],
   );
 });
 
