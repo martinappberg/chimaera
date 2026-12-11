@@ -11,6 +11,8 @@ in-app SSH askpass, a signed auto-updater). Parent map: repo-root
 1. **This is its OWN standalone cargo workspace;** the daemon crates compile
    twice on purpose. Never fold it into the root workspace; use `just app-dev` /
    `just app-check` / `just app-build` ([why](REFERENCE.md#its-own-standalone-cargo-workspace)).
+   The macOS bundle job in `app.yml` also runs Clippy with warnings denied
+   to catch issues that only show up when compiling the app on a Mac.
 2. **One binary, three roles, selected by argv in `main.rs`:** the shell,
    `--daemon`, and the lightweight `--askpass` relay; before all three, `agent-hook …`, the
    status line and SessionStart hook command the daemon writes into sessions' settings,

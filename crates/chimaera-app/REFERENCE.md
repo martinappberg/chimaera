@@ -47,9 +47,9 @@ overwritten, so an app update stops the daemon before the installer runs
 (`begin_update` → `install_from_stopped_daemon`). The installer renames
 the old `chimaera.exe` aside before writing the new one: a daemon's pinned
 build (`.chimaera\builds\<build id>\chimaera.exe`) is a hard link to it,
-and an in-place write would give the pin the new bytes (or fail with a sharing violation while the image runs from the link name); a leftover `chimaera.exe.old-<tick>` is swept on the next install or uninstall. The installer asks a running daemon to stop with `POST /api/v1/stop` from a PowerShell run by `-EncodedCommand` (`CHIMAERA_STOP_COMMAND` is a fixed string; the script and the install folder travel in `CHIMAERA_STOP_SCRIPT` and `CHIMAERA_STOP_DIR`), which works under a process-scope `Restricted` or `AllSigned` policy. Uninstall (not an `/UPDATE`) removes `~\.chimaera\builds`: the pinned copies are program files. macOS cannot fully
-check the Windows target locally — the `windows` leg of app.yml's `bundle`
-matrix is the compile gate.
+and an in-place write would give the pin the new bytes (or fail with a sharing violation while the image runs from the link name); a leftover `chimaera.exe.old-<tick>` is swept on the next install or uninstall. The installer asks a running daemon to stop with `POST /api/v1/stop` from a PowerShell run by `-EncodedCommand` (`CHIMAERA_STOP_COMMAND` is a fixed string; the script and the install folder travel in `CHIMAERA_STOP_SCRIPT` and `CHIMAERA_STOP_DIR`), which works under a process-scope `Restricted` or `AllSigned` policy. Uninstall (not an `/UPDATE`) removes `~\.chimaera\builds`: the pinned copies are program files. The native `windows` job in `ci.yml` compiles, lints and tests the app on
+every PR. The Windows leg of `app.yml` also builds the installer on ready
+PRs that touch the paths listed in that workflow.
 
 ## File map, in full
 
