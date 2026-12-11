@@ -839,6 +839,10 @@ pub(crate) async fn restore(state: &Arc<AppState>, boot: BootLedger) {
     if boot.sessions.is_empty() {
         return;
     }
+    // Restored agents' settings name this build's own copy, not the path
+    // another build can replace: the pin runs in the background from the
+    // same moment, so its first attempt is waited for, for a bounded time.
+    crate::agent_hook::pin::first_outcome(crate::agent_hook::pin::RESTORE_WAITS).await;
     // `daemon.restoreSessions` off = retire agents into Recents (their
     // conversations must still be findable) and let shells go.
     let restore = crate::lock(&state.settings).restore_sessions();

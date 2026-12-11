@@ -1167,7 +1167,7 @@ pub(crate) async fn start(
                 let dir = chimaera_core::paths::canonicalize(&root.join(&rel))
                     .map_err(|e| format!("{c}: {e}"))?;
                 let base = chimaera_core::paths::canonicalize(&root).map_err(|e| e.to_string())?;
-                if !dir.starts_with(&base) || !dir.is_dir() {
+                if !crate::confined::canonical_beneath(&dir, &base) || !dir.is_dir() {
                     return Err(format!("{c}: not a folder inside the workspace"));
                 }
                 Ok(dir)

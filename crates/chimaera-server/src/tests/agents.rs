@@ -777,6 +777,35 @@ async fn an_agent_watch_never_retires_a_successors_record() {
     assert!(!lock(&state.agents).contains_key(gone));
 }
 
+/// The watch's death path keeps a successor's state as well as its record.
+/// A successor's record can land after the poll's own check and before its
+/// liveness read: the old watch then reached the death path, and dropped the
+/// successor's messages and told plugins it had ended before the locked key
+/// check spared the record.
+#[tokio::test]
+async fn an_agent_watch_never_ends_a_successors_state() {
+    let state = test_state();
+    let record = |key: &str| agents::AgentRecord::new(key.into(), agents::AgentKind::Claude);
+    // What the session keeps in comms: a spent post allowance is forgotten
+    // with the session, so a refused post means the state is still there.
+    let spend = |sid: &str| while comms::take_post_slot(&state, sid).is_ok() {};
+
+    let id = "s-end-successor";
+    lock(&state.agents).insert(id.into(), record("new"));
+    spend(id);
+    agents::end_watched(&state, id, Some("old"), None, None);
+    assert!(comms::take_post_slot(&state, id).is_err());
+    assert!(lock(&state.agents).contains_key(id));
+
+    // The watch's own record ends as before, state and record.
+    let own = "s-end-own";
+    lock(&state.agents).insert(own.into(), record("old"));
+    spend(own);
+    agents::end_watched(&state, own, Some("old"), None, None);
+    assert!(comms::take_post_slot(&state, own).is_ok());
+    assert!(!lock(&state.agents).contains_key(own));
+}
+
 /// A session's runtime files (settings, MCP config, the key's header) go
 /// when its identity ends, and not before.
 #[tokio::test]

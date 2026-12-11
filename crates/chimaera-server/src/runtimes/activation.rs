@@ -774,6 +774,22 @@ mod tests {
         drop(lock);
     }
 
+    /// A leftover holding a read-only file (packages carry them) goes at the
+    /// sweep, not left for every later start.
+    #[cfg(windows)]
+    #[test]
+    fn a_leftover_holding_a_read_only_file_is_swept() {
+        let root = dir("sweep-read-only");
+        let gone = root.join("codex").join(gone_name("1.0.0"));
+        let locked = gone.join("lib").join("locked.dll");
+        program(&locked);
+        let mut perms = std::fs::metadata(&locked).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&locked, perms).unwrap();
+        sweep_gone(&root.join("codex"));
+        assert!(!gone.exists(), "a read-only file kept the leftover");
+    }
+
     /// Windows refuses to rename a folder while a file in it is open, which
     /// is how an in-use package is told from an unused one.
     #[cfg(windows)]

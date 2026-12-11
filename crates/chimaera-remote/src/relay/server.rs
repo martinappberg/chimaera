@@ -26,13 +26,18 @@ use super::{bridge, drain, handshake, pump_watched, Output, Pumps};
 /// bounded the same connect when sshd made it for `-L`).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// After a command exits, how long its output pipes may stay open with
-/// nothing coming out of them before the stream is closed anyway. A
-/// background process that inherited them (an agent started by a login
-/// profile) would otherwise hold the stream until the client's deadline,
-/// though the command itself is long done. Time spent sending output (on a
-/// slow link, waiting for credit) does not count: that is never cut off.
+/// After a command exits, how long in all its output pipes may stay open
+/// before the stream is closed anyway, quiet or not. A background process
+/// that inherited them (an agent started by a login profile) would otherwise
+/// hold the stream until the client's deadline, though the command itself is
+/// long done. Time spent sending the first [`EXIT_TAIL`] bytes (on a slow
+/// link, waiting for credit) does not count: see [`Output::drained`].
 pub(crate) const EXIT_DRAIN: Duration = Duration::from_secs(2);
+
+/// How much output read after a command exits may take as long as the link
+/// needs: more than a pipe or a pty holds, so the command's own last output
+/// is never cut off, and anything past it is a background process's.
+pub(crate) const EXIT_TAIL: u64 = 1024 * 1024;
 
 /// After the connection ends, how long the copies it cut off get to remove
 /// their staged files before the relay exits anyway. (No such bound in this
@@ -457,7 +462,7 @@ pub(crate) async fn drain_after_exit(
     pumps: &mut Pumps,
 ) -> bool {
     let tx = stream.tx();
-    let drained = output.drained(pumps, EXIT_DRAIN);
+    let drained = output.drained(pumps, EXIT_DRAIN, EXIT_TAIL);
     tokio::pin!(drained);
     loop {
         tokio::select! {

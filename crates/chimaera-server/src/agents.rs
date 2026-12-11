@@ -1763,6 +1763,52 @@ pub(crate) fn poll_interval() -> Duration {
     }
 }
 
+/// Whether the record under `session_id` is a successor's: it carries another
+/// key than the one the watch started with.
+fn succeeded(state: &AppState, session_id: &str, key: Option<&str>) -> bool {
+    key.is_some_and(|key| {
+        crate::lock(&state.agents)
+            .get(session_id)
+            .is_some_and(|r| r.key != key)
+    })
+}
+
+/// The watch found no process under its session: end what the session kept
+/// and retire its record.
+///
+/// The successor check runs again first. A successor's record can land after
+/// the poll's own check and before its liveness read, while the successor's
+/// driver has not registered; without this look the old watch dropped the
+/// successor's messages and requests and told plugins it had ended, in the
+/// moment it was starting. The state goes before the record on purpose:
+/// `session_ended` reads the workspace mapping `retire_own` removes.
+pub(crate) fn end_watched(
+    state: &Arc<AppState>,
+    session_id: &str,
+    key: Option<&str>,
+    pinned: Option<&str>,
+    osc: Option<&str>,
+) {
+    if succeeded(state, session_id, key) {
+        return;
+    }
+    // This path only retires on PTY absence — a chat driver keeps the session
+    // alive via `session_alive`, and its own exit path retires first — so the
+    // surface here is always the terminal. A hook turn still open at death
+    // never gets its Stop.
+    crate::lock(&state.tui_episodes).forget(session_id);
+    state.comms.forget_session(session_id);
+    crate::plugins::runtime::session_ended(state, session_id);
+    crate::recents::retire_own(
+        state,
+        session_id,
+        key,
+        pinned,
+        osc,
+        chimaera_agent::model::SessionUi::Term,
+    );
+}
+
 /// Watch one agent session for its lifetime: tail-poll the transcript for
 /// title records and retire the agent record into the workspace's recents
 /// (broadcasting a change) once the underlying PTY session is gone. Every
@@ -1792,12 +1838,7 @@ pub(crate) fn spawn_agent_watch(
         loop {
             tokio::time::sleep(poll_interval()).await;
 
-            let succeeded = key.as_deref().is_some_and(|key| {
-                crate::lock(&state.agents)
-                    .get(&session_id)
-                    .is_some_and(|r| r.key != key)
-            });
-            if succeeded {
+            if succeeded(&state, &session_id, key.as_deref()) {
                 return;
             }
 
@@ -1812,20 +1853,12 @@ pub(crate) fn spawn_agent_watch(
                 if state.stopping.load(std::sync::atomic::Ordering::Relaxed) {
                     return;
                 }
-                // This loop only retires on PTY absence — a chat driver keeps
-                // the session alive via `session_alive`, and its own exit path
-                // retires first — so the surface here is always the terminal.
-                // A hook turn still open at death never gets its Stop.
-                crate::lock(&state.tui_episodes).forget(&session_id);
-                state.comms.forget_session(&session_id);
-                crate::plugins::runtime::session_ended(&state, &session_id);
-                crate::recents::retire_own(
+                end_watched(
                     &state,
                     &session_id,
                     key.as_deref(),
                     last_pin.as_deref(),
                     last_osc.as_deref(),
-                    chimaera_agent::model::SessionUi::Term,
                 );
                 return;
             }

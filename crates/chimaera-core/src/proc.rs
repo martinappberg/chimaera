@@ -1134,7 +1134,14 @@ mod windows {
     /// under way (a sign-out is when a graceful stop sends its breaks) blocks
     /// that thread until the process ends, lock held, and the caller then
     /// hands the break to the handler's thread instead of waiting forever.
+    ///
+    /// A thread the caller gave up on is not stopped, so it must never break
+    /// whatever holds the pid by the time it gets the lock: the caller marks
+    /// it abandoned, and the thread holds a handle to the process from the
+    /// start, which keeps Windows from giving the pid to another process.
     pub(super) fn ctrl_break(pid: u32) -> bool {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
         if pid == 0 || pid == std::process::id() {
             return false;
         }
@@ -1143,19 +1150,18 @@ mod windows {
         if let Some(sent) = relay_break(pid) {
             return sent;
         }
+        // Opened before the thread starts so the pid is still this process's
+        // for as long as the thread can use it. A process this one may not
+        // query can still be attached to, so a refusal is not a failure.
+        let held = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION);
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let given_up = Arc::clone(&abandoned);
         let (done, outcome) = std::sync::mpsc::sync_channel(1);
         let worker = std::thread::Builder::new()
             .name("chimaera-ctrl-break".into())
             .spawn(move || {
-                let one_at_a_time = CONSOLE.lock().unwrap_or_else(PoisonError::into_inner);
-                // The event may have come while this thread waited for the
-                // lock: `None` hands the break on.
-                let ending = ENDING
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .is_some();
-                let sent = (!ending).then(|| break_into(pid));
-                drop(one_at_a_time);
+                let sent = locked_break(&given_up, || break_into(pid));
+                drop(held);
                 let _ = done.send(sent);
             });
         if worker.is_err() {
@@ -1165,8 +1171,35 @@ mod windows {
             Ok(Some(sent)) => sent,
             // The event came first, or froze this break mid-way: the
             // handler's thread sends it (a second break is harmless).
-            Ok(None) | Err(_) => relay_break(pid).unwrap_or(false),
+            Ok(None) => relay_break(pid).unwrap_or(false),
+            Err(_) => {
+                abandoned.store(true, Ordering::Release);
+                relay_break(pid).unwrap_or(false)
+            }
         }
+    }
+
+    /// Runs `send` under [`CONSOLE`] unless the caller gave up while this
+    /// waited for the lock (`Some(false)`, nothing sent) or a console control
+    /// event came meanwhile (`None`: the handler's thread must send it).
+    fn locked_break(
+        abandoned: &std::sync::atomic::AtomicBool,
+        send: impl FnOnce() -> bool,
+    ) -> Option<bool> {
+        let one_at_a_time = CONSOLE.lock().unwrap_or_else(PoisonError::into_inner);
+        let ending = ENDING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some();
+        let sent = if ending {
+            None
+        } else if abandoned.load(std::sync::atomic::Ordering::Acquire) {
+            Some(false)
+        } else {
+            Some(send())
+        };
+        drop(one_at_a_time);
+        sent
     }
 
     /// Once a console control event is being handled, have its thread send
@@ -1354,6 +1387,44 @@ mod windows {
             let asked = Instant::now();
             assert!(!ctrl_break(4242), "the handler is gone");
             assert!(asked.elapsed() < BREAK_RELAY_WAIT);
+        }
+
+        /// A break thread the caller gave up on while it waited for the
+        /// console lock sends nothing once it gets the lock; one still
+        /// wanted sends unless a console event came meanwhile (another test
+        /// may set [`ENDING`] at the same time, so that case is allowed).
+        #[test]
+        fn an_abandoned_break_sends_nothing_once_it_gets_the_lock() {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::Arc;
+
+            let held = CONSOLE.lock().unwrap_or_else(PoisonError::into_inner);
+            let abandoned = Arc::new(AtomicBool::new(false));
+            let sent = Arc::new(AtomicBool::new(false));
+            let worker = {
+                let (abandoned, sent) = (Arc::clone(&abandoned), Arc::clone(&sent));
+                std::thread::spawn(move || {
+                    locked_break(&abandoned, || {
+                        sent.store(true, Ordering::SeqCst);
+                        true
+                    })
+                })
+            };
+            // The worker is now waiting for the lock, as a held-up break does.
+            std::thread::sleep(Duration::from_millis(50));
+            abandoned.store(true, Ordering::Release);
+            drop(held);
+            let outcome = worker.join().expect("worker");
+            assert!(!sent.load(Ordering::SeqCst), "an abandoned break was sent");
+            assert_ne!(outcome, Some(true));
+
+            let wanted = AtomicBool::new(false);
+            let mut called = false;
+            let outcome = locked_break(&wanted, || {
+                called = true;
+                true
+            });
+            assert_eq!(called, outcome.is_some(), "{outcome:?}");
         }
 
         /// Set on the detached copy of this test binary that

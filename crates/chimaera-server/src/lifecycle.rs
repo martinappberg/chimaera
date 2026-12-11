@@ -201,7 +201,9 @@ pub async fn run(cfg: ServerConfig) -> anyhow::Result<()> {
     // them (another app's connect, a downgrade) can't break them. Placed and
     // checked in the background (the check starts the copy, which a virus
     // scanner or a cold shared home can hold for seconds), never before the
-    // daemon serves: sessions written meanwhile name the daemon's own path.
+    // daemon serves. The restore of the last daemon's sessions waits for the
+    // first attempt, bounded (`pin::first_outcome`); a session started by
+    // hand meanwhile names the daemon's own path.
     crate::agent_hook::pin::start();
     // A variable the user sets in Windows settings while the daemon runs
     // reaches the sessions it starts after.

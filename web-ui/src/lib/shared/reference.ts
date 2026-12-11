@@ -499,9 +499,10 @@ export type ShellPathReference = { ok: true; text: string } | { ok: false; reaso
  * verbatim string in native form, cmd.exe's double quotes (refused for a
  * path it cannot quote), fish's quotes, or POSIX single quotes for the rest
  * (Git Bash included, which takes the wire form's forward slashes). With no
- * known shell the path is typed as it is, quoted for nobody: a guess could
- * let a crafted name run its own commands on Enter. Trailing space, never a
- * newline.
+ * known shell, a POSIX host still gets POSIX single quotes (every shell there
+ * takes them); a Windows host's path is typed as it is, quoted for nobody: a
+ * guess could let a crafted name run its own commands on Enter. Control
+ * characters are dropped either way. Trailing space, never a newline.
  */
 export function composeShellPathReference(path: string, cwd: string, flavor: ShellFlavor | null): ShellPathReference {
   const rel = relativeToCwd(path, cwd);
@@ -526,11 +527,17 @@ export function composeShellPathReference(path: string, cwd: string, flavor: She
     case "sh":
       text = shellEscapePath(rel);
       break;
-    case null:
+    case null: {
       // A control character (a newline would press Enter) never goes in.
       // eslint-disable-next-line no-control-regex
-      text = rel.replace(/[\u0000-\u001f\u007f]/g, "");
+      const plain = rel.replace(/[\u0000-\u001f\u007f]/g, "");
+      // A POSIX host's shells (tcsh, nu, xonsh, elvish: none has a flavor)
+      // all take single quotes, as every terminal there got before flavors
+      // existed. Only a Windows host's unknown shell is a real guess
+      // between quoting rules that disagree, so only there is it left bare.
+      text = isWindowsHost(cwd) || isWindowsHost(path) ? plain : shellEscapePath(plain);
       break;
+    }
   }
   return { ok: true, text: `${text} ` };
 }

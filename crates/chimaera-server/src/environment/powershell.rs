@@ -379,7 +379,8 @@ pub(crate) const PROFILE_CAPTURE_VAR: &str = "CHIMAERA_PROFILE_CAPTURE";
 /// and the last dump. The prelude runs outside any `try` or `trap`: either
 /// would make a missing command or a failed cmdlet end the whole prelude,
 /// where a terminal goes on to the next line. A `throw` there ends the
-/// shell instead, before the last dump, which is how [`parse`] tells it.
+/// shell instead, before the last dump and with [`THREW_EXIT`], which is how
+/// [`parse`] and [`without_last_dump`] tell it.
 /// The hand-over variables leave the environment before the first dump.
 fn script(nonce: &str) -> String {
     let [start, mid, profiles, prelude, after, end] = markers(nonce);
@@ -457,8 +458,8 @@ struct Found {
 /// Everything before the start line is the profiles' chatter, and
 /// everything between the prelude and after lines the prelude's: ignored.
 /// Output that stops after the prelude line, with no complete last dump, is
-/// a prelude that threw (the shell ended there): the dump taken after the
-/// profiles stands for it.
+/// `prelude_threw` with the dump taken after the profiles standing for it;
+/// only the shell's exit code says it was a throw ([`without_last_dump`]).
 fn parse(bytes: &[u8], nonce: &str) -> Option<Found> {
     let [start, mid, profiles, prelude, after_line, end] =
         markers(nonce).map(|m| format!("\n{m}\n"));
@@ -651,12 +652,17 @@ fn capture_blocking(
         Err(err) => Err(Failure::Start(err.kind())),
     };
     let found = read.and_then(|bytes| {
-        parse(&bytes, &nonce).ok_or_else(|| {
-            // The shell has stopped (end of file) or is about to: its code
-            // says how, never what it printed.
-            let code = wait_briefly(&mut child).and_then(|s| s.code());
-            Failure::Stopped(code)
-        })
+        // Short of the last dump the shell has stopped (end of file) or is
+        // about to: its code says how, never what it printed.
+        let found = match parse(&bytes, &nonce) {
+            Some(found) if !found.prelude_threw => return Ok(found),
+            found => found,
+        };
+        let code = wait_briefly(&mut child).and_then(|s| s.code());
+        match found {
+            Some(found) => without_last_dump(found, code),
+            None => Err(Failure::Stopped(code)),
+        }
     });
     // A shell that has printed its dump exits at once; past a short grace
     // it is ended. Whatever the prelude started ends with the capture too
@@ -670,9 +676,32 @@ fn capture_blocking(
     let _ = child.kill();
     let _ = child.wait();
     match found {
-        // `end_all` ended it: the shell's exit code would blame the prelude.
+        // `end_all` ended it: the shell's exit code would blame the prelude
+        // (ending a tree gives the same code as a throw).
         Err(_) if STOPPING.load(Ordering::Acquire) => Err(Failure::DaemonStopping),
+        Ok(found) if found.prelude_threw && STOPPING.load(Ordering::Acquire) => {
+            Err(Failure::DaemonStopping)
+        }
         found => found,
+    }
+}
+
+/// The exit code PowerShell gives a `-EncodedCommand` script an uncaught
+/// `throw` ended. Ending the tree from outside gives the same code
+/// (`TerminateJobObject(job, 1)`); the daemon's own stop is told apart by
+/// [`STOPPING`].
+const THREW_EXIT: i32 = 1;
+
+/// A capture whose output stops after the profiles' dump, by how the shell
+/// ended: a prelude that threw ([`THREW_EXIT`]) leaves what the profiles
+/// set, which then applies. Anything else (`[Environment]::Exit(0)`, another
+/// code, no code) is a run that stopped: a failure, retried on the failure
+/// timer, never kept as a capture.
+fn without_last_dump(found: Found, code: Option<i32>) -> Result<Found, Failure> {
+    if code == Some(THREW_EXIT) {
+        Ok(found)
+    } else {
+        Err(Failure::Stopped(code))
     }
 }
 
@@ -1117,6 +1146,18 @@ mod tests {
             assert_eq!(cut.env.vars, pairs(&[("A", "2")]));
             assert_eq!(cut.env.path.as_deref(), Some(r"C:\p;C:\w"));
             assert!(cut.prelude_threw);
+        }
+        // Only a throw's exit code makes the cut a throw; any other end
+        // (`[Environment]::Exit(0)`, a shell ended from outside) stopped it.
+        let cut = || parse(head.as_bytes(), nonce).expect("parsed");
+        let threw = without_last_dump(cut(), Some(THREW_EXIT));
+        assert!(threw.is_ok_and(|f| f.prelude_threw));
+        for code in [Some(0), Some(3), None] {
+            let stopped = without_last_dump(cut(), code);
+            assert!(
+                matches!(stopped, Err(Failure::Stopped(c)) if c == code),
+                "{code:?}"
+            );
         }
         // None threw: an empty list.
         let calm = format!(
@@ -1633,6 +1674,11 @@ mod tests {
             .expect("captured")
             .env;
         assert_eq!(ended.vars, pairs(&[("A", "1")]));
+        // `[Environment]::Exit` ends the shell, not with a throw's code: a run
+        // that stopped, never a capture kept for its whole lifetime.
+        let prelude = prelude_file(&dir, "$env:A = 1\n[Environment]::Exit(0)\n");
+        let quit = capture_blocking(&shell, &prelude, &dir, Profiles::Skip, BUDGET);
+        assert!(matches!(quit, Err(Failure::Stopped(Some(0)))), "{quit:?}");
         let prelude = prelude_file(&dir, "while ($true) { Start-Sleep -Milliseconds 100 }\n");
         let started = Instant::now();
         let hung = capture_blocking(

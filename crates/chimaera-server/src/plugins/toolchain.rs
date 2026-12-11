@@ -295,12 +295,22 @@ fn read_record(version_dir: &Path) -> Option<Record> {
 
 /// The version `current` names (`confined::Dir::point`: a link on Unix, a
 /// small file on Windows). The tool's own setup programs can write here
-/// too: a plain pointer, capped, or nothing.
+/// too: a plain pointer, capped, or nothing. On Unix only the link target's
+/// last part counts, so a setup's own `ln -sfn "$PWD/1.2.3" current` or
+/// `./1.2.3` still names its version; [`current`] checks that part.
 fn current_name(dir: &Path) -> Option<String> {
-    Dir::open(dir)
-        .ok()?
-        .read_pointer(super::packs::CURRENT, super::packs::POINTER_MAX)
-        .ok()
+    let dir = Dir::open(dir).ok()?;
+    #[cfg(unix)]
+    {
+        // PATH_MAX: an absolute target may be longer than a name.
+        let target = dir.read_pointer(super::packs::CURRENT, 4096).ok()?;
+        Some(Path::new(&target).file_name()?.to_str()?.to_string())
+    }
+    #[cfg(windows)]
+    {
+        dir.read_pointer(super::packs::CURRENT, super::packs::POINTER_MAX)
+            .ok()
+    }
 }
 
 /// The installed version's folder and record (blocking). The name must be
@@ -3218,6 +3228,42 @@ mod tests {
             expand_dir(r"~\tools", Some(Path::new(r"C:\Users\me")), var).unwrap(),
             PathBuf::from(r"C:\Users\me\tools")
         );
+    }
+
+    /// A tool's own setup may point `current` at an absolute or `./` path
+    /// (`ln -sfn "$PWD/1.2.3" current`): the target's last part names the
+    /// version, as it always did; a name no install writes still doesn't.
+    #[cfg(unix)]
+    #[test]
+    fn unix_current_takes_the_last_part_of_a_setups_own_link() {
+        let dir = temp("unix-current");
+        std::fs::create_dir_all(dir.join("1.2.3")).unwrap();
+        let record = Record {
+            version: "1.2.3".into(),
+            platform: "linux-x86_64".into(),
+            sha256: String::new(),
+            bytes: 1,
+            bin: None,
+            installed_ms: 0,
+        };
+        std::fs::write(
+            dir.join("1.2.3").join(RECORD),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        let absolute = dir.join("1.2.3").display().to_string();
+        for target in [absolute.as_str(), "./1.2.3", "1.2.3"] {
+            let _ = std::fs::remove_file(dir.join("current"));
+            std::os::unix::fs::symlink(target, dir.join("current")).unwrap();
+            let (version_dir, rec) = current(&dir).expect(target);
+            assert_eq!(version_dir, dir.join("1.2.3"), "{target}");
+            assert_eq!(rec.version, "1.2.3");
+        }
+        for not in ["..", "/", "./current", "../.hidden"] {
+            let _ = std::fs::remove_file(dir.join("current"));
+            std::os::unix::fs::symlink(not, dir.join("current")).unwrap();
+            assert!(current(&dir).is_none(), "{not}");
+        }
     }
 
     #[test]

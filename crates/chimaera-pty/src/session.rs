@@ -804,10 +804,13 @@ impl Session {
         let closed = std::thread::Builder::new()
             .name(format!("pty-close-{id}"))
             .spawn(move || {
-                drop(master);
-                if host.is_some_and(|h| h.end_if_stuck(crate::console::CLOSE_SETTLE)) {
-                    tracing::warn!(session = %id, "a program on the closed terminal never took the close; its console was ended");
-                }
+                let settle_id = id.clone();
+                let settle = move || {
+                    if host.is_some_and(|h| h.end_if_stuck(crate::console::CLOSE_SETTLE)) {
+                        tracing::warn!(session = %settle_id, "a program on the closed terminal never took the close; its console was ended");
+                    }
+                };
+                close_while_settling(&id, move || drop(master), settle);
             });
         if let Err(e) = closed {
             tracing::warn!(session = %self.id, error = %e, "the terminal's console was not closed");
@@ -819,6 +822,38 @@ impl Session {
     pub(crate) fn with_term<R>(&self, f: impl FnOnce(&Term<EventProxy>) -> R) -> R {
         let term = lock_unpoisoned(&self.term);
         f(&term)
+    }
+}
+
+/// Run `close` (`ClosePseudoConsole`) with `settle` (end a host that outlives
+/// the close) already under way on a thread of its own.
+///
+/// The order matters. Before Windows 11 24H2 (Windows 10 included)
+/// `ClosePseudoConsole` returns only once the console host has exited, and a
+/// program that missed the close keeps the host up, so a settle run after the
+/// close would never run and the close would block for good. Started first,
+/// the settle ends the stuck host after its grace and the close then returns.
+/// Where the close returns at once the grace still counts from the close, as
+/// it is started just before it. A settle thread that cannot start runs after
+/// the close instead.
+#[cfg(windows)]
+fn close_while_settling(id: &str, close: impl FnOnce(), settle: impl FnOnce() + Send + 'static) {
+    let slot = Arc::new(Mutex::new(Some(settle)));
+    let on_thread = Arc::clone(&slot);
+    let started = std::thread::Builder::new()
+        .name(format!("pty-settle-{id}"))
+        .spawn(move || {
+            let settle = lock_unpoisoned(&on_thread).take();
+            if let Some(settle) = settle {
+                settle();
+            }
+        });
+    close();
+    if started.is_err() {
+        let settle = lock_unpoisoned(&slot).take();
+        if let Some(settle) = settle {
+            settle();
+        }
     }
 }
 
@@ -837,6 +872,33 @@ impl Drop for Session {
 mod tests {
     use super::*;
     use crate::View;
+
+    /// A close that returns only once the settle has run (as
+    /// `ClosePseudoConsole` does before Windows 11 24H2 while a program that
+    /// missed the close keeps the host up) still returns: the settle is
+    /// already running when the close starts.
+    #[test]
+    fn the_settle_runs_while_a_blocking_close_waits() {
+        let (ended, host_gone) = std::sync::mpsc::channel::<()>();
+        let (finished, closed) = std::sync::mpsc::channel::<bool>();
+        std::thread::spawn(move || {
+            close_while_settling(
+                "test",
+                || {
+                    let took_it = host_gone.recv_timeout(Duration::from_secs(10)).is_ok();
+                    let _ = finished.send(took_it);
+                },
+                move || {
+                    let _ = ended.send(());
+                },
+            );
+        });
+        assert_eq!(
+            closed.recv_timeout(Duration::from_secs(20)),
+            Ok(true),
+            "the close waited on a host the settle never ended"
+        );
+    }
 
     /// The headless terminal answers a query (here a cursor report, which
     /// the Term answers with a `PtyWrite`) only while no view is shown: a

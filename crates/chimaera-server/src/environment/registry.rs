@@ -484,7 +484,7 @@ fn watch() {
     // Each key is armed before it is read: a write that lands after a read
     // sets its event and is read at the next turn, never missed.
     let mut armed = keys.arm(&events, [true, true]);
-    let mut old = keys.read(&daemon_env());
+    let mut old = read_at_start(&keys);
     while let Some(fired) = win::wait(&events, armed) {
         // One change in Settings writes several values; let it finish.
         std::thread::sleep(std::time::Duration::from_millis(300));
@@ -499,9 +499,7 @@ fn watch() {
             tracing::debug!("the environment in the registry could not be read; trying again at its next change");
             continue;
         };
-        let Some(before) = old.replace(new) else {
-            continue;
-        };
+        let before = baseline(&mut old, new);
         let new = old.as_deref().unwrap_or_default();
         let changes = merge(&current, &before, new);
         let (set, skipped) = settable(changes.set);
@@ -526,6 +524,29 @@ fn watch() {
         }
     }
     tracing::warn!("stopped following environment changes in the registry");
+}
+
+/// The registry's environment at start, read again a few times: a read
+/// fails while a key is being written, and the first change after it would
+/// then have no baseline ([`baseline`]).
+#[cfg(windows)]
+fn read_at_start(keys: &win::Keys) -> Option<Vars> {
+    for _ in 0..4 {
+        if let Some(vars) = keys.read(&daemon_env()) {
+            return Some(vars);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    keys.read(&daemon_env())
+}
+
+/// The registry environment a change is measured from, `new` kept as the
+/// next one. With none (no read at start succeeded) it is empty, so the first
+/// change is applied, not taken as the baseline and lost: it can then only
+/// add, as [`merge`] keeps a value the daemon holds and removes nothing the
+/// registry never had.
+fn baseline(old: &mut Option<Vars>, new: Vars) -> Vars {
+    old.replace(new).unwrap_or_default()
 }
 
 /// The environment saved in Windows' settings as it reads now: the user's
@@ -738,6 +759,31 @@ mod tests {
         // Nothing changed in the registry: nothing to do, whatever the
         // daemon holds.
         assert_eq!(merge(&current, &old, &old), Changes::default());
+    }
+
+    /// No read at start: the first change is still applied (it only adds),
+    /// and the next one is measured from it.
+    #[test]
+    fn the_first_change_without_a_baseline_is_applied_not_lost() {
+        let mut old = None;
+        let current = vars(&[("Path", r"C:\Windows"), ("MINE", "launcher")]);
+        let new = vars(&[
+            ("Path", r"C:\Windows;C:\new-tool"),
+            ("ADDED", "1"),
+            ("MINE", "reg"),
+        ]);
+        let before = baseline(&mut old, new.clone());
+        assert_eq!(
+            merge(&current, &before, &new),
+            Changes {
+                set: vars(&[("ADDED", "1"), ("Path", r"C:\Windows;C:\new-tool")]),
+                remove: vec![],
+            }
+        );
+        assert_eq!(old.as_ref(), Some(&new));
+        let next = vars(&[("Path", r"C:\Windows;C:\new-tool")]);
+        assert_eq!(baseline(&mut old, next.clone()), new);
+        assert_eq!(old, Some(next));
     }
 
     #[test]

@@ -103,7 +103,7 @@ where
         match from.read(&mut buf).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                let _sending = output.sending();
+                let _sending = output.sending(n);
                 if tx.data(kind, &buf[..n]).await.is_err() {
                     break;
                 }
@@ -113,14 +113,15 @@ where
 }
 
 /// What the output pumps of one exec or terminal are doing: how many hold
-/// bytes they are still sending (waiting for credit or for the writer), and
-/// a wake-up at each change.
+/// bytes they are still sending (waiting for credit or for the writer), how
+/// many bytes they have read, and a wake-up at each change.
 #[derive(Clone, Default)]
 pub(crate) struct Output(std::sync::Arc<OutputState>);
 
 #[derive(Default)]
 struct OutputState {
     sending: std::sync::atomic::AtomicUsize,
+    read: std::sync::atomic::AtomicU64,
     changed: tokio::sync::Notify,
 }
 
@@ -137,32 +138,57 @@ impl Drop for Sending<'_> {
 }
 
 impl Output {
-    fn sending(&self) -> Sending<'_> {
+    /// A pump read `bytes` and sends them until the guard drops.
+    fn sending(&self, bytes: usize) -> Sending<'_> {
+        use std::sync::atomic::Ordering;
         self.0
-            .sending
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            .read
+            .fetch_add(u64::try_from(bytes).unwrap_or(u64::MAX), Ordering::SeqCst);
+        self.0.sending.fetch_add(1, Ordering::SeqCst);
         self.0.changed.notify_one();
         Sending(&self.0)
     }
 
-    /// Let `pumps` finish after the command has exited. Only the time every
-    /// pump spends waiting on its pipe counts toward `quiet`: a background
-    /// process that inherited the pipes (an agent a login profile started)
-    /// holds them with nothing coming, and the stream must not wait on it.
-    /// Output still on its way (a pump waiting for credit on a slow link)
-    /// is never cut off. `false` when the pumps were stopped at `quiet`; at
-    /// that point nothing was left unsent.
-    pub(crate) async fn drained(&self, pumps: &mut Pumps, quiet: std::time::Duration) -> bool {
+    /// Let `pumps` finish after the command has exited, within `budget` in
+    /// all. The budget is spent, never restarted: a background process that
+    /// inherited the pipes (an agent a login profile started) may hold them
+    /// with nothing coming, or keep printing, and the stream must wait on
+    /// neither. Only time a pump spends sending what it read (waiting for
+    /// credit on a slow link) is not spent, so the command's own last output
+    /// goes out whole; that holds for the first `tail` bytes read after the
+    /// exit, more than any pipe or pty buffers, so a process that keeps the
+    /// link full cannot hold the stream either. `false` when the pumps were
+    /// stopped; nothing the command itself wrote was left unsent then.
+    pub(crate) async fn drained(
+        &self,
+        pumps: &mut Pumps,
+        budget: std::time::Duration,
+        tail: u64,
+    ) -> bool {
+        use std::sync::atomic::Ordering;
+        let read_at_exit = self.0.read.load(Ordering::SeqCst);
+        let mut left = budget;
         loop {
-            // A change after the read below leaves its permit
+            // A change after the reads below leaves its permit
             // (`notify_one`), so this wait returns at once.
             let changed = self.0.changed.notified();
             tokio::pin!(changed);
-            let sending = self.0.sending.load(std::sync::atomic::Ordering::SeqCst) > 0;
+            let in_tail = self
+                .0
+                .read
+                .load(Ordering::SeqCst)
+                .wrapping_sub(read_at_exit)
+                <= tail;
+            let exempt = in_tail && self.0.sending.load(Ordering::SeqCst) > 0;
+            let since = tokio::time::Instant::now();
             tokio::select! {
                 () = pumps.done() => return true,
-                () = &mut changed => {}
-                () = tokio::time::sleep(quiet), if !sending => {
+                () = &mut changed => {
+                    if !exempt {
+                        left = left.saturating_sub(since.elapsed());
+                    }
+                }
+                () = tokio::time::sleep(left), if !exempt => {
                     pumps.stop();
                     return false;
                 }

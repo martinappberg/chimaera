@@ -131,8 +131,18 @@ pub fn names_powershell7_modules(value: &OsStr, documents: Option<&Path>) -> boo
             .any(|n| n.starts_with("microsoft.powershell_7"))
             || names
                 .windows(2)
-                .any(|pair| pair[0] == "powershell" && pair[1].starts_with('7'))
+                .any(|pair| pair[0] == "powershell" && is_powershell7_version(&pair[1]))
     })
+}
+
+/// A PowerShell 7 install folder's name, lowercase: `7`, `7-preview`, or a
+/// version (`7.5.0`). Exact, so a `powershell\7zip` tools folder is not one.
+fn is_powershell7_version(name: &str) -> bool {
+    name == "7"
+        || name == "7-preview"
+        || name
+            .strip_prefix("7.")
+            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
@@ -742,6 +752,13 @@ mod tests {
             r"%ProgramFiles%\WindowsPowerShell\Modules;C:\Program Files (x86)\Microsoft SQL Server\160\Tools\PowerShell\Modules\"
         ));
         assert!(!yes(""));
+        // A `powershell` folder whose child only starts with a 7.
+        assert!(!yes(r"D:\tools\powershell\7zip"));
+        assert!(!yes(r"D:\tools\PowerShell\7zip\Modules"));
+        assert!(!yes(r"D:\tools\powershell\7.zip\Modules"));
+        assert!(yes(r"D:\tools\powershell\7"));
+        assert!(yes(r"D:\tools\PowerShell\7-Preview\Modules"));
+        assert!(yes(r"D:\tools\powershell\7.4.6\Modules"));
     }
 
     /// The bug a PowerShell 7 launcher leaves: Windows PowerShell started
