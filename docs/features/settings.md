@@ -36,7 +36,7 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
   `autoCompactEnabled` into each new Claude session's generated `--settings` file; a conversation's own
   pick wins over it), `agents.autoCompactAt` (Agent default writes nothing; 50–90% in 5s goes
   into a new or resumed Claude session's `--settings` `env` as `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`
-  and a Codex thread's `model_post_turn_compact_threshold_percent`), `chat.remoteControlAtStart`,
+  and a Codex thread's `model_post_turn_compact_threshold_percent`), `agents.sleepAfterMinutes` (how long an idle chat keeps its agent process: [sleeping chats](lifecycle-and-persistence.md#sleeping-chats)), `chat.remoteControlAtStart`,
   `chat.toolSummaries`, `chat.codexSteering`, `chat.resumeAfterRestart`, `update.autoCheck`,
   `quickOpen.ignoreDirs`, `terminal.shell` (the shell new terminals start; empty is Automatic, the host's default shell: the login shell on macOS and Linux, PowerShell on Windows;
   its row lists the host's shells from `GET /api/v1/terminal/shells`, [terminals](terminals.md#choosing-the-shell))
@@ -70,7 +70,7 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
   tokens rather than fixed rem/px sizes.
 - **Content surfaces stay independently legible.** Chat defaults to a 14.5 px base at line height
   1.6 and overrides the shared scale within each `ChatView` (panes, the subagent read-only view,
-  and the Mastermind panel) and exposes font size/family and line height. Terminal
+  and kai's panel) and exposes font size/family and line height. Terminal
   keeps its xterm-specific font controls. Editor typography
   covers code, diffs, and the JSON editor; rendered Markdown defaults to 14 px (half a pixel under Chat's 14.5), so
   an agent's reply and the document it wrote read alike,
@@ -96,7 +96,7 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
   ([agents.md](agents.md#threads--conversations-under-an-agent)), and `mastermind.enabled` (titled **kai, the workspace assistant**, default on) is the one switch of the
   workspace assistant ([assistant.md](assistant.md)); all three are daemon-read, and
   `keys.mastermind` is not shown in Settings while the assistant is
-  off (`settings/gates.ts`; the switch itself always shows). Mastermind's
+  off (`settings/gates.ts`; the switch itself always shows). kai's
   agent/mode are workspace state edited in its setup card, while Environment preludes remain scoped
   records rather than being flattened into global preferences.
 - **Keyboard lists the app menu's own chords too.** Below the rebindable `keys.*` rows, the

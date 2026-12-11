@@ -676,8 +676,10 @@ which the free plans still have. Once available, the host's account-specific cat
   first); a row with threads carries its fold there instead and ends from its context menu
   (**Kill session**). An agent with running threads takes them with it, so that kill always asks:
   the row reads "kill all 3?" and the threads that go are tinted (the group opens if it was
-  folded). Ended threads are not touched. The context menu also holds **Rename…** and, for an agent in a managed
-  worktree, **Open worktree in new window**. An agent in a worktree shows a branch glyph after its
+  folded). Ended threads are not touched. The context menu also holds **Rename…**, for an agent in a managed
+  worktree, **Open worktree in new window**, and for a running chat **Sleep** (its agent
+  process stops and the chat stays open, as an idle chat sleeps on its own after
+  `agents.sleepAfterMinutes`; a chat that is working says why it stays awake). An agent in a worktree shows a branch glyph after its
   name, with the branch and folder in its tooltip.
 - **Where it lives.** `App.svelte` (the `sessionRow` snippet, `startRename`/`requestKill`); session
   model + state helpers in `sessions.ts` (`dotState`, `isBusy`, `displayName`, `needsAttention`).
@@ -970,7 +972,11 @@ which the free plans still have. Once available, the host's account-specific cat
   commands name its own path. SessionStart sets
   no attention state: it fires for idle sessions. Nor does `SubagentStop`: a compaction fires
   one (Claude runs it as a subagent of its own), and a background subagent's can come after the
-  session's `Stop`, so an idle terminal stays idle through `/compact` (Pass 70). Measured on a Claude terminal: the hook took
+  session's `Stop`, so an idle terminal stays idle through `/compact` (Pass 70). A stopped turn
+  (Esc) fires no `Stop`, only `Interrupt` (Claude Code 2.1.335 and later): it reads as finished,
+  for terminals only (a chat's turn ends are the protocol's). It is wired only for a detected
+  2.1.335 or newer (`agents::claude_has_interrupt_hook`), since an older Claude Code shows a
+  "Settings Warning" for an unknown hook event (Pass 85). On Windows it is the same `http` hook, with or without Git Bash. Measured on a Claude terminal: the hook took
   158 ms at a first start (beside Claude's own startup work), 20 ms at `/compact`, about 10 ms
   warm, and showed no error in the terminal. The session's files live in a private runtime folder
   (`agents::ensure_agents_dir`) and are removed when the session ends (`recents::retire`); a view

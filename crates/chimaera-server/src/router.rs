@@ -16,6 +16,8 @@ pub(crate) fn app(state: Arc<AppState>) -> Router {
     // Consumes the chat manager's hook signals for the daemon's lifetime
     // (no-op when already running — tests may build several routers).
     chat::spawn_signal_task(state.clone());
+    // Sleeping chats wake on their next message; idle ones go to sleep.
+    chat::sleep::start(&state);
     // Finished Slurm jobs → the Timeline (idempotent; idle without a queue).
     crate::episodes::spawn_jobs_task(state.clone());
     // Plugins' file events and watch sweep (idle without listeners).
@@ -310,6 +312,7 @@ pub(crate) fn app(state: Arc<AppState>) -> Router {
             get(crate::subagents::subagent_transcript),
         )
         .route("/sessions/{id}/view", post(chat::switch_view))
+        .route("/sessions/{id}/sleep", post(chat::sleep::sleep_route))
         .route("/sessions/{id}/rewind", post(chat::rewind_session))
         .route("/sessions/{id}/fork", post(chat::fork_session))
         .route(

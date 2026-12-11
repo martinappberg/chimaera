@@ -656,6 +656,12 @@ pub enum AgentEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         status: Option<i32>,
     },
+    /// The agent process was stopped because the chat sat idle; the chat
+    /// stays open and the next command starts a process that resumes the
+    /// native conversation ([`crate::ChatManager::sleep`]). Journaled in
+    /// place of that process's `Exited`, and again when a daemon restart
+    /// leaves a chat asleep. An `Init` ends it.
+    Asleep,
     /// Delivery resolution for a `queued` UserMessage, matched by `id`:
     /// claude flushes its held FIFO after the current turn settles; codex
     /// resolves when the FIFO opens its next turn or the steer RPC answers.
@@ -1021,9 +1027,10 @@ pub struct BackgroundTask {
     pub description: String,
     /// The agent's own status word (`running` until a task_updated patch).
     pub status: String,
-    /// Driver-stamped epoch ms at first sight — the elapsed display's
-    /// anchor, journaled so replay shows honest ages (there is no
-    /// start-time on the wire).
+    /// Epoch ms the task started — the elapsed display's anchor, journaled
+    /// so replay shows honest ages. The agent's own start time where its
+    /// wire carries one (claude 2.1.341 `start_time`), else the driver's
+    /// first sight.
     pub started_at_ms: u64,
     /// The workflow's `meta.name` (claude `task_started.workflow_name`,
     /// `local_workflow` lanes only) — the row's title. All the workflow
@@ -1434,7 +1441,69 @@ fn check_command_len(field: &str, actual: usize, max: usize) -> Result<(), Comma
     }
 }
 
+/// What a command does to a session whose process was stopped for being
+/// idle ([`AgentCommand::while_asleep`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WhileAsleep {
+    /// It needs the agent: held, and a process is started for it.
+    Wake,
+    /// The thinking switch: held for the next process without starting
+    /// one. A client sends it by itself whenever it connects, and that must
+    /// not wake every sleeping chat a window shows.
+    Hold,
+    /// It answers or steers something only a running process has.
+    Drop,
+}
+
 impl AgentCommand {
+    /// See [`WhileAsleep`]. Exhaustive on purpose: a new command decides.
+    pub fn while_asleep(&self) -> WhileAsleep {
+        match self {
+            Self::Send { .. }
+            | Self::SendAfterTurn { .. }
+            | Self::GetUsage
+            | Self::Compact
+            | Self::Rewind { .. }
+            | Self::GetMcp
+            | Self::ReconnectMcp { .. }
+            | Self::SetRemoteControl { .. }
+            | Self::SetGoal { .. }
+            | Self::PauseGoal
+            | Self::ResumeGoal
+            | Self::ClearGoal
+            // A pick the user made in the header: its chip follows the
+            // agent's acknowledgement, so it must not wait for a message.
+            | Self::SetMode { .. }
+            | Self::SetModel { .. }
+            | Self::SetEffort { .. }
+            | Self::SetUltracode { .. }
+            | Self::SetAutoCompact { .. }
+            | Self::SetMcpEnabled { .. } => WhileAsleep::Wake,
+            Self::SetThinking { .. } => WhileAsleep::Hold,
+            Self::Permission { .. }
+            | Self::Elicitation { .. }
+            | Self::Interrupt
+            | Self::Answer { .. }
+            | Self::BackgroundTool { .. }
+            | Self::StopTask { .. }
+            | Self::CancelQueued { .. }
+            | Self::SteerQueued { .. }
+            | Self::SendNow { .. }
+            | Self::SendIfRunning { .. } => WhileAsleep::Drop,
+        }
+    }
+
+    /// Whether `other` sets the same thing as this setting command, so the
+    /// later one replaces the earlier.
+    pub fn same_setting(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::SetMcpEnabled { server: a, .. }, Self::SetMcpEnabled { server: b, .. }) => {
+                a == b
+            }
+            _ => std::mem::discriminant(self) == std::mem::discriminant(other),
+        }
+    }
+
     /// Drop a send's blocks that carry nothing for the agent: whitespace-only
     /// text and images without data. An agent reads an empty block as a
     /// message that "came through empty", so no client's leftover may reach
@@ -2358,6 +2427,83 @@ fn cap_preview_leaves(value: &serde_json::Value) -> serde_json::Value {
     }
 }
 
+/// The lines that open and close the transcript inside a portable fork's
+/// handoff (`portable_context`): one JSON row per line between them.
+pub const FORK_TRANSCRIPT_BEGIN: &str = "BEGIN CHIMAERA FORK TRANSCRIPT JSONL\n";
+pub const FORK_TRANSCRIPT_END: &str = "\nEND CHIMAERA FORK TRANSCRIPT JSONL";
+/// The row standing where transcript rows were left out of a handoff.
+pub const FORK_OMISSION_ROW: &str =
+    r#"{"role":"omission","content":"middle transcript rows omitted from the model handoff"}"#;
+
+/// Fit a portable fork handoff into `budget` bytes by leaving out whole
+/// transcript rows. The oldest of the recent rows go first, down to half the
+/// budget; then the opening rows after the first; then the rest of the
+/// recent rows, oldest first; the first row last. So the newest rows keep
+/// room however tight the budget is. Every kept row is whole, and one
+/// omission row marks the gap. `None` when even the frame without any row
+/// is over the budget.
+pub fn fit_fork_context(context: &str, budget: usize) -> Option<std::borrow::Cow<'_, str>> {
+    if context.len() <= budget {
+        return Some(std::borrow::Cow::Borrowed(context));
+    }
+    let start = context.find(FORK_TRANSCRIPT_BEGIN)? + FORK_TRANSCRIPT_BEGIN.len();
+    let end = start + context[start..].rfind(FORK_TRANSCRIPT_END)?;
+    let (prefix, body, suffix) = (&context[..start], &context[start..end], &context[end..]);
+    let mut rows: Vec<&str> = body.split('\n').collect();
+    // The gap goes where the daemon already left one, else after the
+    // opening row (the task the conversation started with).
+    let gap = match rows.iter().position(|row| *row == FORK_OMISSION_ROW) {
+        Some(index) => {
+            rows.remove(index);
+            index
+        }
+        None => rows.len().min(1),
+    };
+    // Each kept row costs its bytes and one newline beside the omission row.
+    let mut size = prefix.len()
+        + FORK_OMISSION_ROW.len()
+        + suffix.len()
+        + rows.iter().map(|row| row.len() + 1).sum::<usize>();
+    let (mut head_end, mut tail_start) = (gap, gap);
+    let mut tail_bytes: usize = rows[gap..].iter().map(|row| row.len() + 1).sum();
+    let drop_tail = |size: &mut usize, tail_bytes: &mut usize, tail_start: &mut usize| {
+        let cost = rows[*tail_start].len() + 1;
+        *size -= cost;
+        *tail_bytes -= cost;
+        *tail_start += 1;
+    };
+    while size > budget && tail_bytes > budget / 2 && tail_start < rows.len() {
+        drop_tail(&mut size, &mut tail_bytes, &mut tail_start);
+    }
+    while size > budget && head_end > 1 {
+        head_end -= 1;
+        size -= rows[head_end].len() + 1;
+    }
+    while size > budget && tail_start < rows.len() {
+        drop_tail(&mut size, &mut tail_bytes, &mut tail_start);
+    }
+    while size > budget && head_end > 0 {
+        head_end -= 1;
+        size -= rows[head_end].len() + 1;
+    }
+    if size > budget {
+        return None;
+    }
+    let mut out = String::with_capacity(size);
+    out.push_str(prefix);
+    for row in &rows[..head_end] {
+        out.push_str(row);
+        out.push('\n');
+    }
+    out.push_str(FORK_OMISSION_ROW);
+    for row in &rows[tail_start..] {
+        out.push('\n');
+        out.push_str(row);
+    }
+    out.push_str(suffix);
+    Some(std::borrow::Cow::Owned(out))
+}
+
 pub fn cap_head_tail(text: &str, head: usize, tail: usize) -> (String, bool) {
     if text.len() <= head + tail {
         return (text.to_string(), false);
@@ -3248,5 +3394,109 @@ mod wire_path_tests {
             r"/tmp/a\b"
         };
         assert_eq!(call, tool_call(&[expected]));
+    }
+}
+
+#[cfg(test)]
+mod fork_context_tests {
+    use super::*;
+
+    fn handoff(rows: &[&str]) -> String {
+        format!(
+            "host words\n\n{FORK_TRANSCRIPT_BEGIN}{}{FORK_TRANSCRIPT_END}",
+            rows.join("\n")
+        )
+    }
+
+    fn rows_of(context: &str) -> Vec<String> {
+        let start = context.find(FORK_TRANSCRIPT_BEGIN).unwrap() + FORK_TRANSCRIPT_BEGIN.len();
+        let end = context.rfind(FORK_TRANSCRIPT_END).unwrap();
+        context[start..end].split('\n').map(String::from).collect()
+    }
+
+    #[test]
+    fn a_handoff_that_fits_is_unchanged() {
+        let context = handoff(&[r#"{"role":"user","content":"a"}"#]);
+        assert!(matches!(
+            fit_fork_context(&context, context.len()),
+            Some(std::borrow::Cow::Borrowed(_))
+        ));
+    }
+
+    #[test]
+    fn the_opening_and_newest_rows_stay() {
+        let row = |n: usize| format!(r#"{{"role":"user","content":"{n}{}"}}"#, "x".repeat(100));
+        let all: Vec<String> = (0..20).map(row).collect();
+        let refs: Vec<&str> = all.iter().map(String::as_str).collect();
+        let context = handoff(&refs);
+        let budget = context.len() / 2;
+        let fitted = fit_fork_context(&context, budget).unwrap();
+        assert!(fitted.len() <= budget);
+        let kept = rows_of(&fitted);
+        assert_eq!(kept[0], all[0], "the opening row stays");
+        assert_eq!(kept[1], FORK_OMISSION_ROW);
+        assert_eq!(
+            kept.last().unwrap(),
+            all.last().unwrap(),
+            "the newest row stays"
+        );
+        let tail = &kept[2..];
+        assert_eq!(
+            tail,
+            &all[all.len() - tail.len()..],
+            "the kept tail is contiguous"
+        );
+        assert!(fitted.ends_with(FORK_TRANSCRIPT_END));
+        assert!(fitted.starts_with("host words\n\n"));
+    }
+
+    #[test]
+    fn an_existing_gap_is_reused_and_a_small_tail_is_kept() {
+        let context = handoff(&[
+            r#"{"role":"user","content":"head one"}"#,
+            r#"{"role":"assistant","content":"head two"}"#,
+            FORK_OMISSION_ROW,
+            r#"{"role":"user","content":"old recent"}"#,
+            r#"{"role":"user","content":"newest"}"#,
+        ]);
+        let budget = context.len() - 10;
+        let kept = rows_of(&fit_fork_context(&context, budget).unwrap());
+        assert_eq!(
+            kept,
+            [
+                r#"{"role":"user","content":"head one"}"#,
+                FORK_OMISSION_ROW,
+                r#"{"role":"user","content":"old recent"}"#,
+                r#"{"role":"user","content":"newest"}"#,
+            ]
+        );
+        assert_eq!(kept.iter().filter(|r| *r == FORK_OMISSION_ROW).count(), 1);
+    }
+
+    #[test]
+    fn a_tight_budget_keeps_the_newest_rows_over_the_opening_ones() {
+        let row = |n: usize| format!(r#"{{"role":"user","content":"{n} {}"}}"#, "q".repeat(1000));
+        let all: Vec<String> = (0..60).map(row).collect();
+        let mut refs: Vec<&str> = all.iter().map(String::as_str).collect();
+        // A long opening (the daemon's head partition) before its gap.
+        refs.insert(30, FORK_OMISSION_ROW);
+        let context = handoff(&refs);
+        let fitted = fit_fork_context(&context, 8_000).unwrap();
+        assert!(fitted.len() <= 8_000);
+        let kept = rows_of(&fitted);
+        assert_eq!(kept[0], all[0], "the first row stays");
+        let gap = kept.iter().position(|r| r == FORK_OMISSION_ROW).unwrap();
+        assert!(gap < 30, "opening rows went to make room");
+        assert_eq!(kept.last().unwrap(), all.last().unwrap());
+        assert!(kept.len() - gap > 3, "the newest rows keep their room");
+    }
+
+    #[test]
+    fn nothing_fits_below_the_bare_frame() {
+        let row = format!(r#"{{"role":"user","content":"{}"}}"#, "a".repeat(200));
+        let context = handoff(&[&row]);
+        assert!(fit_fork_context(&context, 10).is_none());
+        let bare = fit_fork_context(&context, context.len() - 1).unwrap();
+        assert_eq!(rows_of(&bare), [FORK_OMISSION_ROW]);
     }
 }

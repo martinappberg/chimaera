@@ -367,7 +367,7 @@ async fn workspace_agents_and_addressing() {
         ),
         (
             serde_json::json!({"to": "mastermind", "text": "hi"}),
-            "no Mastermind",
+            "no kai",
         ),
         (
             serde_json::json!({"text": "hi"}),

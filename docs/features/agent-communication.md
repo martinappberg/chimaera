@@ -2,15 +2,15 @@
 
 Claude, Codex, Antigravity, Grok and Cursor chats, plus Claude/Codex terminals, can see which other agents
 are running and what they're doing, read one's recent work, and send them messages that
-actually arrive. The workspace **Mastermind** is part of it: the one coordinator the user
+actually arrive. The workspace **kai** is part of it: the one coordinator the user
 appoints, whose messages carry direction. Since 2026-12-08 it is the
 [workspace assistant](assistant.md), on by default (`mastermind.enabled`;
-[below](#the-mastermind-inside-it)). Built into Chimaera (it replaced the Agent notes
+[below](#kai-inside-it)). Built into Chimaera (it replaced the Agent notes
 plugin), **on by default**, switchable off in Settings → Agents. Plan and wire contract:
 [docs/design/agent-communication-plan.md](../design/agent-communication-plan.md) (§12).
 
 **Where it lives (shared):** daemon `crates/chimaera-server/src/comms.rs` (the tools, delivery,
-wakes, read state, routes), `mcp.rs` (tool lists, instructions, the Mastermind tier),
+wakes, read state, routes), `mcp.rs` (tool lists, instructions, kai's tier),
 `agents.rs` (the hook carrier), `chat.rs` (turn ends and steer fates reach
 `comms::on_chat_event`), `timeline.rs` (the `note` fields), `ws.rs` (the `comms` frame). Engine
 `crates/chimaera-agent/src/model.rs` (`AgentEvent::AgentMessage`, `AgentCommand::SendIfRunning`,
@@ -30,7 +30,7 @@ on the per-session MCP endpoint ([linked-terminals.md](linked-terminals.md#the-m
 - **What & when.** Four tools on the chimaera MCP server for every agent while the feature is
   on: `workspace_agents {include_exited?}` (who is here: id, name, vendor, chat or terminal,
   working / idle / waiting on the user, its now-line, branch and worktree, recent files, whether it
-  is the Mastermind (while one is on), whether it is a thread of another session ("your thread",
+  is kai (while one is on), whether it is a thread of another session ("your thread",
   "a thread of s-…"; [agents.md](agents.md#threads--conversations-under-an-agent)), and how a
   message reaches it; for the reader's own group, which leads the list, also where its plan
   stands ("plan 1 of 3 done, now: …") and, once it is not mid-turn, what its last turn
@@ -38,7 +38,7 @@ on the per-session MCP endpoint ([linked-terminals.md](linked-terminals.md#the-m
   the shared work is going from one call), `read_agent {agent, lines?}` (a chat's
   transcript tail, a terminal's screen, an ended session's record — costs the other agent
   nothing), `message_agent {to, text, reply_to?, expect_reply?}` (`to` = an id, a unique name,
-  `"mastermind"` where the workspace has an enabled, bound Mastermind, or `"everyone"`),
+  `"mastermind"` where the workspace has an enabled, bound kai, or `"everyone"`),
   `read_messages {all?}` (the inbox). Beside them, while threads are on, every chat is offered
   `suggest_thread`: it proposes a thread to the user as a card and messages no agent
   ([chat-mode.md](chat-mode.md#threads-in-the-chat)); a started thread then shows in
@@ -48,7 +48,7 @@ on the per-session MCP endpoint ([linked-terminals.md](linked-terminals.md#the-m
   the agent's own session id; that other agents' messages are coordination within the user's
   own workspace, often on the user's behalf, so the agent acts on a reasonable request and asks
   the user first only before something destructive or far from its work (the maintainer's call,
-  2026-11-30: agents must not refuse to coordinate); that the workspace Mastermind the user
+  2026-11-30: agents must not refuse to coordinate); that kai, the assistant the user
   appointed may direct its work, where there is one; that the harness's
   own agent tools never reach this workspace's agents, and the `@agent:ID` convention. It sits
   right after chimaera's terminal and page rules and before the documents paragraph, so behind
@@ -62,7 +62,7 @@ on the per-session MCP endpoint ([linked-terminals.md](linked-terminals.md#the-m
 - **Key behaviors.** Pre-allowed for workers (claude `permissions.allow`; codex and the ACP
   chats — Antigravity, Grok, Cursor — `mcp_auto_approve`, answered by their drivers at the
   prompt in each agent's live-captured frame shape, PROTOCOL.md Pass 45; the codex-terminal
-  `approval_mode`), because the setting is the standing permission; an ask-first Mastermind's `message_agent` keeps its prompt. The names
+  `approval_mode`), because the setting is the standing permission; an ask-first kai's `message_agent` keeps its prompt. The names
   avoid Claude Code's own `ListAgents` / `SendMessage` (machine-wide, other Claude sessions):
   asked to "use list_agents", a live haiku loaded those instead, so the instructions also say
   the harness's own agent tools never reach this workspace's agents. Those tools stay the
@@ -119,7 +119,7 @@ on the per-session MCP endpoint ([linked-terminals.md](linked-terminals.md#the-m
     from its inbox, and it is recorded on the Timeline.
   - **An idle chat wakes without asking.** Where the wake policy would hold the message (a wake
     request, a deferred wake or the inbox), an idle, live parent chat is started at once,
-    with the reason that the user sent it: the click is the user's say-so. The bound Mastermind is not woken this way.
+    with the reason that the user sent it: the click is the user's say-so. The bound kai is not woken this way.
   - **Long replies are cut.** A reply longer than a message is cut, ending with
     "[cut here: read_agent ⟨thread id⟩ shows the whole reply]".
   - **Not said twice.** When the reply already waits for the parent as the thread's own
@@ -231,7 +231,7 @@ on the per-session MCP endpoint ([linked-terminals.md](linked-terminals.md#the-m
   `[message #12 from "loader refactor" (s-1a2b, claude) to you, re #10 — information … Reply
   with chimaera's message_agent tool (mcp__chimaera__message_agent — not SendMessage) to s-1a2b,
   reply_to 12.]`, then the body quoted (`> `) — the reply instruction names the exact tool
-  because a live haiku otherwise answered with Claude Code's own `SendMessage`; the Mastermind's
+  because a live haiku otherwise answered with Claude Code's own `SendMessage`; kai's
   header says it is direction and its body is unquoted (a line posing as a header is
   escaped). Every delivery path claims its messages atomically (claude fires parallel hooks
   for parallel tool calls; a message is carried once). Up to 5 messages / 8 KB per hook
@@ -289,7 +289,7 @@ is not moved to the background: its result may be what the next step needs.
   then `reply_to` it) wakes the asker without asking — the question-and-answer that works
   without a blocking call. A chat that ends its turn with messages still unread meets the same
   policy then. The user can also hand an agent its inbox (`POST /comms/deliver`, the
-  Mastermind panel's inbox chip) or one Timeline message (`POST /timeline/{seq}/deliver`); a
+  kai's panel's inbox chip) or one Timeline message (`POST /timeline/{seq}/deliver`); a
   prompt the user types carries waiting messages too (claude's UserPromptSubmit hook).
 - **Key behaviors.** No count ever holds a wake back. What paces agents is the post window:
   each session sends at most 10 messages a minute (`take_post_slot`, shared with plugins'
@@ -307,31 +307,31 @@ is not moved to the background: its result may be what the next step needs.
   are one per reader (a notification only for a new one), at most 16 per workspace, and vanish
   once the reader has nothing unread.
 
-## The Mastermind inside it
+## kai inside it
 
-- **What & when.** The workspace Mastermind ([dashboard.md](dashboard.md#the-mastermind-panel))
+- **What & when.** kai, the workspace assistant ([dashboard.md](dashboard.md#the-mastermind-panel))
   uses the same four tools; its extra tier is `workspace_status`, `list_changed_files`,
   `read_timeline`, `spawn_agent`, `spawn_terminal`, `interrupt_agent`.
 - **Key behaviors.** Its `message_agent` carries direction (`origin: "mastermind"`, the
-  Mastermind header): to a chat worker an ordinary send — Claude/Codex read it at their next
+  kai header): to a chat worker an ordinary send — Claude/Codex read it at their next
   step while working (with `freeSubagents` on, a Claude chat waiting on a foreground
   subagent has it moved to the background first, as for a peer's message), ACP workers queue it for the next turn, and an idle worker starts a turn —
-  gated by the Mastermind's own ask-first/auto mode, not the wake policy; to a claude
-  terminal the hook carrier. Messages to it (`to: "mastermind"`) wake an auto-mode Mastermind
+  gated by kai's own ask-first/auto mode, not the wake policy; to a claude
+  terminal the hook carrier. Messages to it (`to: "mastermind"`) wake an auto-mode kai
   and wait in the panel's inbox in ask-first mode.
 - **One switch.** All of the above holds only while `mastermind.enabled` is on (Settings →
   Agents → **kai, the workspace assistant**, daemon scope, default on since 2026-12-08; [assistant.md](assistant.md)). Every agent-facing use reads the binding
   through one predicate, `crates/chimaera-server/src/workspaces.rs` `agent_mastermind`, which
   answers "none" while the setting is off. What a worker sees then: the comms paragraph and the
-  `workspace_agents` / `message_agent` descriptions do not name a Mastermind; `to: "mastermind"`
-  is refused with `this workspace has no Mastermind: message an agent by its id, or
-  "everyone"`; a bound Mastermind is not listed and is never delivered to or woken; the
-  Mastermind tier's tools are unknown tools. A bound Mastermind is not running while the setting is
+  `workspace_agents` / `message_agent` descriptions do not name kai; `to: "mastermind"`
+  is refused with `this workspace has no kai: message an agent by its id, or
+  "everyone"`; a bound kai is not listed and is never delivered to or woken; the
+  the tools of kai's tier are unknown tools. A bound kai is not running while the setting is
   off: it is not respawned at boot, switching the setting off stops a live one, and appointing
   one is refused (409, "turn it on in Settings first"). The binding,
-  the routes and the wire fields stay, so switching it on restores the Mastermind: the dormant
+  the routes and the wire fields stay, so switching it on restores kai: the dormant
   session respawns, and a switch landing during boot or a spawn still ends as the setting says
-  ([dashboard.md](dashboard.md#the-mastermind-panel)). The Mastermind needs this feature on as
+  ([dashboard.md](dashboard.md#the-mastermind-panel)). kai needs this feature on as
   well; its setting says so.
 
 ## The switch
@@ -344,11 +344,11 @@ is not moved to the background: its result may be what the next step needs.
   messages while waiting on a subagent** (`agents.communication.freeSubagents`, default on;
   Claude chats — see Delivery).
 - **Key behaviors.** Off: new sessions get none of the four tools, no paragraph and no
-  Mastermind tier, and a codex terminal no MCP injection unless a plugin needs one — the
+  kai's tier, and a codex terminal no MCP injection unless a plugin needs one — the
   worker view is byte-for-byte the one from before the feature
   (`crates/chimaera-server/src/tests/fixtures/agent_view/*_off.*`). Running sessions stop at
   once (calls refused with "Settings → Agents", no carriers, no wakes); their tools stay listed
-  until they restart. An appointed Mastermind goes dormant — kept, its panel saying so — and
+  until they restart. An appointed kai goes dormant — kept, its panel saying so — and
   appointing one is refused (409). Messages already sent stay on the Timeline and are carried
   when it comes back on.
 
@@ -358,9 +358,9 @@ with `expect_reply`; the request showed in Needs you, **Wake** clicked in the UI
 its `reply_to` answer woke the claude chat with no second request; a message sent while the
 claude chat ran a 75 s command reached it at its next step (the journaled `agent_message`
 card) in the same turn; one sent while codex ran a 60 s command was steered (queued →
-`sent`) and answered in that turn; an auto-mode claude Mastermind directed codex, whose report
+`sent`) and answered in that turn; an auto-mode claude kai directed codex, whose report
 woke it; the switch off in Settings refused a running agent's `message_agent` at once and
-emptied its tool list to the base six, and the Mastermind panel showed its off banner.
+emptied its tool list to the base six, and kai's panel showed its off banner.
 Later the same day: asked in plain words, a sonnet chat and an opus chat each put a question
 to the codex chat through `workspace_agents` / `read_agent` / `message_agent` and were woken
 by its answers; two haiku chats in a counting relay under the then "Within limits" policy
@@ -410,7 +410,7 @@ _Captured 2026-09-29/30 from the maintainer, in the design conversation that pro
   running — "extend it to be better and have agents be able to talk to each other".
 - **Deliberate calls (settled by the maintainer):** built in, not a plugin — the Agent notes
   plugin is deleted; **enabled by default**, and "it is important one can turn it off"; the
-  **Mastermind is part of it**; waking an idle agent is a policy defaulting to **Ask me**
+  **kai is part of it**; waking an idle agent is a policy defaulting to **Ask me**
   (superseded 2026-10-15, below); peers reading each other's work (`read_agent`) — "yes most
   definitely".
 - **Wakes default to Automatically (2026-10-15).** The default was **Ask me** until a peer's

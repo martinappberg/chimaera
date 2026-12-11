@@ -353,6 +353,7 @@
         "web-ui/src/lib/chat/**",
         "web-ui/src/lib/shared/TaskListGlyph.svelte",
         "crates/chimaera-server/src/chat.rs",
+        "crates/chimaera-server/src/chat/**",
         "web-ui/src/lib/shared/ActivityGlyph.svelte",
         "web-ui/src/lib/shared/WorkTray.svelte"
       ],
@@ -594,7 +595,8 @@
         "crates/chimaera-server/src/persist.rs",
         "crates/chimaera-server/src/update.rs",
         "crates/chimaera-server/src/api/shutdown.rs",
-        "crates/chimaera/src/kill.rs"
+        "crates/chimaera/src/kill.rs",
+        "crates/chimaera-server/src/chat/sleep.rs"
       ],
       "maps": [
         "crates/chimaera-server/AGENTS.md",
@@ -698,6 +700,8 @@
         "web-ui/src/lib/workspace/update.svelte.ts",
         "scripts/check-spawn-flags.mjs",
         "scripts/check-spawn-flags.test.mjs",
+        "web-ui/src/lib/shared/codeField.ts",
+        "crates/chimaera-app/Info.plist",
         ".claude/rules/windows.md"
       ],
       "maps": [

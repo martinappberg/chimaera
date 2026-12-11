@@ -243,6 +243,12 @@ impl JsonlChild {
         Ok(self.guard.shutdown(grace).await)
     }
 
+    /// The child's pid: on Unix also its process group's id, on Windows the
+    /// first process of its Job Object.
+    pub fn pid(&self) -> Option<u32> {
+        self.guard.child.id()
+    }
+
     /// Split into independently-owned halves so a driver can `select!` over
     /// inbound frames and outbound commands without fighting the borrow of a
     /// single struct.

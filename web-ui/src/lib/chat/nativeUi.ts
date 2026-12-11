@@ -1,6 +1,6 @@
 /** Ephemeral Claude UI RPCs. Closure handles never enter the journal or a replay queue. */
 export type UiRecord = Record<string, unknown>;
-export type NativeUiNotice = { type: "ready" | "disconnected" | "reset" } | { type: "notification"; payload: UiRecord };
+export type NativeUiNotice = { type: "ready" | "disconnected" | "reset" | "suspended" } | { type: "notification"; payload: UiRecord };
 const MAX_PENDING = 32;
 const REQUEST_TIMEOUT = 20_000;
 const MAX_REQUEST_BYTES = 128 * 1024;
@@ -29,12 +29,24 @@ export class NativeUiTransport {
 
   reset(disconnected = false): void {
     if (disconnected) this.ready = false;
+    this.rejectPending(disconnected ? "Claude UI disconnected" : "Claude UI refreshed; try the action again");
+    this.emit({ type: disconnected ? "disconnected" : "reset" });
+  }
+
+  /** The chat is asleep: no process to talk to until the next `connected`,
+   *  and nothing about it is a failure to show. */
+  suspend(): void {
+    this.ready = false;
+    this.rejectPending("Claude UI disconnected");
+    this.emit({ type: "suspended" });
+  }
+
+  private rejectPending(message: string): void {
     for (const entry of this.pending.values()) {
       clearTimeout(entry.timer);
-      entry.reject(new Error(disconnected ? "Claude UI disconnected" : "Claude UI refreshed; try the action again"));
+      entry.reject(new Error(message));
     }
     this.pending.clear();
-    this.emit({ type: disconnected ? "disconnected" : "reset" });
   }
 
   receive(event: unknown): void {

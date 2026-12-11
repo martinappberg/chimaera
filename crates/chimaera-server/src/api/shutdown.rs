@@ -15,20 +15,12 @@ use crate::AppState;
 fn kill_all_chat(state: &Arc<AppState>) -> usize {
     let mut killed = 0;
     for info in state.chat.list() {
-        if info.alive {
+        if info.has_process() {
             if state.chat.kill(&info.id) {
                 killed += 1;
             }
         } else {
-            state.chat.remove(&info.id);
-            crate::recents::retire_with_resume(
-                state,
-                &info.id,
-                None,
-                None,
-                chimaera_agent::model::SessionUi::Chat,
-                info.native_session_id,
-            );
+            crate::chat::close_without_process(state, &info);
             killed += 1;
         }
     }

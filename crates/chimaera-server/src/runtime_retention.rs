@@ -102,15 +102,26 @@ pub(crate) async fn acquire(
     .await?
 }
 
+/// Whether session `id` may still run from the packages its spawn leased: a
+/// terminal, a chat with a process (or one still stopping), or a view
+/// switch in between. A sleeping chat runs nothing: its lease goes, and the
+/// wake leases the package it then starts from (`chat::sleep`), so a chat
+/// that sleeps and wakes holds one watch, not one per wake.
+pub(crate) fn in_use(state: &AppState, id: &str) -> bool {
+    state.sessions.get(id).is_some()
+        || state
+            .chat
+            .get(id)
+            .is_some_and(|info| info.has_process() || state.chat.is_stopping(id))
+        || crate::lock(&state.chat_switching).contains_key(id)
+}
+
 pub(crate) fn watch(state: Arc<AppState>, id: String, usage: Usage) {
     if usage.0.is_empty() {
         return;
     }
     tokio::spawn(async move {
-        while state.sessions.get(&id).is_some()
-            || state.chat.get(&id).is_some_and(|info| info.alive)
-            || crate::lock(&state.chat_switching).contains_key(&id)
-        {
+        while in_use(&state, &id) {
             tokio::time::sleep(crate::agents::poll_interval()).await;
         }
         // Registry removal can precede the driver's polite shutdown + kill

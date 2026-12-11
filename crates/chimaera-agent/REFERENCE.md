@@ -164,6 +164,25 @@ dies on a break with `0xC000013A`, and it and the ACP agents already exit on
 the stdin close (PROTOCOL.md Pass 80). Without the break, Claude sat out the
 whole grace with a background shell running and was ended by the job.
 
+### A session outlives its process
+
+An idle session's process can be stopped while the session stays registered
+(`ChatManager::sleep`): `ChatInfo.alive` stays true and `asleep` is set, so
+`contains(id)` and `alive` both hold for a session with no process. Ask
+`ChatInfo::has_process()` before stopping or waiting on one; `kill` returns
+false for a sleeping session and no exit will follow. `ChatSession::busy()`
+is the only place that decides whether a session is idle enough to stop: a
+new kind of pending work belongs there. Commands for a sleeping session are
+held, never refused, and `AgentCommand::while_asleep` (an exhaustive match)
+says which of them start a process. `asleep` is set when the stop is asked
+for, so the same holds while the old process is still going
+(`is_stopping`). A sleeping session replaced under its id gives up what
+it held through `take_held`, for the successor; `fail_wake` ends a sleeping
+session once and says whether it did. The sleep's stop is the ordinary stop
+above, on Windows too: Ctrl+Break for Claude, the stdin close, then the Job
+Object ends what is left, windowed programs excepted. The whole contract:
+[cross-agent.md](protocol/cross-agent.md#sleep-and-wake).
+
 ### Remote Control is process-owned
 
 Remote Control is process-owned on both wires: claude's bridge dies with the
@@ -175,7 +194,7 @@ The `RemoteControl` event is latest-wins and a fresh `Init` resets it.
 
 Portable branch context is spawn initialization, never a synthetic `Send`:
 Claude reads the runtime prompt file from argv; Codex carries top-level
-`developerInstructions` on thread open. Opening a branch must stay idle. ACP has no system-context field: it holds the copy until the first real user prompt; the server recovers an undelivered copy from the fork marker after restart.
+`developerInstructions` on thread open. Opening a branch must stay idle. ACP has no system-context field: it holds the copy until the first real user prompt; the server recovers an undelivered copy from the fork marker after restart. Where the agent cuts long prompts off the end (`AcpAdapter::prompt_text_cap`, Antigravity), the copy is fitted beside the user's words at send time by leaving out whole rows (`model::fit_fork_context`), so the cut does not take the message. A message too long to leave room even for the bare frame goes alone, and the copy stays held for the next one (`ForkContextConsumed` follows only a prompt that carried it).
 
 ### Dead ProtocolError sessions
 

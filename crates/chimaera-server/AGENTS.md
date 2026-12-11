@@ -11,7 +11,7 @@ Orientation for coding agents. This crate is the daemon: every HTTP route, every
 | `api/`, `exec.rs` | REST by resource; `run_exec`, the shared type-a-command helper. |
 | `persist.rs`, `session_view.rs` | Atomic small-JSON writes; the session-row JSON builders (`pty_row` / `switching_row` / `finish_row`, `shell_flavor` for a terminal row's `shell_flavor`; their tests write `session-rows.json`, [reference](REFERENCE.md#session_viewrs)). |
 | `ws.rs`, `ws/frames.rs` | PTY, chat, events sockets; **every daemon→UI frame is built in `frames.rs`**, whose tests write the wire fixtures ([reference](REFERENCE.md#wsframesrs)); `native_ui` frames for Claude Mods. |
-| `chat.rs` | Chat-mode glue: which driver runs, what surrounds its lifecycle. |
+| `chat.rs`, `chat/sleep.rs` | Chat-mode glue: which driver runs, what surrounds its lifecycle. `sleep.rs`: an idle chat's agent process is stopped and the chat stays open; the idle sweep (`agents.sleepAfterMinutes`), the wake any command triggers, `POST /sessions/{id}/sleep` ([reference](REFERENCE.md#sleeping-chats)). |
 | `claude_store.rs`, `goal_outcome.rs` | Where a Claude transcript lives; how a `/goal` ended. |
 | `operation.rs`, `agent_setup.rs`, `agent_auth.rs` | Per-agent bounded jobs: installs (the job is `runtimes::install`, in the daemon's own process), sign-in (also `plugins/agent_install.rs`: agent-plugin installs in the background). A sign-in whose CLI needs a terminal runs on a pty stdin on Unix and wholly on a ConPTY on Windows (`operation::console` → `chimaera_pty::PtyProcess`, shared with Claude's connector sign-in in `agent_probe/connections/auth_pty.rs`). |
 | `launcher.rs` | argv assembly, binary detection and resolution, role prompts; the catalog's `?refresh=true` (every launcher open; Settings → Agents on show, after a save, an uninstall or a sign-in; a window regaining focus while the rail or Settings → Agents shows) resolves an agent again at most once per `CATALOG_REFRESH_EVERY` (60 s), while a Retry, Settings' Check (`check=true`), Extensions' re-check and a path change look at once. |
@@ -19,7 +19,7 @@ Orientation for coding agents. This crate is the daemon: every HTTP route, every
 | `terminal_shell.rs` | Which shell a plain terminal starts (`terminal.shell`, else the login shell) and the shells this host offers Settings (`GET /api/v1/terminal/shells`) ([reference](REFERENCE.md#terminal_shellrs), [feature](../../docs/features/terminals.md#choosing-the-shell)). |
 | `shell_env.rs` | The interactive login shell's environment, captured once per process and laid over every agent spawn ([reference](REFERENCE.md#shell_envrs)). Its values are secrets: never log them. |
 | `agent_state.rs` | Pure agent state: `AgentKind`/`AgentState`/`AgentRecord`, the hook→state helpers, and `Lineage` (where a conversation sits among threads, plus the rail `rank`) ([reference](REFERENCE.md#agent_staters)). |
-| `agents.rs` | Hook ingest and the writers for a session's settings, MCP config and status line; its runtime files and their cleanup (owner-only `agents/` folder on Windows, `sweep_runtime_files_at_start`); the transcript watcher ([reference](REFERENCE.md#agentsrs)). |
+| `agents.rs` | Hook ingest and the writers for a session's settings, MCP config and status line (Claude Code 2.1.335 and later also gets an `Interrupt` hook, the only one a stopped turn fires: it ends a terminal session's turn and moves no chat state, `agents::claude_has_interrupt_hook`); its runtime files and their cleanup (owner-only `agents/` folder on Windows, `sweep_runtime_files_at_start`); the transcript watcher ([reference](REFERENCE.md#agentsrs)). |
 | `agent_hook.rs` + `agent_hook/` | The hidden `agent-hook` subcommand that Claude's status line and SessionStart hook run, as this build's own pinned copy under `~/.chimaera/builds/<build id>/`, so replacing the binary can't break running agents. Its argv shape is load-bearing; `quote.rs`, `http.rs`, `user_line.rs` and `pin.rs` hold the parts ([reference](REFERENCE.md#agent_hookrs)). |
 | `spawn.rs` | PTY session spawn and theme injection; a shell session created with `argv` runs that program in place of the shell (`SpawnKind::Program`) ([reference](REFERENCE.md#spawnrs)). |
 | `git/` | Read-only git: repositories, session tracker, diffs, history. `git/install.rs` says how to get git on a host that has none; a missing git is looked for again on a retry schedule ([reference](REFERENCE.md#git)). |
@@ -48,7 +48,7 @@ A chat session's truth spans several `AppState` locks; keep them coherent ([→]
 
 | Lock | Holds |
 |---|---|
-| `state.chat` | Live driver registry; dead entries stay visible, so presence ≠ alive. |
+| `state.chat` | Live driver registry; dead entries stay visible, so presence ≠ alive, and a sleeping chat is alive with no process (`ChatInfo::has_process`). |
 | `state.agents` | `AgentRecord`: the identity both surfaces share. |
 | `state.chat_recipes` | Respawn recipe per id; removed when the session ends, except a PTY successor keeps it one round trip. |
 | `state.chat_switching` | Ids mid view-switch or startup cleanup; one switch per id; the exit path keys on it. |

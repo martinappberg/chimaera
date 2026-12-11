@@ -102,8 +102,21 @@ export class ModsController {
   }
 
   private onNotice(notice: NativeUiNotice): void {
-    if (notice.type === "ready" || notice.type === "reset") { void this.attach(); return; }
-    if (notice.type === "disconnected") { ++this.generation; this.attached = false; this.clearTrees(); return; }
+    // A lagged stream's reset re-attaches only a process that is there.
+    if (notice.type === "ready" || (notice.type === "reset" && this.transport.ready)) { void this.attach(); return; }
+    if (notice.type === "disconnected" || notice.type === "suspended") { ++this.generation; this.attached = false; this.clearTrees(); }
+    // A sleeping chat's Mods went with its process: hidden, not failed; the
+    // next process's attach brings back what it shows.
+    if (notice.type === "suspended") {
+      this.error = null;
+      this.panes = [];
+      this.shown = null;
+      this.focused = null;
+      this.focusRequested = null;
+      this.statuses = [];
+      if (this.toastTimer) clearTimeout(this.toastTimer);
+      this.toast = null;
+    }
     if (notice.type !== "notification") return;
     const event = notice.payload;
     if (event.type === "control_request") { void this.hostRequest(event); return; }

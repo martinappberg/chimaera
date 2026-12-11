@@ -1276,25 +1276,147 @@ fn hook_command(source_path: &str, key: &str) -> Option<String> {
     Some(command_summary(command))
 }
 
+/// A codex hook's "what it runs" line: the hook list's own `command` (on
+/// `handlerType: "command"` rows since 0.164.0, and the only source for a
+/// hook declared in a `plugin.json` or inline in `config.toml`, which have no
+/// hooks.json to read), else the hooks.json read. Bounded either way: the
+/// list is the agent's output.
+fn codex_hook_command(hook: &Value, source_path: &str, key: &str) -> Option<String> {
+    let summary = match hook
+        .get("command")
+        .and_then(Value::as_str)
+        .filter(|c| !c.trim().is_empty())
+    {
+        Some(command) => command_summary(command),
+        None => hook_command(source_path, key)?,
+    };
+    Some(crate::timeline::cap(&summary, 80))
+}
+
 fn command_summary(command: &str) -> String {
     let words: Vec<&str> = command
         .split(|c: char| c.is_whitespace() || c == ';')
         .map(|w| w.trim_matches(['"', '\'']))
         .filter(|w| !w.is_empty())
         .collect();
-    let is_script = |w: &str| w.ends_with(".sh") || w.ends_with(".py");
-    let base = |w: &'_ str| w.rsplit('/').next().unwrap_or(w).to_string();
+    // A Windows hook runs a `.ps1`, `.cmd` or `.bat` the same way, its path
+    // written with either slash and its extension in any case.
+    let is_script = |w: &str| {
+        let lower = w.to_ascii_lowercase();
+        [".sh", ".py", ".ps1", ".cmd", ".bat"]
+            .iter()
+            .any(|ext| lower.ends_with(ext))
+    };
+    let base = |w: &'_ str| w.rsplit(['/', '\\']).next().unwrap_or(w).to_string();
     if let Some(i) = words.iter().position(|w| is_script(w)) {
         return match words.get(i + 1) {
             // A dispatcher handing off to the real handler: name the handler.
             Some(next) if is_script(next) => base(next),
-            Some(arg) if arg.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') => {
+            Some(arg)
+                if !may_be_secret(arg)
+                    && arg.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') =>
+            {
                 format!("{} {arg}", base(words[i]))
             }
             _ => base(words[i]),
         };
     }
-    crate::timeline::cap(command, 80)
+    // Not a script: the program and its arguments up to the first one that
+    // may carry a credential, without leading `KEY=value` assignments (a hook
+    // inline in config.toml is often `TOKEN=… curl -H "Authorization: …"`).
+    // The program word itself is always shown: a name such as
+    // `update-token` is what runs, not a credential.
+    let mut rest = words.iter().peekable();
+    // PowerShell's `$env:NAME = value` is three words.
+    while let Some(word) = rest.peek() {
+        if is_assignment(word) {
+            rest.next();
+        } else if env_name(word).is_some() {
+            rest.next();
+            if rest.next_if(|w| **w == "=").is_some() {
+                rest.next();
+            }
+        } else {
+            break;
+        }
+    }
+    let Some(program) = rest.next() else {
+        return "command".into();
+    };
+    let mut shown = vec![*program];
+    for word in rest {
+        if may_be_secret(word) {
+            break;
+        }
+        shown.push(word);
+    }
+    crate::timeline::cap(&shown.join(" "), 80)
+}
+
+/// A key-shaped stretch: 20 or more letters and digits in a row, with
+/// both, and no separator inside (hex digests, base64 and `sk_live_…`
+/// bodies have one; hyphenated names and dates do not).
+fn has_opaque_run(word: &str) -> bool {
+    word.split(|c: char| !c.is_ascii_alphanumeric()).any(|run| {
+        run.len() >= 20
+            && run.chars().any(|c| c.is_ascii_digit())
+            && run.chars().any(|c| c.is_ascii_alphabetic())
+    })
+}
+
+/// A shell `NAME=value` word (an environment assignment before a command),
+/// or PowerShell's `$env:NAME=value`.
+fn is_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        let name = env_name(name).unwrap_or(name);
+        !name.is_empty()
+            && !name.starts_with(|c: char| c.is_ascii_digit())
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+/// The `NAME` of a PowerShell `$env:NAME` word, its prefix in any case.
+fn env_name(word: &str) -> Option<&str> {
+    word.get(..5)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("$env:"))
+        .map(|_| &word[5..])
+}
+
+/// A word a hook's summary must not show, nor anything after it: a flag that
+/// takes credentials, a word naming one, a URL with a user part, an
+/// assignment, or a long opaque string (a key or token pasted inline).
+fn may_be_secret(word: &str) -> bool {
+    const FLAGS: [&str; 7] = [
+        "-H",
+        "--header",
+        "-u",
+        "--user",
+        "--password",
+        "--token",
+        "--auth",
+    ];
+    const NAMES: [&str; 8] = [
+        "token",
+        "secret",
+        "passw",
+        "authorization",
+        "bearer",
+        "apikey",
+        "api_key",
+        "api-key",
+    ];
+    // PowerShell parameters, which match in any case: a header table, a
+    // credential object, and an encoded command (base64 of a script that may
+    // hold anything).
+    const POWERSHELL_FLAGS: [&str; 4] = ["-headers", "-credential", "-encodedcommand", "-enc"];
+    let lower = word.to_ascii_lowercase();
+    let flag = word.split('=').next().unwrap_or(word);
+    FLAGS.contains(&flag)
+        || POWERSHELL_FLAGS.contains(&lower.as_str())
+        || NAMES.iter().any(|n| lower.contains(n))
+        || (word.contains("://") && word.contains('@'))
+        || is_assignment(word)
+        || (!word.starts_with(['/', '.', '~', '$']) && has_opaque_run(word))
 }
 
 fn codex_hooks(raw: &Value) -> Vec<Value> {
@@ -1323,7 +1445,7 @@ fn codex_hooks(raw: &Value) -> Vec<Value> {
                         "source": h.get("source"),
                         "trust": h.get("trustStatus"),
                         "hash": h.get("currentHash"),
-                        "command": hook_command(source, key),
+                        "command": codex_hook_command(h, source, key),
                     });
                     // No matcher = fires always; absent, never a JSON null.
                     if let Some(m) = h.get("matcher").and_then(Value::as_str) {
@@ -2671,7 +2793,119 @@ mod tests {
             "a dispatcher names its handler"
         );
         assert_eq!(command_summary("echo hi"), "echo hi");
+    }
+
+    /// A hook's line never shows what may be a credential (from a
+    /// hooks.json or inline in config.toml alike): leading assignments go,
+    /// and the words stop at a credential flag, name, user URL or opaque
+    /// key; with nothing left, only "command".
+    #[test]
+    fn hook_commands_never_show_credentials() {
+        let cases = [
+            (
+                r#"TOKEN=abc123 curl -H "Authorization: Bearer x" https://h/x"#,
+                "curl",
+            ),
+            (
+                "curl -s https://example.org/hook -u alice:pw",
+                "curl -s https://example.org/hook",
+            ),
+            ("curl https://bob:pw@example.org/x", "curl"),
+            ("notify --token=abc", "notify"),
+            ("send sk_live_1234567890abcdefGHIJ now", "send"),
+            ("A=1 B=2 logger done", "logger done"),
+            ("SECRET=x", "command"),
+            ("run.sh 0123456789abcdef0123456789abcdef", "run.sh"),
+            // The forms a Windows hook takes: PowerShell's environment
+            // assignments, its parameters in any case, cmd, backslash paths.
+            (
+                "$env:API_TOKEN='abc123'; Invoke-RestMethod https://h/x",
+                "Invoke-RestMethod https://h/x",
+            ),
+            ("$Env:KEY = 'v'; notify done", "notify done"),
+            (
+                "powershell -NoProfile -EncodedCommand SQBFAFgAIAAoAGkAdwByACkA",
+                "powershell -NoProfile",
+            ),
+            ("pwsh -enc SQBFAFgA", "pwsh"),
+            (
+                "Invoke-WebRequest -Uri https://h/x -Headers @{a=1}",
+                "Invoke-WebRequest -Uri https://h/x",
+            ),
+            ("Send-Alert -Credential $c", "Send-Alert"),
+            ("notify -Token abc", "notify"),
+            (
+                r#""C:/Program Files/Tool/tool.exe" --token=abc"#,
+                "C:/Program Files/Tool/tool.exe",
+            ),
+            (
+                r"pwsh -NoProfile -File C:\hooks\guard.PS1 check",
+                "guard.PS1 check",
+            ),
+            (r"cmd /d /c C:\hooks\notify.cmd", "notify.cmd"),
+        ];
+        for (command, shown) in cases {
+            assert_eq!(command_summary(command), shown, "{command}");
+        }
+        assert_eq!(command_summary("make lint"), "make lint");
+        // Ordinary commands keep their words: a program named after a
+        // credential word is still the program, `-p` is not a credential
+        // flag, and hyphenated names and dates are not keys.
+        for shown in [
+            "mkdir -p dir",
+            "update-token --check",
+            "~/bin/tokenizer run",
+            "apikey-check",
+            "deploy release-2024-12-10-build",
+        ] {
+            assert_eq!(command_summary(shown), shown);
+        }
+        assert_eq!(
+            command_summary("deploy https://h/x?key=0123456789abcdefABCDEF01"),
+            "deploy",
+            "a key in a URL is still hidden"
+        );
+        assert_eq!(
+            command_summary("/usr/local/bin/python3.12 -m tool2024x"),
+            "/usr/local/bin/python3.12 -m tool2024x",
+            "a path is not a key"
+        );
         assert_eq!(pascal("post_tool_use"), "PostToolUse");
+    }
+
+    /// A hook declared inline in config.toml (or in a plugin.json) has no
+    /// hooks.json behind its key; the list's own `command` names it (codex
+    /// 0.176.0, `handlerType: "command"`). Without one, the file read stays.
+    #[test]
+    fn codex_hooks_take_the_listed_command_first() {
+        let raw = json!({"hooks": {"hooks": [
+            {
+                "key": "/nowhere/config.toml:user_prompt_submit:0:0",
+                "eventName": "userPromptSubmit",
+                "handlerType": "command",
+                "command": "\"$HOME/hooks/guard.sh\" check",
+                "sourcePath": "/nowhere/config.toml",
+                "source": "user",
+            },
+            {
+                "key": "/nowhere/hooks.json:stop:0:0",
+                "eventName": "stop",
+                "handlerType": "mcpTool",
+                "sourcePath": "/nowhere/hooks.json",
+            },
+            {
+                "key": "/nowhere/config.toml:stop:0:1",
+                "eventName": "stop",
+                "handlerType": "command",
+                "command": "x".repeat(4096),
+                "sourcePath": "/nowhere/config.toml",
+            },
+        ]}});
+        let hooks = codex_hooks(&raw);
+        assert_eq!(hooks[0]["command"], "guard.sh check");
+        assert_eq!(hooks[0]["event"], "UserPromptSubmit");
+        assert_eq!(hooks[1]["command"], Value::Null, "no command, no file");
+        assert!(hooks[2]["command"].as_str().unwrap().len() <= 80);
     }
 
     #[test]

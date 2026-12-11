@@ -179,8 +179,7 @@ pub(crate) async fn put_mastermind(
     if !crate::comms::enabled(&state) {
         return err(
             StatusCode::CONFLICT,
-            "agent communication is off (Settings → Agents) — the Mastermind is part of it"
-                .to_string(),
+            "agent communication is off (Settings → Agents) — kai is part of it".to_string(),
         );
     }
     // Retired unless switched on: a session spawned now would hold the
@@ -189,14 +188,13 @@ pub(crate) async fn put_mastermind(
     if !crate::workspaces::mastermind_enabled(&state) {
         return err(
             StatusCode::CONFLICT,
-            "the Mastermind is switched off (mastermind.enabled) — turn it on in Settings first"
-                .to_string(),
+            "kai is switched off (mastermind.enabled) — turn it on in Settings first".to_string(),
         );
     }
     let Some(_guard) = MastermindSwitchGuard::acquire(&state, &id) else {
         return err(
             StatusCode::CONFLICT,
-            "a Mastermind change is already in flight for this workspace — try again".to_string(),
+            "a change to kai is already in flight for this workspace — try again".to_string(),
         );
     };
     let Some(workspace) = crate::lock(&state.workspaces).get(&id) else {
@@ -235,7 +233,7 @@ pub(crate) async fn put_mastermind(
         return err(
             StatusCode::BAD_REQUEST,
             format!(
-                "the Mastermind needs a structured chat driver; {} has none",
+                "kai needs a structured chat driver; {} has none",
                 body.agent
             ),
         );
@@ -359,7 +357,7 @@ pub(crate) async fn delete_mastermind(
     let Some(_guard) = MastermindSwitchGuard::acquire(&state, &id) else {
         return (
             StatusCode::CONFLICT,
-            Json(json!({"error": "a Mastermind change is already in flight for this workspace — try again"})),
+            Json(json!({"error": "a change to kai is already in flight for this workspace — try again"})),
         )
             .into_response();
     };
@@ -433,7 +431,7 @@ async fn retire_mastermind_session(state: &Arc<AppState>, session_id: &str) {
     crate::lock(&state.session_workspaces).remove(session_id);
     crate::lock(&state.chat_recipes).remove(session_id);
     if let Some(info) = state.chat.get(session_id) {
-        if info.alive {
+        if info.has_process() {
             state.chat.kill(session_id);
         } else {
             state.chat.remove(session_id);
@@ -473,9 +471,7 @@ pub(crate) async fn delete_workspace(
     let Some(_guard) = MastermindSwitchGuard::acquire(&state, &id) else {
         return (
             StatusCode::CONFLICT,
-            Json(
-                json!({"error": "a Mastermind change is in flight for this workspace — try again"}),
-            ),
+            Json(json!({"error": "a change to kai is in flight for this workspace — try again"})),
         )
             .into_response();
     };

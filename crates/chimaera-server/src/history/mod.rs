@@ -1510,7 +1510,7 @@ pub(crate) fn observe_hook(
     }
     // A chat's turns are the protocol's (`observe_chat`); hooks under
     // stream-json miss them.
-    if matches!(event, "Stop" | "StopFailure" | "SessionEnd") && !is_chat {
+    if matches!(event, "Stop" | "StopFailure" | "Interrupt" | "SessionEnd") && !is_chat {
         l.turn_at = None;
     }
     if let Some(path) = touched {
@@ -1606,7 +1606,7 @@ pub(crate) fn observe_exit(state: &AppState, sid: &str, exit: &chimaera_agent::d
     let failed = match exit {
         DriverExit::ProtocolError(_) | DriverExit::HandshakeFailed { .. } => true,
         DriverExit::Clean(Some(code)) => *code != 0,
-        DriverExit::Clean(None) | DriverExit::Killed => false,
+        DriverExit::Clean(None) | DriverExit::Killed | DriverExit::Slept => false,
     };
     if failed {
         if let Some(l) = crate::lock(&state.history.live).get_mut(sid) {

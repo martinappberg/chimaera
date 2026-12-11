@@ -1757,7 +1757,26 @@
       blocks.push({ type: "image", media_type: img.media_type, data: img.data });
     }
     if (blocks.length === 0) return false;
-    return socket.send({ type: afterTurn ? "send_after_turn" : "send", blocks });
+    if (!socket.send({ type: afterTurn ? "send_after_turn" : "send", blocks })) return false;
+    // A sleeping chat holds the message for the process it now starts; it
+    // shows as sent meanwhile.
+    store.holdSleepSend(text, blocks.filter((b) => b.type === "image").length, session.asleep === true);
+    store.markWakeAsked();
+    return true;
+  }
+
+  /** At most one `wake` this often while the chat is awake: there it only
+   *  counts as activity, so the chat is not put to sleep under the user. */
+  const WAKE_EVERY_MS = 30_000;
+  let lastWakeAt = 0;
+  /** The user is writing: a sleeping chat starts its process now, so it is
+   *  ready by the time they send. Once per sleep. */
+  function wakeForTyping(): void {
+    const now = Date.now();
+    if (store.asleep ? store.resuming : now - lastWakeAt < WAKE_EVERY_MS) return;
+    if (!socket.send({ type: "wake" })) return;
+    lastWakeAt = now;
+    store.markWakeAsked();
   }
 
   /** A thread's reply, sent to the conversation it was started from. The
@@ -2667,8 +2686,8 @@
     const next = !thinkingOn;
     store.setThinking(next);
     if (!sendCommand({ type: "set_thinking", enabled: next }, "thinking change not sent")) {
-      // Keep the user's preference, but mark it unsynchronized so the existing
-      // connected-effect retries it on the next ready frame.
+      // Keep the user's preference, but mark it unsynchronized so the push
+      // effect retries it once the next connection has caught up.
       store.markThinkingPending();
     }
   }
@@ -2679,7 +2698,10 @@
   // re-syncs, and is marked only once the send actually leaves so an
   // undelivered push retries instead of stranding the chip out of sync.
   $effect(() => {
-    if (!hasThinking || !store.connected || store.thinkingPushed) return;
+    // Only once replay reaches the head: a fork's copied history carries the
+    // source agent's controls, and pushing on them mid-replay reached an
+    // agent without the switch as "does not support that chat control".
+    if (!hasThinking || !store.caughtUp || store.thinkingPushed) return;
     if (socket.send({ type: "set_thinking", enabled: thinkingOn })) {
       store.markThinkingPushed();
     }
@@ -3916,7 +3938,7 @@
               {:else if block.origin === "restart"}
                 <span class="origin auto" title="chimaera sent this itself: the daemon restarted while this chat had work running, so it asked the resumed agent to pick that work back up (setting: Pick Up Interrupted Work After a Restart)">sent by chimaera after a restart</span>
               {:else if block.origin === "worker"}
-                <span class="origin auto" title="a worker in this workspace sent this to the Mastermind (before agent communication); chimaera delivered it because the Mastermind acts on its own (auto)">from a worker</span>
+                <span class="origin auto" title="a worker in this workspace sent this to kai (before agent communication); chimaera delivered it because kai acts on its own (auto)">from a worker</span>
               {/if}
               {#if unsavedImages(block) !== ""}
                 <span class="attach">{unsavedImages(block)}</span>
@@ -4157,6 +4179,35 @@
          page with newer transcript rows omitted in between. Page forward or
          jump first, so chronology remains visually honest. -->
     {#if !visible || atLiveEdge}
+    <!-- Sent to a sleeping chat: drawn as the delivered message its echo
+         replaces in place once the woken process reads it; after a failed
+         wake, as an undelivered send. -->
+    {#each store.sleepSends as send (send.key)}
+      <div class="msg user" class:pending-msg={send.dropped} class:dropped={send.dropped}>
+        {#if send.text.length > 0}
+          <div class="bubble-row">
+            <div class="bubble">
+              <UserFold>
+                <UserText {terminals} {onOpenTerminal}
+                  text={send.text}
+                  onOpenPath={openProsePath}
+                  resolvePaths={prosePaths}
+                  openQuestions={store.openQuestions}
+                />
+              </UserFold>
+            </div>
+          </div>
+        {/if}
+        {#if send.dropped}
+          <span class="delivery dropped">not delivered</span>
+        {/if}
+        {#if send.attachments > 0}
+          <span class="bubble-meta">
+            <span class="attach">{unsavedImages({ attachments: send.attachments, attachmentPaths: [] })}</span>
+          </span>
+        {/if}
+      </div>
+    {/each}
     {#each pinnedPermissions as request (request.requestId)}
       {#if request.plan !== null}
         <PlanApprovalCard
@@ -4220,6 +4271,15 @@
           </span>
         {/if}
       </div>
+    {:else if store.resuming}
+      <!-- A sleeping chat's process starting: the thinking line's place, the
+           transcript untouched. -->
+      <div class="status-row" aria-live={visible ? "polite" : "off"}>
+        <span class="status-spark">
+          <SessionGlyph kind="agent" {agentKind} size={12} state="alive" />
+        </span>
+        <span class="status-label">{store.startupDetail ?? "Resuming…"}</span>
+      </div>
     {/if}
 
     {#if limitCard !== null && !signInRequested && !liveSignIn}
@@ -4245,7 +4305,7 @@
       <div class="notice error runtime-error">
         <strong>{enterpriseMcpConflict ? "Claude Code requires your organization’s MCP configuration" : "Codex couldn’t start the required Chimaera MCP server"}</strong>
         {#if mastermindNeedsMcp}
-          <p>Mastermind needs Chimaera’s MCP tools. Restore access to them, or reset this Mastermind and choose another provider.</p>
+          <p>kai needs Chimaera’s MCP tools. Restore access to them, or reset kai and choose another provider.</p>
         {:else}
           <p>Retry with Chimaera’s MCP tools turned off for {agentName} on this host. The agent still uses its own MCP configuration.</p>
         {/if}
@@ -4667,6 +4727,7 @@
     {onSubmit}
     {voiceTerms}
     onDraftState={(active) => (composerEngaged = active)}
+    onIntent={wakeForTyping}
     onQuoteTags={(quotes) => (draftQuotes = quotes)}
     onInterrupt={interrupt}
     {stopConfirm}

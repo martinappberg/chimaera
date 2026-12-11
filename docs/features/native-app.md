@@ -208,6 +208,11 @@ app-build` (never the root `cargo`).
   during startup) it opens Home. A repeated launch focuses the most recent on-screen window the same way. Minimized
   windows are never mass-restored.
 
+## Mailed codes stay out of text fields (macOS)
+
+- **What & when.** macOS offers a code that just arrived in Mail or Messages ("Fill code … From Mail") over whatever text field an app has focused; in Chimaera that was the chat composer, reply boxes and search. The bundle's `Info.plist` sets `NSAutoFillRequiresTextContentTypeForOneTimeCodeOnMac`, so only a field marked `autocomplete="one-time-code"` gets the offer. The two fields that can ask for a texted or mailed code are marked so when their prompt does not name a password: the SSH sign-in prompt (a Duo "Passcode or option" question, whose SMS passcode Messages can relay) and a plugin sign-in's secret question (`shared/codeField.ts::secretAutocomplete`). `autocomplete="off"` on a field does not stop the offer; only this key does.
+- **Where it lives.** `crates/chimaera-app/Info.plist` (pinned by `the_bundle_offers_mailed_codes_only_to_code_fields` in `shell.rs`); the code fields are `web-ui/src/lib/workspace/AskpassModal.svelte` and `web-ui/src/lib/plugins/ui/SigninNode.svelte`; `.claude/skills/develop/run-app-isolated.sh` copies it into the dev bundle. A browser tab is the browser's own business.
+
 ## Window names in Mission Control (macOS)
 
 - **What & when.** While Mission Control or App Exposé shows every window as a thumbnail, each workspace's main window shows its name large: the chimaera mark on an app tile, the workspace name sized to fit one line, a host pill for a remote window (so the same project on two hosts reads apart), and a Dock-style badge on the tile when chats in that window wait on the person. Torn-off windows and Home show nothing. It appears at once and fades out as Mission Control zooms back.
@@ -543,10 +548,16 @@ design record [windows-wsl-plan.md](../design/windows-wsl-plan.md) is superseded
   Code finds one, else PowerShell with Claude Code's own arguments; `cmd.exe` otherwise), with your
   command read from a file, so no quoting rule touches it. It is stopped, with its whole process
   tree, after 30 s.
+- **A stopped Claude terminal.** Esc in a Claude Code 2.1.335 or later terminal marks the turn
+  finished, as on macOS and Linux. The hook that reports it is a web request, not a command, so
+  it works the same with or without Git Bash.
 - **Codex's sandbox.** Codex on Windows needs a one-time sandbox setup, which Settings → Agents
   runs; until it has run, a Codex chat's commands run unsandboxed, each one approved first (by
   Auto review's reviewer). Details: [agents](agents.md#command-sandboxes-on-windows),
   [chat mode](chat-mode.md).
+- **Sleeping chats.** An idle chat's agent stops with its whole process tree and starts again on
+  the next message, as on macOS and Linux; an Antigravity chat sleeps only when asked
+  ([sleeping chats](lifecycle-and-persistence.md#sleeping-chats)).
 
 ### Remote hosts
 

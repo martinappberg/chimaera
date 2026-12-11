@@ -94,8 +94,9 @@ providers' native boundaries are verified. See [integration design](../agent-gui
   visible stop button's tooltip). ACP providers queue both send forms for the next turn, with one
   exception: an Antigravity chat served by the CLI's own server (`agy acp`) reads a message sent
   mid-turn inside the running turn (a second prompt steers it; one sent while an approval or
-  question is open waits for the turn to end, since agy refuses a prompt then). Grok, Cursor and Antigravity's standalone
-  server have no mid-turn input. `socket.send` returns `false` when the socket isn't OPEN, so the
+  question is open waits for the turn to end, since agy refuses a prompt then). Grok, Cursor and
+  Antigravity's standalone server have no mid-turn input (Grok's `_x.ai/interject` is built in the
+  driver and stays off until its unprobed cases run live). `socket.send` returns `false` when the socket isn't OPEN, so the
   draft is only cleared on an accepted send — a message during a reconnect window is preserved, not
   lost; reconnect replays the daemon-owned state.
 - **Delivery honesty + pending stack.** A waiting message is not a history block yet — it sits in a
@@ -203,7 +204,9 @@ providers' native boundaries are verified. See [integration design](../agent-gui
   command arguments are completable too (`/model`, `/mode`, `/effort`, `/ultracode`). Path
   fragments such as `src/skill` are not command boundaries, and an unmatched slash token remains
   ordinary text.
-  Codex's cwd-scoped `skills/list` inventory becomes bounded `/skill-name` rows. Sending prose
+  Codex's cwd-scoped `skills/list` inventory becomes bounded `/skill-name` rows, listed again
+  when Codex announces `skills/changed` (its plugin skills finish loading after start), so a
+  slow start no longer leaves them out (PROTOCOL.md Pass 85). Sending prose
   containing an exact skill token preserves the visible text and adds Codex's native
   `{type:"skill", name, path}` input block; Claude continues to execute its advertised commands as
   text. Skill invocations are de-duplicated and capped at eight per send.
@@ -328,8 +331,9 @@ providers' native boundaries are verified. See [integration design](../agent-gui
   `--dangerously-skip-permissions` and resumes the same conversation (between turns if mid-turn);
   Cursor (`cursor-agent acp`) relaunches in place with `--force` and resumes the same conversation;
   Grok Build advertises no modes over ACP, so Chimaera offers Normal and **Full access**, switched
-  with Grok's own `/always-approve on|off` (between turns: a pick made mid-turn applies when the
-  turn ends). First pick of **Full access** asks for confirmation in `ConfirmDialog`, `Shift+Tab`
+  on the open session with `session/resume {_meta.yoloMode}` at once, mid-turn too; a reopened chat
+  states its saved mode the same way, so it never runs on what Grok kept (a Grok without that
+  method falls back to its `/always-approve on|off` prompt, between turns). First pick of **Full access** asks for confirmation in `ConfirmDialog`, `Shift+Tab`
   cycling skips it (stepping out if currently active), Masterminds keep their own ask/auto mode, and
   no-prompt modes stay conversation-only (surviving resume/restart/relaunch, never saved as new-chat
   defaults in `prefs.json`). Plan is not offered on Grok yet: Grok asks the client to approve the plan in a request
@@ -943,7 +947,11 @@ unused week reads 0%); an
   project shared / this session, persisted in localStorage). An ACP agent's MCP tool ask that
   offers no "always" option of its own (`agy acp` sends only Allow and Deny) gets "Allow for this
   session": that tool's open cards are answered, and it then runs without a card until the chat's
-  agent process ends (`SESSION_ALLOW_OPTION` in `acp.rs`). The card captures focus on arrival —
+  agent process ends (`SESSION_ALLOW_OPTION` in `acp.rs`). A Codex MCP tool ask that offers a
+  session grant (`_meta.persist` lists "session") gets the same "Allow for this session" for that
+  one tool (another tool of the same server still asks), kept for the chat's session like a
+  command allowed for the session, also across a sleep and wake; Codex's "always" (it writes `config.toml`) is
+  never offered (PROTOCOL.md Pass 85). The card captures focus on arrival —
   unless you are typing (a draft in the composer, a terminal or editor in another pane), so a
   keystroke meant for those never answers a prompt (`promptFocus.ts`; question cards too);
   Enter = allow once, Esc = deny (or closes the feedback row first when it's open), and the two
@@ -1450,7 +1458,11 @@ unused week reads 0%); an
   boundary the native API cannot represent exactly, or a source with no reusable native id — copies
   the normalized visible Chimaera prefix and installs a bounded vendor-neutral transcript as quiet
   system/developer context for Claude/Codex. ACP attaches it to the first real user prompt,
-  without an initialization turn. Copies include messages/tool results but not image bytes,
+  without an initialization turn. Antigravity reads only 192,000 bytes of a prompt and cuts the rest
+  off the end, so there the copy is fitted beside the user's words when they send, leaving out whole
+  rows from the middle (`acp.rs` `prompt_text_cap`, `model.rs` `fit_fork_context`). While a fork's
+  view replays the copied history it sends no setting to the new agent: the copy carries the source
+  agent's controls, not the destination's. Copies include messages/tool results but not image bytes,
   private reasoning or running tasks. The new journal retains the full copied visible prefix; only the
   model-facing handoff is head/tail capped. Neither path rolls files back, kills the source process,
   truncates its journal, or asks the destination agent to speak before the user sends something.

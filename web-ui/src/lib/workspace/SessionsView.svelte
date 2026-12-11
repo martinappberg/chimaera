@@ -173,7 +173,7 @@
 
   /** A name for a session id: live names first, then what the records say. */
   function nameOf(id: string): string | undefined {
-    if (id === dash.mastermind?.session_id) return "the Mastermind";
+    if (id === dash.mastermind?.session_id) return "kai";
     const live = names.get(id) ?? sessions.get(id)?.display_name ?? undefined;
     if (live) return live;
     const rec = records.find((r) => r.id === id);
@@ -186,7 +186,7 @@
       case "you":
         return null;
       case "mastermind":
-        return "by Mastermind";
+        return "by kai";
       case "restart":
         return "after restart";
       default:
@@ -271,7 +271,7 @@
 
   function actor(a: HistoryAct): string {
     if (a.by === "you") return "You";
-    if (MASTERMIND_ACTS.has(a.act)) return "The Mastermind";
+    if (MASTERMIND_ACTS.has(a.act)) return "kai";
     return nameOf(a.by) ?? a.by;
   }
 </script>
@@ -279,7 +279,7 @@
 <div class="sessions">
   <div class="inner">
     <header class="head">
-      <h1>{showActs ? "Mastermind actions" : "All sessions"}</h1>
+      <h1>{showActs ? "kai actions" : "All sessions"}</h1>
       {#if !showActs && !showArchived}
         <input class="search" type="search" placeholder="Search" bind:value={query} aria-label="search titles and first prompts" />
       {/if}
@@ -420,7 +420,7 @@
           <button class="link" disabled={loading} onclick={() => void load(false)}>{loading ? "loading…" : "Older sessions"}</button>
         {/if}
         {#if acts.length > 0}
-          <button class="link" onclick={() => (showActs = true)}>Mastermind actions</button>
+          <button class="link" onclick={() => (showActs = true)}>kai actions</button>
         {/if}
         {#if error !== null}<span class="err">{error}</span>{/if}
       </div>

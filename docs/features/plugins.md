@@ -1073,7 +1073,8 @@ A 0.3 plugin may ship its own HTML/JS page for a drawing area (a `web` node), an
   in the plugin's own view, where the plugin placed a `signin` node for that job, under a
   heading that always names the program and says the plugin runs it ("ssh, run by this
   plugin, asks you to sign in"; the plugin's own label sits beside it, never in its place):
-  the question's text, a masked field and **Submit** / **Cancel** (for a host key or another
+  the question's text, a masked field (one that takes a code macOS offers from Mail or
+  Messages when the question names no password) and **Submit** / **Cancel** (for a host key or another
   yes/no question, the text unmasked and **Yes** / **No**; a notice, **OK**). Focus moves to
   the field when the question appears, unless you are typing elsewhere (a terminal, an
   editor); Enter submits. Chimaera hands your answer to the program and keeps it off every
@@ -1304,8 +1305,9 @@ is supported. Unknown enablement blocks setup rather than claiming the package i
 - **What & when.** Codex runs no plugin hook until the user trusts it — a real security
   boundary. Chimaera removes the trip to codex's `/hooks`, never the decision.
 - **How it's used.** The attach sheet's step 2 lists each of the plugin's codex hooks in plain
-  words — event, matcher, what it runs (the script from the plugin's own `hooks.json`; a
-  dispatcher is named by its handler), with a warning on mycelium's Stop hook ("can keep a turn
+  words — event, matcher, what it runs (the command Codex lists for the hook, else the script
+  from the plugin's own `hooks.json`; a dispatcher is named by its handler; leading `KEY=value`
+  words and everything from a credential-looking argument on are left out; on Windows also PowerShell's `$env:NAME=value`, its `-Headers`, `-Credential` and `-EncodedCommand`, and a `.ps1`, `.cmd` or `.bat` script is named like a `.sh` one), with a warning on mycelium's Stop hook ("can keep a turn
   going until .living/ is updated"). Trusting posts exactly the `{key, hash}` pairs shown.
 - **Where it lives.** `agent_probe::trust_hooks` → `POST /workspaces/{id}/plugins/{pid}/trust-hooks`.
 - **Key behaviors.** Re-lists `hooks/list` first and writes only hooks whose `pluginId` is this

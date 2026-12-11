@@ -425,7 +425,7 @@ pub(crate) async fn spawn_session(
                 polled.as_deref(),
                 None,  // fresh session: cwd_current is the spawn cwd
                 None,  // no exec in flight
-                false, // a fresh PTY spawn is never a bound Mastermind
+                false, // a fresh PTY spawn is never a bound kai
             );
             let flavor = shell_program
                 .as_ref()

@@ -48,9 +48,9 @@ use crate::model::{
 use crate::model::{RemoteControlSnapshot, RemoteControlState};
 use crate::ndjson::{JsonlChild, JsonlSink, JsonlStream};
 
-/// CLI version these frame shapes were verified against (2026-11-04, the
-/// Claude part of chat-smoke + chat-mods-smoke; PROTOCOL.md Pass 59).
-pub const TESTED_CLAUDE_VERSION: &str = "2.1.332";
+/// CLI version these frame shapes were verified against (2026-12-10, the
+/// Claude part of chat-smoke; PROTOCOL.md Pass 85).
+pub const TESTED_CLAUDE_VERSION: &str = "2.1.341";
 
 /// The environment variable that lowers Claude Code's auto-compact
 /// threshold to a percentage of its window (PROTOCOL.md Pass 55). Chimaera
@@ -206,12 +206,20 @@ fn queued_message_frame(uuid: &str, content: Value, priority: &str, requeue: boo
     frame
 }
 
+/// Built-in catalog rows only a server-launched session can run ("server-
+/// launched sessions only", "workflow_launch event sessions only"; listed
+/// since at least 2.1.332, Pass 85): a person typing them gets nothing.
+const CLAUDE_INTERNAL_COMMANDS: [&str; 2] = ["__remote-workflow", "workflow-launch-exec"];
+
 /// The composer catalog from the CLI's command list: the `initialize`
 /// response's `commands`, or a later `system/commands_changed` push, which
 /// replaces it. Names are kept whole or dropped (a cut name would invoke
 /// something else; one with a control character is not a name, and an MCP
 /// server chooses its prompts' and skills' names), duplicates fold
-/// case-insensitively, and the rows are bounded by [`cap_slash_catalog`].
+/// case-insensitively, the server-launch-only rows are left out, and the
+/// rows are bounded by [`cap_slash_catalog`]. The row's `menuDescription`
+/// (2.1.341: one short line written for a menu) is preferred over its
+/// `description`, which for a skill is the model-facing trigger text.
 fn claude_slash_commands(list: &Value) -> Vec<SlashCommand> {
     let mut seen = HashSet::new();
     cap_slash_catalog(list.as_array().into_iter().flatten().filter_map(|c| {
@@ -219,14 +227,20 @@ fn claude_slash_commands(list: &Value) -> Vec<SlashCommand> {
         if name.is_empty()
             || name.len() > SLASH_NAME_MAX
             || name.chars().any(char::is_control)
+            || (c["builtin"] == json!(true) && CLAUDE_INTERNAL_COMMANDS.contains(&name))
             || !seen.insert(name.to_ascii_lowercase())
         {
             return None;
         }
+        let description = c["menuDescription"]
+            .as_str()
+            .filter(|d| !d.trim().is_empty())
+            .or_else(|| c["description"].as_str())
+            .unwrap_or_default();
         Some(SlashCommand {
             name: name.to_string(),
             description: truncate_label(
-                c["description"].as_str().unwrap_or_default(),
+                description,
                 SLASH_DESCRIPTION_MAX.saturating_sub('…'.len_utf8()),
             ),
             skill_path: None,
@@ -352,6 +366,12 @@ const STOP_FOR_MESSAGES_MAX: usize = 8;
 /// scheduled task, a CronCreate job among them).
 const WAKEUP_SOURCE_CAPABILITY: &str = "lifecycle_wakeup_source_v1";
 
+/// The `system/init` capability of a CLI (2.1.341) whose `command_lifecycle
+/// cancelled` frame may carry `idle: true`: "as this frame is written, no
+/// turn is under way and nothing that would start one is queued, held or
+/// taken, so no result frame is owed".
+const LIFECYCLE_IDLE_CAPABILITY: &str = "lifecycle_idle_v1";
+
 fn control_request_frame(id: &str, request: Value) -> Value {
     json!({
         "type": "control_request",
@@ -363,19 +383,26 @@ fn control_request_frame(id: &str, request: Value) -> Value {
 /// One construction site for a wire-adopted background task. There is exactly
 /// ONE adopt path — `background_tasks_changed` — because only that frame can
 /// tell a backgrounded task from a foreground one (see
-/// [`ClaudeMapper::on_background_started`]). `now` is the driver's first sight
-/// — the wire carries no start time, and the stamp is journaled so replayed
-/// ages stay truthful. The description falls back to the lane name so a tray
-/// row is never blank.
+/// [`ClaudeMapper::on_background_started`]). The start is the entry's
+/// `start_time` (epoch ms, 2.1.341, Pass 85) when it carries one, so a task
+/// first seen late (a reattach, a straggler set) keeps its real age; else
+/// `now`, the driver's first sight. Never later than `now`: a skewed or
+/// hostile value cannot show a negative age. The stamp is journaled so
+/// replayed ages stay truthful. The description falls back to the lane name
+/// so a tray row is never blank.
 fn background_task_from_wire(t: &Value, now: u64) -> Option<BackgroundTask> {
     let id = t["task_id"].as_str().filter(|id| !id.is_empty())?;
     let task_type = t["task_type"].as_str().unwrap_or("unknown");
+    let started_at_ms = t["start_time"]
+        .as_u64()
+        .filter(|&start| start > 0)
+        .map_or(now, |start| start.min(now));
     Some(BackgroundTask {
         id: id.to_string(),
         task_type: truncate_label(task_type, BG_LABEL_MAX),
         description: truncate_label(t["description"].as_str().unwrap_or(task_type), BG_LABEL_MAX),
         status: "running".into(),
-        started_at_ms: now,
+        started_at_ms,
         // Always None on today's wire: only task_started carries these, and
         // it no longer constructs. Parsed anyway because the wire is pinned,
         // not trusted — if a set change ever starts carrying them we take
@@ -735,6 +762,7 @@ impl Driver for ClaudeDriver {
         // first turn, and the header chip must not claim the catalog default
         // until then when a remembered `--model` was passed.
         mapper.model = spec.initial_model.clone();
+        mapper.grants = spec.session_grants.clone();
         // What `--resume` restored (the manager journaled the same at spawn).
         mapper
             .schedule
@@ -771,6 +799,11 @@ impl Driver for ClaudeDriver {
         // the remembered effort second would undo it.
         if spec.initial_ultracode {
             initial.push(mapper.on_command(AgentCommand::SetUltracode { enabled: true }));
+        }
+        // What the user allowed for this session before its last process
+        // was stopped: the CLI keeps such rules in memory only.
+        if let Some(step) = mapper.restore_session_grants() {
+            initial.push(step);
         }
         mapper.bootstrapping = false;
         // Remote Control at start — the embedder's standing choice, honored
@@ -1324,7 +1357,12 @@ struct ClaudeMapper {
     /// [`WAKEUP_SOURCE_CAPABILITY`]: then a self-opened turn's `started`
     /// names its scheduler fire, and one that names none was not a fire.
     wakeup_source_capable: bool,
+    /// Whether the latest `system/init` advertised [`LIFECYCLE_IDLE_CAPABILITY`]:
+    /// then a `cancelled` frame with `idle: true` says no result is owed.
+    lifecycle_idle_capable: bool,
     next_ctl: u64,
+    /// The session's "for this session" grants (`SpawnSpec.session_grants`).
+    grants: crate::driver::SessionGrants,
 }
 
 impl ClaudeMapper {
@@ -1467,6 +1505,7 @@ impl ClaudeMapper {
             goal: Default::default(),
             cli_turn: None,
             wakeup_source_capable: false,
+            lifecycle_idle_capable: false,
             requeue_capable: false,
             requeue_armed: HashSet::new(),
             held_cancels: HashSet::new(),
@@ -1474,6 +1513,7 @@ impl ClaudeMapper {
             turn_messages: Vec::new(),
             unread_opener: None,
             next_ctl: 0,
+            grants: Default::default(),
         }
     }
 
@@ -1947,6 +1987,7 @@ impl ClaudeMapper {
                 self.native_queue = Some(native);
                 self.send_now_capable = advertises(SEND_NOW_CAPABILITY);
                 self.wakeup_source_capable = advertises(WAKEUP_SOURCE_CAPABILITY);
+                self.lifecycle_idle_capable = advertises(LIFECYCLE_IDLE_CAPABILITY);
                 self.requeue_capable = advertises(REQUEUE_CAPABILITY);
                 if native {
                     // Sent before this first init could say which kind of CLI
@@ -4602,8 +4643,43 @@ impl ClaudeMapper {
     /// commands) are ignored, as is a `cancelled` after `started`: that
     /// message was read before its turn was cut. A message written with
     /// `requeue_if_interrupted_within_ms` is held as [`Taken`] at `started`
-    /// until a Stop can no longer put it back (2.1.310).
+    /// until a Stop can no longer put it back (2.1.310). A `cancelled` frame
+    /// that says the CLI is idle then settles a turn still open here
+    /// ([`Self::settle_idle_cancel`]).
     fn on_command_lifecycle(&mut self, frame: &Value, step: &mut DriverStep) {
+        self.track_command_lifecycle(frame, step);
+        if frame["state"] == "cancelled" && frame["idle"] == json!(true) {
+            self.settle_idle_cancel(frame, step);
+        }
+    }
+
+    /// The backstop `lifecycle_idle_v1` allows (2.1.341, Pass 85): a
+    /// `cancelled` frame with `idle: true` is written when no turn is under
+    /// way and no result is owed, so a turn still open here would wait for a
+    /// result that never comes. It ends now, as the interrupt watchdog ends
+    /// one. Every result is written before the frame, so a turn its result
+    /// already ended is closed and nothing happens twice. A message of ours
+    /// the CLI has not reported reading (`unread_opener`, an idle send) may
+    /// have been written after the frame was: its turn is kept.
+    fn settle_idle_cancel(&mut self, frame: &Value, step: &mut DriverStep) {
+        if !self.lifecycle_idle_capable || !self.turn_active || self.unread_opener.is_some() {
+            return;
+        }
+        tracing::debug!(
+            command = frame["command_uuid"].as_str().unwrap_or_default(),
+            "idle cancel settled an open turn with no result"
+        );
+        // A Stop of ours is the likely cause, and then a quiet one; else the
+        // CLI dropped the turn by itself.
+        let (interrupted, reason) = if self.interrupt_requested {
+            (true, "interrupted")
+        } else {
+            (false, "the agent cancelled the turn")
+        };
+        self.abort_open_turn(interrupted, reason, step);
+    }
+
+    fn track_command_lifecycle(&mut self, frame: &Value, step: &mut DriverStep) {
         let Some(id) = frame["command_uuid"].as_str() else {
             return;
         };
@@ -5012,6 +5088,9 @@ impl ClaudeMapper {
                     }
                 }
                 let allowed = option_id.starts_with("allow");
+                if option_id == "allow_always" {
+                    self.record_session_grants(&suggestions);
+                }
                 // Plan-approval comments ride updatedInput.{userFeedback,
                 // userComments} (the extension's fields). ONLY ExitPlanMode
                 // input takes injected keys — for real tools updatedInput is
@@ -5512,6 +5591,82 @@ impl ClaudeMapper {
         ));
     }
 
+    /// Keep what an "always allow" answer saves to the session: the CLI
+    /// holds a `destination: "session"` update in memory, where the other
+    /// destinations are settings files it writes itself. A `setMode` is
+    /// not kept here: the mode comes back with the conversation.
+    fn record_session_grants(&mut self, updates: &[Value]) {
+        for update in updates.iter().filter(|u| u["destination"] == "session") {
+            match update["type"].as_str() {
+                Some("addRules") => {
+                    let Some(behavior) = update["behavior"].as_str() else {
+                        continue;
+                    };
+                    for rule in update["rules"].as_array().into_iter().flatten() {
+                        let Some(tool) = rule["toolName"].as_str() else {
+                            continue;
+                        };
+                        let rule = match rule["ruleContent"].as_str() {
+                            Some(content) => format!("{tool}({content})"),
+                            None => tool.to_string(),
+                        };
+                        self.grants
+                            .add(json!({ "behavior": behavior, "rule": rule }));
+                    }
+                }
+                Some("addDirectories") => {
+                    for dir in update["directories"].as_array().into_iter().flatten() {
+                        if let Some(dir) = dir.as_str() {
+                            self.grants.add(json!({ "directory": dir }));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Hand a new process the session's grants as flag settings, which
+    /// the CLI lays over the settings it started with (live 2.1.337: the
+    /// `--settings` file's own rules stay, and so do these through later
+    /// applies). `None` when there are none.
+    fn restore_session_grants(&mut self) -> Option<DriverStep> {
+        let grants = self.grants.all();
+        if grants.is_empty() {
+            return None;
+        }
+        let mut permissions = serde_json::Map::new();
+        for grant in &grants {
+            let (list, value) = match (grant["rule"].as_str(), grant["directory"].as_str()) {
+                (Some(rule), _) => (grant["behavior"].as_str()?, rule),
+                (None, Some(dir)) => ("additionalDirectories", dir),
+                (None, None) => continue,
+            };
+            permissions
+                .entry(list)
+                .or_insert_with(|| json!([]))
+                .as_array_mut()?
+                .push(json!(value));
+        }
+        let id = self.ctl_id();
+        self.pending_controls.insert(
+            id.clone(),
+            PendingControl::ApplyFlags {
+                chosen: false,
+                auto_compact: None,
+            },
+        );
+        let mut step = DriverStep::default();
+        step.outbound.push(control_request_frame(
+            &id,
+            json!({
+                "subtype": "apply_flag_settings",
+                "settings": { "permissions": permissions },
+            }),
+        ));
+        Some(step)
+    }
+
     fn ctl_id(&mut self) -> String {
         self.next_ctl += 1;
         format!("ctl_{}", self.next_ctl)
@@ -5667,8 +5822,18 @@ impl ClaudeMapper {
             // Interrupt while idle is a CLI no-op — nothing to abort.
             return step;
         }
-        self.end_thinking_block(false, &mut step);
-        self.release_taken(&mut step);
+        self.abort_open_turn(true, "interrupted", &mut step);
+        step
+    }
+
+    /// End the open turn without the CLI's `result`: the interrupt watchdog
+    /// and the idle-cancel backstop. The same per-turn cleanup a real result
+    /// performs, then the held queue flushes, since a stop ends only the
+    /// current turn. Callers check `turn_active`.
+    fn abort_open_turn(&mut self, interrupted: bool, reason: &str, step: &mut DriverStep) {
+        self.interrupt_grace = None;
+        self.end_thinking_block(false, step);
+        self.release_taken(step);
         if let Some(flushed) = self.coalescer.flush() {
             step.events.push(flushed);
         }
@@ -5676,13 +5841,13 @@ impl ClaudeMapper {
         self.turn_active = false;
         self.unread_opener = None;
         self.turn_starting = false;
-        self.settle_compaction_at_turn_end(&mut step);
+        self.settle_compaction_at_turn_end(step);
         self.interrupt_requested = false;
         // Same per-turn cleanup a real result performs — the interrupted
         // subagents settle neutrally instead of turning a deliberate Stop red.
         self.tool_kinds.clear();
         self.streamed.clear();
-        self.settle_dangling_tasks(true, &mut step);
+        self.settle_dangling_tasks(interrupted, step);
         self.agent_tools.clear();
         self.monitor_tools.clear();
         self.thinking_emitted = 0;
@@ -5693,11 +5858,10 @@ impl ClaudeMapper {
         self.activity_line = None;
         step.events.push(AgentEvent::TurnAborted {
             turn_id,
-            reason: "interrupted".into(),
-            interrupted: true,
+            reason: reason.into(),
+            interrupted,
         });
-        self.flush_held_at_turn_end(&mut step);
-        step
+        self.flush_held_at_turn_end(step);
     }
 }
 
@@ -8615,6 +8779,112 @@ pub(crate) mod tests {
         }
     }
 
+    /// A turn opened by an idle send on a CLI that advertises
+    /// `lifecycle_idle_v1` (2.1.341), its opener `A` already read.
+    fn idle_cancel_mapper(capabilities: Value) -> (ClaudeMapper, String) {
+        let mut m = mapper();
+        m.on_frame(&json!({
+            "type": "system", "subtype": "init", "session_id": "native-1",
+            "capabilities": capabilities,
+        }));
+        let (a, _) = send_text(&mut m, "A", false);
+        m.on_frame(&lifecycle(&a, "queued"));
+        m.on_frame(&lifecycle(&a, "started"));
+        assert!(m.turn_active && m.unread_opener.is_none());
+        (m, a)
+    }
+
+    fn idle_cancel(id: &str) -> Value {
+        // Captured, claude 2.1.341 (Pass 85).
+        json!({ "type": "command_lifecycle", "command_uuid": id, "state": "cancelled",
+            "idle": true, "uuid": "b4b75eb7-9519-46a5-bb21-136c62bbfcd8",
+            "written_at": "2026-12-10T20:56:37.197Z" })
+    }
+
+    fn aborts(step: &DriverStep) -> Vec<(bool, String)> {
+        step.events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::TurnAborted {
+                    interrupted,
+                    reason,
+                    ..
+                } => Some((*interrupted, reason.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Live 2.1.341 order for a Stop (Pass 85): the stopped turn's
+    /// `error_during_execution` result, then the opener `cancelled` with
+    /// `idle: true`. The result ended the turn; the idle frame ends nothing
+    /// twice, and the watchdog stays quiet.
+    #[test]
+    fn idle_cancel_after_the_result_ends_nothing_twice() {
+        let (mut m, a) = idle_cancel_mapper(json!(["msg_lifecycle_v1", "lifecycle_idle_v1"]));
+        m.on_command(AgentCommand::Interrupt);
+        let ended = m.on_frame(
+            &json!({ "type": "result", "subtype": "error_during_execution",
+            "is_error": true, "terminal_reason": "aborted_tools", "user_message_uuids": [a] }),
+        );
+        assert_eq!(aborts(&ended), [(true, "interrupted".to_string())]);
+        let step = m.on_frame(&idle_cancel(&a));
+        assert!(aborts(&step).is_empty(), "{:?}", step.events);
+        for _ in 0..=INTERRUPT_GRACE_TICKS {
+            assert!(aborts(&m.tick()).is_empty());
+        }
+    }
+
+    /// A turn whose result never comes: the idle frame settles it at once,
+    /// quietly after a Stop of ours, and disarms the watchdog.
+    #[test]
+    fn idle_cancel_settles_a_turn_whose_result_never_came() {
+        let (mut m, a) = idle_cancel_mapper(json!(["msg_lifecycle_v1", "lifecycle_idle_v1"]));
+        m.on_frame(&json!({ "type": "assistant", "message": { "id": "msg-1",
+            "content": [{ "type": "text", "text": "working" }] } }));
+        m.on_command(AgentCommand::Interrupt);
+        let step = m.on_frame(&idle_cancel(&a));
+        assert_eq!(aborts(&step), [(true, "interrupted".to_string())]);
+        assert!(!m.turn_active && m.interrupt_grace.is_none());
+        assert!(aborts(&m.on_frame(&idle_cancel(&a))).is_empty());
+        // With no Stop of ours, the CLI dropped the turn: an honest abort.
+        let (mut m, a) = idle_cancel_mapper(json!(["msg_lifecycle_v1", "lifecycle_idle_v1"]));
+        let step = m.on_frame(&idle_cancel(&a));
+        assert_eq!(
+            aborts(&step),
+            [(false, "the agent cancelled the turn".to_string())]
+        );
+    }
+
+    /// The frame settles only what it can speak for: not without the
+    /// capability, not without `idle: true`, and not a turn an idle send of
+    /// ours opened that the CLI has not reported reading (that send may be
+    /// on the pipe behind the frame).
+    #[test]
+    fn idle_cancel_spares_turns_it_cannot_speak_for() {
+        let (mut m, a) = idle_cancel_mapper(json!(["msg_lifecycle_v1"]));
+        assert!(aborts(&m.on_frame(&idle_cancel(&a))).is_empty());
+        assert!(m.turn_active);
+
+        let (mut m, a) = idle_cancel_mapper(json!(["msg_lifecycle_v1", "lifecycle_idle_v1"]));
+        assert!(aborts(&m.on_frame(&lifecycle(&a, "cancelled"))).is_empty());
+        assert!(m.turn_active);
+
+        // A's turn ends with its result; B opens the next at its send, and a
+        // late idle frame for A lands before B's `started`.
+        let ended = m.on_frame(&json!({ "type": "result", "is_error": false,
+            "user_message_uuids": [a] }));
+        assert!(aborts(&ended).is_empty());
+        let (b, _) = send_text(&mut m, "B", false);
+        assert!(aborts(&m.on_frame(&idle_cancel(&a))).is_empty());
+        assert!(m.turn_active);
+        // B's own cancel, unread, with no result set aside: no result is owed
+        // for it, so the turn its send opened ends.
+        let step = m.on_frame(&idle_cancel(&b));
+        assert_eq!(aborts(&step).len(), 1, "{:?}", step.events);
+        assert!(!m.turn_active);
+    }
+
     /// Interrupt pressed while idle is a no-op: the grace expires without an
     /// abort (there is no turn to stop).
     #[test]
@@ -9287,6 +9557,59 @@ pub(crate) mod tests {
             }
             other => panic!("expected TurnCompleted, got {other:?}"),
         }
+    }
+
+    /// What "always allow" saves to the session is kept for the session's
+    /// next process and handed to it as flag settings; a rule saved to a
+    /// settings file is the CLI's to keep.
+    #[test]
+    fn session_grants_are_kept_and_handed_to_the_next_process() {
+        let grants = crate::driver::SessionGrants::default();
+        let mut first = mapper();
+        first.grants = grants.clone();
+        assert!(
+            first.restore_session_grants().is_none(),
+            "nothing to hand over"
+        );
+        for (id, destination) in [("req-1", "session"), ("req-2", "localSettings")] {
+            first.on_frame(&json!({
+                "type": "control_request",
+                "request_id": id,
+                "request": {
+                    "subtype": "can_use_tool",
+                    "tool_name": "Bash",
+                    "input": { "command": "make" },
+                    "tool_use_id": id,
+                    "permission_suggestions": [
+                        { "type": "addRules", "behavior": "allow", "destination": destination,
+                          "rules": [{ "toolName": "Bash", "ruleContent": format!("make {id}") },
+                                    { "toolName": "WebSearch" }] },
+                        { "type": "addDirectories", "directories": [format!("/data/{id}")],
+                          "destination": destination },
+                        { "type": "setMode", "mode": "acceptEdits", "destination": "session" },
+                    ],
+                },
+            }));
+            first.on_command(AgentCommand::Permission {
+                request_id: id.into(),
+                option_id: "allow_always".into(),
+                destination: None,
+                feedback: None,
+            });
+        }
+
+        let mut woken = mapper();
+        woken.grants = grants;
+        let step = woken.restore_session_grants().expect("grants to hand over");
+        let request = &step.outbound[0]["request"];
+        assert_eq!(request["subtype"], "apply_flag_settings");
+        assert_eq!(
+            request["settings"],
+            json!({ "permissions": {
+                "allow": ["Bash(make req-1)", "WebSearch"],
+                "additionalDirectories": ["/data/req-1"],
+            }})
+        );
     }
 
     #[test]
@@ -10128,6 +10451,67 @@ pub(crate) mod tests {
         m.on_frame(&json!({
             "type": "system", "subtype": "background_tasks_changed", "tasks": wire,
         }))
+    }
+
+    /// Live 2.1.341 (Pass 85): set entries carry `start_time`, epoch ms,
+    /// equal to the frame's own `written_at` at spawn. It anchors the age; a
+    /// stamp from the future is clamped to first sight, and an entry without
+    /// one is stamped at first sight as before.
+    #[test]
+    fn background_task_takes_the_wire_start_time() {
+        let mut m = mapper();
+        let before = crate::now_ms();
+        let step = m.on_frame(&json!({
+            "type": "system", "subtype": "background_tasks_changed",
+            "tasks": [
+                {"task_id": "b099papcr", "run_id": "0mxi1dgvb-8605e8cf",
+                 "task_type": "local_bash", "description": "Sleep 40 seconds in background",
+                 "start_time": 1_796_936_126_375_u64},
+                {"task_id": "a429ba9083cd72cba", "run_id": "0mxi1ami6-3a2c83e3",
+                 "task_type": "local_agent", "subagent_type": "general-purpose",
+                 "description": "pong check", "start_time": u64::MAX},
+                {"task_id": "b-old", "task_type": "local_bash", "description": "no stamp"},
+                {"task_id": "b-zero", "task_type": "local_bash", "description": "zero",
+                 "start_time": 0},
+            ],
+            "uuid": "a31d0152-791c-4e5b-8b40-2d9f85708bf6",
+            "written_at": "2026-12-10T20:55:26.375Z",
+        }));
+        let after = crate::now_ms();
+        let (tasks, _) = background_event(&step);
+        let wire_start = 1_796_936_126_375_u64;
+        if wire_start <= before {
+            assert_eq!(tasks[0].started_at_ms, wire_start);
+        } else {
+            assert!((before..=after).contains(&tasks[0].started_at_ms));
+        }
+        for task in &tasks[1..] {
+            assert!(
+                (before..=after).contains(&task.started_at_ms),
+                "{} stamped at first sight",
+                task.id
+            );
+        }
+        let entry = |start: Value| {
+            background_task_from_wire(
+                &json!({"task_id": "t", "task_type": "local_bash", "start_time": start}),
+                5_000,
+            )
+            .unwrap()
+            .started_at_ms
+        };
+        assert_eq!(entry(json!(1_000)), 1_000);
+        assert_eq!(entry(json!(9_000)), 5_000, "never after first sight");
+        assert_eq!(entry(json!("1000")), 5_000, "only a number is a time");
+        assert_eq!(entry(json!(-1)), 5_000);
+        // A re-listed task keeps the stamp it was adopted with.
+        let stamp = tasks[0].started_at_ms;
+        m.on_frame(&json!({
+            "type": "system", "subtype": "background_tasks_changed",
+            "tasks": [{"task_id": "b099papcr", "task_type": "local_bash",
+                       "description": "Sleep 40 seconds in background", "start_time": 5}],
+        }));
+        assert_eq!(m.background_tasks[0].started_at_ms, stamp);
     }
 
     #[test]
@@ -12611,6 +12995,47 @@ pub(crate) mod tests {
             &init.events[0],
             AgentEvent::Init { slash_commands, .. } if slash_commands.len() == 3
         ));
+    }
+
+    /// Rows as live 2.1.341 lists them (Pass 85): the two built-ins only a
+    /// server-launched session runs are left out (a user command of the same
+    /// name is not), and a row's `menuDescription` wins over the long
+    /// model-facing `description`; a blank one falls back.
+    #[test]
+    fn slash_catalog_hides_server_launch_rows_and_takes_menu_lines() {
+        let rows = claude_slash_commands(&json!([
+            {"name": "verify", "description": "Verify that a code change actually does what \
+              it's supposed to by exercising it end-to-end and observing behavior",
+             "argumentHint": "", "builtin": true,
+             "menuDescription": "Try your change and report if it works"},
+            {"name": "__remote-workflow", "description": "Run the workflow script delivered \
+              in this session environment (server-launched sessions only)",
+             "argumentHint": "", "builtin": true},
+            {"name": "workflow-launch-exec", "description": "Execute a server-launched \
+              workflow handoff (workflow_launch event sessions only)",
+             "argumentHint": "", "builtin": true},
+            {"name": "workflow-launch-exec", "description": "mine", "builtin": false},
+            {"name": "debug", "description": "Enable debug logging", "menuDescription": "  "},
+            {"name": "compact", "description": "Clear history but keep a summary",
+             "hostLineRunsOwn": true, "descriptionEnding": " (user)"},
+        ]));
+        let got: Vec<(&str, &str)> = rows
+            .iter()
+            .map(|c| (c.name.as_str(), c.description.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("verify", "Try your change and report if it works"),
+                ("workflow-launch-exec", "mine"),
+                ("debug", "Enable debug logging"),
+                ("compact", "Clear history but keep a summary"),
+            ]
+        );
+        // The menu line is bounded like any description.
+        let long = "m".repeat(SLASH_DESCRIPTION_MAX * 2);
+        let row = &claude_slash_commands(&json!([{"name": "x", "menuDescription": long}]))[0];
+        assert!(row.description.len() <= SLASH_DESCRIPTION_MAX);
     }
 
     /// The 30-second progress heartbeat while a hook runs (2.1.323; live

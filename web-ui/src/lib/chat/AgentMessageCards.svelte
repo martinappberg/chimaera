@@ -61,7 +61,7 @@
   function senderTitle(m: AgentMessage): string {
     const who = [m.fromSid, m.fromAgent].filter((x) => x !== null && x !== "").join(", ");
     const what = m.mastermind
-      ? "direction from the workspace Mastermind, the coordinating agent you appointed"
+      ? "direction from kai, the coordinating agent you appointed"
       : "a message from another agent in this workspace";
     return `${m.fromName}${who !== "" ? ` (${who})` : ""} — ${what}`;
   }
@@ -73,7 +73,7 @@
       <span class="mark"><SessionGlyph kind="agent" agentKind={m.fromAgent} size={11} /></span>
     {/if}
     <span class="from" title={senderTitle(m)}>{m.fromName}</span>
-    {#if m.mastermind}<span class="role">Mastermind</span>{/if}
+    {#if m.mastermind}<span class="role">kai</span>{/if}
     <span class="meta" title={caption !== null && caption !== "" ? caption : null}>
       <span class="id">#{m.id}</span>
       <span>{m.to === "everyone" ? "to everyone" : "to you"}</span>
@@ -93,7 +93,7 @@
     <!-- No header parsed: the text as it came, so nothing is lost. -->
     <div class="card" class:direction={mastermind}>
       <div class="head">
-        <span class="from quiet">{mastermind ? "From the Mastermind" : "From another agent"}</span>
+        <span class="from quiet">{mastermind ? "From kai" : "From another agent"}</span>
       </div>
       <div class="body">
         <UserText {text} {onOpenPath} {resolvePaths} />

@@ -1139,8 +1139,24 @@ mod tests {
                     ),
                 ),
                 case(
+                    "chat_asleep",
+                    "a chat whose agent process was stopped while idle: alive, with asleep true (absent on every other row)",
+                    finish_row(
+                        chat(
+                            &chimaera_agent::ChatInfo {
+                                asleep: true,
+                                ..samples::chat_info("s-chat5", false)
+                            },
+                            Some(&codex_fresh),
+                            false,
+                        ),
+                        None,
+                        None,
+                    ),
+                ),
+                case(
                     "chat_mastermind",
-                    "the workspace's Mastermind chat (mastermind true; the UI keeps it off the rail)",
+                    "kai's chat (mastermind true; the UI keeps it off the rail)",
                     finish_row(
                         chat(&samples::chat_info("s-mm", false), Some(&claude_running), true),
                         Some(&git_facts(None)),

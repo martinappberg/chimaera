@@ -2460,6 +2460,56 @@ async fn the_cluster_context_rides_session_start_once_and_after_a_lost_context()
     state.sessions.kill(&id).ok();
 }
 
+/// A chat's turn ends are the protocol's: the `Interrupt` hook it also
+/// fires (through the same `--settings`) is no turn end there, since it can
+/// land after a Send now's next turn opened. It moves no state and clears
+/// none of what that turn is doing; other hooks still do.
+#[tokio::test]
+async fn interrupt_hook_moves_only_a_terminals_state() {
+    let state = test_state();
+    let id = "s-chat-only".to_string();
+    lock(&state.agents).insert(
+        id.clone(),
+        agents::AgentRecord::new("k".into(), agents::AgentKind::Claude),
+    );
+    // The next turn under way: a prompt, a subagent, a tool it waits on.
+    for hook in [
+        serde_json::json!({"hook_event_name": "UserPromptSubmit", "prompt": "go"}),
+        serde_json::json!({"hook_event_name": "SubagentStart",
+            "agent_id": "a-1", "agent_type": "Explore"}),
+        serde_json::json!({"hook_event_name": "PreToolUse", "tool_name": "Bash",
+            "tool_use_id": "toolu_1", "tool_input": {"command": "ls"}}),
+    ] {
+        assert_eq!(post_hook(&state, &id, "k", hook).await, StatusCode::OK);
+    }
+    let snapshot = |state: &Arc<AppState>| {
+        let agents = lock(&state.agents);
+        let r = &agents[&id];
+        (
+            r.state,
+            r.subagents.len(),
+            r.main_calls.len(),
+            r.turn_started_ms,
+            r.now_line.clone(),
+        )
+    };
+    let before = snapshot(&state);
+    assert_eq!(before.0, agent_state::AgentState::Running);
+    assert_eq!((before.1, before.2), (1, 1));
+    assert!(before.3.is_some() && before.4.is_some());
+    let interrupt = serde_json::json!({
+        "hook_event_name": "Interrupt", "source": "user",
+        "reason": "stop", "via": "client",
+    });
+    assert_eq!(post_hook(&state, &id, "k", interrupt).await, StatusCode::OK);
+    assert_eq!(snapshot(&state), before);
+    let stop = serde_json::json!({"hook_event_name": "Stop"});
+    assert_eq!(post_hook(&state, &id, "k", stop).await, StatusCode::OK);
+    let after = snapshot(&state);
+    assert_eq!(after.0, agent_state::AgentState::Finished);
+    assert_eq!((after.1, after.2, after.3, after.4), (0, 0, None, None));
+}
+
 #[tokio::test]
 async fn agent_events_state_transitions() {
     let state = test_state();
@@ -2496,6 +2546,19 @@ async fn agent_events_state_transitions() {
             "running",
         ),
         (serde_json::json!({"hook_event_name": "Stop"}), "finished"),
+        // Esc in a terminal (captured, claude 2.1.341): the stopped turn
+        // fires `Interrupt` and no `Stop` (Pass 85).
+        (
+            serde_json::json!({"hook_event_name": "UserPromptSubmit", "prompt": "go"}),
+            "running",
+        ),
+        (
+            serde_json::json!({
+                "hook_event_name": "Interrupt", "source": "user",
+                "reason": "stop", "via": "terminal",
+            }),
+            "finished",
+        ),
         // A `/compact` on the idle session (captured, claude 2.1.332): its
         // compaction fork's typeless SubagentStop, then the `compact`
         // SessionStart, and no Stop. The session stays finished, as it does
@@ -3429,5 +3492,149 @@ async fn pending_bypass_relaunch_cancels_or_replaces_before_turn_end() {
     );
     assert_eq!(lock(&state.agents).get(&id).unwrap().relaunch_mode, None);
 
+    state.chat.kill(&id);
+}
+
+/// An idle chat is put to sleep through its route, stays in the roster as
+/// the same session, wakes on the next message anyone sends it, and closes
+/// into Recents straight from its sleep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sleeping_chat_stays_open_wakes_on_a_message_and_closes() {
+    use chimaera_agent::model::{AgentCommand, AgentEvent, ContentBlock};
+    let state = test_state();
+    let ws = make_workspace(&state, "sleep-wake").await;
+    preset_agent(
+        &state,
+        agents::AgentKind::Claude,
+        Ok(write_fake_claude("sleep-wake-bin")),
+        Some("9.9.9-fake"),
+    );
+    let (status, row) = request(
+        &state,
+        Method::POST,
+        "/api/v1/sessions",
+        Some(serde_json::json!({"workspace_id": ws, "kind": "agent", "ui": "chat"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    let id = row["id"].as_str().unwrap().to_string();
+    let settle = |what: &'static str, done: Box<dyn Fn() -> bool + Send>| async move {
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while !done() {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+    };
+    let (s, i) = (state.clone(), id.clone());
+    settle("the handshake", Box::new(move || s.chat.busy(&i).is_none())).await;
+
+    let sleep_path = format!("/api/v1/sessions/{id}/sleep");
+    let (status, body) = request(&state, Method::POST, &sleep_path, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (s, i) = (state.clone(), id.clone());
+    settle("the sleep", Box::new(move || s.chat.is_asleep(&i))).await;
+    let info = state.chat.get(&id).expect("still a chat");
+    assert!(info.alive && info.asleep);
+    assert!(lock(&state.agents).contains_key(&id), "its identity stays");
+    assert!(lock(&state.chat_recipes).contains_key(&id));
+    // Nothing runs from the agent's package while it sleeps: the spawn's
+    // lease is let go, and the wake takes its own.
+    assert!(!crate::runtime_retention::in_use(&state, &id));
+    let (_, sessions) = request(&state, Method::GET, "/api/v1/sessions", None).await;
+    let listed = sessions["sessions"]
+        .as_array()
+        .or(sessions.as_array())
+        .and_then(|rows| rows.iter().find(|r| r["id"] == id.as_str()))
+        .cloned()
+        .expect("still in the roster");
+    assert_eq!(listed["asleep"], true);
+    assert_eq!(listed["alive"], true);
+    // Already asleep: said, not repeated.
+    let (status, body) = request(&state, Method::POST, &sleep_path, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    // Any sender's message starts the process again.
+    state
+        .chat
+        .command_as(
+            &id,
+            AgentCommand::Send {
+                blocks: vec![ContentBlock::Text {
+                    text: "are you there".into(),
+                }],
+            },
+            None,
+        )
+        .await
+        .expect("a sleeping chat takes the message");
+    let (s, i) = (state.clone(), id.clone());
+    settle(
+        "the wake",
+        Box::new(move || {
+            let Ok(att) = s.chat.attach(&i, 0) else {
+                return false;
+            };
+            let Some(slept) = att
+                .replay
+                .iter()
+                .position(|e| matches!(e.ev, AgentEvent::Asleep))
+            else {
+                return false;
+            };
+            att.replay[slept..]
+                .iter()
+                .any(|e| matches!(e.ev, AgentEvent::Init { .. }))
+        }),
+    )
+    .await;
+    let info = state.chat.get(&id).expect("the same chat");
+    assert!(info.has_process());
+    assert!(crate::runtime_retention::in_use(&state, &id));
+    assert!(
+        !state
+            .chat
+            .attach(&id, 0)
+            .expect("attach")
+            .replay
+            .iter()
+            .any(|e| matches!(e.ev, AgentEvent::Exited { .. })),
+        "a sleep is not an exit"
+    );
+
+    // Closed while asleep: no process will report an exit, so the close
+    // retires it itself.
+    let second = {
+        let (status, row) = request(
+            &state,
+            Method::POST,
+            "/api/v1/sessions",
+            Some(serde_json::json!({"workspace_id": ws, "kind": "agent", "ui": "chat"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{row}");
+        row["id"].as_str().unwrap().to_string()
+    };
+    let (s, i) = (state.clone(), second.clone());
+    settle(
+        "the second handshake",
+        Box::new(move || s.chat.busy(&i).is_none()),
+    )
+    .await;
+    chat::sleep::sleep(&state, &second).await.expect("sleep");
+    let (s, i) = (state.clone(), second.clone());
+    settle("the second sleep", Box::new(move || s.chat.is_asleep(&i))).await;
+    let (status, _) = request(
+        &state,
+        Method::DELETE,
+        &format!("/api/v1/sessions/{second}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(state.chat.get(&second).is_none());
+    assert!(!lock(&state.agents).contains_key(&second));
+    assert!(!lock(&state.chat_recipes).contains_key(&second));
     state.chat.kill(&id);
 }

@@ -54,6 +54,7 @@
     listWorkspaces,
     renameSession,
     moveSession,
+    sleepSession,
     setNewInWorktree,
     wantsWorktree,
     worktreeInUse,
@@ -4678,6 +4679,11 @@
     }
   }
 
+  /** The rail's "Sleep": the daemon says why a chat stays awake. */
+  function sleepChat(id: string): void {
+    sleepSession(id).catch((err) => showFlash(err instanceof Error ? err.message : String(err)));
+  }
+
   /** The rail's "New thread…": the composer's card, beside the row it was
    *  asked from, loaded with the first ask (it stays out of the entry). */
   let NewThreadView = $state<typeof NewThreadPopover | null>(null);
@@ -5344,7 +5350,7 @@
   {/if}
   {#if activeWsId === null}
     <!-- Home: a real launcher, not an empty IDE. The rail and stage only
-         exist once a workspace scopes this window. A Mastermind is never a
+         exist once a workspace scopes this window. kai is never a
          worker: keep it out of the per-workspace live/attention rollups. -->
     <!-- Home stays mounted under its Settings page (parked: hidden + inert)
          so the page is a sheet over Home, not a replacement. Both surfaces
@@ -5626,6 +5632,9 @@
                   { label: "Rename…", onSelect: () => startRename(s) },
                   ...(wt !== null
                     ? [{ label: "Open worktree in new window", onSelect: () => void keptWorktree.openWindow(wt) }]
+                    : []),
+                  ...(s.ui === "chat" && s.alive && s.asleep !== true
+                    ? [{ label: "Sleep", onSelect: () => sleepChat(s.id) }]
                     : []),
                   { label: "Kill session", onSelect: () => requestKill(s) },
                 ]);
@@ -6803,7 +6812,7 @@
 {#if $attachRequest !== null && activeWsId !== null}
   <!-- The "Use mycelium for Knowledge" sheet: one modal instance for every
        surface that opens it (Knowledge's empty card, the dashboard line,
-       the plugin card, the Mastermind dock). Lazy — it rides the plugins
+       the plugin card, kai's dock). Lazy — it rides the plugins
        chunk, not the always-loaded shell. -->
   {#await import("./lib/plugins/AttachSheet.svelte") then { default: AttachSheet }}
     <!-- Keyed: the sheet checks its workspace once when it opens, so a

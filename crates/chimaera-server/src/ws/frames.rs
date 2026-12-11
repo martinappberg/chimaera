@@ -364,6 +364,7 @@ pub(crate) mod samples {
             cwd: "/home/u/proj".into(),
             created_at_ms: 1_700_000_000_000,
             alive: true,
+            asleep: false,
             exit_status: None,
             native_session_id: Some("3f2c7e1a-0000-4000-8000-000000000001".to_string()),
             model: Some("claude-opus-5-5".to_string()),

@@ -126,6 +126,11 @@
     /** The "New thread" button and its card; absent when threads are off or
      *  the chat cannot start one. `chatAgent` is this chat's own agent. */
     newThread?: { chatAgent: string; chatModel?: string | null; onStart: (first: ThreadStart) => void } | null;
+    /** The user is writing: the draft gained text (a keystroke, a paste,
+     *  dictation, an insert) or a picture. Never focus alone: the composer
+     *  takes focus on a pane switch. Called on every change; the host
+     *  throttles. */
+    onIntent?: () => void;
   }
 
   let {
@@ -153,6 +158,7 @@
     onNativeEdit,
     onRecallWaiting,
     newThread = null,
+    onIntent,
   }: Props = $props();
 
   const uid = $props.id();
@@ -354,6 +360,21 @@
 
   $effect(() => {
     onDraftState(draft.trim().length > 0 || images.length > 0 || resizing);
+  });
+
+  // Writing, however it lands: the restored draft at mount and a clear
+  // after a send are not. The mount's values are the baseline on purpose.
+  // svelte-ignore state_referenced_locally
+  let seenDraft = draft;
+  // svelte-ignore state_referenced_locally
+  let seenImages = images.length;
+  $effect(() => {
+    const text = draft;
+    const pictures = images.length;
+    const wrote = (text !== seenDraft && text.trim() !== "") || pictures > seenImages;
+    seenDraft = text;
+    seenImages = pictures;
+    if (wrote) untrack(() => onIntent?.());
   });
 
   $effect(() => {

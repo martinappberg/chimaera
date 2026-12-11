@@ -231,6 +231,17 @@ export interface CheckpointRef {
   seq?: number;
 }
 
+/** A message sent to a sleeping chat, until its process echoes it. */
+export interface SleepSend {
+  key: number;
+  text: string;
+  /** Images sent with it: counted, since the saved copies come with the echo. */
+  attachments: number;
+  /** The wake failed (`exited`): kept, marked "not delivered", so the words
+   *  are not lost. */
+  dropped: boolean;
+}
+
 /** A user message the agent has NOT consumed yet — shown in the scrollable
  *  transcript tail, deliberately kept OUT of transcript `blocks` so it can
  *  never splice into a running turn's output. Rebuilt purely from journaled
@@ -782,6 +793,45 @@ export class ChatStore {
    *  word in the status line. Cleared at every turn boundary. */
   activityLine = $state<string | null>(null);
   exited = $state<null | { status: number | null }>(null);
+  /** The daemon stopped this idle chat's process (`asleep`) and kept the
+   *  chat: it looks and behaves like an idle one (`exited` stays null), and
+   *  the next message starts a process again. A fresh `init` ends it. */
+  asleep = $state(false);
+  /** This view asked a sleeping chat to start (a send, or the composer's
+   *  `wake`). Local, never replayed; it ends with the sleep. */
+  private wakeAsked = $state(false);
+  /** A sleeping chat's process is starting for someone: the quiet
+   *  "Resuming…" line, in place of a startup screen. A wake from elsewhere
+   *  shows through the `startup_progress` it journals. */
+  get resuming(): boolean {
+    return this.asleep && (this.wakeAsked || this.startupDetail !== null || this.sleepSends.some((s) => !s.dropped));
+  }
+  /** Note a wake this view asked for; nothing while the chat is awake. */
+  markWakeAsked(): void {
+    if (this.asleep) this.wakeAsked = true;
+  }
+  /** What this view sent a sleeping chat, drawn as sent at once: the daemon
+   *  holds the command, and the new process echoes it only once started.
+   *  Each leaves at the next echo of a message the user typed, in order;
+   *  local, never replayed. */
+  sleepSends = $state.raw<SleepSend[]>([]);
+  private sleepSendKey = 0;
+  /** A send that just left for a sleeping chat; nothing while awake.
+   *  `rowAsleep`: the session row already says asleep while this socket's
+   *  `asleep` event is still on its way. Held for an awake chat by a stale
+   *  row, the bubble only gives way to the echo sooner. */
+  holdSleepSend(text: string, attachments: number, rowAsleep = false): void {
+    if (!this.asleep && !rowAsleep) return;
+    this.sleepSends = [...this.sleepSends, { key: this.sleepSendKey++, text, attachments, dropped: false }];
+  }
+  /** The daemon refused a message. A send held for a sleeping chat has no
+   *  echo to wait for then, so the newest one reads as not delivered
+   *  instead of standing as sent. */
+  refuseSleepSend(): void {
+    const i = this.sleepSends.findLastIndex((s) => !s.dropped);
+    if (i < 0) return;
+    this.sleepSends = this.sleepSends.map((s, n) => (n === i ? { ...s, dropped: true } : s));
+  }
   degraded = $state(false);
   connected = $state(false);
   fatalError = $state<string | null>(null);
@@ -1013,7 +1063,14 @@ export class ChatStore {
    *  never reached the daemon (its socket dropped), so it may be sent again. */
   liveEpoch = $state(0);
   /** A `ready` whose replay has not yet reached {@link replayHead}. */
-  private catchingUp = false;
+  private catchingUp = $state(false);
+  /** Connected and replayed up to the head the daemon advertised: the
+   *  controls and `init` the store holds are the live process's. Mid-replay
+   *  they can be an older process's, a fork's source agent among them, so
+   *  nothing is pushed to the driver on their word until then. */
+  get caughtUp(): boolean {
+    return this.connected && !this.catchingUp;
+  }
   /** Local clock minus the daemon's journal clock, sampled only from frames
    *  the socket delivered live past the replay head (a replayed frame's `ts`
    *  is its original time, so sampling one would read its age as skew): a
@@ -1085,6 +1142,12 @@ export class ChatStore {
     if (!session.alive && this.exited === null) {
       this.exited = { status: session.exit_status };
     }
+    this.setAsleep(session.asleep === true);
+  }
+
+  private setAsleep(asleep: boolean): void {
+    this.asleep = asleep;
+    if (!asleep) this.wakeAsked = false;
   }
 
   /** The socket dropped; we are no longer live until the next `ready`. */
@@ -1142,6 +1205,7 @@ export class ChatStore {
     // replay re-delivers any that are still live.
     this.pending = [];
     this.pendingSends = [];
+    this.sleepSends = [];
     this.editing.clear();
     this.questions = [];
     this.elicitations = [];
@@ -1231,7 +1295,9 @@ export class ChatStore {
     switch (ev.type) {
       case "startup_progress":
         this.startupDetail = typeof ev.detail === "string" ? ev.detail.slice(0, 512) : null;
-        this.initialized = false;
+        // A sleeping chat waking keeps the controls of the process it had:
+        // its startup is the quiet `resuming` line, never a startup screen.
+        if (!this.asleep) this.initialized = false;
         this.exited = null;
         this.clearFatal();
         break;
@@ -1251,6 +1317,7 @@ export class ChatStore {
         // order keeps a still-dead driver honest: its fatal `error` follows
         // its `init`, so it lands after this reset.
         this.exited = null;
+        this.setAsleep(false);
         this.degraded = false;
         this.clearFatal();
         // This is a NEW driver process — the CLI defaults thinking OFF, so the
@@ -1297,6 +1364,12 @@ export class ChatStore {
           ? (ev.attachment_paths as unknown[]).filter((p): p is string => typeof p === "string")
           : [];
         const origin = typeof ev.origin === "string" ? ev.origin : null;
+        // The woken process read what was sent while it slept: the echo
+        // takes the held bubble's place, at the same end of the transcript.
+        if (origin === null) {
+          const held = this.sleepSends.findIndex((s) => !s.dropped);
+          if (held >= 0) this.sleepSends = this.sleepSends.filter((_, i) => i !== held);
+        }
         if (ev.queued === true && id !== null) {
           // Queued: park it in the pending stack, NOT in the transcript at its
           // mid-turn send position (that splice would split the agent's live
@@ -2261,30 +2334,21 @@ export class ChatStore {
         }
         break;
       case "exited":
-        this.startupDetail = null;
-        this.pendingModel = null;
-        this.running = false;
-        this.compacting = false;
-        this.activity = null;
-        this.activityLine = null;
-        this.reconcileOpenTools();
+        this.processEnded(entry.seq);
+        // Held for a process that never came (a failed wake): not delivered.
+        if (this.sleepSends.some((s) => !s.dropped)) {
+          this.sleepSends = this.sleepSends.map((s) => (s.dropped ? s : { ...s, dropped: true }));
+        }
         this.exited = { status: (ev.status as number | null) ?? null };
-        this.closeOpenTurn(entry.seq);
-        // Background tasks are the CLI's children — they died with it (the
-        // CLI SIGTERMs its tracked shells on exit). So did its Remote Control
-        // bridge (the driver journals the Off first; this covers old journals).
-        this.backgroundTasks = [];
-        this.remoteControl = null;
-        // Nothing resumes a dead process on its own.
-        this.wakeup = null;
-        this.jobs = [];
-        // Open items are KEPT across an exit: the daemon carries a resumed
-        // chat's list (seeded back on resume, nothing journaled), and the
-        // view hides the card while the chat is exited.
-        // The reply route for any pending ask died with the process. The
-        // driver drains resolutions before Exited, so this is usually a
-        // no-op — it covers old journals recorded before that fix.
-        this.expirePendingAsks();
+        this.setAsleep(false);
+        break;
+      // The process is gone and the chat is not: everything the process
+      // owned ends as on `exited`, but nothing says the chat ended (a
+      // replayed exit before it, the old daemon's, no longer holds).
+      case "asleep":
+        this.processEnded(entry.seq);
+        this.exited = null;
+        this.setAsleep(true);
         break;
       // Journaled for other consumers, nothing for the transcript: the fork
       // handoff marker (driver-internal), the post-turn status line (folded
@@ -2562,6 +2626,34 @@ export class ChatStore {
       this.openQuestions.add(question);
       if (this.openQuestions.size > 256) this.openQuestions.delete(this.openQuestions.values().next().value!);
     }
+  }
+
+  /** The driver process ended (`exited`, or stopped for a sleep): settle
+   *  everything it owned. */
+  private processEnded(seq: number): void {
+    this.startupDetail = null;
+    this.pendingModel = null;
+    this.running = false;
+    this.compacting = false;
+    this.activity = null;
+    this.activityLine = null;
+    this.reconcileOpenTools();
+    this.closeOpenTurn(seq);
+    // Background tasks are the CLI's children — they died with it (the
+    // CLI SIGTERMs its tracked shells on exit). So did its Remote Control
+    // bridge (the driver journals the Off first; this covers old journals).
+    this.backgroundTasks = [];
+    this.remoteControl = null;
+    // Nothing resumes a dead process on its own.
+    this.wakeup = null;
+    this.jobs = [];
+    // Open items are KEPT across an exit: the daemon carries a resumed
+    // chat's list (seeded back on resume, nothing journaled), and the
+    // view hides the card while the chat is exited.
+    // The reply route for any pending ask died with the process. The
+    // driver drains resolutions before Exited, so this is usually a
+    // no-op — it covers old journals recorded before that fix.
+    this.expirePendingAsks();
   }
 
   /** Close the running turn's open-items record: one block of what the turn

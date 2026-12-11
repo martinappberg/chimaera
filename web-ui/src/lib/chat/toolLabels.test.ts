@@ -183,7 +183,7 @@ describe("agent-communication tools", () => {
 
   it("titles each call in words", () => {
     expect(commsTitle({ verb: "message_agent", target: "loader refactor" })).toBe("Message to loader refactor");
-    expect(commsTitle({ verb: "message_agent", target: "mastermind" })).toBe("Message to the Mastermind");
+    expect(commsTitle({ verb: "message_agent", target: "mastermind" })).toBe("Message to kai");
     expect(commsTitle({ verb: "message_agent", target: "everyone" })).toBe("Message to everyone");
     expect(commsTitle({ verb: "message_agent", target: null })).toBe("Sent a message");
     expect(commsTitle({ verb: "read_messages", target: null })).toBe("Checked messages");

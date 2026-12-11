@@ -270,7 +270,9 @@ registry `Start` value and the `\\.\pipe\` listing: no administrator, and nothin
   creation — a master that predates the upgrade (alive, or within its 10m persist window) keeps
   running uncompressed until it expires; mux clients can't change it.
 - **In-app auth.** ssh has no tty under the native shell, so an `SSH_ASKPASS` relay surfaces the raw
-  prompt (password, keyboard-interactive Duo passcode) in `AskpassModal.svelte`. Prompts **queue**
+  prompt (password, keyboard-interactive Duo passcode) in `AskpassModal.svelte`; a prompt that names
+  no password takes a code macOS offers from Mail or Messages, such as a texted Duo passcode
+  ([native app](native-app.md#mailed-codes-stay-out-of-text-fields-macos)). Prompts **queue**
   (ssh asks sequentially). Every ssh/scp child stamps its host alias into the relay, so a remote
   window sees auth only for its own host; a local home window remains the fallback for startup
   restore or a first connection made before any remote window exists. The native shell enforces

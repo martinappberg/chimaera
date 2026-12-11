@@ -32,7 +32,7 @@ One line each; the full ownership per file is in the
 | File | What it owns |
 |---|---|
 | `main.rs` | The 3-role argv dispatch, after the plugin askpass helper, `agent-hook` and `--relay-terminal` checks (order is load-bearing). |
-| `Entitlements.plist` · `Info.plist` | Hardened-runtime entitlements (Wasmtime's executable memory, the microphone); the microphone usage string and the ATS exception that lets pane views load `<label>.localhost` app origins over http. |
+| `Entitlements.plist` · `Info.plist` | Hardened-runtime entitlements (Wasmtime's executable memory, the microphone); the microphone usage string, the ATS exception that lets pane views load `<label>.localhost` app origins over http, and the key that keeps macOS from offering Mail/Messages codes on every text field. |
 | `command_manifest.rs` | The daemon command vocabulary for build-time permissions and runtime grants; `COMMAND_AUTHORITY` classes every command. |
 | `shell.rs` | App-global `Shell` state, the Tauri `Builder` (`run`), window lifecycle, the quit teardown (also on SIGTERM/SIGHUP on Unix, `quit_on_signal`: a Linux logout; a second signal exits at once), and the host boundary (`daemon_api` / `daemon_workspaces`: the blocking JSON request to a daemon on loopback or through its tunnel, which commands share): web-view-scoped grants, per-window delivery, the caller checks. |
 | `shell/commands.rs` | The IPC command surface: thin delegators, each own-host or local-only command checks its caller first. |

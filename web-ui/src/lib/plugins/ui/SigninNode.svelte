@@ -11,6 +11,7 @@
    */
   import { onDestroy, onMount, tick } from "svelte";
   import { onPlatformFrame } from "../platform";
+  import { secretAutocomplete } from "../../shared/codeField";
   import { useScreen, str } from "./screen";
   import {
     answerJobQuestion,
@@ -128,7 +129,7 @@
           bind:this={field}
           bind:value={secret}
           type="password"
-          autocomplete="off"
+          autocomplete={secretAutocomplete(question.text)}
           autocapitalize="off"
           spellcheck="false"
           aria-label={question.text}

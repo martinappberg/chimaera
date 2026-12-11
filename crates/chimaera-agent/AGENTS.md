@@ -47,14 +47,14 @@ in the [reference](REFERENCE.md#file-map-in-full).
 
 | File | What it owns |
 |---|---|
-| `lib.rs` | `ChatManager`: the session registry, the pump (`absorb`), `spawn`/`attach`/`command`/`kill`/`remove`, the retained-Send budget, `annotate`, the folded `ChatInfo` and `Carryover`, `main_wait()`. |
+| `lib.rs` | `ChatManager`: the session registry, the pump (`absorb`), `spawn`/`attach`/`command`/`kill`/`remove`, the retained-Send budget, `annotate`, the folded `ChatInfo` and `Carryover`, `main_wait()`; a session outlives its process: `sleep`, `busy`, held commands and the wake hook ([detail](REFERENCE.md#a-session-outlives-its-process)). |
 | `driver.rs` | The `AgentAdapter`/`Mapper` traits, `SpawnSpec`, `StartGate`, `DriverExit`, and the `run_driver` harness (version drift, startup failure, `tick`/`drain_pending`). |
 | `model.rs` | The normalized `AgentEvent`/`AgentCommand` types, `wire_paths` (every path an event carries in wire form `C:/x` on Windows: the live pump, seeded journals, imported and subagent transcripts), command-ingress validation, `Usage`, the delta `Coalescer`, every size cap, and `plan_reanchor_note` (the plan a compacted agent is handed back). Some events are journal-only, appended by the daemon and emitted by no driver (`OpenItems`, `ThreadSuggestion`: [cross-agent.md](protocol/cross-agent.md#thread-suggestions)). |
 | `native_ui.rs` | Claude Mod controls: a transient, bounded lane per window that never takes a journal seq ([Mods feature](../../docs/features/claude-mods.md)). |
 | `autonomy.rs` · `cron.rs` | Claude's loops, wakeups, jobs and goals (pure trackers the driver journals); a DST-safe 5-field local-time cron (the system time zone on Windows). |
-| `claude.rs` | The Claude Code driver: `stream-json` + `control_response`. Pinned to `TESTED_CLAUDE_VERSION`. |
-| `codex.rs` | The Codex driver: `codex app-server` JSON-RPC 2.0; reports unavailable Chimaera MCP tools and re-injects the developer note and plan after a compaction. Pinned to `TESTED_CODEX_VERSION`. |
-| `acp.rs` | The shared ACP v1 adapter for Grok Build, Google Antigravity (`agy acp` and standalone) and Cursor CLI, including `call_mcp_tool` / `update_steps` mapping, launch-gated Full access, "Allow for this session" on MCP asks that offer no lasting allow, and recovery when an agent rejects Chimaera’s MCP registration. |
+| `claude.rs` | The Claude Code driver: `stream-json` + `control_response`; a turn left open is ended by the interrupt watchdog or an idle `cancelled` lifecycle frame (`abort_open_turn`). Pinned to `TESTED_CLAUDE_VERSION`. |
+| `codex.rs` | The Codex driver: `codex app-server` JSON-RPC 2.0; reports unavailable Chimaera MCP tools, re-injects the developer note and plan after a compaction, offers "Allow for this session" on an MCP ask that lists it, and re-lists skills on `skills/changed`. Pinned to `TESTED_CODEX_VERSION`. |
+| `acp.rs` | The shared ACP v1 adapter for Grok Build, Google Antigravity (`agy acp` and standalone) and Cursor CLI, including `call_mcp_tool` / `update_steps` mapping, launch-gated Full access (Grok: `session/resume` with `_meta.yoloMode`, no relaunch), Grok mid-turn messages by `_x.ai/interject` (built, off until its unprobed cases run live), "Allow for this session" on MCP asks that offer no lasting allow, and recovery when an agent rejects Chimaera’s MCP registration. |
 | `cursor_launcher.rs` | Cursor CLI's Windows launcher (`cursor-agent.cmd` / `.ps1`) run as the package's own `node.exe index.js`; `install` hands `redirect` to `chimaera_core::proc::redirect_launchers` (the daemon's `AppState::new`), so every spawn that names the launcher, a terminal's included, starts node directly. `None` on Unix. |
 | `elicitation.rs` | Bounded MCP form schemas and typed reply validation (Claude/Codex); distinct from tool approvals. |
 | `capabilities.rs` | Normalized session controls + compatibility defaults for legacy journals. |
@@ -102,5 +102,7 @@ Implement `AgentAdapter` over `ndjson.rs`, emit only `model.rs` events, pin
 - **Remote Control is process-owned** on both wires ([detail](REFERENCE.md#remote-control-is-process-owned)).
 - **Portable branch context is spawn initialization, never a synthetic `Send`**
   ([detail](REFERENCE.md#portable-branch-context)).
+- **A sleeping session is alive with no process;** ask `ChatInfo::has_process()`
+  before stopping or waiting on one ([detail](REFERENCE.md#a-session-outlives-its-process)).
 - **A `ProtocolError` session stays in the registry dead;** `contains(id)` is not
   "alive" ([detail](REFERENCE.md#dead-protocolerror-sessions)).
