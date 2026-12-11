@@ -356,7 +356,10 @@ mod sys {
 
     /// One file, however the two paths spell it (case, junctions, subst).
     fn same_file(a: &Path, b: &Path) -> bool {
-        match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        match (
+            chimaera_core::paths::canonicalize(a),
+            chimaera_core::paths::canonicalize(b),
+        ) {
             (Ok(a), Ok(b)) => {
                 super::path_key(&a.to_string_lossy()) == super::path_key(&b.to_string_lossy())
             }
@@ -406,12 +409,7 @@ mod sys {
 
     /// The exe path a shortcut should name: canonical, without `\\?\`.
     fn exe_path() -> std::io::Result<PathBuf> {
-        let exe = std::fs::canonicalize(std::env::current_exe()?)?;
-        let s = exe.to_string_lossy();
-        Ok(match s.strip_prefix(r"\\?\") {
-            Some(rest) if !rest.starts_with("UNC\\") => PathBuf::from(rest),
-            _ => exe,
-        })
+        chimaera_core::paths::canonicalize(&std::env::current_exe()?)
     }
 
     /// Keep `<Start menu>\Programs\chimaera-dev\<folder>\<name>.lnk` pointing

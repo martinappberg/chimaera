@@ -2,7 +2,7 @@
     test,
     allow(
         clippy::disallowed_methods,
-        reason = "unit tests spawn under the test runner's console; production code is linted in the non-test build"
+        reason = "unit tests spawn under the test runner's console and may use std's canonicalize and home; production code is linted in the non-test build"
     )
 )]
 mod compute;
@@ -657,8 +657,9 @@ mod tests {
             "s-1",
             "--header",
             "/run/a b/s-1-statusline.hdr",
-            "--passthrough",
-            "my-line --help",
+            "--passthrough-file",
+            "/run/a b/s-1-statusline.user",
+            "--help",
         ];
         match Cli::try_parse_from(line).unwrap().command {
             Command::AgentHook { args } => assert_eq!(args, line[2..]),

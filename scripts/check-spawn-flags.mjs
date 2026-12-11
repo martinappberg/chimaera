@@ -17,8 +17,11 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-/** Flags that leave no console window: one of these must appear in the argument. */
-const HIDDEN = /\b(CREATE_NO_WINDOW|TREE_CREATION_FLAGS|DETACHED_CREATION_FLAGS|DETACHED_PROCESS)\b/;
+/** Flags that leave no console window: one of these must be ORed into the
+ *  argument, as a whole `|` operand (an optional `a::b::` path before it). A
+ *  mention under `!` or `&`, as in `flags & !CREATE_NO_WINDOW`, removes it. */
+const HIDDEN =
+  /(?:^|[|,]|(?<![\w\s])\()\s*(?:[A-Za-z_]\w*\s*::\s*)*(?:CREATE_NO_WINDOW|TREE_CREATION_FLAGS|DETACHED_CREATION_FLAGS|DETACHED_PROCESS)\s*(?=$|[|),])/;
 const EXCUSE = /console-ok:\s*\S/;
 const SKIP_DIRS = new Set(['target', 'node_modules', '.git', 'dist', 'dist-test']);
 

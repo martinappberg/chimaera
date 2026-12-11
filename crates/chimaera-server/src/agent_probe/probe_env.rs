@@ -150,12 +150,10 @@ async fn capture(shell: &str, prelude: &ProbePrelude, cwd: &Path) -> Option<Env>
         vec!["/bin/sh".to_string(), "-c".to_string(), script],
     );
     let mut cmd = super::base_command(&argv, Some(cwd), Some(prelude));
-    cmd.stderr(Stdio::null()).process_group(0);
+    super::own_tree(cmd.stderr(Stdio::null()));
     crate::launcher::default_signals(&mut cmd);
     let mut child = cmd.spawn().ok()?;
-    let mut group = crate::launcher::ShellProbeGroup(
-        child.id().map(|pid| nix::unistd::Pid::from_raw(pid as i32)),
-    );
+    let mut group = crate::launcher::ShellProbeGroup::of(&child);
     let mut stdout = child.stdout.take()?;
     let end_line = format!("\n{end}\n");
     let work = async {

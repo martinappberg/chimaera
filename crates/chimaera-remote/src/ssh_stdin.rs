@@ -163,9 +163,7 @@ mod tests {
     #[tokio::test]
     async fn a_spawned_child_reads_the_pipe_as_its_stdin() {
         // Windows' own `find`, by path: counts the lines on its stdin.
-        let find = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
-            .join("System32")
-            .join("find.exe");
+        let find = chimaera_core::win::system_dir().join("find.exe");
         let mut cmd = tokio::process::Command::new(find);
         cmd.args(["/c", "/v", ""])
             .stdout(std::process::Stdio::piped())

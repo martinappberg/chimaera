@@ -25,6 +25,11 @@ nix = { workspace = true, features = ["user"] }
 # window (`proc`'s `end_except_windowed`).
 windows-sys = { workspace = true, features = ["Win32_UI_WindowsAndMessaging"] }
 
+# Tests only: `win`'s quoting checked against Windows' own split
+# (`CommandLineToArgvW`).
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_UI_Shell"] }
+
 [features]
 # `test_support` (temp paths that remove themselves when a test ends) for the
 # other crates' tests: their dev-dependencies turn this on. Nothing that ships

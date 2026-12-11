@@ -840,8 +840,8 @@ async fn capture_env(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .process_group(0);
+        .kill_on_drop(true);
+    chimaera_core::proc::TreePolicy::default().prepare(cmd.as_std_mut());
     let mut env: Vec<(String, String)> = prelude
         .as_ref()
         .map(|p| ("CHIMAERA_PRELUDE".to_string(), p.display().to_string()))
@@ -917,7 +917,7 @@ fn absolute_path(path: &str) -> String {
         .map(|p| p.to_string_lossy().into_owned())
         .filter(|p| !p.is_empty());
     joined.unwrap_or_else(|| {
-        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let root = chimaera_core::win::windows_dir().display();
         format!(r"{root}\System32;{root}")
     })
 }
@@ -1139,9 +1139,9 @@ pub(crate) async fn start(
             let root = root.clone();
             let c = c.to_string();
             tokio::task::spawn_blocking(move || {
-                let dir =
-                    std::fs::canonicalize(root.join(&rel)).map_err(|e| format!("{c}: {e}"))?;
-                let base = std::fs::canonicalize(&root).map_err(|e| e.to_string())?;
+                let dir = chimaera_core::paths::canonicalize(&root.join(&rel))
+                    .map_err(|e| format!("{c}: {e}"))?;
+                let base = chimaera_core::paths::canonicalize(&root).map_err(|e| e.to_string())?;
                 if !dir.starts_with(&base) || !dir.is_dir() {
                     return Err(format!("{c}: not a folder inside the workspace"));
                 }
@@ -1517,14 +1517,21 @@ async fn run_process(
         .stdout(stdout)
         .stderr(stderr)
         .kill_on_drop(true);
-    #[cfg(unix)]
-    cmd.process_group(0);
-    // Suspended until it is in its job with the limits on, so nothing it
-    // starts runs outside them (`win_start`).
-    #[cfg(windows)]
-    cmd.creation_flags(
-        chimaera_core::proc::TREE_CREATION_FLAGS | crate::win_start::CREATE_SUSPENDED,
-    );
+    // Windows: the job's limits, and the child held suspended until it is
+    // in its job with them on, so nothing it starts runs outside them. A
+    // `keep` job's tree gets no CPU limit and no low priority: what it
+    // leaves running stays in the job and would inherit them. Unix sets its
+    // limits in the shell preamble above.
+    let policy = chimaera_core::proc::TreePolicy {
+        limits: chimaera_core::proc::JobLimits {
+            memory_bytes: Some(AS_KB * 1024),
+            cpu_seconds: (!keep).then(|| launch.wall.as_secs() + 30),
+            below_normal_priority: !keep,
+        },
+        contain: true,
+        ..chimaera_core::proc::TreePolicy::default()
+    };
+    policy.prepare(cmd.as_std_mut());
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(err) => {
@@ -1537,48 +1544,40 @@ async fn run_process(
             }
         }
     };
-    let group = child
-        .id()
-        .and_then(|pid| chimaera_core::proc::ProcessTree::adopt(pid).ok())
-        .map(Arc::new);
-    #[cfg(windows)]
-    {
-        // A `keep` job's tree gets no CPU limit and no low priority: what
-        // it leaves running stays in the job and would inherit them.
-        let limited = group.as_ref().is_some_and(|tree| {
-            tree.limit(chimaera_core::proc::JobLimits {
-                memory_bytes: Some(AS_KB * 1024),
-                cpu_seconds: (!keep).then(|| launch.wall.as_secs() + 30),
-                below_normal_priority: !keep,
-            })
-            .is_ok()
-        });
+    // Windows: held off the reactor, since the resume walks a snapshot of
+    // every thread on the machine. Unix only names the group.
+    let held = match child.id() {
+        #[cfg(windows)]
+        Some(pid) => tokio::task::spawn_blocking(move || policy.take(pid))
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e))),
+        #[cfg(unix)]
+        Some(pid) => policy.take(pid),
+        None => Err(std::io::Error::other("the process ended before it started")),
+    };
+    let group = match held {
+        Ok(tree) => Some(Arc::new(tree)),
+        // Unix: no group to signal leaves the job running without one, as
+        // a shell's own `ulimit`s still bound it.
+        #[cfg(unix)]
+        Err(_) => None,
         // A job the host can neither stop as a whole nor bound never runs.
-        // The resume walks a snapshot of every thread on the machine: off
-        // the reactor.
-        let started = match child.id().filter(|_| limited) {
-            Some(pid) => tokio::task::spawn_blocking(move || crate::win_start::resume(pid))
-                .await
-                .is_ok_and(|resumed| resumed.is_ok()),
-            None => false,
-        };
-        if !started {
+        #[cfg(windows)]
+        Err(err) => {
             let _ = child.start_kill();
             let _ = child.wait().await;
-            let why = if limited {
-                "could not be started"
-            } else {
-                "could not be given its limits"
-            };
             return Outcome {
                 kept: None,
                 exit: None,
                 timed_out: false,
                 cancelled: false,
-                error: Some(format!("{} {why}", launch.program.display())),
+                error: Some(format!(
+                    "{} could not be started in its limits: {err}",
+                    launch.program.display()
+                )),
             };
         }
-    }
+    };
     if let (Some(slot), Some(g)) = (group_slot, &group) {
         *crate::lock(slot) = Some(g.clone());
     }
@@ -2072,6 +2071,151 @@ mod tests {
         let file = std::fs::File::create(&path).unwrap();
         let _ = std::fs::remove_file(&path);
         file
+    }
+
+    /// Names the file [`job_limits_probe`] writes to; unset, the probe does
+    /// nothing.
+    #[cfg(windows)]
+    const PROBE_OUT: &str = "CHIMAERA_TEST_JOB_PROBE_OUT";
+
+    /// Run inside a job by [`a_windows_job_runs_under_its_limits`]: writes
+    /// the limits of the job it is in and its own priority class, as
+    /// `flags memory cpu_ticks priority`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "a fixture: run as a job's program by a_windows_job_runs_under_its_limits"]
+    fn job_limits_probe() {
+        use windows_sys::Win32::System::JobObjects::{
+            JobObjectExtendedLimitInformation, QueryInformationJobObject,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetPriorityClass};
+        let Some(out) = std::env::var_os(PROBE_OUT) else {
+            return;
+        };
+        // SAFETY: a zeroed struct of plain integers is a valid value.
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a null job asks for the calling process's own (innermost)
+        // job; `info` is the struct this class fills and outlives the call.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                std::ptr::null_mut(),
+                JobObjectExtendedLimitInformation,
+                std::ptr::from_mut(&mut info).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        let line = if ok == 0 {
+            format!("error {}", std::io::Error::last_os_error())
+        } else {
+            // SAFETY: the pseudo-handle of this process needs no closing.
+            let priority = unsafe { GetPriorityClass(GetCurrentProcess()) };
+            let basic = &info.BasicLimitInformation;
+            format!(
+                "{} {} {} {priority}",
+                basic.LimitFlags, info.ProcessMemoryLimit, basic.PerJobUserTimeLimit
+            )
+        };
+        std::fs::write(out, line).unwrap();
+    }
+
+    /// A Windows job's program runs under the Job Object limits the Unix
+    /// preamble's `ulimit`s stand for: the address-space ceiling as a
+    /// per-process memory limit, the CPU budget (wall + 30 s) and below
+    /// normal priority; a `keep` job only the memory limit, since what it
+    /// leaves running would inherit the rest. The program is this test
+    /// binary, re-run as [`job_limits_probe`], so it reads the limits from
+    /// inside the job.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_windows_job_runs_under_its_limits() {
+        use windows_sys::Win32::System::JobObjects::{
+            JOB_OBJECT_LIMIT_JOB_TIME, JOB_OBJECT_LIMIT_PRESERVE_JOB_TIME,
+            JOB_OBJECT_LIMIT_PRIORITY_CLASS, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+        };
+        use windows_sys::Win32::System::Threading::BELOW_NORMAL_PRIORITY_CLASS;
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-jobs-limits-{}-{}",
+            std::process::id(),
+            &chimaera_core::generate_token()[..8]
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wall = Duration::from_secs(90);
+        for keep in [false, true] {
+            let out = dir.join(format!("limits-{keep}.txt"));
+            let mut env: HashMap<String, String> = std::env::vars().collect();
+            env.insert(PROBE_OUT.into(), out.display().to_string());
+            let launch = Launch {
+                program: std::env::current_exe().unwrap(),
+                args: [
+                    "--exact",
+                    "plugins::jobs::tests::job_limits_probe",
+                    "--ignored",
+                    "--test-threads=1",
+                ]
+                .map(String::from)
+                .to_vec(),
+                cwd: dir.clone(),
+                env: env.into_iter().collect(),
+                stdin: None,
+                wall,
+                output: dir.clone(),
+                keep,
+            };
+            let outcome = run_process(
+                launch,
+                None,
+                None,
+                tempfile_for("limits-out"),
+                tempfile_for("limits-err"),
+            )
+            .await;
+            assert_eq!(outcome.exit, Some(0), "keep {keep}: {:?}", outcome.error);
+            if let Some(tree) = outcome.kept {
+                tree.kill();
+            }
+            let line = std::fs::read_to_string(&out).unwrap();
+            let fields: Vec<&str> = line.split(' ').collect();
+            assert_eq!(fields.len(), 4, "keep {keep}: {line}");
+            let flags: u32 = fields[0].parse().unwrap();
+            let memory: u64 = fields[1].parse().unwrap();
+            let cpu_ticks: i64 = fields[2].parse().unwrap();
+            let priority: u32 = fields[3].parse().unwrap();
+            assert_ne!(
+                flags & JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+                0,
+                "keep {keep}: {line}"
+            );
+            assert_eq!(memory, AS_KB * 1024, "keep {keep}: {line}");
+            let timed = JOB_OBJECT_LIMIT_JOB_TIME | JOB_OBJECT_LIMIT_PRESERVE_JOB_TIME;
+            if keep {
+                assert_eq!(flags & timed, 0, "keep: no CPU budget: {line}");
+                assert_eq!(flags & JOB_OBJECT_LIMIT_PRIORITY_CLASS, 0, "keep: {line}");
+                // A child of a below-normal process starts below normal by
+                // itself (GitHub's runner runs its steps so): the job's
+                // flags above are what says the job set none.
+                // SAFETY: the pseudo-handle of this process needs no closing.
+                let own = unsafe {
+                    windows_sys::Win32::System::Threading::GetPriorityClass(
+                        windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                    )
+                };
+                if own != BELOW_NORMAL_PRIORITY_CLASS {
+                    assert_ne!(priority, BELOW_NORMAL_PRIORITY_CLASS, "keep: {line}");
+                }
+            } else {
+                assert_ne!(flags & timed, 0, "a CPU budget: {line}");
+                assert_eq!(
+                    cpu_ticks,
+                    i64::try_from((wall.as_secs() + 30) * 10_000_000).unwrap(),
+                    "{line}"
+                );
+                assert_ne!(flags & JOB_OBJECT_LIMIT_PRIORITY_CLASS, 0, "{line}");
+                assert_eq!(priority, BELOW_NORMAL_PRIORITY_CLASS, "{line}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(windows)]

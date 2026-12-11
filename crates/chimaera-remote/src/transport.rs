@@ -994,9 +994,13 @@ impl Owned {
     pub(crate) fn of(child: &Child) -> Self {
         #[cfg(windows)]
         {
+            let policy = chimaera_core::proc::TreePolicy {
+                end_with_owner: true,
+                ..chimaera_core::proc::TreePolicy::default()
+            };
             let tree = child.id().and_then(|pid| {
-                chimaera_core::proc::ProcessTree::adopt(pid)
-                    .and_then(|tree| tree.end_with_owner().map(|()| tree))
+                policy
+                    .take(pid)
                     .map_err(|e| tracing::debug!("ssh {pid} is not tied to this process: {e}"))
                     .ok()
             });

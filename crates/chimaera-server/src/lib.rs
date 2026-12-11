@@ -2,7 +2,7 @@
     test,
     allow(
         clippy::disallowed_methods,
-        reason = "unit tests spawn under the test runner's console; production code is linted in the non-test build"
+        reason = "unit tests spawn under the test runner's console and may use std's canonicalize and home; production code is linted in the non-test build"
     )
 )]
 mod agent_auth;
@@ -21,6 +21,7 @@ mod chat;
 mod claude_store;
 mod comms;
 mod compute;
+mod confined;
 mod doc_check;
 mod download;
 mod drafts;
@@ -69,8 +70,6 @@ mod update;
 mod upload;
 mod view_state;
 mod voice;
-#[cfg(windows)]
-mod win_start;
 mod workspaces;
 mod ws;
 

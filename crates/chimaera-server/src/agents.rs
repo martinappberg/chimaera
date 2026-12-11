@@ -269,7 +269,7 @@ fn private_dir(path: &std::path::Path) -> std::io::Result<()> {
     let euid = nix::unistd::Uid::effective().as_raw();
     if let Ok(link) = std::fs::symlink_metadata(path) {
         if link.file_type().is_symlink() && link.uid() == euid {
-            let target = std::fs::canonicalize(path)?;
+            let target = chimaera_core::paths::canonicalize(path)?;
             return private_dir(&target);
         }
     }

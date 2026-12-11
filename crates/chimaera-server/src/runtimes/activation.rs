@@ -27,10 +27,10 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use crate::agents::AgentKind;
+use crate::confined;
 
-/// A pointer file's ceiling: a target is under a hundred bytes.
-#[cfg(windows)]
-const TARGET_MAX: u64 = 1024;
+/// A pointer's ceiling, in bytes: a target is under a hundred.
+const TARGET_MAX: usize = 1024;
 
 /// The file name of a program called `name` on this platform.
 pub(crate) fn exe_name(name: &str) -> String {
@@ -46,7 +46,7 @@ pub(crate) fn exe_name(name: &str) -> String {
 /// `bin/<agent>` (Cursor's is a link to its `cursor-agent` script). Windows
 /// has no such link to make, so Cursor's launcher is named directly: the
 /// `.cmd` its package ships (an `.exe` should a release bring one), which
-/// every spawn runs as the bundled node (`chimaera_core::script_launcher`).
+/// every spawn runs as the bundled node (`chimaera_agent::cursor_launcher`).
 pub(crate) fn package_entry(kind: AgentKind, package: &Path) -> Option<PathBuf> {
     let candidates: Vec<PathBuf> = if cfg!(windows) && kind == AgentKind::Cursor {
         vec!["cursor-agent.exe".into(), "cursor-agent.cmd".into()]
@@ -80,58 +80,44 @@ pub(crate) fn is_pointer(link: &Path) -> io::Result<bool> {
     }
     #[cfg(windows)]
     {
-        Ok(meta.is_file() && meta.len() <= TARGET_MAX)
+        Ok(meta.is_file() && meta.len() <= TARGET_MAX as u64)
     }
 }
 
-/// The relative target `bin/<name>` holds (blocking).
+/// The relative target `bin/<name>` holds (blocking): `NotFound` when there
+/// is no pointer (or no `bin`).
 pub(crate) fn read_target(link: &Path) -> io::Result<PathBuf> {
-    #[cfg(unix)]
-    {
-        std::fs::read_link(link)
-    }
+    let (Some(bin), Some(name)) = (link.parent(), link.file_name()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not an activation pointer",
+        ));
+    };
     #[cfg(windows)]
-    {
-        use std::io::Read;
-        if !is_pointer(link)? {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "not an activation pointer",
-            ));
-        }
-        let mut text = String::new();
-        std::fs::File::open(link)?
-            .take(TARGET_MAX + 1)
-            .read_to_string(&mut text)?;
-        let text = text.trim();
-        if text.is_empty() || text.len() as u64 > TARGET_MAX {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "an empty activation pointer",
-            ));
-        }
-        Ok(PathBuf::from(text))
+    if !is_pointer(link)? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not an activation pointer",
+        ));
     }
+    let text = confined::Dir::open(bin)?
+        .read_pointer(name, TARGET_MAX)
+        .map_err(|e| match e.kind() {
+            io::ErrorKind::InvalidData => {
+                io::Error::new(io::ErrorKind::InvalidData, "an empty activation pointer")
+            }
+            _ => e,
+        })?;
+    Ok(PathBuf::from(text))
 }
 
 /// Point `bin/<name>` at `target` in one step (blocking): readers see the
-/// old target or the new one, never a missing one.
+/// old target or the new one, never a missing one (`confined::Dir::point`
+/// through `.<name>.new`).
 pub(crate) fn point(root: &Path, name: &str, target: &str) -> io::Result<()> {
     let bin = root.join("bin");
     std::fs::create_dir_all(&bin)?;
-    let fresh = bin.join(format!(".{name}.new"));
-    match std::fs::remove_file(&fresh) {
-        Ok(()) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err),
-    }
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(target, &fresh)?;
-    #[cfg(windows)]
-    std::fs::write(&fresh, target)?;
-    std::fs::rename(&fresh, bin.join(name)).inspect_err(|_| {
-        let _ = std::fs::remove_file(&fresh);
-    })
+    confined::Dir::open(&bin)?.point(name, format!(".{name}.new"), target)
 }
 
 /// The executable `<managed_bin>/<name>` runs, if it is there and runnable
@@ -221,7 +207,7 @@ fn version_of_package(package: &str) -> Option<String> {
 /// a part that has a prefix replaces the whole path. So every part must,
 /// read as a path of its own, be that one plain name, and none may hold a
 /// `:` (a drive, or an alternate data stream).
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 fn beneath_root(managed_bin: &Path, target: &Path) -> Option<PathBuf> {
     let mut parts = target.components();
     if parts.next() != Some(Component::ParentDir) {
@@ -431,20 +417,20 @@ fn has_running_image(tree: &Path) -> bool {
 /// What [`take_unused_tree`] names a folder on its way out:
 /// `.gone-<its name>-<token>`. The name says whose it was, so a sweep of the
 /// agents root can take that agent's install lock first ([`sweep_gone_root`]).
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 const GONE_PREFIX: &str = ".gone-";
 /// The token's length in a `.gone-` name.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 const GONE_TOKEN: usize = 12;
 /// The most entries a sweep reads from one folder: far more than an install
 /// leaves in the agents root or an agent's folder.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(windows)]
 const SWEEP_READ_MAX: usize = 4096;
 /// The most leftovers one sweep removes; the rest go with the next one.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(windows)]
 const SWEEP_REMOVE_MAX: usize = 16;
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 fn gone_name(name: &str) -> String {
     format!(
         "{GONE_PREFIX}{name}-{}",
@@ -453,7 +439,7 @@ fn gone_name(name: &str) -> String {
 }
 
 /// The folder name a `.gone-` name was taken from, if `name` is one.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 fn gone_of(name: &str) -> Option<&str> {
     let rest = name.strip_prefix(GONE_PREFIX)?;
     let (of, token) = rest.rsplit_once('-')?;
@@ -467,23 +453,29 @@ fn gone_of(name: &str) -> Option<&str> {
 /// from the names they were taken from (blocking, best effort).
 #[cfg(windows)]
 fn sweep_matching(dir: &Path, mut keep: impl FnMut(&str) -> bool) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Ok(dir) = confined::Dir::open(dir) else {
         return;
     };
-    let gone = entries
+    let Ok(entries) = dir.entries() else {
+        return;
+    };
+    let gone: Vec<_> = entries
         .take(SWEEP_READ_MAX)
         .flatten()
-        .filter(|entry| {
-            let name = entry.file_name();
-            name.to_str().and_then(gone_of).is_some_and(&mut keep)
-        })
-        .take(SWEEP_REMOVE_MAX);
-    for entry in gone {
-        // `remove_dir_all` removes a link or junction in its place, never
-        // what it points at.
-        let _ = std::fs::remove_dir_all(entry.path());
+        .filter(|name| name.to_str().and_then(gone_of).is_some_and(&mut keep))
+        .take(SWEEP_REMOVE_MAX)
+        .collect();
+    for name in gone {
+        // Beneath the folder's handle: a link or junction in its place is
+        // removed itself, never what it points at.
+        let _ = dir.remove_tree(&name, SWEEP_DEPTH_MAX);
     }
 }
+
+/// Folders deep a sweep removes: past any package an install unpacks (a
+/// `node_modules` tree included); a deeper one stays for a person to look at.
+#[cfg(windows)]
+const SWEEP_DEPTH_MAX: usize = 256;
 
 /// Remove what an earlier [`remove_unused_tree`] renamed aside in `dir` but
 /// could not finish removing (blocking, best effort): a package folder in an

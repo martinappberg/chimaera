@@ -4,12 +4,8 @@
 use super::support::*;
 use crate::*;
 
-// The tests whose chats run on `write_fake_claude` (an sh stand-in), and the
-// helpers only they use, are Unix-only.
-
 /// A scripted claude chat in `ws`, started with `extra` merged into the
 /// create body; the answer's status and row.
-#[cfg(unix)]
 async fn start_chat(
     state: &Arc<AppState>,
     ws: &str,
@@ -22,12 +18,10 @@ async fn start_chat(
     request(state, Method::POST, "/api/v1/sessions", Some(body)).await
 }
 
-#[cfg(unix)]
 fn key_of(state: &Arc<AppState>, sid: &str) -> String {
     lock(&state.agents).get(sid).unwrap().key.clone()
 }
 
-#[cfg(unix)]
 async fn instructions(state: &Arc<AppState>, sid: &str) -> String {
     let (status, out) = mcp_post(
         state,
@@ -43,7 +37,6 @@ async fn instructions(state: &Arc<AppState>, sid: &str) -> String {
 
 /// "New thread": the row names its parent by origin, a thread's own thread
 /// lands beside it (one level), and the agents are told who is whose.
-#[cfg(unix)]
 #[tokio::test]
 async fn a_thread_starts_under_its_parent_and_is_told_so() {
     let state = test_state();
@@ -398,7 +391,6 @@ async fn a_thread_started_from_a_thread_lands_where_the_rail_shows_it() {
 /// Dragging a row in the rail: PATCH `move` gives it a parent (or none) and a
 /// place, every agent of the workspace is numbered again, and the ledger's
 /// record carries both across a restart.
-#[cfg(unix)]
 #[tokio::test]
 async fn a_moved_row_keeps_its_parent_and_place() {
     let state = test_state();
@@ -513,7 +505,6 @@ async fn a_moved_row_keeps_its_parent_and_place() {
 }
 
 /// The journal lines of chat `sid` holding `needle`, once there are `want`.
-#[cfg(unix)]
 async fn journal_lines(
     state: &Arc<AppState>,
     sid: &str,
@@ -541,7 +532,6 @@ async fn journal_lines(
     }
 }
 
-#[cfg(unix)]
 async fn tool(
     state: &Arc<AppState>,
     sid: &str,
@@ -560,7 +550,6 @@ async fn tool(
     out["result"].clone()
 }
 
-#[cfg(unix)]
 async fn tool_names(state: &Arc<AppState>, sid: &str) -> Vec<String> {
     let (_, out) = mcp_post(
         state,
@@ -581,7 +570,6 @@ async fn tool_names(state: &Arc<AppState>, sid: &str) -> Vec<String> {
 /// me" a message between them wakes an idle chat with no question and no
 /// cap, and its header says where the sender sits. An agent outside the
 /// group is still asked about.
-#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_agent_and_its_threads_wake_each_other_without_asking() {
     let state = test_state();
@@ -669,7 +657,6 @@ async fn an_agent_and_its_threads_wake_each_other_without_asking() {
 /// The agent list is the group's shared state: for the reader's own group a
 /// row also says where that agent's plan stands and what its last turn
 /// concluded. An agent outside the group gets the short row.
-#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_agent_list_says_where_a_group_stands() {
     let state = test_state();
@@ -772,7 +759,6 @@ async fn the_agent_list_says_where_a_group_stands() {
 /// A context-linked thread: its first message opens with the daemon's quoted
 /// look at where the parent stood, ahead of the user's words, and is marked
 /// so nothing takes the quoted text for the user's. The parent is not asked.
-#[cfg(unix)]
 #[tokio::test]
 async fn a_context_linked_thread_starts_from_where_its_parent_stood() {
     let state = test_state();
@@ -882,7 +868,6 @@ async fn a_context_linked_thread_starts_from_where_its_parent_stood() {
 }
 
 /// A thread the parent's agent proposed, started from its card.
-#[cfg(unix)]
 async fn start_proposed(state: &Arc<AppState>, ws: &str, parent: &str, title: &str) -> String {
     let out = tool(
         state,
@@ -905,7 +890,6 @@ async fn start_proposed(state: &Arc<AppState>, ws: &str, parent: &str, title: &s
 }
 
 /// Switch `agents.threads.reportsWake` off: a report waits on its parent.
-#[cfg(unix)]
 async fn hold_reports(state: &Arc<AppState>) {
     let (status, body) = request(
         state,
@@ -917,7 +901,6 @@ async fn hold_reports(state: &Arc<AppState>) {
     assert!(status.is_success(), "{status} {body}");
 }
 
-#[cfg(unix)]
 async fn wake_requests(state: &Arc<AppState>, ws: &str) -> Vec<serde_json::Value> {
     let (_, body) = request(
         state,
@@ -936,7 +919,6 @@ async fn wake_requests(state: &Arc<AppState>, ws: &str) -> Vec<serde_json::Value
 /// parent. Not reported: a thread the user started, a turn that did not
 /// finish, an interim end (work still running, a wake scheduled), and a turn
 /// in which the thread told its parent itself.
-#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_proposed_thread_reports_its_finished_turn_to_its_parent() {
     let state = test_state();
@@ -1078,7 +1060,6 @@ async fn a_proposed_thread_reports_its_finished_turn_to_its_parent() {
 /// The waiting report's Wake reads it in one turn; under "Always" a report
 /// starts the idle parent itself; an ask from another agent takes the
 /// waiting report's place and is announced.
-#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_waiting_report_is_read_on_wake_and_at_once_under_always() {
     let state = test_state();
@@ -1198,7 +1179,6 @@ async fn a_waiting_report_is_read_on_wake_and_at_once_under_always() {
 
 /// As shipped, a proposed thread's report starts its idle parent: no request
 /// waits and nobody clicks. With the wake setting on Never it waits instead.
-#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_report_starts_its_parent_unless_the_user_holds_it() {
     let state = test_state();
@@ -1250,7 +1230,6 @@ async fn a_report_starts_its_parent_unless_the_user_holds_it() {
 /// the thread gets the prompt as its first message, the card is marked with
 /// the thread, and a reply of the thread goes back to the parent on a click.
 /// Another card is dismissed. With threads switched off none of it is there.
-#[cfg(unix)]
 #[tokio::test]
 async fn a_suggested_thread_starts_with_its_prompt_and_reports_back() {
     let state = test_state();
@@ -1465,7 +1444,6 @@ async fn a_suggested_thread_starts_with_its_prompt_and_reports_back() {
 /// the next thing it reads from chimaera, and only when that differs from
 /// what it was last told: away and back says nothing, several moves say one
 /// line.
-#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_moved_agent_hears_where_it_sits_once() {
     let state = test_state();

@@ -1,4 +1,4 @@
-//! Script launchers that are run as the program they launch.
+//! Cursor CLI's Windows launcher, run as the program it launches.
 //!
 //! Cursor's CLI ships on Windows as a script chain around a bundled Node:
 //! `cursor-agent.cmd` starts `powershell.exe -File cursor-agent.ps1`, which
@@ -12,21 +12,22 @@
 //! `.ps1` would: the `node.exe` and `index.js` beside it, else those of the
 //! newest release under `versions\`, with the environment the `.ps1` sets.
 //!
-//! [`crate::proc::command`] and the terminal engine's spawn apply this, so
-//! every caller that names the launcher (detection resolves `cursor-agent`
-//! to it) gets the direct start. Unix has no such launcher: there
-//! [`redirect`] never answers.
+//! [`install`] hands [`redirect`] to `chimaera_core::proc::redirect_launchers`
+//! (the daemon calls it as its state is made, `chimaera-server`
+//! `AppState::new`), so `proc::command` and the terminal engine's spawn
+//! (`chimaera-pty`) apply it: every caller that names the launcher
+//! (detection resolves `cursor-agent` to it) gets the direct start. Unix has
+//! no such launcher: there [`redirect`] never answers.
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
-/// What really runs a launcher: `program`, then `args` before the caller's
-/// own, with `env` set.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Redirect {
-    pub program: PathBuf,
-    pub args: Vec<OsString>,
-    pub env: Vec<(OsString, OsString)>,
+use chimaera_core::proc::Redirect;
+
+/// Make every spawn in this process start Cursor's launcher as its node
+/// ([`redirect`]). Idempotent.
+pub fn install() {
+    let _ = chimaera_core::proc::redirect_launchers(redirect);
 }
 
 /// The launcher names that are redirected, lower-case. Only the names
@@ -166,8 +167,8 @@ mod tests {
 
     #[test]
     fn the_newest_complete_release_runs() {
-        let root = crate::test_support::temp_path(format!(
-            "chimaera-core-cursor-launch-{}",
+        let root = chimaera_core::test_support::temp_path(format!(
+            "chimaera-agent-cursor-launch-{}",
             std::process::id()
         ));
         let launcher = root.join("cursor-agent.cmd");
@@ -197,8 +198,8 @@ mod tests {
 
     #[test]
     fn a_release_without_its_node_is_not_run() {
-        let root = crate::test_support::temp_path(format!(
-            "chimaera-core-cursor-partial-{}",
+        let root = chimaera_core::test_support::temp_path(format!(
+            "chimaera-agent-cursor-partial-{}",
             std::process::id()
         ));
         let dir = root.join("versions").join("2026.12.04-3564be9");
@@ -209,8 +210,8 @@ mod tests {
 
     #[test]
     fn only_the_cursor_launcher_is_redirected() {
-        let root = crate::test_support::temp_path(format!(
-            "chimaera-core-cursor-redirect-{}",
+        let root = chimaera_core::test_support::temp_path(format!(
+            "chimaera-agent-cursor-redirect-{}",
             std::process::id()
         ));
         let rel = release(&root, "2026.12.04-3564be9");
@@ -228,5 +229,26 @@ mod tests {
         } else {
             assert_eq!(found, None, "Unix has no such launcher");
         }
+    }
+
+    /// Once installed, `proc::command` starts the launcher
+    /// as its node: the path every chat, probe and sign-in spawn takes.
+    #[cfg(windows)]
+    #[test]
+    fn a_spawn_of_the_launcher_starts_its_node() {
+        let root = chimaera_core::test_support::temp_path(format!(
+            "chimaera-agent-cursor-command-{}",
+            std::process::id()
+        ));
+        let rel = release(&root, "2026.12.04-3564be9");
+        install();
+        let mut cmd = chimaera_core::proc::command(root.join("cursor-agent.cmd"));
+        cmd.arg("--version");
+        assert_eq!(cmd.get_program(), rel.join("node.exe").as_os_str());
+        let args: Vec<&OsStr> = cmd.get_args().collect();
+        assert_eq!(
+            args,
+            [rel.join("index.js").as_os_str(), OsStr::new("--version")]
+        );
     }
 }

@@ -300,7 +300,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
 #[derive(Clone, Copy)]
 enum Posting {
     Detached,
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     Inline,
 }
 
@@ -416,6 +416,7 @@ fn statusline(
             if throttle_passes(&call.header, conversation, unix_now()) {
                 match posting {
                     Posting::Detached => post_detached(call, body),
+                    #[cfg(test)]
                     Posting::Inline => post_statusline(call, body),
                 }
             }

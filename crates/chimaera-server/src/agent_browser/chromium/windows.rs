@@ -26,10 +26,8 @@
 //! calls and stops the reader and writer, which drop the server ends, and
 //! the stderr reader stops shortly after.
 
-use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
-use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::ExitStatusExt;
 use std::path::Path;
@@ -47,6 +45,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use chimaera_core::proc::ProcessTree;
+use chimaera_core::win::{push_arg, wide};
 
 /// Our end of the pipe the browser writes to.
 pub(super) type PipeIn = NamedPipeServer;
@@ -101,11 +100,12 @@ pub(super) fn start(exe: &Path, args: &[String]) -> Result<Started, (&'static st
         .open("NUL")
         .map_err(at("pipe"))?;
 
+    // The program's word too: a path ending in no backslash and holding no
+    // `"` reads the same under the program-name split.
     let mut line = String::new();
-    push_arg(&mut line, &exe.to_string_lossy());
+    push_arg(&mut line, &exe.to_string_lossy(), false);
     for a in args {
-        line.push(' ');
-        push_arg(&mut line, a);
+        push_arg(&mut line, a, false);
     }
     line.push_str(&format!(
         " --remote-debugging-io-pipes={},{}",
@@ -124,7 +124,14 @@ pub(super) fn start(exe: &Path, args: &[String]) -> Result<Started, (&'static st
     drop((child_in, child_out, child_err, nul));
     let (process, thread, pid) = created.map_err(at("spawn"))?;
 
-    let tree = match ProcessTree::adopt(pid).and_then(|t| t.end_with_owner().map(|()| t)) {
+    // The suspended start's sequence (`proc::TreePolicy::contain`), with the
+    // resume through the thread handle `CreateProcessW` gave back rather
+    // than a walk of every thread on the machine.
+    let policy = chimaera_core::proc::TreePolicy {
+        end_with_owner: true,
+        ..chimaera_core::proc::TreePolicy::default()
+    };
+    let tree = match policy.take(pid) {
         Ok(tree) => tree,
         Err(e) => {
             // SAFETY: the process handle is open with all access.
@@ -222,8 +229,8 @@ fn create_suspended(
     si.StartupInfo.hStdOutput = std_io;
     si.StartupInfo.hStdError = inherit[2];
     si.lpAttributeList = attrs.ptr();
-    let app = wide(exe.as_os_str());
-    let mut cmd = wide(OsStr::new(line));
+    let app = wide(exe);
+    let mut cmd = wide(line);
     let mut pi = PROCESS_INFORMATION::default();
     // SAFETY: every pointer is valid for the call: `app` and `cmd` are
     // NUL-terminated and `cmd` is writable as the API requires; `si` and the
@@ -329,52 +336,14 @@ fn wait_for(process: &OwnedHandle) -> io::Result<ExitStatus> {
     Ok(ExitStatus::from_raw(code))
 }
 
-fn wide(s: &OsStr) -> Vec<u16> {
-    s.encode_wide().chain(std::iter::once(0)).collect()
-}
-
-/// Append `arg` to a command line so `CommandLineToArgvW` (which Chromium
-/// parses its switches with) reads it back unchanged.
-fn push_arg(line: &mut String, arg: &str) {
-    if !arg.is_empty() && !arg.contains([' ', '\t', '\n', '\x0b', '"']) {
-        line.push_str(arg);
-        return;
-    }
-    line.push('"');
-    let mut backslashes = 0usize;
-    for c in arg.chars() {
-        match c {
-            '\\' => backslashes += 1,
-            '"' => {
-                // Each backslash before a quote doubles, and the quote is
-                // escaped.
-                line.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
-                line.push('"');
-                backslashes = 0;
-            }
-            _ => {
-                line.extend(std::iter::repeat_n('\\', backslashes));
-                line.push(c);
-                backslashes = 0;
-            }
-        }
-    }
-    // Backslashes before the closing quote double, so it stays a quote.
-    line.extend(std::iter::repeat_n('\\', backslashes * 2));
-    line.push('"');
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn line(args: &[&str]) -> String {
         let mut out = String::new();
-        for (i, a) in args.iter().enumerate() {
-            if i > 0 {
-                out.push(' ');
-            }
-            push_arg(&mut out, a);
+        for a in args {
+            push_arg(&mut out, a, false);
         }
         out
     }

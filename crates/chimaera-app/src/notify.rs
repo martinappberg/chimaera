@@ -46,7 +46,7 @@ pub(crate) struct Toast {
     /// Unique per notice; built by [`toast_id`] so it round-trips the route.
     pub(crate) id: String,
     /// Grouping key (Notification Center stacks a workspace's alerts).
-    #[cfg_attr(windows, allow(dead_code))]
+    #[cfg(target_os = "macos")]
     pub(crate) thread: String,
     pub(crate) title: String,
     pub(crate) subtitle: String,
@@ -220,13 +220,15 @@ pub(crate) fn parse_route(id: &str) -> Option<Route> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 // Windows never asks (NotDetermined); Linux only ever says Granted.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) enum Permission {
     Granted,
+    #[cfg(any(target_os = "macos", windows))]
     Denied,
     /// Never asked — the first notification (or the settings button) asks.
+    #[cfg(target_os = "macos")]
     NotDetermined,
     /// No notification service here (an unbundled dev build, no D-Bus).
+    #[cfg(any(target_os = "macos", windows))]
     Unsupported,
 }
 
@@ -363,7 +365,7 @@ mod platform {
 
     /// `~/Library/Sounds`, where the sounds are installed.
     fn sounds_dir() -> Option<std::path::PathBuf> {
-        std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join("Library/Sounds"))
+        chimaera_core::paths::home_dir().map(|home| home.join("Library/Sounds"))
     }
 
     fn options() -> UNAuthorizationOptions {

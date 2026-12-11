@@ -2,11 +2,12 @@
 //!
 //! `ProcessTree::adopt` assigns a child that is already running, so
 //! whatever it starts before the assignment is outside the job: past its
-//! limits and its kill. Where the job is containment (a plugin's limits, a
-//! prelude's capture), the child is spawned with [`CREATE_SUSPENDED`]
-//! added to its creation flags, adopted and limited, and only then let run
-//! with [`resume`]. `std` keeps the main thread's handle to itself, so the
-//! thread is found by the process id.
+//! limits and its kill. Where the job is containment
+//! ([`super::TreePolicy::contain`]: a plugin's limits, a prelude's capture),
+//! the child is spawned with [`CREATE_SUSPENDED`] added to its creation
+//! flags, adopted and limited, and only then let run with [`resume`]. `std`
+//! and tokio keep the main thread's handle to themselves, so the thread is
+//! found by the process id.
 
 use std::io;
 
@@ -17,7 +18,7 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
 
 /// `CREATE_SUSPENDED`: the child's main thread waits for [`resume`].
-pub(crate) const CREATE_SUSPENDED: u32 = windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
+pub(super) const CREATE_SUSPENDED: u32 = windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
 
 struct Handle(HANDLE);
 
@@ -34,7 +35,7 @@ impl Drop for Handle {
 ///
 /// Blocking: it walks a snapshot of every thread on the machine (thousands
 /// on a desktop), so an async caller runs it on the blocking pool.
-pub(crate) fn resume(pid: u32) -> io::Result<()> {
+pub(super) fn resume(pid: u32) -> io::Result<()> {
     // SAFETY: plain call; INVALID_HANDLE_VALUE is the failure case.
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
@@ -78,9 +79,9 @@ mod tests {
     /// A suspended child does nothing until resumed, then runs to its end.
     #[test]
     fn a_suspended_child_runs_once_resumed() {
-        let mut child = std::process::Command::new("cmd.exe")
+        let mut child = crate::proc::command("cmd.exe")
             .args(["/d", "/c", "exit 7"])
-            .creation_flags(super::CREATE_SUSPENDED | chimaera_core::CREATE_NO_WINDOW)
+            .creation_flags(super::CREATE_SUSPENDED | crate::CREATE_NO_WINDOW)
             .spawn()
             .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(300));

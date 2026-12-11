@@ -20,7 +20,8 @@ in-app SSH askpass, a signed auto-updater). Parent map: repo-root
    Windows a hard link or copy named `chimaera-plugin-askpass.exe`, is this binary), it is
    that helper and nothing else: `main` checks `chimaera_server::invoked_as_plugin_askpass`.
 3. **Windows runs the same way:** `--daemon` is this exe there too, stopped
-   in-band (`POST /api/v1/stop`); the `windows` leg of `app.yml`'s `bundle` matrix is the compile gate
+   in-band (`POST /api/v1/stop`). `ci.yml`'s `windows` job runs the app's clippy and tests and its
+   `rust` job the app's fmt check; the `windows` leg of `app.yml`'s `bundle` matrix is the bundle build
    ([detail](REFERENCE.md#windows-runs-the-same-way)).
 
 ## File map
@@ -45,18 +46,18 @@ One line each; the full ownership per file is in the
 | `shell/title_bar.rs` | Windows: the frameless window, the caption-button window behind snap layouts, the app menu's About and Edit keys. |
 | `shell/notices.rs` | Notices → OS notifications, suppression, click routing, badges ([feature](../../docs/features/notifications.md)). |
 | `shell/office.rs` | "Open in PowerPoint": in place locally, a hash-guarded round trip for another host's deck. |
-| `shell/native_view.rs` + `shell/native_view/mac.rs` · `win.rs` | Pane views as web views the shell owns (a `WKWebView` on macOS, a WebView2 controller on Windows), and the agent browser's app engine (`native_view_drive`). `native_view/bridge.rs` is the platform-neutral half of the pane bridge (what a message means, the navigation and popup policy, the shell's calls in); each platform answers its five hooks `view_state`, `with_bridge`, `intercept`, `load_later` and `js`. On Windows `win/geometry.rs` is the pure placement of a view's two windows and `win/devtools.rs` the DevTools-protocol calls (`js` over `Runtime.evaluate`, isolated worlds, capture). |
+| `shell/native_view.rs` + `shell/native_view/mac.rs` · `win.rs` | Pane views as web views the shell owns (a `WKWebView` on macOS, a WebView2 controller on Windows), and the agent browser's app engine (`native_view_drive`); `native_view/bridge.rs` is the platform-neutral half ([reference](REFERENCE.md#file-map-in-full)). |
 | `shell/mission_control.rs` · `shell/print_frame.rs` | macOS: Mission Control detection; a frame's `window.print()`. |
 | `daemon.rs` | Launch/adopt the local daemon on every platform (version parity, update recovery; Windows stops it in-band, then ends the pid only while it is still the manifest's daemon: `Manifest::end_this_daemon`). |
 | `askpass.rs` | The `SSH_ASKPASS` ↔ shell protocol for in-app password/Duo prompts; bounded, cancel-aware (the helper's wait for the reply is capped, `HELPER_REPLY_WAIT`; the relay token is compared with `chimaera_core::tokens_equal`). |
 | `appearance.rs` | The per-host first-paint palette cache. |
-| `notify.rs` · `notify/win.rs` · `notify/taskbar.rs` · `notify/toast_identity.rs` | The platform notifier, and which of Chimaera's bundled sounds (`Sound`) a notification plays. On macOS the sounds are copied into `~/Library/Sounds` at launch under names taken from their bytes (`install_sounds`), and a notification names one only once it is there: Notification Center remembers a name it failed to find. Windows (`win.rs`): WinRT toasts posted silent while the app plays the WAV itself (only when Windows would sound the toast), tagged so they can be taken back, and a click from the notification centre reaching the app through an in-process COM toast activator; `taskbar.rs`: the Dock badge and bounce as a drawn taskbar overlay icon on every window and a taskbar flash; `toast_identity.rs`: the AppUserModelID toasts and the taskbar use, and the activator's CLSID on the Start-menu shortcut. |
+| `notify.rs` · `notify/win.rs` · `notify/taskbar.rs` · `notify/toast_identity.rs` | The platform notifier and the bundled sounds a notification plays; on Windows WinRT toasts, the taskbar badge and flash, and the AppUserModelID ([reference](REFERENCE.md#file-map-in-full), [feature](../../docs/features/notifications.md)). |
 | `windows.rs` | The per-window registry (frame; on Windows also the physical position, the maximized flag and its monitor, and `fullscreen`: F11 keeps the frame and `maximized` from before, and a restore re-enters full screen last, after placing and maximizing) and the pure work-area fit. |
 | `update.rs` | The auto-updater intent chain and the last signed-update check. |
 | `wsl_beta.rs` | Windows: the one-time Home landing for an update from the WSL2 beta (detected from files and the registry, never `wsl.exe`; the old daemon stopped only on a click). |
 | `telemetry.rs` | The once-a-day anonymous active-install ping, its gate (opt-out: on from the first launch; the Home notice gates nothing) and `telemetry.json` ([feature](../../docs/features/telemetry.md)). App only: no daemon sends anything. |
 | `menu.rs` · `tray.rs` | The menu bar (Help last on every platform; none on Windows: the page's title bar opens the same menu and runs its chords); the tray status item. |
-| `tauri.windows.conf.json` · `installer/` · `icons/windows/` · `crates/chimaera-app/scripts/gen-windows-assets.mjs` · `crates/chimaera-app/scripts/nsis-upstream.mjs` | Windows bundling, a one-click installer: `installer/installer.nsi` forks Tauri's NSIS template (every change marked `chimaera:`; a double-click takes Tauri's passive path, then opens the app; it stops the daemon in-band first, renames a running `chimaera.exe` aside to `chimaera.exe.old-<tick>` before `File` writes (a daemon's pinned build is a hard link to it) and sweeps those leftovers, and uninstall also removes `~\.chimaera\builds`, which is program files), `installer/window.nsh` (the hooks include) restyles MUI2's window into one compact view, `installer/English.nsh` holds every string (UTF-8 with no BOM: the bundler adds one). `nsis-upstream.mjs` prints the installed CLI's template for re-merging. `icons/windows/icon.ico` is the tile-less Windows icon (exe, taskbar, tray, shortcuts, the installer's window); `npm run icon:windows` regenerates it (never hand-edit it); `npm run icon` (`tauri icon`) still writes `icons/icon.ico`, which the Windows build no longer reads. |
+| `tauri.windows.conf.json` · `installer/` · `icons/windows/` · `crates/chimaera-app/scripts/gen-windows-assets.mjs` · `crates/chimaera-app/scripts/nsis-upstream.mjs` | Windows bundling, a one-click installer: `installer/installer.nsi` forks Tauri's NSIS template, `window.nsh` and `English.nsh` restyle and word it; `icons/windows/icon.ico` is generated, never hand-edited ([reference](REFERENCE.md#file-map-in-full), [feature](../../docs/features/native-app.md#windows)). |
 
 ## Invariants / gotchas
 
@@ -77,7 +78,7 @@ One line each; the full ownership per file is in the
   the fork must keep reading the updater's `/P` `/S` `/UPDATE` `/R` `/ARGS`, and must keep
   stopping a running daemon from its folder in-band (`POST /api/v1/stop`) before Restart
   Manager's hard close
-  ([feature](../../docs/features/native-app.md#windows-the-native-daemon-beta)).
+  ([feature](../../docs/features/native-app.md#windows)).
 - **Keep `Entitlements.plist` wired in;** updater signing is release-only, and
   only the signed-bundle plugin smoke catches a hardened-runtime kill
   ([detail](REFERENCE.md#signing-notarization-and-the-plugin-smoke)).

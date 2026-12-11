@@ -62,10 +62,9 @@ mod powershell;
 #[cfg(windows)]
 pub(crate) mod registry;
 
-/// What a Windows prelude set; Windows PowerShell's full path; a script as
-/// `-EncodedCommand` takes it.
+/// What a Windows prelude set.
 #[cfg(windows)]
-pub(crate) use powershell::{encoded as encoded_command, inbox_powershell, PreludeEnv};
+pub(crate) use powershell::PreludeEnv;
 
 /// Per-scope text cap: generous for "commands you'd type into a fresh
 /// terminal", tiny next to the daemon's budgets. Also the cap on the

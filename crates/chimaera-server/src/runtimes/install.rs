@@ -1571,19 +1571,14 @@ async fn run_program_bounded(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    #[cfg(unix)]
-    cmd.process_group(0);
-    #[cfg(windows)]
-    cmd.creation_flags(chimaera_core::proc::TREE_CREATION_FLAGS);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("could not run {shown}: {e}"))?;
-    let tree = child
-        .id()
-        .ok_or_else(|| format!("{shown} ended before it started"))
-        .and_then(|pid| {
-            chimaera_core::proc::ProcessTree::adopt(pid).map_err(|e| format!("{shown}: {e}"))
-        })?;
+    let (mut child, tree) = chimaera_core::proc::spawn_tree_with(
+        &mut cmd,
+        chimaera_core::proc::TreePolicy::default(),
+        tokio::process::Command::as_std_mut,
+        tokio::process::Command::spawn,
+        tokio::process::Child::id,
+    )
+    .map_err(|e| format!("could not run {shown}: {e}"))?;
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
     let work = async { tokio::join!(read_capped(stdout), read_capped(stderr), child.wait()) };
     let ended = tokio::select! {

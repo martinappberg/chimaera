@@ -53,7 +53,7 @@ impl AppearanceBootstrap {
     /// default background is white for the seconds a loaded machine takes).
     /// `#rgb`, `#rrggbb` and `rgb(r, g, b)` parse; any other CSS colour falls
     /// back to the stock dark background in dark mode, and to none in light.
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg(any(windows, test))]
     pub fn first_paint_rgb(&self) -> Option<(u8, u8, u8)> {
         parse_rgb(self.background.trim()).or(match self.mode {
             AppearanceMode::Dark => Some((0x17, 0x17, 0x1c)),
@@ -62,6 +62,7 @@ impl AppearanceBootstrap {
     }
 }
 
+#[cfg(any(windows, test))]
 fn parse_rgb(css: &str) -> Option<(u8, u8, u8)> {
     if let Some(hex) = css.strip_prefix('#') {
         let digit = |i: usize, n: usize| u8::from_str_radix(hex.get(i..i + n)?, 16).ok();
@@ -184,18 +185,12 @@ fn replace_file(source: &std::path::Path, destination: &std::path::Path) -> std:
 
 #[cfg(windows)]
 fn replace_file(source: &std::path::Path, destination: &std::path::Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-
+    use chimaera_core::win::wide;
     use windows_sys::Win32::Storage::FileSystem::{
         MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
     };
 
-    let source: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
-    let destination: Vec<u16> = destination
-        .as_os_str()
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
+    let (source, destination) = (wide(source), wide(destination));
     // Rust's std::fs::rename cannot replace an existing destination on
     // Windows. MoveFileExW provides the same-volume atomic replacement the
     // cache needs after its first snapshot, with write-through durability.
@@ -232,7 +227,7 @@ mod tests {
 
     #[test]
     fn cache_round_trips_per_host_and_rejects_oversized_values() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-appearance-test-{}-{}",
             std::process::id(),
             chimaera_core::generate_token()

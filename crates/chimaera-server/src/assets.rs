@@ -1,10 +1,18 @@
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
-use rust_embed::RustEmbed;
+use embedded::Assets;
 
-#[derive(RustEmbed)]
-#[folder = "../../web-ui/dist"]
-struct Assets;
+// A module of its own, so the lint's allow reaches the impl the derive
+// writes beside the struct.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "rust-embed's derive canonicalizes its folder in a debug build; no path here is compared"
+)]
+mod embedded {
+    #[derive(rust_embed::RustEmbed)]
+    #[folder = "../../web-ui/dist"]
+    pub(super) struct Assets;
+}
 
 const BUILD_PLACEHOLDER: &str = "__CHIMAERA_BUILD_ID__";
 

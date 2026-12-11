@@ -182,6 +182,7 @@ fn toast(alias: &str, jid: &str, kind: &str, title: String, job_name: &str, body
     crate::notify::post(crate::notify::Toast {
         // Not a `chimaera` route id: a click just brings the app forward.
         id: format!("cluster-{alias}-{jid}-{kind}"),
+        #[cfg(target_os = "macos")]
         thread: format!("cluster/{alias}"),
         title,
         subtitle: job_name.to_string(),
@@ -2137,10 +2138,13 @@ fn bridge_argv(exe: &std::path::Path) -> Option<Vec<String>> {
     if exe.contains(['&', '<', '>', '(', ')', '@', '^', '|', '%', '!', '"']) {
         return None;
     }
-    let cmd = std::env::var_os("SystemRoot")
-        .map(|root| std::path::Path::new(&root).join("System32").join("cmd.exe"))
-        .and_then(|cmd| cmd.to_str().map(str::to_string))
-        .unwrap_or_else(|| "cmd.exe".to_string());
+    #[cfg(windows)]
+    let cmd = chimaera_core::win::system_dir()
+        .join("cmd.exe")
+        .to_str()
+        .map_or_else(|| "cmd.exe".to_string(), str::to_string);
+    #[cfg(not(windows))]
+    let cmd = "cmd.exe".to_string();
     Some(vec![cmd, "/d".into(), "/c".into(), exe])
 }
 

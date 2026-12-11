@@ -470,7 +470,7 @@ const NAMED: &[(&str, u16, &str)] = &[
 ];
 
 /// The DOM name of the named key with virtual key code `code`.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 pub(super) fn named_key(code: u16) -> Option<&'static str> {
     NAMED
         .iter()
@@ -902,7 +902,7 @@ pub(super) fn eval_source(body: &str, params: &[String]) -> String {
 /// `__chimaeraParams` to name the syntax error. A page whose CSP forbids
 /// `eval` answers with that refusal instead, which is still a message.
 /// Windows never asks: the DevTools protocol names a syntax error itself.
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg(not(windows))]
 pub(super) const SYNTAX_CHECK_SOURCE: &str = "try {\n\
        const AsyncFunction = (async function () {}).constructor;\n\
        new AsyncFunction(__chimaeraParams, __chimaeraBody);\n\

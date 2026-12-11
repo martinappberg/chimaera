@@ -16,6 +16,7 @@ plugins:
 check: plugins
     cargo fmt --all --check
     cargo fmt --all --manifest-path plugins/Cargo.toml --check
+    cargo fmt --all --manifest-path crates/chimaera-app/Cargo.toml --check
     cargo clippy --workspace --all-targets -- -D warnings
     cargo clippy --manifest-path plugins/Cargo.toml --all-targets -- -D warnings
     cargo test --workspace

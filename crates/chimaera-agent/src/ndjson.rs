@@ -122,15 +122,12 @@ impl JsonlChild {
         env_remove: &[String],
     ) -> Result<Self> {
         let mut cmd = Command::from(chimaera_core::proc::command(bin));
-        // Its own process group: the executable can be a launcher (npm's
-        // codex entry is a node script around the native binary), and
-        // killing only the direct child would strand that native process,
-        // still running and still holding the stdout pipe open. Windows: a
-        // Job Object adopted right after spawn plays the group's part.
-        #[cfg(unix)]
-        cmd.process_group(0);
-        #[cfg(windows)]
-        cmd.creation_flags(chimaera_core::proc::TREE_CREATION_FLAGS);
+        // Its own tree: the executable can be a launcher (npm's codex entry
+        // is a node script around the native binary), and killing only the
+        // direct child would strand that native process, still running and
+        // still holding the stdout pipe open. A process group on Unix, a
+        // Job Object adopted right after spawn on Windows.
+        chimaera_core::proc::TreePolicy::default().prepare(cmd.as_std_mut());
         cmd.args(args)
             .current_dir(cwd)
             .stdin(Stdio::piped())
@@ -150,21 +147,21 @@ impl JsonlChild {
         let mut child = cmd
             .spawn()
             .with_context(|| format!("failed to spawn {bin}"))?;
-        // Without the job only the direct child is killable (kill_on_drop);
+        // Without the tree only the direct child is killable (kill_on_drop);
         // a session still runs, so a failed adopt is logged, not fatal.
-        #[cfg(windows)]
-        let tree = child
-            .id()
-            .and_then(|pid| match chimaera_core::proc::ProcessTree::adopt(pid) {
+        let tree = child.id().and_then(|pid| {
+            match chimaera_core::proc::TreePolicy::default().take(pid) {
                 Ok(tree) => {
-                    // Kill-on-close, so a daemon killed outright takes the
-                    // agent and its children with it: a restarted daemon
-                    // resumes the conversation with a fresh agent and must
-                    // not find the old one still working on it. A planned
-                    // restart ends every agent before it exits anyway
-                    // (`stop_all_for_exit`), sparing only the programs
-                    // with windows it opened (`ChildGuard::end_tree`).
-                    if let Err(err) = tree.end_with_owner() {
+                    // Kill-on-close (Windows), so a daemon killed outright
+                    // takes the agent and its children with it: a restarted
+                    // daemon resumes the conversation with a fresh agent and
+                    // must not find the old one still working on it. A
+                    // planned restart ends every agent before it exits
+                    // anyway (`stop_all_for_exit`), sparing only the
+                    // programs with windows it opened
+                    // (`ChildGuard::end_tree`). Set apart from the policy so
+                    // a failure here keeps the tree.
+                    if let Err(err) = tree.set_end_with_owner(true) {
                         tracing::warn!(%err, bin, "the agent may outlive a crashed daemon");
                     }
                     Some(tree)
@@ -173,7 +170,8 @@ impl JsonlChild {
                     tracing::warn!(%err, bin, "agent process tree not adopted");
                     None
                 }
-            });
+            }
+        });
 
         let stdin = child.stdin.take().context("child stdin unavailable")?;
         let stdout = child.stdout.take().context("child stdout unavailable")?;
@@ -209,7 +207,6 @@ impl JsonlChild {
             },
             guard: ChildGuard {
                 child,
-                #[cfg(windows)]
                 tree,
                 #[cfg(windows)]
                 ctrl_break: false,
@@ -318,9 +315,10 @@ const STDERR_SETTLE: Duration = Duration::from_secs(1);
 /// Owns the child for lifecycle: bounded shutdown, kill, stderr diagnostics.
 pub struct ChildGuard {
     child: Child,
-    /// The child's Job Object. Unlike a process group it is addressed by
-    /// handle, not pid, so it stays valid after the leader is reaped.
-    #[cfg(windows)]
+    /// The child's tree: its process group on Unix, named by the leader's
+    /// pid, so it is signalled only while the leader is unreaped; its Job
+    /// Object on Windows, named by handle, so it stays valid after the
+    /// leader is reaped. `None` once ended, or when adoption failed.
     tree: Option<chimaera_core::proc::ProcessTree>,
     /// Whether [`Self::terminate`] sends Ctrl+Break ([`Self::stop_with_ctrl_break`]).
     #[cfg(windows)]
@@ -411,10 +409,7 @@ impl ChildGuard {
             while Instant::now() < deadline && !exited_unreaped(pid) {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
-            let _ = nix::sys::signal::killpg(
-                nix::unistd::Pid::from_raw(pid as i32),
-                nix::sys::signal::Signal::SIGKILL,
-            );
+            self.end_tree().await;
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         let status = match tokio::time::timeout(remaining, self.child.wait()).await {
@@ -440,34 +435,40 @@ impl ChildGuard {
         tail.iter().cloned().collect::<Vec<_>>().join("\n")
     }
 
-    /// End the job once, as a Unix group kill would, except for the
-    /// programs with windows the agent opened and what they started
-    /// (`ProcessTree::end_except_windowed`): a browser it opened for a
-    /// sign-in, an editor it opened on a file. Its console programs, and
-    /// theirs, end. Later calls (the drop after a shutdown) are no-ops.
-    #[cfg(windows)]
+    /// End the tree once, except for the programs with windows the agent
+    /// opened and what they started (`ProcessTree::end_except_windowed`): a
+    /// browser it opened for a sign-in, an editor it opened on a file. Its
+    /// console programs, and theirs, end. Unix: SIGKILL to the group (a
+    /// program there opens a window outside it), called only while the
+    /// leader is unreaped. Later calls (the drop after a shutdown) are
+    /// no-ops.
     async fn end_tree(&mut self) {
-        if let Some(tree) = self.tree.take() {
-            // Blocking: it reads executables' headers and waits on exits.
-            let _ = tokio::task::spawn_blocking(move || tree.end_except_windowed()).await;
-        }
+        let Some(tree) = self.tree.take() else {
+            return;
+        };
+        // A group signal is one syscall; the Windows sweep reads
+        // executables' headers and waits on exits.
+        #[cfg(unix)]
+        tree.end_except_windowed();
+        #[cfg(windows)]
+        let _ = tokio::task::spawn_blocking(move || tree.end_except_windowed()).await;
     }
 }
 
 impl Drop for ChildGuard {
     /// A shutdown future dropped midway (its caller cancelled) or a guard
-    /// never shut down still ends the group and its stderr reader: a
+    /// never shut down still ends the tree and its stderr reader: a
     /// descendant holding the stderr pipe would otherwise keep the reader
-    /// task alive, and the group running, after the session is gone. A no-op
-    /// for a reaped child (tokio clears its pid then).
+    /// task alive, and the tree running, after the session is gone. A no-op
+    /// for an ended tree, and on Unix for a reaped child (tokio clears its
+    /// pid then, and the group id may be another's).
     fn drop(&mut self) {
         self.stderr_task.abort();
         #[cfg(unix)]
-        if let Some(pid) = self.child.id() {
-            let _ = nix::sys::signal::killpg(
-                nix::unistd::Pid::from_raw(pid as i32),
-                nix::sys::signal::Signal::SIGKILL,
-            );
+        if self.child.id().is_some() {
+            if let Some(tree) = self.tree.take() {
+                tree.end_except_windowed();
+            }
         }
         // The same end as `end_tree`, on a thread of its own: a drop
         // can't wait, and the sweep blocks.

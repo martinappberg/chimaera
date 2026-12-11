@@ -4,8 +4,9 @@ Orientation for coding agents. This crate drives the system `ssh`, `scp` and `cu
 to reach a Chimaera daemon on another host. It probes the host, deploys the binary,
 starts or reuses the daemon, and opens port-forward tunnels. On a cluster it runs
 the short Slurm commands and opens the second hop to a job's compute node. All of
-that shares one ssh connection per host, over one of two transports: an OpenSSH
-ControlMaster, or one ssh running `chimaera relay` (also in this crate).
+that shares one ssh connection per host, over one of two shared transports (an OpenSSH
+ControlMaster, or one ssh running `chimaera relay`, also in this crate) and a per-call Direct
+fallback that logs in once per call.
 Parent map: repo-root [AGENTS.md](../../AGENTS.md). Behavior: the
 [remote connect](../../docs/features/remote-connect.md) and
 [clusters](../../docs/features/compute.md) feature pages.

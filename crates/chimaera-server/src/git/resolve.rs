@@ -18,13 +18,13 @@ enum GitSource {
     /// The explicit `git.path` setting.
     Setting,
     /// `command -v git` in the user's login shell (picks up module loads).
-    #[cfg_attr(windows, allow(dead_code))]
+    #[cfg(not(windows))]
     LoginShell,
     /// The daemon's own PATH: a Windows hit, or bare `git` as the last resort.
     Path,
     /// Windows: Git for Windows' default install folder, off the daemon's PATH
     /// (installed after the daemon started, or without its PATH entry).
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg(windows)]
     InstallFolder,
 }
 
@@ -32,8 +32,10 @@ impl GitSource {
     fn as_str(self) -> &'static str {
         match self {
             GitSource::Setting => "setting",
+            #[cfg(not(windows))]
             GitSource::LoginShell => "login-shell",
             GitSource::Path => "path",
+            #[cfg(windows)]
             GitSource::InstallFolder => "install-folder",
         }
     }

@@ -50,14 +50,11 @@ impl FakeReleases {
         FakeReleases { base, files, hits }
     }
 
-    /// Serve `bytes` at `path` (a tool download, say). The tool tests that
-    /// use it are POSIX-only.
-    #[cfg(unix)]
+    /// Serve `bytes` at `path` (a tool download or a data pack, say).
     pub(super) fn put(&self, path: &str, bytes: Vec<u8>) {
         lock(&self.files).insert(path.to_string(), bytes);
     }
 
-    #[cfg(unix)]
     pub(super) fn base(&self) -> &str {
         &self.base
     }

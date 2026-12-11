@@ -3,18 +3,19 @@
     test,
     allow(
         clippy::disallowed_methods,
-        reason = "unit tests spawn under the test runner's console; production code is linted in the non-test build"
+        reason = "unit tests spawn under the test runner's console and may use std's canonicalize and home; production code is linted in the non-test build"
     )
 )]
 
 pub mod cluster;
 pub mod paths;
 pub mod proc;
-pub mod script_launcher;
 pub mod shellint;
 pub mod slurm;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+#[cfg(windows)]
+pub mod win;
 
 use std::io::ErrorKind;
 use std::io::Write;
@@ -120,7 +121,7 @@ pub fn builds_match(local: &str, remote: Option<&str>) -> bool {
 fn state_home() -> Option<PathBuf> {
     match std::env::var_os("CHIMAERA_HOME") {
         Some(v) if !v.is_empty() => Some(PathBuf::from(v)),
-        _ if is_dev_build() => dirs::home_dir().map(|h| h.join(".chimaera-dev")),
+        _ if is_dev_build() => paths::home_dir().map(|h| h.join(".chimaera-dev")),
         _ => None,
     }
 }
@@ -141,7 +142,7 @@ fn env_dir(name: &str) -> Option<PathBuf> {
 fn data_dir_in(home: Option<&Path>) -> PathBuf {
     match home {
         Some(home) => home.join("data"),
-        None => dirs::home_dir()
+        None => paths::home_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join(".chimaera"),
     }
@@ -186,7 +187,7 @@ pub fn config_dir() -> PathBuf {
         None => {
             let base = match std::env::var_os("XDG_CONFIG_HOME") {
                 Some(base) if !base.is_empty() => PathBuf::from(base),
-                _ => dirs::home_dir()
+                _ => paths::home_dir()
                     .unwrap_or_else(|| PathBuf::from("."))
                     .join(".config"),
             };
@@ -209,7 +210,7 @@ pub fn cache_dir() -> PathBuf {
         None => {
             let base = match std::env::var_os("XDG_CACHE_HOME") {
                 Some(base) if !base.is_empty() => PathBuf::from(base),
-                _ => dirs::home_dir()
+                _ => paths::home_dir()
                     .unwrap_or_else(|| PathBuf::from("."))
                     .join(".cache"),
             };
@@ -328,13 +329,15 @@ pub fn login_shell() -> String {
 }
 
 /// The user's interactive shell on Windows: PowerShell 7 (`pwsh.exe`) when it
-/// is on `PATH`, else Windows PowerShell, else `%COMSPEC%` (cmd.exe).
+/// is on `PATH`, else Windows PowerShell (by its System32 path, never one a
+/// PATH folder holds), else `%COMSPEC%` (cmd.exe).
 #[cfg(windows)]
 pub fn login_shell() -> String {
     if let Some(pwsh) = paths::find_on_path("pwsh.exe", None) {
         return pwsh.to_string_lossy().into_owned();
     }
-    if let Some(ps) = paths::find_on_path("powershell.exe", None) {
+    let ps = win::windows_powershell();
+    if ps.is_file() {
         return ps.to_string_lossy().into_owned();
     }
     std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string())

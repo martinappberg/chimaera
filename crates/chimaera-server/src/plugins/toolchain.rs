@@ -65,12 +65,13 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 #[cfg(unix)]
-use rustix::fs::{FileType, Mode, OFlags};
+use rustix::fs::FileType;
 use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
 
 use super::platform::{PackDecl, SetupStep, ToolDecl};
 use super::Manifest;
+use crate::confined::{self, Create, Dir};
 use crate::AppState;
 
 /// An unpacked tool's ceiling: bytes and entries.
@@ -97,6 +98,8 @@ pub(super) const RECORD_MAX: u64 = 64 << 10;
 pub(crate) struct Installs {
     busy: Mutex<HashSet<(String, String)>>,
     progress: Mutex<HashMap<(String, String), Progress>>,
+    /// The start sweep has been started (`sweep_at_start`).
+    swept: std::sync::atomic::AtomicBool,
 }
 
 /// An install's stage (`downloading`, `unpacking`, `setting up`; for a
@@ -122,7 +125,7 @@ impl Installs {
 #[cfg(test)]
 static DOWNLOAD_OVERRIDE: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) fn set_downloads_for_tests(from: &str, to: &str) {
     let mut overrides = crate::lock(&DOWNLOAD_OVERRIDE);
     overrides.retain(|(f, _)| f != from);
@@ -187,7 +190,7 @@ fn expand_dir(
 ) -> Result<PathBuf, String> {
     let mut out = String::new();
     let mut rest = raw;
-    if rest == "~" || rest.starts_with("~/") || (cfg!(windows) && rest.starts_with("~\\")) {
+    if chimaera_core::paths::is_tilde(rest) {
         let home = home.ok_or("there is no home folder, so ~ can't be expanded")?;
         out.push_str(&home.to_string_lossy());
         rest = &rest[1..];
@@ -290,30 +293,14 @@ fn read_record(version_dir: &Path) -> Option<Record> {
     parse_record(&text)
 }
 
-/// The version `current` names: the link's target (Unix), or the small
-/// file's text (Windows).
+/// The version `current` names (`confined::Dir::point`: a link on Unix, a
+/// small file on Windows). The tool's own setup programs can write here
+/// too: a plain pointer, capped, or nothing.
 fn current_name(dir: &Path) -> Option<String> {
-    #[cfg(unix)]
-    {
-        let target = std::fs::read_link(dir.join("current")).ok()?;
-        Some(target.file_name()?.to_str()?.to_string())
-    }
-    #[cfg(windows)]
-    {
-        let path = dir.join("current");
-        // The tool's own setup programs can write here too: a plain file,
-        // capped, or nothing.
-        if !std::fs::symlink_metadata(&path).ok()?.is_file() {
-            return None;
-        }
-        let mut text = String::new();
-        File::open(&path)
-            .ok()?
-            .take(256)
-            .read_to_string(&mut text)
-            .ok()?;
-        Some(text.trim().to_string())
-    }
+    Dir::open(dir)
+        .ok()?
+        .read_pointer(super::packs::CURRENT, super::packs::POINTER_MAX)
+        .ok()
 }
 
 /// The installed version's folder and record (blocking). The name must be
@@ -508,120 +495,28 @@ fn entry_rel(raw: &[u8]) -> Result<Option<PathBuf>, String> {
     Ok((!out.as_os_str().is_empty()).then_some(out))
 }
 
-#[cfg(unix)]
-fn dir_flags() -> OFlags {
-    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
-}
-
-/// The folder `rel` names beneath `root`, each component made if missing,
-/// none ever a link.
-#[cfg(unix)]
-fn dir_beneath(root: &File, rel: &Path) -> Result<File, String> {
+/// The folder `rel` names beneath `root`, each component made if missing
+/// (0755 on Unix), none ever a link.
+fn dir_beneath(root: &Dir, rel: &Path) -> Result<Dir, String> {
     let mut dir = root.try_clone().map_err(|e| e.to_string())?;
     for part in rel.components() {
         let Component::Normal(name) = part else {
             return Err(format!("{}: not a plain path", rel.display()));
         };
-        match rustix::fs::mkdirat(&dir, name, Mode::from_raw_mode(0o755)) {
-            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
-            Err(e) => return Err(format!("{}: {e}", rel.display())),
-        }
-        dir = File::from(
-            rustix::fs::openat(&dir, name, dir_flags(), Mode::empty())
-                .map_err(|e| format!("{}: {e} (a link where a folder must be)", rel.display()))?,
-        );
-    }
-    Ok(dir)
-}
-
-#[cfg(windows)]
-fn dir_beneath(root: &File, rel: &Path) -> Result<File, String> {
-    use cap_fs_ext::DirExt;
-    let mut dir = crate::download::cap_dir(root).map_err(|e| e.to_string())?;
-    for part in rel.components() {
-        let Component::Normal(name) = part else {
-            return Err(format!("{}: not a plain path", rel.display()));
-        };
-        match dir.create_dir(name) {
+        match dir.create_dir(name, 0o755) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(format!("{}: {e}", rel.display())),
         }
         dir = dir
-            .open_dir_nofollow(name)
+            .open_dir(name)
             .map_err(|e| format!("{}: {e} (a link where a folder must be)", rel.display()))?;
     }
-    Ok(dir.into_std_file())
-}
-
-/// A new regular file `name` in `parent`: never over an entry already
-/// there, never through a link. `perms` is a Unix mode (Windows: the
-/// folder's ACL applies).
-fn create_new_file(parent: &File, name: &std::ffi::OsStr, perms: u32) -> std::io::Result<File> {
-    #[cfg(unix)]
-    {
-        Ok(File::from(rustix::fs::openat(
-            parent,
-            name,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::from_raw_mode(perms as rustix::fs::RawMode),
-        )?))
-    }
-    #[cfg(windows)]
-    {
-        use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
-        let _ = perms;
-        let mut options = cap_std::fs::OpenOptions::new();
-        options
-            .write(true)
-            .create_new(true)
-            .follow(FollowSymlinks::No);
-        crate::download::cap_dir(parent)?
-            .open_with(name, &options)
-            .map(cap_std::fs::File::into_std)
-    }
-}
-
-/// The regular file `name` in `parent`, for reading: never through a link.
-fn open_file(parent: &File, name: &std::ffi::OsStr) -> std::io::Result<File> {
-    #[cfg(unix)]
-    {
-        Ok(File::from(rustix::fs::openat(
-            parent,
-            name,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?))
-    }
-    #[cfg(windows)]
-    {
-        use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
-        let mut options = cap_std::fs::OpenOptions::new();
-        options.read(true).follow(FollowSymlinks::No);
-        crate::download::cap_dir(parent)?
-            .open_with(name, &options)
-            .map(cap_std::fs::File::into_std)
-    }
-}
-
-/// Remove the file `name` from `parent` (a link itself, never its target).
-fn remove_file(parent: &File, name: &std::ffi::OsStr) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        Ok(rustix::fs::unlinkat(
-            parent,
-            name,
-            rustix::fs::AtFlags::empty(),
-        )?)
-    }
-    #[cfg(windows)]
-    {
-        crate::download::cap_dir(parent)?.remove_file(name)
-    }
+    Ok(dir)
 }
 
 /// The parent folder of `rel` beneath `root`, and its last name.
-fn parent_beneath(root: &File, rel: &Path) -> Result<(File, std::ffi::OsString), String> {
+fn parent_beneath(root: &Dir, rel: &Path) -> Result<(Dir, std::ffi::OsString), String> {
     let name = rel
         .file_name()
         .ok_or_else(|| format!("{}: no name", rel.display()))?
@@ -740,7 +635,7 @@ impl Budget {
 /// Write one regular file (never over an entry already there, never
 /// through a link) with `mode`'s execute bits (none in a data pack).
 fn write_entry(
-    root: &File,
+    root: &Dir,
     rel: &Path,
     mode: u32,
     from: &mut dyn Read,
@@ -752,7 +647,7 @@ fn write_entry(
     } else {
         0o644
     };
-    let mut file = match create_new_file(&parent, name.as_os_str(), perms) {
+    let mut file = match parent.create_file(&name, Create::New, perms) {
         // The later entry of a name wins, as with `tar`: only in an agent's
         // package, and only over a regular file this same unpack wrote, so
         // nothing that was there before and no link is ever written over.
@@ -760,8 +655,9 @@ fn write_entry(
             if e.kind() == std::io::ErrorKind::AlreadyExists
                 && budget.made.as_ref().is_some_and(|m| m.contains_key(rel)) =>
         {
-            remove_file(&parent, name.as_os_str())
-                .and_then(|()| create_new_file(&parent, name.as_os_str(), perms))
+            parent
+                .remove_file(&name)
+                .and_then(|()| parent.create_file(&name, Create::New, perms))
         }
         other => other,
     }
@@ -803,7 +699,7 @@ fn write_entry(
 /// else (a target outside the folder, a link, a folder, a name not unpacked
 /// yet), and every hard link outside a package, refuses the archive.
 fn hard_link_entry(
-    root: &File,
+    root: &Dir,
     rel: &Path,
     target: &[u8],
     budget: &mut Budget,
@@ -820,12 +716,13 @@ fn hard_link_entry(
         ));
     };
     let (parent, name) = parent_beneath(root, &from)?;
-    let mut source =
-        open_file(&parent, name.as_os_str()).map_err(|e| format!("{}: {e}", from.display()))?;
+    let mut source = parent
+        .open_file(&name)
+        .map_err(|e| format!("{}: {e}", from.display()))?;
     write_entry(root, rel, mode, &mut source, budget)
 }
 
-fn link_entry(root: &File, rel: &Path, target: &str, budget: &mut Budget) -> Result<(), String> {
+fn link_entry(root: &Dir, rel: &Path, target: &str, budget: &mut Budget) -> Result<(), String> {
     if budget.data {
         return Err(format!(
             "{}: a link (a data pack holds plain files and folders only)",
@@ -841,7 +738,8 @@ fn link_entry(root: &File, rel: &Path, target: &str, budget: &mut Budget) -> Res
     #[cfg(unix)]
     {
         let (parent, name) = parent_beneath(root, rel)?;
-        rustix::fs::symlinkat(target, &parent, name.as_os_str())
+        parent
+            .symlink(target, &name)
             .map_err(|e| format!("{}: {e}", rel.display()))?;
         budget.links.push(rel.to_path_buf());
     }
@@ -936,7 +834,7 @@ fn resolves_inside_with(rel: &Path, target_of: impl Fn(&Path) -> Option<Option<P
     true
 }
 
-fn unpack_tar(reader: impl Read, root: &File, budget: &mut Budget) -> Result<(), String> {
+fn unpack_tar(reader: impl Read, root: &Dir, budget: &mut Budget) -> Result<(), String> {
     let mut archive = tar::Archive::new(reader);
     let entries = archive
         .entries()
@@ -990,7 +888,7 @@ fn unpack_tar(reader: impl Read, root: &File, budget: &mut Budget) -> Result<(),
     Ok(())
 }
 
-fn unpack_zip(file: File, root: &File, budget: &mut Budget) -> Result<(), String> {
+fn unpack_zip(file: File, root: &Dir, budget: &mut Budget) -> Result<(), String> {
     let mut zip =
         zip::ZipArchive::new(BufReader::new(file)).map_err(|e| format!("not a zip: {e}"))?;
     // The central directory says how many there are: refused before any is
@@ -1069,7 +967,7 @@ pub(crate) fn unpack_tar_bytes(
     max_entries: usize,
 ) -> Result<u64, String> {
     std::fs::create_dir(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
-    let root = crate::download::open_dir_path(dest).map_err(|e| e.to_string())?;
+    let root = open_unpack_root(dest)?;
     let mut budget = Budget::new(max_bytes, max_entries);
     let unpacked = unpack_tar(std::io::Cursor::new(bytes), &root, &mut budget).and_then(|()| {
         match budget.links.first() {
@@ -1177,6 +1075,13 @@ pub(crate) fn unpack_data(
     unpacked
 }
 
+/// The folder an unpack writes beneath, opened by its path once.
+fn open_unpack_root(dest: &Path) -> Result<Dir, String> {
+    confined::open_dir_path(dest)
+        .map(Dir::from_file)
+        .map_err(|e| e.to_string())
+}
+
 fn unpack_with(
     archive: &Path,
     kind: &str,
@@ -1186,7 +1091,7 @@ fn unpack_with(
 ) -> Result<u64, String> {
     let max_bytes = budget.max_bytes;
     std::fs::create_dir(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
-    let root = crate::download::open_dir_path(dest).map_err(|e| e.to_string())?;
+    let root = open_unpack_root(dest)?;
     let file = File::open(archive).map_err(|e| e.to_string())?;
     match kind {
         "tar" => unpack_tar(BufReader::new(file), &root, &mut budget)?,
@@ -1278,7 +1183,7 @@ const XZ_TAIL_MAX: u64 = 64 << 20;
 /// killed, out of memory) would install half a tool.
 fn unpack_tar_xz_streamed(
     archive: &Path,
-    root: &File,
+    root: &Dir,
     budget: &mut Budget,
 ) -> Option<Result<(), String>> {
     let mut cmd = chimaera_core::proc::command("xz");
@@ -1407,18 +1312,10 @@ async fn download(
 /// Point `current` at `version` atomically, and keep only the newest two
 /// versions (blocking).
 fn activate(dir: &Path, version: &str) -> Result<(), String> {
-    let tmp = dir.join(format!(
-        ".current-{}",
-        &chimaera_core::generate_token()[..8]
-    ));
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(version, &tmp).map_err(|e| e.to_string())?;
-    #[cfg(windows)]
-    std::fs::write(&tmp, version).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, dir.join("current")).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        e.to_string()
-    })?;
+    let tmp = format!(".current-{}", &chimaera_core::generate_token()[..8]);
+    Dir::open(dir)
+        .and_then(|d| d.point(super::packs::CURRENT, &tmp, version))
+        .map_err(|e| e.to_string())?;
     let mut versions: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(dir)
         .map_err(|e| e.to_string())?
         .flatten()
@@ -1968,6 +1865,21 @@ fn sweep_leftovers(dir: &Path) {
             tracing::warn!(path = %path.display(), %err, "plugin tool leftover not removed");
         }
     }
+}
+
+/// `sweep_all_leftovers` off the reactor, once per state: a test builds a
+/// router per request, and a sweep each would hold slots its next request
+/// wants.
+pub(crate) fn sweep_at_start(state: &Arc<AppState>) {
+    let installs = &state.plugin_platform.installs;
+    if installs
+        .swept
+        .swap(true, std::sync::atomic::Ordering::AcqRel)
+    {
+        return;
+    }
+    let state = state.clone();
+    tokio::task::spawn_blocking(move || sweep_all_leftovers(&state));
 }
 
 /// At boot: every tool folder's leftovers, every data pack's versions but
@@ -3246,7 +3158,7 @@ mod tests {
         let root = temp("win-junction");
         let outside = temp("win-junction-outside");
         junction::create(&outside, root.join("j")).unwrap();
-        let root_fd = crate::download::open_dir_path(&root).unwrap();
+        let root_fd = Dir::open(&root).unwrap();
         let err = dir_beneath(&root_fd, Path::new("j/sub")).unwrap_err();
         assert!(err.contains("a link where a folder must be"), "{err}");
         let mut body: &[u8] = b"x";

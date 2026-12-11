@@ -561,24 +561,205 @@ pub(super) async fn spawn_integrated_bash(state: &Arc<AppState>, label: &str) ->
     info.id
 }
 
-#[cfg(unix)]
 /// Write a minimal fake `claude` chat binary: answers the stream-json
 /// initialize handshake (the driver hardcodes request_id "init") and then
 /// stays alive swallowing stdin, so spawn-path route tests run hermetically.
 /// Protocol depth lives in chimaera-agent's scripted `fake-claude`; this is
 /// just enough for "the driver spawned and registered".
 pub(super) fn write_fake_claude(label: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-    let path = test_dir(label).join("claude");
-    std::fs::write(
-        &path,
-        "#!/bin/sh\n\
-         printf '%s\\n' '{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"init\",\"response\":{\"commands\":[]}}}'\n\
-         cat >/dev/null\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    path
+    FakeAgent::default().write(label)
+}
+
+/// The variable that carries a fake agent's script (a path to its JSON) to
+/// [`fake_agent`]; unset, the fixture does nothing.
+const FAKE_AGENT_SCRIPT: &str = "CHIMAERA_TEST_FAKE_AGENT";
+/// [`fake_agent`]'s full name, run with `--exact` so nothing else runs.
+const FAKE_AGENT_FIXTURE: &str = "tests::support::fake_agent";
+/// The test binary's arguments ahead of the agent's own (which follow a
+/// `--`). `--quiet` because libtest's default format prints `test <name> ...`
+/// without a newline before a test runs on one thread, which would prefix
+/// the handshake line; its own lines are otherwise whole, and the drivers
+/// skip a line that isn't JSON.
+const FIXTURE_ARGS: [&str; 5] = [
+    "--ignored",
+    "--exact",
+    FAKE_AGENT_FIXTURE,
+    "--nocapture",
+    "--quiet",
+];
+
+/// A stand-in agent CLI on every OS: this test binary run again as the
+/// [`fake_agent`] fixture, behind a launcher named `claude` that adds the
+/// fixture's arguments ahead of the agent's own. Unix: an `sh` script that
+/// `exec`s the binary. Windows: the daemon's agent shim
+/// (`shim/agent_shim.rs`, a real `.exe`, so the agent's arguments never
+/// pass through cmd.exe) with a `.shim` that names the binary as the managed
+/// install. The script is a file beside it, read at each start, so
+/// [`FakeAgent::rewrite`] changes what an existing fake does next time.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(super) struct FakeAgent {
+    /// Write the folder it started in, canonical, here first.
+    #[serde(default)]
+    pub(super) cwd_to: Option<PathBuf>,
+    /// Signed out: print this on stderr and exit 1 at once.
+    #[serde(default)]
+    pub(super) fail_with: Option<String>,
+    /// Given this argument: print the second on stderr and exit 1.
+    #[serde(default)]
+    pub(super) refuse_arg: Option<(String, String)>,
+    /// Write its environment here, a `NAME=value` line each, whole at once
+    /// (through a rename), before anything else it does.
+    #[serde(default)]
+    pub(super) env_to: Option<PathBuf>,
+    /// Answer no handshake: only read stdin until it ends.
+    #[serde(default)]
+    pub(super) quiet: bool,
+}
+
+impl FakeAgent {
+    /// A new fake `claude` in a fresh folder; returns the path to spawn.
+    pub(super) fn write(&self, label: &str) -> PathBuf {
+        let dir = test_dir(label);
+        let script = dir.join("fake-agent.json");
+        self.write_script(&script);
+        let exe = std::env::current_exe().expect("test binary");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let quote =
+                |s: &std::path::Path| format!("'{}'", s.to_string_lossy().replace('\'', r"'\''"));
+            let path = dir.join("claude");
+            std::fs::write(
+                &path,
+                format!(
+                    "#!/bin/sh\n{FAKE_AGENT_SCRIPT}={}\nexport {FAKE_AGENT_SCRIPT}\n\
+                     exec {} {} -- \"$@\"\n",
+                    quote(&script),
+                    quote(&exe),
+                    FIXTURE_ARGS.join(" "),
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        }
+        #[cfg(windows)]
+        {
+            const SHIM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/agent-shim.exe"));
+            let path = dir.join("claude.exe");
+            std::fs::write(&path, SHIM).unwrap();
+            // A name no PATH holds, so the shim runs the managed install.
+            let mut config = String::from("name=chimaera-test-fake-agent\n");
+            config.push_str(&format!("managed={}\n", exe.display()));
+            for arg in FIXTURE_ARGS.into_iter().chain(["--"]) {
+                config.push_str(&format!("managed-arg={arg}\n"));
+            }
+            config.push_str(&format!(
+                "managed-env={FAKE_AGENT_SCRIPT}={}\n",
+                script.display()
+            ));
+            std::fs::write(dir.join("claude.shim"), config).unwrap();
+            path
+        }
+    }
+
+    /// Give the fake at `bin` (from [`FakeAgent::write`]) this script from
+    /// its next start on.
+    pub(super) fn rewrite(&self, bin: &std::path::Path) {
+        self.write_script(&bin.parent().unwrap().join("fake-agent.json"));
+    }
+
+    fn write_script(&self, path: &std::path::Path) {
+        std::fs::write(path, serde_json::to_vec(self).unwrap()).unwrap();
+    }
+
+    /// What the agent does; its exit code. The agent's own arguments are
+    /// the ones after `--`.
+    fn run(&self) -> i32 {
+        use std::io::Write as _;
+        let args: Vec<String> = std::env::args().skip_while(|a| a != "--").skip(1).collect();
+        if let Some(file) = &self.env_to {
+            let env: String = std::env::vars_os()
+                .map(|(k, v)| format!("{}={}\n", k.to_string_lossy(), v.to_string_lossy()))
+                .collect();
+            let tmp = file.with_extension("tmp");
+            std::fs::write(&tmp, env).unwrap();
+            std::fs::rename(&tmp, file).unwrap();
+        }
+        if let Some(marker) = &self.cwd_to {
+            let here = std::env::current_dir().unwrap();
+            let here = chimaera_core::paths::canonicalize(&here).unwrap();
+            std::fs::write(marker, here.to_string_lossy().as_bytes()).unwrap();
+        }
+        if let Some(words) = &self.fail_with {
+            eprintln!("{words}");
+            return 1;
+        }
+        if let Some((arg, words)) = &self.refuse_arg {
+            if args.contains(arg) {
+                eprintln!("{words}");
+                return 1;
+            }
+        }
+        if !self.quiet {
+            let mut out = std::io::stdout().lock();
+            writeln!(
+                out,
+                r#"{{"type":"control_response","response":{{"subtype":"success","request_id":"init","response":{{"commands":[]}}}}}}"#
+            )
+            .unwrap();
+            out.flush().unwrap();
+        }
+        // Up until the daemon closes its stdin or ends it.
+        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+        0
+    }
+}
+
+/// The fake agent [`FakeAgent::write`] starts. Run by name only, and only
+/// with its script set; it exits the process itself, so libtest's summary
+/// never follows the agent's own output.
+#[test]
+#[ignore = "the fake agent a route test starts"]
+fn fake_agent() {
+    let Some(script) = std::env::var_os(FAKE_AGENT_SCRIPT) else {
+        return;
+    };
+    let fake: FakeAgent = serde_json::from_slice(&std::fs::read(script).unwrap()).unwrap();
+    std::process::exit(fake.run());
+}
+
+/// The fake answers the handshake whatever the agent's arguments (quotes
+/// and spaces included), ends when its stdin does, and a rewritten script
+/// takes over at its next start.
+#[test]
+fn the_fake_agent_answers_the_handshake_and_follows_its_script() {
+    let bin = write_fake_claude("fake-agent-self");
+    let out = chimaera_core::proc::command(&bin)
+        .args(["-p", "--output-format", "stream-json", r#"say "hi" & go"#])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        stdout
+            .lines()
+            .any(|l| l.starts_with('{') && l.contains(r#""request_id":"init""#)),
+        "{stdout}"
+    );
+
+    FakeAgent {
+        refuse_arg: Some(("--mcp-config".into(), "no dynamic MCP".into())),
+        ..Default::default()
+    }
+    .rewrite(&bin);
+    let out = chimaera_core::proc::command(&bin)
+        .args(["--mcp-config", "x.json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no dynamic MCP"));
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("request_id"));
 }
 
 /// POST one JSON-RPC message to an agent's MCP endpoint.

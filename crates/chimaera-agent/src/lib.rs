@@ -19,7 +19,7 @@
     test,
     allow(
         clippy::disallowed_methods,
-        reason = "unit tests spawn under the test runner's console; production code is linted in the non-test build"
+        reason = "unit tests spawn under the test runner's console and may use std's canonicalize and home; production code is linted in the non-test build"
     )
 )]
 
@@ -29,6 +29,7 @@ pub mod capabilities;
 pub mod claude;
 pub mod codex;
 pub mod cron;
+pub mod cursor_launcher;
 pub mod driver;
 pub mod elicitation;
 pub mod journal;

@@ -1,23 +1,192 @@
 //! Process trees and liveness, one implementation per platform.
 //!
-//! Unix: a child spawned with `process_group(0)` leads its own process group,
-//! and the tree is signalled through the group. Windows has neither process
-//! groups that can be signalled nor SIGTERM: the tree is a Job Object the
-//! child is assigned to right after spawn, and ending the job ends every
-//! process in it, grandchildren included.
+//! Every spawn starts at [`command`]. Unix: a child spawned with
+//! `process_group(0)` leads its own process group, and the tree is signalled
+//! through the group. Windows has neither process groups that can be
+//! signalled nor SIGTERM: the tree is a Job Object the child is assigned to
+//! right after spawn, and ending the job ends every process in it,
+//! grandchildren included.
 //!
-//! Call sites keep their spawn line per platform:
+//! A tree is started one way: [`spawn_tree`] for a std `Command`, or
+//! [`spawn_tree_with`] for a command type that wraps one (tokio's), under a
+//! [`TreePolicy`] that says how the tree is held. A caller that must tell a
+//! failed start from a failed adoption runs the two halves itself:
+//! [`TreePolicy::prepare`] before its spawn, [`TreePolicy::take`] after.
 //!
 //! ```ignore
-//! #[cfg(unix)]
-//! cmd.process_group(0);
-//! #[cfg(windows)]
-//! cmd.creation_flags(chimaera_core::proc::TREE_CREATION_FLAGS);
-//! let child = cmd.spawn()?;
-//! let tree = chimaera_core::proc::ProcessTree::adopt(child.id().unwrap())?;
+//! let mut cmd = tokio::process::Command::from(proc::command(program));
+//! let (child, tree) = proc::spawn_tree_with(
+//!     &mut cmd,
+//!     TreePolicy::default(),
+//!     tokio::process::Command::as_std_mut,
+//!     tokio::process::Command::spawn,
+//!     tokio::process::Child::id,
+//! )?;
 //! ```
+//!
+//! The policy's levers are Windows-only except the group itself:
+//! kill-on-close for a tree whose life is its owner's
+//! ([`ProcessTree::set_end_with_owner`]), [`JobLimits`], an explicit breakaway
+//! ([`ProcessTree::allow_breakaway`]), and containment: the child starts
+//! suspended and runs only once it is in its job with the rest applied
+//! (`proc/suspended.rs`), so nothing it starts escapes them. Unix sets limits
+//! in the child before `exec` (a `ulimit` preamble), and a group has no
+//! kill-on-close; the tree's signals are the same everywhere it is held.
+//!
+//! A ConPTY start (`chimaera-pty`) cannot use this: portable-pty makes the
+//! `CreateProcessW` call, so its child is adopted running, and the headless
+//! browser's (`chimaera-server` `agent_browser/chromium/windows.rs`) calls
+//! `CreateProcessW` itself for an explicit handle list and resumes through
+//! the thread handle it gets back. Both hold their tree through
+//! [`TreePolicy::take`] or [`ProcessTree`] all the same.
 
 use std::io;
+
+#[cfg(windows)]
+mod suspended;
+
+/// How a tree started by [`spawn_tree`] or [`spawn_tree_with`] is held. The
+/// default is a plain kill tree: its own group or job, no limits, outliving
+/// its handle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TreePolicy {
+    /// End the tree when its handle goes away
+    /// ([`ProcessTree::set_end_with_owner`]). Windows only.
+    pub end_with_owner: bool,
+    /// Let an explicit breakaway leave the tree
+    /// ([`ProcessTree::allow_breakaway`]). Windows only.
+    pub allow_breakaway: bool,
+    /// The job's limits ([`ProcessTree::limit`]). Windows only.
+    pub limits: JobLimits,
+    /// Windows: start the child suspended and let it run only once it is in
+    /// its job with everything above applied. [`TreePolicy::take`] is then
+    /// blocking (the resume walks a snapshot of every thread on the machine),
+    /// so an async caller runs it on the blocking pool. Nothing on Unix.
+    pub contain: bool,
+}
+
+impl TreePolicy {
+    /// Make `cmd`'s child lead its own tree: `process_group(0)` on Unix; on
+    /// Windows `TREE_CREATION_FLAGS`, plus a suspended start when the
+    /// policy contains. Replaces any creation flags set before.
+    pub fn prepare<'a>(&self, cmd: &'a mut std::process::Command) -> &'a mut std::process::Command {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let suspended = if self.contain {
+                suspended::CREATE_SUSPENDED
+            } else {
+                0
+            };
+            cmd.creation_flags(TREE_CREATION_FLAGS | suspended);
+        }
+        cmd
+    }
+
+    /// Hold the tree of `pid`, a child spawned a moment ago from a command
+    /// [`TreePolicy::prepare`]d with this policy: adopt it, apply the limits
+    /// and flags, and (containment) let it run. An error leaves the child as
+    /// it is, running or still suspended: the caller ends it. Blocking when
+    /// the policy contains (see [`TreePolicy::contain`]).
+    pub fn take(&self, pid: u32) -> io::Result<ProcessTree> {
+        let tree = ProcessTree::adopt(pid)?;
+        tree.limit(self.limits)?;
+        if self.end_with_owner {
+            tree.set_end_with_owner(true)?;
+        }
+        if self.allow_breakaway {
+            tree.allow_breakaway()?;
+        }
+        #[cfg(windows)]
+        if self.contain {
+            suspended::resume(pid)?;
+        }
+        Ok(tree)
+    }
+}
+
+/// Spawn `cmd` as the root of a tree held as `policy` says. A tree that
+/// can't be held as asked is not run: the child is killed and reaped, and
+/// the error returned. Blocking when the policy contains.
+pub fn spawn_tree(
+    cmd: &mut std::process::Command,
+    policy: TreePolicy,
+) -> io::Result<(std::process::Child, ProcessTree)> {
+    policy.prepare(cmd);
+    let mut child = cmd.spawn()?;
+    match policy.take(child.id()) {
+        Ok(tree) => Ok((child, tree)),
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(err)
+        }
+    }
+}
+
+/// [`spawn_tree`] for a command type that wraps a std one, which keeps
+/// tokio out of this crate: `as_std` reaches the std command
+/// (`tokio::process::Command::as_std_mut`), `spawn` starts it, `pid` reads
+/// the child's id (`tokio::process::Child::id`). A tree that can't be held
+/// is not run: its root is killed by pid and the error returned, and the
+/// child handle is dropped (tokio reaps a dropped child itself). Blocking
+/// when the policy contains, and so is tokio's spawn there: an async caller
+/// runs the whole call on the blocking pool.
+pub fn spawn_tree_with<Cmd, C>(
+    cmd: &mut Cmd,
+    policy: TreePolicy,
+    as_std: impl FnOnce(&mut Cmd) -> &mut std::process::Command,
+    spawn: impl FnOnce(&mut Cmd) -> io::Result<C>,
+    pid: impl FnOnce(&C) -> Option<u32>,
+) -> io::Result<(C, ProcessTree)> {
+    policy.prepare(as_std(cmd));
+    let child = spawn(cmd)?;
+    let id = pid(&child).ok_or_else(|| io::Error::other("the process ended before it started"))?;
+    match policy.take(id) {
+        Ok(tree) => Ok((child, tree)),
+        Err(err) => {
+            kill_pid(id);
+            Err(err)
+        }
+    }
+}
+
+/// What really runs a launcher: `program`, then `args` before the caller's
+/// own, with `env` set.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Redirect {
+    pub program: std::path::PathBuf,
+    pub args: Vec<std::ffi::OsString>,
+    pub env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+}
+
+/// Answers whether a program is a launcher that runs as another
+/// ([`redirect_launchers`]).
+pub type Redirector = fn(&std::ffi::OsStr) -> Option<Redirect>;
+
+static REDIRECTOR: std::sync::OnceLock<Redirector> = std::sync::OnceLock::new();
+
+/// Have every [`command`] (and the terminal engine's spawn, through
+/// [`launcher_redirect`]) start a launcher `redirector` recognizes as the
+/// program it launches. Which launchers those are is the agent layer's
+/// knowledge (the daemon sets Cursor's at start, `chimaera-server`
+/// `cursor_launcher.rs`); this crate keeps only the mechanism. Once per
+/// process: `false` when one was set already, which stays.
+pub fn redirect_launchers(redirector: Redirector) -> bool {
+    REDIRECTOR.set(redirector).is_ok()
+}
+
+/// The direct start of `program` when it is a launcher the process's
+/// redirector recognizes; `None` for every other program and when none is
+/// set. Blocking only as the redirector is (a few stats, for its names).
+pub fn launcher_redirect(program: &std::ffi::OsStr) -> Option<Redirect> {
+    REDIRECTOR.get().and_then(|redirect| redirect(program))
+}
 
 /// Creation flags for a child that will own its own kill tree on Windows: no
 /// console window flashes for a console-subsystem child of a windowless
@@ -57,15 +226,26 @@ pub const DETACHED_CREATION_FLAGS: u32 =
 /// `creation_flags` call replaces these flags rather than adding to them, so
 /// flags set afterwards must carry `CREATE_NO_WINDOW` too, as
 /// [`TREE_CREATION_FLAGS`] and [`DETACHED_CREATION_FLAGS`] do
-/// (`scripts/check-spawn-flags.mjs` holds every call to that).
+/// (`scripts/check-spawn-flags.mjs` holds every call to that, unless a
+/// `console-ok: <reason>` comment marks a deliberate console). Test code
+/// allows the lint once per crate root and at the top of each integration
+/// test, with a reason.
 ///
-/// A Cursor CLI launcher (`cursor-agent.cmd`) is started as the program it
-/// launches, its bundled `node.exe` with `index.js` first
-/// ([`crate::script_launcher`]): the caller's arguments follow, and
-/// `get_program` names that `node.exe`.
+/// Neither check sees a dependency that starts processes itself. Each one
+/// has been read, and none opens a console: `open` sets `CREATE_NO_WINDOW`
+/// on every Windows command, `portable-pty` starts its child on a ConPTY,
+/// Tauri's `restart` reruns the GUI-subsystem app, and
+/// `tauri-plugin-updater` opens the installer or `msiexec` with
+/// `ShellExecuteW` (their window is the installer UI). A new dependency
+/// that spawns gets the same reading.
+///
+/// A launcher the process's redirector recognizes ([`redirect_launchers`]:
+/// the daemon's is Cursor CLI's `cursor-agent.cmd`) is started as the
+/// program it launches: the redirect's arguments come first, the caller's
+/// follow, and `get_program` names the redirect's program.
 pub fn command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     let program = program.as_ref();
-    let redirect = crate::script_launcher::redirect(program);
+    let redirect = launcher_redirect(program);
     #[allow(clippy::disallowed_methods, reason = "the sanctioned constructor")]
     let mut cmd =
         std::process::Command::new(redirect.as_ref().map_or(program, |r| r.program.as_os_str()));
@@ -148,12 +328,14 @@ pub struct ProcessTree {
 }
 
 impl ProcessTree {
-    /// Take the tree rooted at `pid`, a child spawned a moment ago with the
-    /// platform's tree spawn line (see the module docs).
+    /// Take the tree rooted at `pid`, a child spawned a moment ago from a
+    /// command [`TreePolicy::prepare`]d for it (or one that leads its own
+    /// session or group by other means); [`TreePolicy::take`] does this and
+    /// the rest of a policy.
     ///
     /// Windows assigns the child to a fresh job here, so a grandchild it
     /// started before this call is outside the job. Call this straight after
-    /// `spawn`.
+    /// `spawn`, or start the child suspended ([`TreePolicy::contain`]).
     pub fn adopt(pid: u32) -> io::Result<Self> {
         #[cfg(unix)]
         {
@@ -267,37 +449,28 @@ impl ProcessTree {
         }
     }
 
-    /// End the tree when this handle goes away — dropped, or its owner
-    /// exits or crashes. The backstop for an owner that dies without ending
-    /// the tree its own way: a program a terminal or an agent started that
-    /// is on no console the owner closes would otherwise outlive it.
+    /// `true`: end the tree when this handle goes away — dropped, or its
+    /// owner exits or crashes. The backstop for an owner that dies without
+    /// ending the tree its own way: a program a terminal or an agent started
+    /// that is on no console the owner closes would otherwise outlive it.
+    /// It overrides the "dropping never kills" default, so only a tree whose
+    /// life is its owner's should ask for it. `false` puts the default back:
+    /// the tree outlives this handle again (a tree that ends with its owner
+    /// only while the owner waits on it, or one let go before a hangup).
     /// Windows only (the job's kill-on-close limit); a no-op on Unix.
-    /// Overrides the "dropping never kills" default, so only a tree whose
-    /// life is its owner's should ask for it; [`ProcessTree::release`]
-    /// undoes it.
-    pub fn end_with_owner(&self) -> io::Result<()> {
+    pub fn set_end_with_owner(&self, yes: bool) -> io::Result<()> {
         #[cfg(unix)]
         {
+            let _ = yes;
             Ok(())
         }
         #[cfg(windows)]
         {
-            windows::kill_on_close(&self.job)
-        }
-    }
-
-    /// Undo [`ProcessTree::end_with_owner`]: from now on the tree outlives
-    /// this handle again, as the default has it. For a tree that should end
-    /// with its owner only while the owner waits on it. Windows only; a
-    /// no-op on Unix.
-    pub fn outlive_owner(&self) -> io::Result<()> {
-        #[cfg(unix)]
-        {
-            Ok(())
-        }
-        #[cfg(windows)]
-        {
-            windows::keep_on_close(&self.job)
+            if yes {
+                windows::kill_on_close(&self.job)
+            } else {
+                windows::keep_on_close(&self.job)
+            }
         }
     }
 
@@ -327,7 +500,7 @@ impl ProcessTree {
     /// End the tree the way its user would expect a closed window to:
     /// every process in it ends now except programs with windows of their
     /// own and whatever those started, which are let go
-    /// ([`ProcessTree::outlive_owner`]). A browser, an editor or a file viewer the
+    /// (`set_end_with_owner(false)`). A browser, an editor or a file viewer the
     /// tree opened for the user stays open; its console programs (an agent,
     /// a sign-in CLI and everything they run) end. Blocking: it reads each
     /// process's executable header and waits briefly for the ended ones,
@@ -467,7 +640,10 @@ mod windows {
     use std::io;
     use std::sync::{Mutex, PoisonError};
 
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    pub(super) use std::os::windows::io::OwnedHandle;
+    use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle};
+
+    use crate::win::{created_ticks, image_path, open_process};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
         JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
@@ -478,34 +654,12 @@ mod windows {
         JOB_OBJECT_LIMIT_PROCESS_MEMORY,
     };
     use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, OpenProcess, TerminateProcess, BELOW_NORMAL_PRIORITY_CLASS,
+        GetExitCodeProcess, TerminateProcess, BELOW_NORMAL_PRIORITY_CLASS,
         PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
     };
 
     /// `STILL_ACTIVE` (minwinbase.h): the exit code of a running process.
     const STILL_ACTIVE: u32 = 259;
-
-    /// A Win32 handle closed on drop.
-    pub(super) struct OwnedHandle(HANDLE);
-
-    // SAFETY: a kernel object handle is a process-wide value; the job and
-    // process APIs used here are thread-safe on it.
-    unsafe impl Send for OwnedHandle {}
-    unsafe impl Sync for OwnedHandle {}
-
-    impl Drop for OwnedHandle {
-        fn drop(&mut self) {
-            // SAFETY: the handle came from a successful open/create call and
-            // is closed exactly once, here.
-            unsafe { CloseHandle(self.0) };
-        }
-    }
-
-    fn open_process(pid: u32, access: u32) -> Option<OwnedHandle> {
-        // SAFETY: plain call; a null return is the failure case.
-        let handle = unsafe { OpenProcess(access, 0, pid) };
-        (!handle.is_null()).then_some(OwnedHandle(handle))
-    }
 
     pub(super) fn job_for(pid: u32) -> io::Result<OwnedHandle> {
         let process = open_process(pid, PROCESS_SET_QUOTA | PROCESS_TERMINATE)
@@ -515,9 +669,10 @@ mod windows {
         if job.is_null() {
             return Err(io::Error::last_os_error());
         }
-        let job = OwnedHandle(job);
+        // SAFETY: a handle just created, owned here and closed once on drop.
+        let job = unsafe { OwnedHandle::from_raw_handle(job) };
         // SAFETY: both handles are open for the duration of the call.
-        if unsafe { AssignProcessToJobObject(job.0, process.0) } == 0 {
+        if unsafe { AssignProcessToJobObject(job.as_raw_handle(), process.as_raw_handle()) } == 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(job)
@@ -552,7 +707,7 @@ mod windows {
         // takes and outlives the call.
         let ok = unsafe {
             SetInformationJobObject(
-                job.0,
+                job.as_raw_handle(),
                 JobObjectExtendedLimitInformation,
                 std::ptr::from_ref(&info).cast(),
                 std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
@@ -571,7 +726,7 @@ mod windows {
         // fills and outlives the call.
         let ok = unsafe {
             QueryInformationJobObject(
-                job.0,
+                job.as_raw_handle(),
                 JobObjectExtendedLimitInformation,
                 std::ptr::from_mut(&mut info).cast(),
                 std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
@@ -613,7 +768,7 @@ mod windows {
         // SAFETY: as above.
         let ok = unsafe {
             SetInformationJobObject(
-                job.0,
+                job.as_raw_handle(),
                 JobObjectExtendedLimitInformation,
                 std::ptr::from_ref(&info).cast(),
                 size,
@@ -627,7 +782,7 @@ mod windows {
 
     pub(super) fn terminate_job(job: &OwnedHandle) {
         // SAFETY: the job handle is open; a failure (already empty) is moot.
-        unsafe { TerminateJobObject(job.0, 1) };
+        unsafe { TerminateJobObject(job.as_raw_handle(), 1) };
     }
 
     pub(super) fn job_active(job: &OwnedHandle) -> bool {
@@ -636,7 +791,7 @@ mod windows {
         // fills and outlives the call.
         let ok = unsafe {
             QueryInformationJobObject(
-                job.0,
+                job.as_raw_handle(),
                 JobObjectBasicAccountingInformation,
                 std::ptr::from_mut(&mut info).cast(),
                 std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
@@ -654,7 +809,7 @@ mod windows {
         };
         let mut code = 0u32;
         // SAFETY: the handle is open and `code` outlives the call.
-        let ok = unsafe { GetExitCodeProcess(process.0, &mut code) } != 0;
+        let ok = unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut code) } != 0;
         ok && code == STILL_ACTIVE
     }
 
@@ -663,7 +818,7 @@ mod windows {
             return false;
         };
         // SAFETY: the handle is open with terminate rights.
-        unsafe { TerminateProcess(process.0, 1) != 0 }
+        unsafe { TerminateProcess(process.as_raw_handle(), 1) != 0 }
     }
 
     /// Seconds between 1601-01-01 (the `FILETIME` epoch) and 1970-01-01.
@@ -671,23 +826,7 @@ mod windows {
 
     /// The creation time of the process behind `process`, in Unix seconds.
     fn created_at(process: &OwnedHandle) -> Option<u64> {
-        (created_ticks(process)? / 10_000_000).checked_sub(FILETIME_UNIX_OFFSET_SECS)
-    }
-
-    /// The creation time of the process behind `process`, in the 100 ns
-    /// ticks of a `FILETIME`.
-    fn created_ticks(process: &OwnedHandle) -> Option<u64> {
-        use windows_sys::Win32::Foundation::FILETIME;
-        use windows_sys::Win32::System::Threading::GetProcessTimes;
-        let mut times = [FILETIME::default(); 4];
-        let [created, exited, kernel, user] = &mut times;
-        // SAFETY: the handle is open with query rights; the four FILETIMEs
-        // outlive the call, which fills them.
-        let ok = unsafe { GetProcessTimes(process.0, created, exited, kernel, user) };
-        if ok == 0 {
-            return None;
-        }
-        Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+        (created_ticks(process.as_handle())? / 10_000_000).checked_sub(FILETIME_UNIX_OFFSET_SECS)
     }
 
     /// How many times [`end_except_windowed`] looks at the job again: a
@@ -736,14 +875,14 @@ mod windows {
                         == Some(ERROR_ACCESS_DENIED as i32);
                     continue;
                 };
-                let Some(created) = created_ticks(&process) else {
+                let Some(created) = created_ticks(process.as_handle()) else {
                     continue;
                 };
                 // A GUI-subsystem program counts only while it shows a
                 // window: `pythonw`, `javaw` or `wscript` running a
                 // background job has none, and ends like a console program.
                 let windowed = *gui.entry((pid, created)).or_insert_with(|| {
-                    image_path(&process).is_some_and(|path| image_is_windowed(&path))
+                    image_path(process.as_handle()).is_some_and(|path| image_is_windowed(&path))
                 }) && shown.contains(&pid);
                 let parent = parents.get(&pid).copied();
                 members.insert(
@@ -769,7 +908,7 @@ mod windows {
                 .map(|(_, member)| &member.process)
                 .filter(|process| {
                     // SAFETY: the handle is open with terminate rights.
-                    unsafe { TerminateProcess(process.0, 1) != 0 }
+                    unsafe { TerminateProcess(process.as_raw_handle(), 1) != 0 }
                 })
                 .collect();
             if ending.is_empty() {
@@ -778,7 +917,9 @@ mod windows {
             for process in ending {
                 let left = deadline.saturating_duration_since(std::time::Instant::now());
                 // SAFETY: the handle is open with synchronize rights.
-                let waited = unsafe { WaitForSingleObject(process.0, left.as_millis() as u32) };
+                let waited = unsafe {
+                    WaitForSingleObject(process.as_raw_handle(), left.as_millis() as u32)
+                };
                 // Out of time: what is still ending is left to finish alone.
                 if waited == WAIT_TIMEOUT {
                     return;
@@ -831,7 +972,11 @@ mod windows {
                 return true;
             }
             match member.parent.and_then(|p| Some((p, members.get(&p)?))) {
-                Some((parent, up)) if up.created <= member.created && parent != at => at = parent,
+                Some((parent, up))
+                    if crate::win::parent_counts(up.created, member.created) && parent != at =>
+                {
+                    at = parent
+                }
                 _ => return false,
             }
         }
@@ -844,49 +989,12 @@ mod windows {
         parent_pids()
     }
 
-    /// Every running process's parent pid (a Toolhelp snapshot).
+    /// Every running process's parent pid.
     fn parent_pids() -> std::collections::HashMap<u32, u32> {
-        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-            TH32CS_SNAPPROCESS,
-        };
-        let mut parents = std::collections::HashMap::new();
-        // SAFETY: plain call; INVALID_HANDLE_VALUE is the failure case.
-        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-        if snapshot == INVALID_HANDLE_VALUE {
-            return parents;
-        }
-        let snapshot = OwnedHandle(snapshot);
-        let mut entry = PROCESSENTRY32W {
-            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: the snapshot is open; `entry` has its size set and
-        // outlives each call, which fills it.
-        let mut more = unsafe { Process32FirstW(snapshot.0, &mut entry) } != 0;
-        while more {
-            parents.insert(entry.th32ProcessID, entry.th32ParentProcessID);
-            // SAFETY: as above.
-            more = unsafe { Process32NextW(snapshot.0, &mut entry) } != 0;
-        }
-        parents
-    }
-
-    /// The full path of the executable behind `process`.
-    fn image_path(process: &OwnedHandle) -> Option<std::path::PathBuf> {
-        use std::os::windows::ffi::OsStringExt;
-        use windows_sys::Win32::System::Threading::{
-            QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-        };
-        let mut name = vec![0u16; 32 * 1024];
-        let mut len = name.len() as u32;
-        // SAFETY: the handle is open; `name` holds `len` UTF-16 units and
-        // outlives the call, which writes back how many it used.
-        let ok = unsafe {
-            QueryFullProcessImageNameW(process.0, PROCESS_NAME_WIN32, name.as_mut_ptr(), &mut len)
-        };
-        (ok != 0).then(|| std::ffi::OsString::from_wide(&name[..len as usize]).into())
+        crate::win::processes()
+            .into_iter()
+            .map(|p| (p.pid, p.parent))
+            .collect()
     }
 
     /// Whether the executable at `path` is a program with windows: its PE
@@ -937,7 +1045,7 @@ mod windows {
             return false;
         }
         // SAFETY: the handle is open with terminate rights.
-        unsafe { TerminateProcess(process.0, 1) != 0 }
+        unsafe { TerminateProcess(process.as_raw_handle(), 1) != 0 }
     }
 
     /// The pids of the processes running in `job`, at most [`MAX_JOB_PIDS`].
@@ -956,7 +1064,7 @@ mod windows {
             // outlives the call, and its size is what is passed.
             let ok = unsafe {
                 QueryInformationJobObject(
-                    job.0,
+                    job.as_raw_handle(),
                     JobObjectBasicProcessIdList,
                     buf.as_mut_ptr().cast(),
                     (buf.len() * std::mem::size_of::<usize>()) as u32,
@@ -990,22 +1098,9 @@ mod windows {
     /// The file name of `pid`'s executable (tests).
     #[cfg(test)]
     pub(super) fn image_name(pid: u32) -> Option<String> {
-        use windows_sys::Win32::System::Threading::{
-            QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-        };
         let process = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
-        let mut name = [0u16; 1024];
-        let mut len = name.len() as u32;
-        // SAFETY: the handle is open; `name` holds `len` UTF-16 units and
-        // outlives the call, which writes back how many it used.
-        let ok = unsafe {
-            QueryFullProcessImageNameW(process.0, PROCESS_NAME_WIN32, name.as_mut_ptr(), &mut len)
-        };
-        if ok == 0 {
-            return None;
-        }
-        let path = String::from_utf16_lossy(&name[..len as usize]);
-        path.rsplit('\\').next().map(str::to_string)
+        let path = image_path(process.as_handle())?;
+        Some(path.file_name()?.to_string_lossy().into_owned())
     }
 
     /// `pid`'s priority class, if it can be read (tests).
@@ -1014,7 +1109,7 @@ mod windows {
         use windows_sys::Win32::System::Threading::GetPriorityClass;
         let process = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
         // SAFETY: the handle is open; zero is the failure case.
-        let class = unsafe { GetPriorityClass(process.0) };
+        let class = unsafe { GetPriorityClass(process.as_raw_handle()) };
         (class != 0).then_some(class)
     }
 
@@ -1433,13 +1528,13 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_tree_that_ends_with_its_owner_dies_on_drop() {
-        use std::os::windows::process::CommandExt;
-        let mut cmd = std::process::Command::new("cmd");
+        let mut cmd = command("cmd");
         cmd.args(["/C", "ping -n 30 127.0.0.1 >NUL"]);
-        cmd.creation_flags(TREE_CREATION_FLAGS);
-        let mut child = cmd.spawn().expect("spawn");
-        let tree = ProcessTree::adopt(child.id()).expect("adopt");
-        tree.end_with_owner().expect("kill on close");
+        let policy = TreePolicy {
+            end_with_owner: true,
+            ..TreePolicy::default()
+        };
+        let (mut child, tree) = spawn_tree(&mut cmd, policy).expect("spawn");
         let started = std::time::Instant::now();
         drop(tree);
         // A kill-on-close job ends its processes with exit code 0, so the
@@ -1448,35 +1543,26 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(10));
     }
 
+    /// The leader and what it started end together: on Unix the group's
+    /// background `sleep`, on Windows cmd's `ping`.
     #[test]
-    fn killing_a_tree_ends_its_leader() {
+    fn killing_a_tree_ends_its_leader_and_its_children() {
         let mut cmd = if cfg!(windows) {
-            let mut c = std::process::Command::new("cmd");
+            let mut c = command("cmd");
             c.args(["/C", "ping -n 30 127.0.0.1 >NUL"]);
             c
         } else {
-            let mut c = std::process::Command::new("sleep");
-            c.arg("30");
+            let mut c = command("sh");
+            c.args(["-c", "sleep 30 & sleep 30"]);
             c
         };
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(TREE_CREATION_FLAGS);
-        }
-        let mut child = cmd.spawn().expect("spawn");
-        let tree = ProcessTree::adopt(child.id()).expect("adopt");
+        let (mut child, tree) = spawn_tree(&mut cmd, TreePolicy::default()).expect("spawn");
         assert!(tree.alive());
         tree.kill();
         let status = child.wait().expect("wait");
         assert!(!status.success());
-        // Windows: ping, cmd's child, is in the job too; the job empties
-        // once both are gone.
+        // The rest of the group (Unix: the orphaned `sleep`, reaped by
+        // init) or the job (Windows: ping) empties once it is gone.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while tree.alive() {
             assert!(
@@ -1516,15 +1602,42 @@ mod tests {
             .expect("spawn");
         fn apply(tree: &ProcessTree) -> std::io::Result<()> {
             tree.limit(JobLimits::default())?;
-            tree.end_with_owner()?;
+            tree.set_end_with_owner(true)?;
             tree.allow_breakaway()?;
-            tree.outlive_owner()
+            tree.set_end_with_owner(false)
         }
         let tree = ProcessTree::adopt(child.id()).expect("adopt a live child");
         let outcome = apply(&tree);
         tree.kill();
         let _ = child.wait();
         outcome.expect("limits and flags on a live tree");
+    }
+
+    /// The one redirector this test binary sets: a made-up launcher name
+    /// only, so no other test's spawn is touched.
+    fn test_redirect(program: &std::ffi::OsStr) -> Option<Redirect> {
+        (program == "chimaera-test-launcher").then(|| Redirect {
+            program: "chimaera-test-real".into(),
+            args: vec!["--entry".into()],
+            env: vec![("CHIMAERA_TEST_REDIRECTED".into(), "1".into())],
+        })
+    }
+
+    /// A launcher the redirector names starts as its program, the
+    /// redirect's arguments first; every other program is left alone; a
+    /// second redirector is refused.
+    #[test]
+    fn a_redirected_launcher_starts_as_its_program() {
+        let _ = redirect_launchers(test_redirect);
+        assert!(!redirect_launchers(|_| None), "set once");
+        let mut cmd = command("chimaera-test-launcher");
+        cmd.arg("--own");
+        assert_eq!(cmd.get_program(), "chimaera-test-real");
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["--entry", "--own"]);
+        assert!(cmd
+            .get_envs()
+            .any(|(k, v)| k == "CHIMAERA_TEST_REDIRECTED" && v == Some("1".as_ref())));
+        assert_eq!(command("git").get_program(), "git");
     }
 }
 
@@ -1637,7 +1750,7 @@ mod windows_tests {
             .spawn()
             .expect("spawn the helper");
         let tree = ProcessTree::adopt(child.id()).expect("adopt");
-        tree.end_with_owner().expect("kill on close");
+        tree.set_end_with_owner(true).expect("kill on close");
         if allow_breakaway {
             tree.allow_breakaway().expect("breakaway ok");
         }
@@ -1695,8 +1808,7 @@ mod windows_tests {
 
     #[test]
     fn a_windowed_program_is_told_from_a_console_one_by_its_header() {
-        let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"))
-            .join("System32");
+        let system = crate::win::system_dir();
         assert!(windows::image_is_windowed(&system.join("wscript.exe")));
         assert!(windows::image_is_windowed(&system.join("notepad.exe")));
         assert!(!windows::image_is_windowed(&system.join("cscript.exe")));
@@ -1747,7 +1859,7 @@ mod windows_tests {
             .expect("spawn");
         let leader = child.id();
         let tree = ProcessTree::adopt(leader).expect("adopt");
-        tree.end_with_owner().expect("kill on close");
+        tree.set_end_with_owner(true).expect("kill on close");
         let mut stdin = child.stdin.take().expect("stdin");
         writeln!(stdin, "go").expect("start the tree");
         drop(stdin);
@@ -1873,9 +1985,9 @@ mod windows_tests {
         })
         .expect("limit");
         // Later flag changes keep the CPU budget (PRESERVE_JOB_TIME).
-        tree.end_with_owner()
+        tree.set_end_with_owner(true)
             .expect("kill on close over a CPU limit");
-        tree.outlive_owner().expect("and back");
+        tree.set_end_with_owner(false).expect("and back");
         let code = wait_within(&mut child, CHILD_DEADLINE);
         assert_ne!(code, Some(0));
     }
@@ -1954,5 +2066,93 @@ mod windows_tests {
             Some(BELOW_NORMAL_PRIORITY_CLASS),
             "the later process's priority class"
         );
+    }
+
+    /// A contained tree's root runs nothing before it is held: no child of
+    /// it exists until [`TreePolicy::take`], and the `ping` it starts at
+    /// once afterwards is in the job, under its limits, and ends with the
+    /// handle (kill on close).
+    #[test]
+    fn a_contained_tree_runs_only_once_it_is_held() {
+        use windows_sys::Win32::System::Threading::BELOW_NORMAL_PRIORITY_CLASS;
+
+        let policy = TreePolicy {
+            end_with_owner: true,
+            limits: JobLimits {
+                below_normal_priority: true,
+                ..JobLimits::default()
+            },
+            contain: true,
+            ..TreePolicy::default()
+        };
+        let mut cmd = command("cmd.exe");
+        cmd.args(["/d", "/q", "/c", "ping -n 600 127.0.0.1 >NUL"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        policy.prepare(&mut cmd);
+        let mut child = cmd.spawn().expect("spawn");
+        let leader = child.id();
+        std::thread::sleep(Duration::from_millis(500));
+        let started_early = windows::parent_pids_for_tests()
+            .values()
+            .any(|&parent| parent == leader);
+        let ended_early = child.try_wait().expect("try_wait").is_some();
+        if started_early || ended_early {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert!(!ended_early, "the root ended before it was held");
+        assert!(!started_early, "the root ran before it was held");
+
+        let tree = policy.take(leader).expect("hold the tree");
+        let deadline = Instant::now() + CHILD_DEADLINE;
+        let ping = loop {
+            let ping = windows::job_pids(&tree.job).into_iter().find(|&pid| {
+                pid != leader
+                    && windows::image_name(pid).is_some_and(|n| n.eq_ignore_ascii_case("ping.exe"))
+            });
+            if let Some(pid) = ping {
+                break pid;
+            }
+            if Instant::now() > deadline {
+                tree.kill();
+                panic!("no ping started in the job within {CHILD_DEADLINE:?}");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(
+            windows::priority_class(ping),
+            Some(BELOW_NORMAL_PRIORITY_CLASS),
+            "the limits reached the child the root started"
+        );
+        drop(tree);
+        assert!(
+            ends_within(ping, Duration::from_secs(10)),
+            "the tree outlived its handle"
+        );
+        let _ = wait_within(&mut child, CHILD_DEADLINE);
+    }
+
+    /// `spawn_tree_with` drives a command type that wraps a std one, as
+    /// tokio's does, and hands back its child with the tree.
+    #[test]
+    fn a_wrapped_command_spawns_a_held_tree() {
+        struct Wrapped(Command);
+        let mut cmd = Wrapped(command("cmd.exe"));
+        cmd.0
+            .args(["/d", "/c", "ping -n 30 127.0.0.1 >NUL"])
+            .stdout(Stdio::null());
+        let (mut child, tree) = spawn_tree_with(
+            &mut cmd,
+            TreePolicy::default(),
+            |w| &mut w.0,
+            |w| w.0.spawn(),
+            |c| Some(c.id()),
+        )
+        .expect("spawn");
+        assert!(tree.alive());
+        tree.kill();
+        assert_ne!(wait_within(&mut child, CHILD_DEADLINE), Some(0));
     }
 }

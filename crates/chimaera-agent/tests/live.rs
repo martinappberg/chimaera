@@ -79,9 +79,9 @@ fn append_stdin_to(log: &std::path::Path) -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Proc {
     pid: u32,
-    /// Creation time (Windows FILETIME; 0 on Unix), so a recycled pid never
-    /// counts as the same process.
-    #[cfg_attr(not(windows), allow(dead_code))]
+    /// Creation time (FILETIME), so a recycled pid never counts as the same
+    /// process.
+    #[cfg(windows)]
     start: u64,
     name: String,
     /// The parent's name; empty on Unix.
@@ -175,7 +175,6 @@ async fn command_processes(marker: &str) -> Vec<Proc> {
             .filter_map(|pid| pid.parse().ok())
             .map(|pid| Proc {
                 pid,
-                start: 0,
                 name: marker.to_string(),
                 parent: String::new(),
             })

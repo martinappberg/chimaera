@@ -376,7 +376,6 @@ pub(crate) fn shell_name_of(program: &str) -> String {
 /// without `.exe`, in lower case. Windows file names ignore case and its own
 /// tools ship in capitals (`PING.EXE`), so this reads like the Unix names
 /// ("ping") and matches them in the exec policy's lists.
-#[cfg_attr(not(windows), allow(dead_code))]
 fn windows_program_name(file_name: &str) -> Option<String> {
     let stem = match file_name.len().checked_sub(4) {
         Some(cut)
@@ -392,7 +391,7 @@ fn windows_program_name(file_name: &str) -> Option<String> {
 /// Human path for a cwd outside the workspace: home-relative when possible.
 #[cfg(not(windows))]
 fn display_path(path: &Path) -> String {
-    if let Ok(home) = std::env::var("HOME") {
+    if let Some(home) = chimaera_core::paths::home_dir() {
         if let Ok(rel) = path.strip_prefix(&home) {
             return if rel.as_os_str().is_empty() {
                 "~".to_string()
@@ -513,22 +512,11 @@ mod proc_info {
 /// integration's OSC 7 report instead.
 #[cfg(windows)]
 mod proc_info {
+    use std::os::windows::io::AsHandle;
     use std::path::PathBuf;
 
-    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-        TH32CS_SNAPPROCESS,
-    };
-    use windows_sys::Win32::System::Threading::{
-        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-
-    struct Entry {
-        pid: u32,
-        ppid: u32,
-        exe: String,
-    }
+    use chimaera_core::win::{self, Process};
+    use windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION;
 
     /// How long one process snapshot serves every lookup: a naming poll asks
     /// for the descendant, its name and its parent across every session at
@@ -538,10 +526,10 @@ mod proc_info {
 
     /// Every process on the machine (shared for [`SNAPSHOT_TTL`]), or empty
     /// when the snapshot fails.
-    fn snapshot() -> std::sync::Arc<Vec<Entry>> {
+    fn snapshot() -> std::sync::Arc<Vec<Process>> {
         use std::sync::{Arc, Mutex};
         use std::time::Instant;
-        static LAST: Mutex<Option<(Instant, Arc<Vec<Entry>>)>> = Mutex::new(None);
+        static LAST: Mutex<Option<(Instant, Arc<Vec<Process>>)>> = Mutex::new(None);
         let mut last = LAST
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -550,62 +538,15 @@ mod proc_info {
                 return Arc::clone(entries);
             }
         }
-        let entries = Arc::new(take_snapshot());
+        let entries = Arc::new(win::processes());
         *last = Some((Instant::now(), Arc::clone(&entries)));
         entries
     }
 
-    fn take_snapshot() -> Vec<Entry> {
-        // SAFETY: plain call; INVALID_HANDLE_VALUE is the failure case.
-        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        let mut entry = PROCESSENTRY32W {
-            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: the snapshot handle is open and `entry` is sized for it.
-        let mut more = unsafe { Process32FirstW(snap, &mut entry) } != 0;
-        while more {
-            let len = entry
-                .szExeFile
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(entry.szExeFile.len());
-            out.push(Entry {
-                pid: entry.th32ProcessID,
-                ppid: entry.th32ParentProcessID,
-                exe: String::from_utf16_lossy(&entry.szExeFile[..len]),
-            });
-            // SAFETY: as above.
-            more = unsafe { Process32NextW(snap, &mut entry) } != 0;
-        }
-        // SAFETY: opened above, closed once.
-        unsafe { CloseHandle(snap) };
-        out
-    }
-
     /// Creation time of `pid` in 100 ns ticks, when it can be opened.
     fn created(pid: u32) -> Option<u64> {
-        // SAFETY: plain call; null is the failure case.
-        let process: HANDLE = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-        if process.is_null() {
-            return None;
-        }
-        let zero = FILETIME {
-            dwLowDateTime: 0,
-            dwHighDateTime: 0,
-        };
-        let (mut create, mut exit, mut kernel, mut user) = (zero, zero, zero, zero);
-        // SAFETY: the handle is open and every out-pointer outlives the call.
-        let ok =
-            unsafe { GetProcessTimes(process, &mut create, &mut exit, &mut kernel, &mut user) }
-                != 0;
-        // SAFETY: opened above, closed once.
-        unsafe { CloseHandle(process) };
-        ok.then(|| (u64::from(create.dwHighDateTime) << 32) | u64::from(create.dwLowDateTime))
+        let process = win::open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+        win::created_ticks(process.as_handle())
     }
 
     /// Program name of `pid` ("ssh", "ping"), the form the Unix lookups
@@ -622,7 +563,7 @@ mod proc_info {
 
     pub(super) fn ppid(pid: i32) -> Option<i32> {
         let pid = u32::try_from(pid).ok()?;
-        let ppid = snapshot().iter().find(|e| e.pid == pid)?.ppid;
+        let ppid = snapshot().iter().find(|e| e.pid == pid)?.parent;
         i32::try_from(ppid).ok()
     }
 
@@ -646,9 +587,9 @@ mod proc_info {
         };
         snapshot()
             .iter()
-            .filter(|e| e.ppid == pid && e.pid != pid && e.exe.eq_ignore_ascii_case("bash.exe"))
+            .filter(|e| e.parent == pid && e.pid != pid && e.exe.eq_ignore_ascii_case("bash.exe"))
             .filter_map(|e| Some((created(e.pid)?, e.pid)))
-            .filter(|(at, _)| *at >= root_created)
+            .filter(|&(at, _)| win::parent_counts(root_created, at))
             .min()
             .and_then(|(_, child)| i32::try_from(child).ok())
             .unwrap_or(root)
@@ -656,23 +597,9 @@ mod proc_info {
 
     /// The full path of `pid`'s program, when it can be opened.
     fn image_path(pid: u32) -> Option<String> {
-        use windows_sys::Win32::System::Threading::{
-            QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-        };
-        // SAFETY: plain call; null is the failure case.
-        let process: HANDLE = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-        if process.is_null() {
-            return None;
-        }
-        let mut buf = [0u16; 1024];
-        let mut len = buf.len() as u32;
-        // SAFETY: the handle is open and `buf` is as long as `len` says.
-        let ok = unsafe {
-            QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len)
-        } != 0;
-        // SAFETY: opened above, closed once.
-        unsafe { CloseHandle(process) };
-        ok.then(|| String::from_utf16_lossy(&buf[..len as usize]))
+        let process = win::open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+        let path = win::image_path(process.as_handle())?;
+        Some(path.to_string_lossy().into_owned())
     }
 
     /// The most recently started live descendant of `root`. Windows reuses
@@ -687,7 +614,7 @@ mod proc_info {
         let mut best: Option<(u64, u32)> = None;
         let mut seen = 0usize;
         while let Some(parent) = frontier.pop() {
-            for entry in all.iter().filter(|e| e.ppid == parent && e.pid != parent) {
+            for entry in all.iter().filter(|e| e.parent == parent && e.pid != parent) {
                 seen += 1;
                 // A cycle through recycled pids cannot outgrow the snapshot.
                 if seen > all.len() {
@@ -696,7 +623,7 @@ mod proc_info {
                 let Some(at) = created(entry.pid) else {
                     continue;
                 };
-                if at < root_created {
+                if !win::parent_counts(root_created, at) {
                     continue;
                 }
                 if best.is_none_or(|(t, _)| at > t) {

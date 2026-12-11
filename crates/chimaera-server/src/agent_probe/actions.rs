@@ -137,15 +137,15 @@ fn action_command(
     let line_trust = windows_command_line(&command, batch)?;
     // Windows PowerShell by its System32 path, as the script is written
     // for: never a `powershell.exe` an earlier PATH folder holds.
-    let shell =
-        crate::environment::inbox_powershell().unwrap_or_else(|| "powershell.exe".to_string());
     let argv = vec![
-        shell,
+        chimaera_core::win::windows_powershell()
+            .to_string_lossy()
+            .into_owned(),
         "-NoProfile".to_string(),
         "-ExecutionPolicy".to_string(),
         "Bypass".to_string(),
         "-EncodedCommand".to_string(),
-        crate::environment::encoded_command(SCRIPT_PS),
+        chimaera_core::win::encoded_command(SCRIPT_PS),
     ];
     let env = vec![
         (
@@ -170,42 +170,21 @@ fn is_batch(program: &Path) -> bool {
 }
 
 /// `args` as the tail of a Windows command line, quoted the way the MSVC
-/// runtime (and Rust, Go and node) split one back into the same arguments.
-/// For a batch file (`batch`) every argument is quoted, so `&`, `|`, `<`,
-/// `>`, `^` and parentheses stay literal under `cmd.exe`, and one carrying
-/// what `cmd.exe` still acts on inside quotes is refused: `"` ends the
-/// quoting, `%` and `!` expand, and a line break ends the command there
-/// (the rest would be dropped, or run as another command).
-#[cfg_attr(not(windows), allow(dead_code))]
+/// runtime (and Rust, Go and node) split one back into the same arguments
+/// (`chimaera_core::win::push_arg`). For a batch file (`batch`) every
+/// argument is quoted, so `&`, `|`, `<`, `>`, `^` and parentheses stay
+/// literal under `cmd.exe`, and one carrying what `cmd.exe` still acts on
+/// inside quotes is refused: `"` ends the quoting, `%` and `!` expand, and a
+/// line break ends the command there (the rest would be dropped, or run as
+/// another command).
+#[cfg(windows)]
 fn windows_command_line(args: &[String], batch: bool) -> Result<String, &'static str> {
     let mut line = String::new();
     for arg in args {
         if batch && arg.contains(['"', '%', '!', '\r', '\n']) {
             return Err("This agent's launcher can't take that name on Windows.");
         }
-        if !line.is_empty() {
-            line.push(' ');
-        }
-        let quote = batch || arg.is_empty() || arg.contains(char::is_whitespace);
-        if quote {
-            line.push('"');
-        }
-        let mut backslashes = 0;
-        for c in arg.chars() {
-            if c == '\\' {
-                backslashes += 1;
-            } else {
-                if c == '"' {
-                    line.extend(std::iter::repeat_n('\\', backslashes + 1));
-                }
-                backslashes = 0;
-            }
-            line.push(c);
-        }
-        if quote {
-            line.extend(std::iter::repeat_n('\\', backslashes));
-            line.push('"');
-        }
+        chimaera_core::win::push_arg(&mut line, arg, batch);
     }
     Ok(line)
 }
@@ -340,7 +319,7 @@ pub(crate) async fn run(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod command_line_tests {
     use super::windows_command_line;
 
@@ -364,7 +343,7 @@ mod command_line_tests {
             line(&[r"C:\dir with space\"], false).unwrap(),
             r#""C:\dir with space\\""#
         );
-        assert_eq!(line(&[r#"a\"b"#], false).unwrap(), r#"a\\\"b"#);
+        assert_eq!(line(&[r#"a\"b"#], false).unwrap(), r#""a\\\"b""#);
         // Curly quotes are ordinary characters to the MSVC runtime.
         assert_eq!(line(&["a\u{201c}b"], false).unwrap(), "a\u{201c}b");
     }

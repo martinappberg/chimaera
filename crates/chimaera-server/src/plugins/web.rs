@@ -937,7 +937,8 @@ async fn workspaces_holding(state: &AppState, path: &Path) -> Vec<String> {
         roots
             .into_iter()
             .filter(|(_, root)| {
-                let canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+                let canon =
+                    chimaera_core::paths::canonicalize(root).unwrap_or_else(|_| root.clone());
                 path.starts_with(&canon) || path.starts_with(root)
             })
             .map(|(id, _)| id)

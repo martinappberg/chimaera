@@ -395,7 +395,7 @@ which the free plans still have. Once available, the host's account-specific cat
   | Codex | `codex login status` (exit 0 "Logged in" / exit 1 "Not logged in") | `codex login --device-auth` | page + a device code to enter |
   | Grok Build | `grok models` ("You are logged in" / "You are not authenticated") | `grok login --device-auth` | page + a device code to enter |
   | Cursor CLI | `cursor-agent status --format json` → `isAuthenticated` | `NO_OPEN_BROWSER=1 cursor-agent login` | page |
-  | Antigravity | `agy models` (lists the account's models; signed out it says "Please sign in", exit 1; any other failure is unknown) | `agy -p /skills` (no login command, but print mode signs in headlessly: the native zero-turn `/skills` triggers its OAuth URL and waits 60 s for Google's hosted callback or a pasted authorization code; the code goes in through a pseudo-terminal stdin, because a piped stdin makes print mode abandon the login at once (on Windows the whole login runs on a ConPTY, [native app](native-app.md#windows-the-native-daemon-beta)); a no-op `open`/`xdg-open` first on its PATH keeps it from opening a browser itself, it ignores `BROWSER` and `NO_BROWSER`) | page, or paste the code it shows (within 60 s, else Try again) |
+  | Antigravity | `agy models` (lists the account's models; signed out it says "Please sign in", exit 1; any other failure is unknown) | `agy -p /skills` (no login command, but print mode signs in headlessly: the native zero-turn `/skills` triggers its OAuth URL and waits 60 s for Google's hosted callback or a pasted authorization code; the code goes in through a pseudo-terminal stdin, because a piped stdin makes print mode abandon the login at once (on Windows the whole login runs on a ConPTY, [native app](native-app.md#windows)); a no-op `open`/`xdg-open` first on its PATH keeps it from opening a browser itself, it ignores `BROWSER` and `NO_BROWSER`) | page, or paste the code it shows (within 60 s, else Try again) |
 
   A status command that does not answer in 10 s is *unknown* (nothing is offered), never a
   verdict. A device code is single-use and leaves the wire with the operation's end.
@@ -515,8 +515,8 @@ which the free plans still have. Once available, the host's account-specific cat
   out as the official installer does (`versions\<release>\` with the launchers copied above
   it; the pointer names `cursor-agent.cmd`). Every spawn of that launcher — chat, the version
   check, sign-in, `status`, `mcp list`, the terminal view — runs the release's `node.exe
-  index.js` directly, as the `.ps1` would (`chimaera_core::script_launcher`, applied in
-  `proc::command` and the PTY spawn), with the `.ps1`'s `CURSOR_INVOKED_AS` and
+  index.js` directly, as the `.ps1` would (`chimaera_agent::cursor_launcher`, which the daemon installs into `proc::command` and the PTY
+  spawn when it creates its state), with the `.ps1`'s `CURSOR_INVOKED_AS` and
   `NODE_COMPILE_CACHE`. So no argument passes cmd.exe or PowerShell 5.1 quoting, a start is
   about 2 s faster, and Ctrl+C reaches no batch file. A user's own install under
   `%LOCALAPPDATA%\cursor-agent` is run the same way (its newest `versions\` release; a staged

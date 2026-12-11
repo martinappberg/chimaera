@@ -222,20 +222,28 @@ pub(crate) fn powershell() -> Option<String> {
     Path::new(&inbox).is_file().then_some(inbox)
 }
 
-/// Windows PowerShell 5.1, which every Windows ships, by its full path
-/// under `%SystemRoot%`: never a `powershell.exe` some folder on PATH holds.
-/// None without `SystemRoot`. Does not look whether the file is there.
+/// Windows PowerShell 5.1, which every Windows ships, by its full System32
+/// path (`chimaera_core::win::windows_powershell`): never a `powershell.exe`
+/// some folder on PATH holds. Does not look whether the file is there.
+#[cfg(windows)]
 pub(crate) fn inbox_powershell() -> Option<String> {
-    let root = std::env::var_os("SystemRoot").filter(|r| !r.is_empty())?;
-    let inbox = Path::new(&root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    Some(inbox.to_string_lossy().into_owned())
+    Some(
+        chimaera_core::win::windows_powershell()
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+#[cfg(not(windows))]
+pub(crate) fn inbox_powershell() -> Option<String> {
+    None
 }
 
 /// Which profiles a capture dot-sources before the prelude.
 enum Profiles {
     /// The ones a terminal of this shell loads: `$PROFILE`'s four, read by
     /// the shell itself so they are the very files a terminal runs.
-    #[cfg_attr(test, allow(dead_code))]
+    #[cfg(not(test))]
     User,
     /// These files, in order (tests: never the developer's own profile).
     #[cfg(test)]
@@ -416,14 +424,6 @@ fn script(nonce: &str) -> String {
     )
 }
 
-/// `-EncodedCommand`'s argument: base64 of the UTF-16LE script. A plain
-/// `-Command` would go through PowerShell's own command-line re-parsing,
-/// which eats quotes.
-pub(crate) fn encoded(script: &str) -> String {
-    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    base64::engine::general_purpose::STANDARD.encode(bytes)
-}
-
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
@@ -561,7 +561,6 @@ fn capture_blocking(
     profiles: Profiles,
     budget: Duration,
 ) -> Result<Found, Failure> {
-    use std::os::windows::process::CommandExt;
     let nonce = chimaera_core::generate_token();
     let mut cmd = chimaera_core::proc::command(shell);
     cmd.args([
@@ -574,14 +573,23 @@ fn capture_blocking(
         "Bypass",
         "-EncodedCommand",
     ])
-    .arg(encoded(&script(&nonce)))
+    .arg(chimaera_core::win::encoded_command(&script(&nonce)))
     .current_dir(cwd)
     .stdin(std::process::Stdio::null())
     .stdout(std::process::Stdio::piped())
-    .stderr(std::process::Stdio::null())
-    // Suspended until it is in its job (`win_start`), so nothing the
-    // prelude starts runs outside it.
-    .creation_flags(chimaera_core::proc::TREE_CREATION_FLAGS | crate::win_start::CREATE_SUSPENDED);
+    .stderr(std::process::Stdio::null());
+    // Without the job, ending the shell at the deadline would leave a
+    // process the prelude started holding stdout open, and the reader
+    // thread blocked on it for good; without kill-on-close, a daemon killed
+    // mid-capture would leave a hung prelude running for good. Contained:
+    // suspended until it is in its job, so nothing the prelude starts runs
+    // outside it. A tree that can't be held so is not run at all.
+    let policy = chimaera_core::proc::TreePolicy {
+        end_with_owner: true,
+        contain: true,
+        ..chimaera_core::proc::TreePolicy::default()
+    };
+    policy.prepare(&mut cmd);
     // The daemon's launcher markers and any prelude pair it inherited are
     // no more the prelude's than a session's (`api::spawn_env_remove`).
     for name in crate::api::spawn_env_remove(&[]) {
@@ -590,6 +598,7 @@ fn capture_blocking(
     cmd.env(RUN_VAR, prelude);
     cmd.env_remove(PROFILE_CAPTURE_VAR);
     match profiles {
+        #[cfg(not(test))]
         Profiles::User => cmd.env(PROFILES_VAR, "*"),
         #[cfg(test)]
         Profiles::Files(files) => {
@@ -603,15 +612,7 @@ fn capture_blocking(
         return Err(Failure::DaemonStopping);
     }
     let mut child = cmd.spawn().map_err(|e| Failure::Start(e.kind()))?;
-    // Without the job, ending the shell at the deadline would leave a
-    // process the prelude started holding stdout open, and the reader
-    // thread blocked on it for good; without kill-on-close, a daemon killed
-    // mid-capture would leave a hung prelude running for good. Either way
-    // the prelude is not run at all.
-    let tree = match chimaera_core::proc::ProcessTree::adopt(child.id())
-        .and_then(|tree| tree.end_with_owner().map(|()| tree))
-        .and_then(|tree| crate::win_start::resume(child.id()).map(|()| tree))
-    {
+    let tree = match policy.take(child.id()) {
         Ok(tree) => Arc::new(tree),
         Err(err) => {
             let _ = child.kill();
@@ -1207,10 +1208,13 @@ mod tests {
         assert!(!s.contains("trap") && !s.contains("try { $null = . $__chimaera_file"));
         assert!(!s.contains("conda"), "no tool has code of its own");
         // UTF-16LE, as -EncodedCommand reads it.
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(encoded("é"))
-            .unwrap();
-        assert_eq!(decoded, vec![0xE9, 0x00]);
+        #[cfg(windows)]
+        {
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(chimaera_core::win::encoded_command("é"))
+                .unwrap();
+            assert_eq!(decoded, vec![0xE9, 0x00]);
+        }
     }
 
     fn one_var(value: &str) -> PreludeEnv {

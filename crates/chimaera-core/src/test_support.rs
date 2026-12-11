@@ -195,18 +195,14 @@ fn remove_later(path: &Path) {
     if keeps(std::env::var_os(KEEP_ENV).as_deref()) {
         return;
     }
-    let wide = |s: &OsStr| s.encode_wide().chain([0]).collect::<Vec<u16>>();
-    let system = std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
-        .join("System32");
+    use crate::win::wide;
     // By full path: a `powershell.exe` earlier on PATH or in the test's
     // folder is not this one.
-    let exe = system.join(r"WindowsPowerShell\v1.0\powershell.exe");
-    let app = wide(exe.as_os_str());
+    let exe = crate::win::windows_powershell();
+    let app = wide(&exe);
     // The working folder is System32: the test's own would be held open
     // for the helper's whole life.
-    let cwd = wide(system.as_os_str());
+    let cwd = wide(crate::win::system_dir());
     let mut env: Vec<u16> = Vec::new();
     for (key, value) in std::env::vars_os() {
         if key.eq_ignore_ascii_case(REMOVE_LATER_ENV) {
@@ -228,7 +224,7 @@ fn remove_later(path: &Path) {
             "\"{}\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"{REMOVE_LATER_SCRIPT}\"",
             exe.display()
         );
-        let mut cmd = wide(OsStr::new(&line));
+        let mut cmd = wide(&line);
         let si = STARTUPINFOW {
             cb: std::mem::size_of::<STARTUPINFOW>() as u32,
             ..Default::default()

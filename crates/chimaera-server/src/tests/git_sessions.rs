@@ -654,20 +654,7 @@ async fn managed_worktrees_are_locked_while_an_agent_runs_inside() {
         "someone else"
     );
 }
-#[cfg(unix)]
-/// A stand-in agent binary that ignores its argv and stays alive for a
-/// while, so its session stays listed while the tracker resolves it.
-fn lingering_agent(label: &str) -> PathBuf {
-    let dir = test_dir(label);
-    let bin = dir.join("fake-agent");
-    std::fs::write(&bin, "#!/bin/sh\nsleep 30\n").unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-    bin
-}
-
 /// The session's `managed_worktree` once the tracker has resolved it.
-#[cfg(unix)]
 async fn managed_worktree_eventually(state: &Arc<AppState>, id: &str) -> serde_json::Value {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
     loop {
@@ -683,7 +670,6 @@ async fn managed_worktree_eventually(state: &Arc<AppState>, id: &str) -> serde_j
     }
 }
 
-#[cfg(unix)]
 /// `worktree: true` starts a new agent in a managed worktree of its own on a
 /// fresh `chimaera/<agent>-<hex>` branch, and the row says so; the
 /// per-workspace choice round-trips through PATCH. Refused for shells, with
@@ -696,7 +682,7 @@ async fn a_new_agent_can_start_in_its_own_managed_worktree() {
     preset_agent(
         &state,
         crate::agents::AgentKind::Claude,
-        Ok(lingering_agent("sg-own-wt-bin")),
+        Ok(sleeping_agent("sg-own-wt-bin")),
         None,
     );
     let (ws, _) = add_workspace(&state, &repo).await;
@@ -791,7 +777,6 @@ async fn a_failed_spawn_discards_its_new_worktree_and_branch() {
     }
 }
 
-#[cfg(unix)]
 /// A session started in a SUBFOLDER of a managed worktree reports the
 /// worktree's top as `managed_worktree` (what the Remove offer targets),
 /// never the subfolder. And a managed worktree opened as its own workspace
@@ -804,7 +789,7 @@ async fn managed_worktree_is_the_worktree_top_and_dead_registrations_go() {
     preset_agent(
         &state,
         crate::agents::AgentKind::Claude,
-        Ok(lingering_agent("sg-own-wt-sub-bin")),
+        Ok(sleeping_agent("sg-own-wt-sub-bin")),
         None,
     );
     let (ws, _) = add_workspace(&state, &repo).await;
@@ -833,6 +818,18 @@ async fn managed_worktree_is_the_worktree_top_and_dead_registrations_go() {
         "the worktree's top, not the subfolder it started in"
     );
     state.sessions.kill(&id).ok();
+    // The kill returns at once; the program ends a moment later (on Windows
+    // its console is closed, and a program that outlives that is ended
+    // after `KILL_ESCALATION_GRACE`). Windows can't remove a folder a live
+    // process sits in, so wait for the end the user would see.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    while state.sessions.list().iter().any(|s| s.id == id && s.alive) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the killed session never ended"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
 
     // Opened as its own window, then removed outside chimaera.
     let (_, opened) = request(
@@ -843,12 +840,7 @@ async fn managed_worktree_is_the_worktree_top_and_dead_registrations_go() {
     )
     .await;
     let opened_id = opened["id"].as_str().unwrap().to_string();
-    // Forcefully, as an outside tool might: past the lock the just-killed
-    // session may still hold until the tracker's next pass.
-    git_in(
-        &repo,
-        &["worktree", "remove", "-f", "-f", wt.to_str().unwrap()],
-    );
+    remove_worktree_as_outsider(&repo, &wt).await;
     let (_, listed) = request(&state, Method::GET, "/api/v1/workspaces", None).await;
     assert!(
         !listed
@@ -866,6 +858,49 @@ async fn managed_worktree_is_the_worktree_top_and_dead_registrations_go() {
             .any(|w| w["id"] == ws.as_str()),
         "the repository's own workspace stays"
     );
+}
+
+/// Remove the linked worktree `wt` of `repo` forcefully, as an outside tool
+/// might: past the lock a just-ended session may still hold until the
+/// tracker's next pass. On Windows a folder something still has open (a
+/// `git` the session tracker runs there) can't be deleted, and git's remove
+/// then fails half-way: it deletes what it can, drops the registration
+/// anyway, and every later `git worktree remove` answers "is not a working
+/// tree". What is left then is the folder: delete it, as its user would.
+async fn remove_worktree_as_outsider(repo: &std::path::Path, wt: &std::path::Path) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut registered = true;
+    let mut why = String::new();
+    loop {
+        if registered {
+            let out = std::process::Command::new("git")
+                .current_dir(repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .args(["worktree", "remove", "-f", "-f", wt.to_str().unwrap()])
+                .output()
+                .expect("git must be installed");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if out.status.success() || stderr.contains("is not a working tree") {
+                registered = false;
+            } else {
+                why = format!("git worktree remove: {}", stderr.trim());
+            }
+        }
+        if !registered {
+            match std::fs::remove_dir_all(wt) {
+                Ok(()) => return,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+                Err(err) => why = format!("{why}; the folder git left: {err}"),
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{} not removed: {why}",
+            wt.display()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
 }
 
 #[cfg(unix)]
@@ -893,27 +928,18 @@ fn git_around_add(state: &Arc<AppState>, label: &str, before: &str, after: &str)
     lock(&state.settings).put(map).unwrap();
 }
 
-#[cfg(unix)]
 /// A fake `claude` chat binary that writes the folder it started in to
 /// `marker`, then answers the handshake and stays.
+#[cfg(unix)]
 fn claude_noting_cwd(label: &str, marker: &std::path::Path) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-    let path = test_dir(label).join("claude");
-    std::fs::write(
-        &path,
-        format!(
-            "#!/bin/sh\npwd -P > '{}'\n\
-             printf '%s\\n' '{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":\"init\",\"response\":{{\"commands\":[]}}}}}}'\n\
-             cat >/dev/null\n",
-            marker.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    path
+    FakeAgent {
+        cwd_to: Some(marker.to_path_buf()),
+        ..Default::default()
+    }
+    .write(label)
 }
 
-#[cfg(unix)]
+#[cfg(unix)] // git_around_add is an sh wrapper around git
 /// A new chat in its own worktree opens before its checkout (which grows
 /// with the repository), refuses a view switch while it runs, and its agent
 /// starts inside the finished worktree, at the path the chat reported. The
@@ -984,7 +1010,7 @@ async fn a_chat_in_its_own_worktree_opens_before_its_checkout() {
     state.chat.kill(&id);
 }
 
-#[cfg(unix)]
+#[cfg(unix)] // git_around_add is an sh wrapper around git
 /// A checkout git refuses after its chat opened ends the chat's startup with
 /// git's words and leaves no worktree, folder or branch behind.
 #[tokio::test]
@@ -1055,7 +1081,7 @@ async fn a_failed_checkout_ends_the_chat_and_leaves_nothing() {
     assert!(lock(&state.worktree_setups).is_empty());
 }
 
-#[cfg(unix)]
+#[cfg(unix)] // git_around_add is an sh wrapper around git
 /// A checkout killed at its deadline (3 s in tests) leaves nothing either:
 /// git can't clean up after a kill, so its registration, folder and branch
 /// are removed here.
@@ -1066,7 +1092,7 @@ async fn a_checkout_cut_off_at_its_deadline_leaves_nothing() {
     preset_agent(
         &state,
         crate::agents::AgentKind::Claude,
-        Ok(lingering_agent("sg-wt-slow-bin")),
+        Ok(sleeping_agent("sg-wt-slow-bin")),
         None,
     );
     // The real checkout completes, then hangs past the deadline.
@@ -1097,7 +1123,7 @@ async fn a_checkout_cut_off_at_its_deadline_leaves_nothing() {
     assert!(leftovers.is_empty(), "no folder left: {leftovers:?}");
 }
 
-#[cfg(unix)]
+#[cfg(unix)] // git_around_add is an sh wrapper around git
 /// A chat closed while its worktree is still being checked out never used
 /// it, so the worktree and its branch go once the checkout ends.
 #[tokio::test]

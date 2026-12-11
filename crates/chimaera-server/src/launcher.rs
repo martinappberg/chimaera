@@ -31,6 +31,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -747,7 +748,7 @@ fn well_known_agent_paths(bin: &str, home: Option<&Path>) -> Vec<PathBuf> {
 /// `~/bin` mirror Unix; Grok's `install.ps1` uses `~/.grok/bin`; Antigravity
 /// `%LOCALAPPDATA%\agy\bin`; Cursor's `%LOCALAPPDATA%\cursor-agent`; npm
 /// global shims (`codex.cmd`) `%APPDATA%\npm`; WinGet's portable links last.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 fn well_known_windows_paths(
     bin: &str,
     home: Option<&Path>,
@@ -856,9 +857,23 @@ const SHELL_END_GRACE: Duration = Duration::from_millis(1000);
 /// owned. HUP and nothing after it: there is no one left to hold the child
 /// through a grace, and an outright SIGKILL here is how an rc tool's lock
 /// was left behind for the next start to wait on. A shell that ran out of
-/// time goes through [`end_shell_group`], which does follow up.
+/// time goes through [`end_shell_group`], which does follow up. `None` once
+/// the leader is reaped.
 #[cfg(unix)]
-pub(crate) struct ShellProbeGroup(pub(crate) Option<nix::unistd::Pid>);
+pub(crate) struct ShellProbeGroup(pub(crate) Option<chimaera_core::proc::ProcessTree>);
+
+#[cfg(unix)]
+impl ShellProbeGroup {
+    /// The group of `child`, spawned a moment ago from a command given its
+    /// own group (`TreePolicy::prepare`).
+    pub(crate) fn of(child: &tokio::process::Child) -> Self {
+        Self(
+            child
+                .id()
+                .and_then(|pid| chimaera_core::proc::TreePolicy::default().take(pid).ok()),
+        )
+    }
+}
 
 /// Start a login shell with the signals that end it at their defaults. A
 /// daemon started detached ignores SIGHUP (`serve --daemonize`, a WSL daemon
@@ -903,15 +918,14 @@ pub(crate) fn default_signals(cmd: &mut tokio::process::Command) {
 /// ours, so the late SIGKILL can never land on a recycled id.
 #[cfg(unix)]
 pub(crate) fn end_shell_group(mut group: ShellProbeGroup, child: tokio::process::Child) {
-    use nix::sys::signal::{killpg, Signal};
-    let Some(pgid) = group.0.take() else {
+    let Some(tree) = group.0.take() else {
         return; // Already reaped: nothing left that is ours to signal.
     };
-    let _ = killpg(pgid, Signal::SIGHUP);
+    tree.hangup();
     tokio::spawn(async move {
         let mut child = child;
         tokio::time::sleep(SHELL_END_GRACE).await;
-        let _ = killpg(pgid, Signal::SIGKILL);
+        tree.kill();
         // Do not extend anyone's deadline on a process stuck in
         // uninterruptible filesystem IO: this task waits, no caller does.
         let _ = child.wait().await;
@@ -921,8 +935,8 @@ pub(crate) fn end_shell_group(mut group: ShellProbeGroup, child: tokio::process:
 #[cfg(unix)]
 impl Drop for ShellProbeGroup {
     fn drop(&mut self) {
-        if let Some(group) = self.0 {
-            let _ = nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGHUP);
+        if let Some(tree) = &self.0 {
+            tree.hangup();
         }
     }
 }
@@ -1006,8 +1020,8 @@ async fn probe_login_shell_all(shell: &str, bins: &[&str], timeout: Duration) ->
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .process_group(0)
         .kill_on_drop(true);
+    chimaera_core::proc::TreePolicy::default().prepare(command.as_std_mut());
     default_signals(&mut command);
     let mut child = command.spawn().map_err(|e| {
         ShellProbeError::new(
@@ -1015,7 +1029,7 @@ async fn probe_login_shell_all(shell: &str, bins: &[&str], timeout: Duration) ->
             format!("Your login shell ({shell}) couldn't start: {e}."),
         )
     })?;
-    let mut group = ShellProbeGroup(child.id().map(|pid| nix::unistd::Pid::from_raw(pid as i32)));
+    let mut group = ShellProbeGroup::of(&child);
     let stdout = child.stdout.take().expect("piped stdout");
     let work = async {
         let mut bytes = Vec::new();
@@ -1113,8 +1127,8 @@ async fn probe_login_shell_all(shell: &str, bins: &[&str], timeout: Duration) ->
 /// past it (`agent_bins` / `agent_misses` are the cache).
 /// Unused on Windows, where detection asks no shell (see [`resolve_bin`]).
 #[derive(Default)]
-#[cfg_attr(windows, allow(dead_code))]
 pub(crate) struct ShellProbes {
+    #[cfg(not(windows))]
     flights: std::sync::Mutex<HashMap<FlightKey, (Arc<AtomicBool>, Flight)>>,
     /// When each agent was last resolved to the end (`look`), probe and
     /// all: a catalog refresh inside `CATALOG_REFRESH_EVERY` of it serves
@@ -1123,11 +1137,13 @@ pub(crate) struct ShellProbes {
 }
 
 /// The login shell and the budget a flight runs with.
+#[cfg(not(windows))]
 type FlightKey = (String, Duration);
+#[cfg(not(windows))]
 type Flight = futures::future::Shared<futures::future::BoxFuture<'static, Arc<ShellAnswers>>>;
 
 impl ShellProbes {
-    #[cfg_attr(windows, allow(dead_code))]
+    #[cfg(not(windows))]
     async fn answer(
         &self,
         shell: &str,
@@ -1353,7 +1369,7 @@ fn not_found(kind: AgentKind, shell: &str) -> String {
 /// `code` pattern; users symlink it to `agy` by hand on Linux), while the
 /// real CLI binary is `agy` itself.
 fn agy_is_ide_shim(path: &Path) -> bool {
-    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let target = chimaera_core::paths::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     target
         .components()
         .any(|c| c.as_os_str().to_string_lossy() == "Antigravity.app")
@@ -2118,7 +2134,7 @@ fn toml_basic_string(s: &str) -> String {
 /// every argument: std refuses one with a newline, and `"`, `%`, `&` in a
 /// `-c key="…"` override or a prompt don't survive its quoting. Cursor's
 /// `cursor-agent.cmd` is no npm shim and stays in `argv[0]`: the spawn
-/// itself runs it as its bundled node (`chimaera_core::script_launcher`).
+/// itself runs it as its bundled node (`chimaera_agent::cursor_launcher`).
 #[cfg(windows)]
 pub(crate) fn wrap_login_shell(_shell: &str, argv: Vec<String>) -> Vec<String> {
     unwrap_npm_shim(argv)
@@ -2158,7 +2174,7 @@ if [ -n "${{CHIMAERA_SHIMS:-}}" ]; then PATH="$CHIMAERA_SHIMS:$PATH"; export PAT
 /// it, else `node` on PATH) or the native executable it points at. Anything
 /// else — an `.exe`, a `.cmd` that isn't npm's, a shim whose target is gone —
 /// is returned untouched.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 pub(crate) fn unwrap_npm_shim(mut argv: Vec<String>) -> Vec<String> {
     let Some(first) = argv.first() else {
         return argv;
@@ -2212,6 +2228,7 @@ pub(crate) fn unwrap_npm_shim(mut argv: Vec<String>) -> Vec<String> {
 }
 
 /// What an npm `cmd-shim` runs.
+#[cfg(any(windows, test))]
 #[derive(Debug, PartialEq)]
 enum ShimTarget {
     /// `node <script>`.
@@ -2226,6 +2243,7 @@ enum ShimTarget {
 /// shim), `node  "%~dp0\…\cli.js" %*` (older shims) or `"%dp0%\…\x.exe"
 /// %*` (a native bin). Any other shape — shebang arguments, a different
 /// interpreter — is not read, so the shim runs as written.
+#[cfg(any(windows, test))]
 fn parse_cmd_shim(text: &str, dir: &Path) -> Option<ShimTarget> {
     let line = text.lines().rev().find(|l| l.contains("%*"))?;
     let before = line[..line.find("%*")?].trim_end();

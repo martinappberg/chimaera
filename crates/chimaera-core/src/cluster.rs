@@ -527,7 +527,7 @@ pub fn browse_state(cluster_dir: &std::path::Path) -> BrowseState {
 /// workspace (`cluster_dir`'s `cluster.json`). Read-only.
 pub fn browse_dir(raw: &str, cluster_dir: Option<&std::path::Path>) -> Result<DirListing, String> {
     let expanded = expand_path(raw, |name| std::env::var(name).ok())?;
-    let path = std::fs::canonicalize(&expanded)
+    let path = crate::paths::canonicalize(std::path::Path::new(&expanded))
         .map_err(|_| format!("{raw} isn't a folder you can open"))?;
     if !path.is_dir() {
         return Err(format!("{raw} isn't a folder"));

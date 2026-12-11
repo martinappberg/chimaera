@@ -589,10 +589,10 @@ impl super::GroupKill {
 /// This Windows, from `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion`.
 #[cfg(windows)]
 fn windows_version() -> Option<WinVersion> {
-    use crate::environment::registry::{machine_dword, machine_string};
+    use chimaera_core::win::{reg_dword, reg_string_unexpanded, Hive};
     const KEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
-    let text = |name: &str| machine_string(KEY, name);
-    let dword = |name: &str| machine_dword(KEY, name);
+    let text = |name: &str| reg_string_unexpanded(Hive::LocalMachine, KEY, name);
+    let dword = |name: &str| reg_dword(Hive::LocalMachine, KEY, name);
     let build = text("CurrentBuildNumber")?.trim().parse().ok()?;
     Some(WinVersion {
         build,

@@ -320,6 +320,9 @@ impl AppState {
         data_dir: PathBuf,
         config_dir: PathBuf,
     ) -> Self {
+        // Before anything this daemon starts: every spawn of Cursor's
+        // launcher, a terminal's included, runs its node.
+        chimaera_agent::cursor_launcher::install();
         let home = chimaera_core::paths::home_dir().unwrap_or_else(|| PathBuf::from("."));
         // `cfg(test)` is this crate's own test build, never a daemon.
         let runtime_dir = cfg!(test).then(|| data_dir.join("run"));

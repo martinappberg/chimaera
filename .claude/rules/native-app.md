@@ -24,7 +24,7 @@ Depth: [chimaera-app/AGENTS.md](../../crates/chimaera-app/AGENTS.md).
   every repaint, its argv shape load-bearing), the second a login-node terminal's
   console bridge (run per terminal in the daemon's PTY), the third the `SSH_ASKPASS`
   relay; none may spawn a daemon or window. The argv dispatch order in `main.rs`
-  (`agent-hook`, then `--relay-terminal`, then `--askpass`, then `--daemon`, then the
+  (a plugin job's askpass helper by file name, then `agent-hook`, then `--relay-terminal`, then `--askpass`, then `--daemon`, then the
   windowed app) is load-bearing.
 - Updater signing is release-only (`TAURI_SIGNING_PRIVATE_KEY*`); the `app.yml`
   PR build needs no key. macOS code signing still applies the hardened runtime

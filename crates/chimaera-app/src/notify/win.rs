@@ -324,68 +324,13 @@ fn sound_allowed() -> bool {
         r"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\{}",
         app_id()
     );
-    reg_string(&key, "SoundFile").is_none_or(|s| !s.is_empty())
-}
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(Some(0)).collect()
-}
-
-fn reg_value(key: &str, name: &str, flags: u32) -> Option<Vec<u8>> {
-    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER};
-    let (key, name) = (wide(key), wide(name));
-    let mut len = 0u32;
-    // SAFETY: NUL-terminated strings; a size query with no buffer.
-    let status = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            key.as_ptr(),
-            name.as_ptr(),
-            flags,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut len,
-        )
-    };
-    if status != 0 {
-        return None;
-    }
-    let mut buf = vec![0u8; len as usize];
-    // SAFETY: `buf` holds `len` bytes, the size just reported.
-    let status = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            key.as_ptr(),
-            name.as_ptr(),
-            flags,
-            std::ptr::null_mut(),
-            buf.as_mut_ptr().cast(),
-            &mut len,
-        )
-    };
-    (status == 0).then(|| {
-        buf.truncate(len as usize);
-        buf
-    })
-}
-
-/// A string value under HKCU; `None` when the key or the value is absent.
-fn reg_string(key: &str, name: &str) -> Option<String> {
-    use windows_sys::Win32::System::Registry::{RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ};
-    let bytes = reg_value(key, name, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ)?;
-    let units: Vec<u16> = bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&c| u16::from_le_bytes(c))
-        .take_while(|&u| u != 0)
-        .collect();
-    Some(String::from_utf16_lossy(&units))
+    chimaera_core::win::reg_string(chimaera_core::win::Hive::CurrentUser, &key, "SoundFile")
+        .is_none_or(|s| !s.is_empty())
 }
 
 fn play(path: &Path) {
     use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FILENAME, SND_NODEFAULT};
-    let path = wide(&path.to_string_lossy());
+    let path = chimaera_core::win::wide(path);
     // SAFETY: a NUL-terminated path; SND_ASYNC returns at once, and
     // SND_NODEFAULT keeps a missing file silent rather than Windows' beep.
     if unsafe {
@@ -487,7 +432,6 @@ mod tests {
     fn toast(title: &str, subtitle: &str, body: &str) -> Toast {
         Toast {
             id: "chimaera\u{1f}host\u{1f}w-1\u{1f}s-1\u{1f}b-1".into(),
-            thread: String::new(),
             title: title.into(),
             subtitle: subtitle.into(),
             body: body.into(),

@@ -1,6 +1,6 @@
 # Native app (the Tauri shell)
 
-A native app — macOS, Linux and Windows (beta) — that wraps the same web UI in
+A native app — macOS, Linux and Windows — that wraps the same web UI in
 **real OS windows** onto a local or ssh-tunnelled daemon. It adds what a browser tab can't:
 a window set that restores after quit/crash, in-app SSH auth, and
 a signed one-click updater for the app and its daemon. The app is a *view layer* — the daemon
@@ -19,9 +19,10 @@ app-build` (never the root `cargo`).
 ## Three-role binary
 
 - **What & when.** One executable, three roles selected by argv: default = the Tauri shell;
-  `--daemon` = a headless `chimaera_server::run` (**the .app *is* the daemon** — unix only, see
-  the Windows section); `--askpass <prompt>` = the tiny `SSH_ASKPASS` relay. Checked before
-  all three, `agent-hook …` is the status line and SessionStart hook command the daemon names in
+  `--daemon` = a headless `chimaera_server::run` (**the .app *is* the daemon**, on Windows too:
+  see [Windows](#windows)); `--askpass <prompt>` = the tiny `SSH_ASKPASS` relay. Checked before
+  all three, in this order: a plugin job's askpass helper (this binary under the name
+  `chimaera-plugin-askpass`, matched by file name), then `agent-hook …`, which is the status line and SessionStart hook command the daemon names in
   its sessions' settings (`chimaera_server::run_agent_hook`): the daemon's command is its own
   executable, which here is the app's.
 - **Where it lives.** `main.rs` (dispatch order is load-bearing), `daemon.rs::run_headless`,
@@ -349,93 +350,26 @@ app-build` (never the root `cargo`).
   reason and "try again". The deciding source is what can update this window: the app's signed channel in
   the native shell, the daemon's release check in a browser.
 
-## Windows: the native daemon (beta)
+## Windows
 
-- **What & when.** Windows runs the same `chimaera` daemon natively.
-  The app spawns its own exe with `--daemon` exactly like macOS/Linux (`DETACHED_PROCESS |
-  CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`, breaking away from the parent's job when allowed),
-  so sessions outlive the window. The July WSL2 design
-  record [windows-wsl-plan.md](../design/windows-wsl-plan.md) is superseded (issue #282).
-- **Updating from the WSL2 beta** (`wsl_beta.rs`, `workspace/WslBetaNotice.svelte`). The beta
-  (v0.80.1 and earlier) shares the bundle id and updater key, so its users land on the native
-  build through the in-app updater. The beta's daemon, its state (`~/.chimaera`) and its agents'
-  sign-ins live inside the distro, out of the native daemon's reach. What the beta left on the
-  Windows side is `wsl.json` in the data dir (`%USERPROFILE%\.chimaera`: the distro and the
-  pinned user); the app reads it and `HKCU\Software\Microsoft\Windows\CurrentVersion\Lxss`
-  (is that distro still registered?) once per launch, without ever starting `wsl.exe`. While
-  that record exists and the notice wasn't dismissed, local Home shows "Chimaera now runs
-  natively on Windows": WSL is no longer needed; the WSL version's workspaces, chat history and
-  agent sign-ins stayed in the distro and aren't carried over; agents run from their Windows
-  installs (a link to Settings → Agents, where each one is installed and signed in); folders
-  open again with Open folder (`/mnt/c/…` is `C:\…`); with saved remote machines, that they are still listed (the hosts list was always Windows-side) but that SSH
-  now reads the Windows `.ssh` folder, so keys and config kept only in WSL need copying; and,
-  when the distro is still registered, **Stop it** for the old daemon and how to remove the
-  distro yourself (`wsl --unregister <distro>`, which deletes everything in it; Chimaera never
-  unregisters or deletes it). **Stop it** asks first (danger confirm; the chats and terminals
-  still running in the WSL version end), then runs the WSL package's own `wsl.exe` (its
-  `InstallLocation` under `HKLM\…\Lxss\Msi`, never the System32 launcher): `--list --running`,
-  which boots nothing, and only if the distro runs, a script in it that sends TERM to the pid
-  in its manifest (only while that pid is a `chimaera`) and waits up to 15 s, never KILL. Each
-  call has a hard deadline (10 s, 25 s); without WSL, or with the distro gone, it says so at once.
-  **Got it** writes `wsl-beta.json` beside the record (the record itself is left as is), and
-  the notice never shows again. Nothing is copied out of the distro: reading it needs the VM
-  running, its workspace records mostly name Linux paths, and its agent sessions can't be
-  resumed by a Windows agent.
-- **Stop.** There is no SIGTERM. `POST /api/v1/stop` (bearer-authed) is the graceful path that
-  SIGTERM takes on Unix: ledger final flush plus a restart `Handoff`, so sessions come back on the
-  next start. `chimaera kill` and the app call `/stop` first and fall back to `TerminateProcess`
-  (sessions are lost in that case). `POST /api/v1/shutdown` still ends every session first.
-- **Sign-out, restart, shutdown.** The daemon runs the same stop when the Windows session ends
-  (`chimaera-server` `session_end.rs`). It is detached and has no console, so a hidden top-level
-  window takes `WM_ENDSESSION`, starts the stop, and holds its answer until the ledger and handoff
-  are written (at most 20 s; Windows shows "Saving open chats and terminals" meanwhile). A daemon in
-  the foreground of a console takes the console's close, logoff and shutdown events the same way
-  (`chimaera_core::proc::on_console_end`), within the ~5 s Windows allows. The app's own window
-  gets `WM_ENDSESSION` through tao, which runs the normal quit teardown (`RunEvent::Exit`). The app's
-  daemon stops on its own window, so the next sign-in reopens the same chats. Checked by sending
-  the messages to a debug app and daemon, never by a real sign-out: the stop took 0.45–1 s with
-  Claude, Codex and agy chats open, and the restart restored all of them on the same port and
-  token, with Claude's restart pick-up message.
-  Elsewhere: a macOS logout reaches the app as `terminate:` (the unsaved-edits guard, then
-  `RunEvent::Exit`); on Linux it is SIGTERM, which the app (`quit_on_signal`, also on SIGHUP) turns
-  into the same quit and teardown instead of dying at once; a second signal exits at once, should
-  the teardown hang. Both send the daemon SIGTERM, its
-  graceful stop.
-- **Reveal / Copy file.** "Show in Explorer" runs `explorer.exe /select,`; Copy file puts the file
-  on the clipboard as `CF_HDROP`. Both (and "Open in PowerPoint" in place) take drive paths and
-  network-share paths on a server one of the local daemon's workspaces stands on (a workspace on
-  a share), on this machine or on WSL; a share anywhere else, and a device or verbatim path
-  (`\\.\…`, `\\?\…`), is refused before any lookup (`local_file_path`, the daemon's own rule,
-  `chimaera_core::paths::may_touch`). A lookup of another machine's share makes Windows sign in to
-  it with the user's credentials, and an agent can write `//attacker/share/x` in a reply. The
-  lookup runs off the async runtime, since a share or a dead mapped drive can take the SMB timeout
-  to answer.
-- **Network paths named in text.** Nothing a document, a terminal or an agent writes makes the
-  daemon look at a share on a server the request's own folders (the document's folder, the
-  session's folders, the workspace root) do not stand on: embeds and links (`fs/resolve_targets`,
-  every spelling: `\\srv\s\x`, `%5C%5Csrv…`, `file:////srv/…`, `/%2Fsrv/…`, `\\srv@80\…` WebDAV,
-  `\??\UNC\…`), terminal and chat links (`fs/validate`), and an agent's outputs on the dashboard
-  answer `missing` without a connection; the document check (`fs/check_document`, the issues chip)
-  counts such targets in one "unchecked" note rather than looking. A workspace that lives on a share keeps working.
-- **App identity (AppUserModelID).** The installed app is `dev.chimaera.app`, the id Tauri's
-  installer puts on its Start-menu and desktop shortcuts; once that shortcut is found, the
-  process takes it explicitly at launch, so its windows group with a pinned shortcut however
-  it was started, and its toasts carry it (named and drawn from the shortcut). Without the shortcut (`/NS`, deleted, never
-  installed) toasts keep Windows PowerShell's id. An unbundled dev build takes an id of its
-  own and keeps a per-user Start-menu shortcut carrying it (`chimaera-dev (<checkout>)`, in a
-  per-id folder under `chimaera-dev`), so it never shares a taskbar group or a notification
-  switch with the installed app
-  ([notifications](notifications.md#native-notifications-the-app)).
-- **Installer and icon.** The Windows build is a one-click NSIS installer
-  (`tauri.windows.conf.json`): a double-click shows one small window (the mark, "chimaera", a
-  status line and a thin progress bar), installs per user (no admin prompt), opens the app and
-  closes once the app's window is up. There are no pages and no Next or Finish. The window follows
-  the Windows app theme (light or dark) and scales with the display. Over an existing install it
-  installs in place, whatever the version (no "Already installed" page); the desktop shortcut is
-  made on a first install only, so a deleted one stays deleted. If chimaera is running, it asks
-  before closing it and its daemon (which runs from the same exe), and if the install stops, the
-  status line says why and the title bar's close box works again. `/D=<dir>` still picks the
-  folder and `/NS` skips shortcuts.
+The Windows app is the same one executable as on macOS and Linux, in the same three roles. The
+shell opens real windows onto a **native daemon**: the app spawns its own exe with `--daemon`, and
+that daemon runs terminals, agents and `ssh` as Windows programs. Terminals open in PowerShell, agents are
+the Windows builds of Claude Code, Codex and the others, and `ssh` is the Windows OpenSSH.
+Every window draws its own title row ([Windows title bar](#windows-title-bar)). The July WSL2
+design record [windows-wsl-plan.md](../design/windows-wsl-plan.md) is superseded (issue #282).
+
+### Install and update
+
+- **Installer.** The Windows build is a one-click NSIS installer (`tauri.windows.conf.json`): a
+  double-click shows one small window (the mark, "chimaera", a status line and a thin progress
+  bar), installs per user (no admin prompt), opens the app and closes once the app's window is up.
+  There are no pages and no Next or Finish. The window follows the Windows app theme (light or
+  dark) and scales with the display. Over an existing install it installs in place, whatever the
+  version (no "Already installed" page); the desktop shortcut is made on a first install only, so
+  a deleted one stays deleted. If chimaera is running, it asks before closing it and its daemon
+  (which runs from the same exe), and if the install stops, the status line says why and the title
+  bar's close box works again. `/D=<dir>` picks the folder and `/NS` skips shortcuts.
   - **How.** `crates/chimaera-app/installer/installer.nsi` forks Tauri's template
     (`bundle.windows.nsis.template`; tauri-bundler 2.10.3 from `@tauri-apps/cli` 2.12.3), with
     every change marked `chimaera:`. A run with neither `/P` nor `/S` sets Tauri's own
@@ -454,7 +388,9 @@ app-build` (never the root `cargo`).
   - **Uninstall** (Apps & features) asks one question in the same window, "Remove chimaera from
     this PC?", with an "Also delete its web view data" box (`%LOCALAPPDATA%\dev.chimaera.app`, the
     WebView2 profile; `~/.chimaera` always stays) and Uninstall / Cancel. It then shows
-    "Removing…", says it is done, and closes. `/P` skips the question. Uninstall also removes `~\.chimaera\builds`, the daemon's pinned copies of its own executable, which are program files (not on an update); the rest of `~/.chimaera` stays.
+    "Removing…", says it is done, and closes. `/P` skips the question. Uninstall also removes
+    `~\.chimaera\builds`, the daemon's pinned copies of its own executable, which are program files
+    (not on an update); the rest of `~/.chimaera` stays.
   - **A running daemon.** The daemon is the same `chimaera.exe` (`--daemon`), so before install or
     uninstall touches the folder, the installer finds chimaera running from it: any process Restart
     Manager sees using the exe, or a daemon its manifest names (`~/.chimaera/manifest.json`,
@@ -465,7 +401,13 @@ app-build` (never the root `cargo`).
     over to the next start), from a hidden PowerShell that reads the manifest itself, so the token
     is never on a command line or in output. A daemon still alive 10 s later is terminated, and
     upstream's Restart Manager close ends whatever is left (an app window). Daemons from other
-    folders, dev checkouts among them, are never touched. With nothing running, no PowerShell starts. The stop runs as an encoded command (`-EncodedCommand`), so a process-scope `Restricted` or `AllSigned` policy does not refuse it. Because a daemon's pinned build is a hard link to `chimaera.exe`, the installer renames the old exe aside (`chimaera.exe.old-<tick>`) before writing the new one instead of overwriting it, which would hand the pin the new bytes or fail while the image runs; leftovers are swept on the next install or uninstall.
+    folders, dev checkouts among them, are never touched. With nothing running, no PowerShell
+    starts. The stop runs as an encoded command (`-EncodedCommand`), so a process-scope
+    `Restricted` or `AllSigned` policy does not refuse it. Because a daemon's pinned build is a
+    hard link to `chimaera.exe`, the installer renames the old exe aside
+    (`chimaera.exe.old-<tick>`) before writing the new one instead of overwriting it, which would
+    hand the pin the new bytes or fail while the image runs; leftovers are swept on the next
+    install or uninstall.
   - **The fork's upkeep.** `update.rs`'s tests fail when `package-lock.json` moves to another
     `@tauri-apps/cli` than the one the fork's header names, and when the fork stops reading an
     updater flag. To merge a new upstream, `node scripts/nsis-upstream.mjs` prints the template
@@ -473,28 +415,120 @@ app-build` (never the root `cargo`).
     Tauri's own template (crates/tauri-bundler/src/bundle/windows/nsis/installer.nsi in tag `tauri-bundler-v2.10.3` of
     `tauri-apps/tauri`), carry the changes over, then bump the versions in the fork's header.
     `bundle.copyright` fills the exe's copyright field.
-  - The Windows `icon.ico` (exe, window caption, taskbar, Alt-Tab, tray, shortcuts, and the
-    installer's and uninstaller's window) is not the macOS tile, which read as a small grey glyph in
-    a white box there: the mark fills the frame, its hexagon filled in charcoal under the
-    dark-theme silver ramp, so it holds on a light and a dark taskbar. 16 to 32 px are solved so
-    the strokes land on whole pixels, with a smaller "C" and, below 32, flat silver.
-    `node scripts/gen-windows-assets.mjs` (from `crates/chimaera-app`, or `npm run icon:windows`)
-    regenerates it from the brand mark's geometry through headless Edge; `--preview <dir>` also
-    writes PNGs for review.
-- **Remote hosts.** Windows' built-in OpenSSH has no ControlMaster, so a host's default
-  transport there is the relay: one long-lived `ssh <host>` that carries every command, file copy,
-  tunnel and the cluster page's login-node terminal, so a password/2FA host prompts once per connect
-  ([the two transports](remote-connect.md#one-connection-per-host-the-two-transports)); Direct, one
-  ssh login per call, stays as a way out. Prompts go through askpass: `SSH_ASKPASS` is the app exe itself
-  with `SSH_ASKPASS_REQUIRE=force`, relaying over a token-gated loopback socket to the shell (the
-  token compared in constant time, at most 8 connections still sending a request at once); those
-  variables go on the app's ssh and scp children only, never its own environment. Host
-  aliases and keys resolve against the Windows `~/.ssh`.
+- **Icon.** The Windows `icon.ico` (exe, window caption, taskbar, Alt-Tab, tray, shortcuts, and the
+  installer's and uninstaller's window) is not the macOS tile, which read as a small grey glyph in
+  a white box there: the mark fills the frame, its hexagon filled in charcoal under the
+  dark-theme silver ramp, so it holds on a light and a dark taskbar. 16 to 32 px are solved so
+  the strokes land on whole pixels, with a smaller "C" and, below 32, flat silver.
+  `node scripts/gen-windows-assets.mjs` (from `crates/chimaera-app`, or `npm run icon:windows`)
+  regenerates it from the brand mark's geometry through headless Edge; `--preview <dir>` also
+  writes PNGs for review.
+- **Signing and updates.** Release builds are code-signed through Azure Artifact Signing
+  ([Windows signing](../agent-guides/releases.md#windows-signing-azure-artifact-signing)). The
+  in-app updater, its handoff and the daemon swap are under
+  [Signed self-update](#signed-self-update-app--daemon).
+
+### The daemon and its lifetime
+
+- **Start.** The app spawns its own exe with `--daemon` exactly like macOS/Linux (`DETACHED_PROCESS |
+  CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`, breaking away from the parent's job when allowed),
+  so sessions outlive the window.
+- **Stop.** There is no SIGTERM. `POST /api/v1/stop` (bearer-authed) is the graceful path that
+  SIGTERM takes on Unix: ledger final flush plus a restart `Handoff`, so sessions come back on the
+  next start. `chimaera kill` and the app call `/stop` first and fall back to `TerminateProcess`
+  (sessions are lost in that case). `POST /api/v1/shutdown` still ends every session first.
+- **Sign-out, restart, shutdown.** The daemon runs the same stop when the Windows session ends
+  (`chimaera-server` `session_end.rs`). It is detached and has no console, so a hidden top-level
+  window takes `WM_ENDSESSION`, starts the stop, and holds its answer until the ledger and handoff
+  are written (at most 20 s; Windows shows "Saving open chats and terminals" meanwhile). A daemon in
+  the foreground of a console takes the console's close, logoff and shutdown events the same way
+  (`chimaera_core::proc::on_console_end`), within the ~5 s Windows allows. The app's own window
+  gets `WM_ENDSESSION` through tao, which runs the normal quit teardown (`RunEvent::Exit`). The app's
+  daemon stops on its own window, so the next sign-in reopens the same chats. Checked by sending
+  the messages to a debug app and daemon, never by a real sign-out: the stop took 0.45–1 s with
+  Claude, Codex and agy chats open, and the restart restored all of them on the same port and
+  token, with Claude's restart pick-up message.
+  Elsewhere: a macOS logout reaches the app as `terminate:` (the unsaved-edits guard, then
+  `RunEvent::Exit`); on Linux it is SIGTERM, which the app (`quit_on_signal`, also on SIGHUP) turns
+  into the same quit and teardown instead of dying at once; a second signal exits at once, should
+  the teardown hang. Both send the daemon SIGTERM, its graceful stop.
+- **Runtime dir.** `%LOCALAPPDATA%\chimaera\run` has no OS scrub like Unix's `/tmp`, so each
+  daemon start removes the per-session agent files (settings, MCP config, statusline) that sat
+  untouched for 3 days, the environment prelude files (`preludes\*.ps1`) a crash left, untouched
+  for an hour, and the plugin sign-in helper folders (`askpass-<pid>`) of daemons that no longer
+  run. It runs before restore, so a restored session writes any it lacks. A stopping daemon
+  removes its own `askpass-<pid>` folder on every platform.
+
+### The window, taskbar and files
+
+- **Title bar and menu.** Every window draws one 34px title row of its own and opens the app
+  menu from the mark; see [Windows title bar](#windows-title-bar). The menu's chords are in
+  [Menu bar & tray](#menu-bar--tray).
+- **App identity (AppUserModelID).** The installed app is `dev.chimaera.app`, the id Tauri's
+  installer puts on its Start-menu and desktop shortcuts; once that shortcut is found, the
+  process takes it explicitly at launch, so its windows group with a pinned shortcut however
+  it was started, and its toasts carry it (named and drawn from the shortcut). Without the shortcut (`/NS`, deleted, never
+  installed) toasts keep Windows PowerShell's id. An unbundled dev build takes an id of its
+  own and keeps a per-user Start-menu shortcut carrying it (`chimaera-dev (<checkout>)`, in a
+  per-id folder under `chimaera-dev`), so it never shares a taskbar group or a notification
+  switch with the installed app
+  ([notifications](notifications.md#native-notifications-the-app)).
 - **Paths.** The daemon speaks forward-slash paths on the wire (`C:/Users/me/proj`, UNC as
   `//server/share/`); the folder picker's root lists the drives ("This PC"). A mapped network
   drive is listed without a look, so a disconnected one can't stall the listing for the SMB
   timeout (`fs.rs` `drive_roots`). Delete refuses the home folder under any spelling that
   reaches it (`c:/users/ME`, `C:/Users/Me.`): the target is compared canonically.
+- **Reveal / Copy file.** "Show in Explorer" runs `explorer.exe /select,`; Copy file puts the file
+  on the clipboard as `CF_HDROP`. Both (and "Open in PowerPoint" in place) take drive paths and
+  network-share paths on a server one of the local daemon's workspaces stands on (a workspace on
+  a share), on this machine or on WSL; a share anywhere else, and a device or verbatim path
+  (`\\.\…`, `\\?\…`), is refused before any lookup (`local_file_path`, the daemon's own rule,
+  `chimaera_core::paths::may_touch`). A lookup of another machine's share makes Windows sign in to
+  it with the user's credentials, and an agent can write `//attacker/share/x` in a reply. The
+  lookup runs off the async runtime, since a share or a dead mapped drive can take the SMB timeout
+  to answer.
+- **Network paths named in text.** Nothing a document, a terminal or an agent writes makes the
+  daemon look at a share on a server the request's own folders (the document's folder, the
+  session's folders, the workspace root) do not stand on: embeds and links (`fs/resolve_targets`,
+  every spelling: `\\srv\s\x`, `%5C%5Csrv…`, `file:////srv/…`, `/%2Fsrv/…`, `\\srv@80\…` WebDAV,
+  `\??\UNC\…`), terminal and chat links (`fs/validate`), and an agent's outputs on the dashboard
+  answer `missing` without a connection; the document check (`fs/check_document`, the issues chip)
+  counts such targets in one "unchecked" note rather than looking. A workspace that lives on a share keeps working.
+
+### Terminals and shells
+
+- Terminals run on ConPTY and open in PowerShell 7 when it is on PATH, else Windows PowerShell,
+  else `cmd.exe`; Settings → Terminal → Shell also lists Git Bash and WSL
+  ([terminals](terminals.md#choosing-the-shell)). A workspace's environment prelude is PowerShell
+  there, run once with its variables carried over
+  ([Windows preludes](environment.md#windows-powershell-preludes)).
+- **Sign-ins that need a terminal.** Antigravity's pasted-code sign-in and Claude's MCP connector
+  sign-in run their CLI on a ConPTY (`chimaera_pty::PtyProcess`, through `operation::console`)
+  where Unix hands it a pty: the same bounded job, input relay and capped output, a kill-on-close
+  Job Object for the tree, the console's startup cursor query answered by the daemon, Ctrl+C taken
+  back before the spawn. The console merges stdout and stderr; a typed line ends with CR (Return);
+  a cancel ends the tree at once (no polite stop), and the console host goes when its console
+  closes. A sign-in that ends otherwise ends its console programs and leaves the programs with
+  windows it opened running (`ProcessTree::end_except_windowed`: the browser it opened stays). A console echoes a typed code (Unix turns echo off), so the operation takes the exact
+  typed line out of the output it keeps; and since a console's output ends only once it closes, a
+  clean exit waits for that end (bounded) so the CLI's last line still reaches a failure's tail.
+
+### Agents on Windows
+
+- **Agent installs.** Chimaera installs and updates its own copy of each agent as on macOS and
+  Linux (Settings → Agents, or the launcher): the vendor's Windows build, checksum-verified where
+  the vendor publishes one, under `%USERPROFILE%\.chimaera\agents`. The active package is named by
+  a small pointer file (`agents\bin\<agent>`) instead of a symlink; an update lands in a new
+  folder and never replaces a running session's files, and the old folder goes once no program runs from it
+  and nothing has a file in it open. Agent-plugin installs from Extensions run in the background with the agent's own commands.
+  Details: [agents](agents.md#managed-runtimes--install--update--theming-shims).
+- **Claude Code without Git for Windows.** Works: Claude Code uses PowerShell for its shell
+  tool, hooks and status line when it finds no Git Bash (checked live with Git hidden). Chimaera
+  then marks its own SessionStart command and status line `"shell": "powershell"`, so Claude
+  Code's once-a-session "a hook ran in PowerShell" warning only appears for a hook of yours, and
+  Settings → Agents says under Claude Code that commands run in PowerShell, with
+  `winget install --id Git.Git -e` and a link to Git for Windows; the Git panel gives the same
+  advice when it finds no git ([git](git.md#git-binary--repo-remediation)). Details: [agents](agents.md#agent-detection--catalog).
 - **Status line and SessionStart hook.** Both run the daemon's own executable (`agent-hook`):
   the app's GUI-subsystem exe or `chimaera.exe`, either of which hands stdin and stdout through
   Git Bash, `cmd.exe` and PowerShell alike (checked live). The command is one string all three
@@ -509,50 +543,65 @@ app-build` (never the root `cargo`).
   Code finds one, else PowerShell with Claude Code's own arguments; `cmd.exe` otherwise), with your
   command read from a file, so no quoting rule touches it. It is stopped, with its whole process
   tree, after 30 s.
-- **Claude Code without Git for Windows.** Works: Claude Code uses PowerShell for its shell
-  tool, hooks and status line when it finds no Git Bash (checked live with Git hidden). Chimaera
-  then marks its own SessionStart command and status line `"shell": "powershell"`, so Claude
-  Code's once-a-session "a hook ran in PowerShell" warning only appears for a hook of yours, and
-  Settings → Agents says under Claude Code that commands run in PowerShell, with
-  `winget install --id Git.Git -e` and a link to Git for Windows; the Git panel gives the same
-  advice when it finds no git ([git](git.md#git-binary--repo-remediation)). Details: [agents](agents.md#agent-detection--catalog).
 - **Codex's sandbox.** Codex on Windows needs a one-time sandbox setup, which Settings → Agents
   runs; until it has run, a Codex chat's commands run unsandboxed, each one approved first (by
   Auto review's reviewer). Details: [agents](agents.md#command-sandboxes-on-windows),
   [chat mode](chat-mode.md).
-- **Runtime dir.** `%LOCALAPPDATA%\chimaera\run` has no OS scrub like Unix's `/tmp`, so each
-  daemon start removes the per-session agent files (settings, MCP config, statusline) that sat
-  untouched for 3 days, and the environment prelude files (`preludes\*.ps1`) a crash left,
-  untouched for an hour. It runs before restore, so a restored session writes any it lacks.
-- **Agent installs.** Chimaera installs and updates its own copy of each agent as on macOS and
-  Linux (Settings → Agents, or the launcher): the vendor's Windows build, checksum-verified where
-  the vendor publishes one, under `%USERPROFILE%\.chimaera\agents`. The active package is named by
-  a small pointer file (`agents\bin\<agent>`) instead of a symlink; an update lands in a new
-  folder and never replaces a running session's files, and the old folder goes once no program runs from it
-  and nothing has a file in it open. Agent-plugin installs from Extensions run in the background with the agent's own commands.
-  Details: [agents](agents.md#managed-runtimes--install--update--theming-shims).
-- **Sign-ins that need a terminal.** Antigravity's pasted-code sign-in and Claude's MCP connector
-  sign-in run their CLI on a ConPTY (`chimaera_pty::PtyProcess`, through `operation::console`)
-  where Unix hands it a pty: the same bounded job, input relay and capped output, a kill-on-close
-  Job Object for the tree, the console's startup cursor query answered by the daemon, Ctrl+C taken
-  back before the spawn. The console merges stdout and stderr; a typed line ends with CR (Return);
-  a cancel ends the tree at once (no polite stop), and the console host goes when its console
-  closes. A sign-in that ends otherwise ends its console programs and leaves the programs with
-  windows it opened running (`ProcessTree::end_except_windowed`: the browser it opened stays). A console echoes a typed code (Unix turns echo off), so the operation takes the exact
-  typed line out of the output it keeps; and since a console's output ends only once it closes, a
-  clean exit waits for that end (bounded) so the CLI's last line still reaches a failure's tail.
-- **Not on Windows yet.** `module load` in an environment
-  prelude (preludes are PowerShell there, run once with their variables carried over:
-  [Windows preludes](environment.md#windows-powershell-preludes)) and a per-file size limit for
-  plugin jobs. Release builds are code-signed through Azure Artifact Signing; CI and test builds
-  stay unsigned
-  ([Windows signing](../agent-guides/releases.md#windows-signing-azure-artifact-signing)). The site's
-  Windows download stays labeled beta until a real-hardware pass.
-- **Where it lives.** `daemon.rs` (spawn/adopt, shared with the other platforms), `update.rs`,
-  `wsl_beta.rs` (the WSL2 beta landing),
-  `notify/toast_identity.rs` (the AppUserModelID),
-  `chimaera_core::proc` and `paths`, `chimaera_remote` (ssh options), CI `windows` job
-  (clippy, tests, native daemon smoke).
+
+### Remote hosts
+
+Windows' built-in OpenSSH has no ControlMaster, so a host's default transport there is the relay:
+one long-lived `ssh <host>` that carries every command, file copy, tunnel and the cluster page's
+login-node terminal, so a password/2FA host prompts once per connect
+([the two transports](remote-connect.md#one-connection-per-host-the-two-transports)); Direct, one
+ssh login per call, stays as a way out. Prompts go through askpass: `SSH_ASKPASS` is the app exe itself
+with `SSH_ASKPASS_REQUIRE=force`, relaying over a token-gated loopback socket to the shell (the
+token compared in constant time, at most 8 connections still sending a request at once); those
+variables go on the app's ssh and scp children only, never its own environment. Host
+aliases and keys resolve against the Windows `~/.ssh`.
+
+### What differs from macOS and Linux
+
+- No POSIX signals: the daemon stops through `/stop`, a terminal's hangup is the console closing,
+  and a process tree is a Job Object ([terminals](terminals.md#kill--last-words)).
+- No ControlMaster, no symlinks for the active agent (pointer files), no OS scrub of the run
+  folder, and no native menu bar (the title bar's menu stands in).
+- Not on Windows yet: `module load` in an environment prelude, and a per-file size limit for
+  plugin jobs.
+
+### Updating from the WSL2 beta
+
+(`wsl_beta.rs`, `workspace/WslBetaNotice.svelte`.) The WSL2 beta (v0.80.1 and earlier) shares the
+bundle id and updater key, so its users land on the native build through the in-app updater. The
+beta's daemon, its state (`~/.chimaera`) and its agents'
+sign-ins live inside the distro, out of the native daemon's reach. What the beta left on the
+Windows side is `wsl.json` in the data dir (`%USERPROFILE%\.chimaera`: the distro and the
+pinned user); the app reads it and `HKCU\Software\Microsoft\Windows\CurrentVersion\Lxss`
+(is that distro still registered?) once per launch, without ever starting `wsl.exe`. While
+that record exists and the notice wasn't dismissed, local Home shows "Chimaera now runs
+natively on Windows" and tells the user what changed: the WSL version's workspaces, chat history and
+agent sign-ins stayed in the distro and aren't carried over; agents run from their Windows
+installs (a link to Settings → Agents, where each one is installed and signed in); folders
+open again with Open folder (`/mnt/c/…` is `C:\…`); with saved remote machines, that they are still listed (the hosts list was always Windows-side) but that SSH
+now reads the Windows `.ssh` folder, so keys and config kept only in WSL need copying; and,
+when the distro is still registered, **Stop it** for the old daemon and how to remove the
+distro yourself (`wsl --unregister <distro>`, which deletes everything in it; Chimaera never
+unregisters or deletes it). **Stop it** asks first (danger confirm; the chats and terminals
+still running in the WSL version end), then runs the WSL package's own `wsl.exe` (its
+`InstallLocation` under `HKLM\…\Lxss\Msi`, never the System32 launcher): `--list --running`,
+which boots nothing, and only if the distro runs, a script in it that sends TERM to the pid
+in its manifest (only while that pid is a `chimaera`) and waits up to 15 s, never KILL. Each
+call has a hard deadline (10 s, 25 s); without WSL, or with the distro gone, it says so at once.
+**Got it** writes `wsl-beta.json` beside the record (the record itself is left as is), and
+the notice never shows again. Nothing is copied out of the distro: reading it needs the VM
+running, its workspace records mostly name Linux paths, and its agent sessions can't be
+resumed by a Windows agent.
+
+### Where it lives
+
+`daemon.rs` (spawn/adopt, shared with the other platforms), `update.rs`, `wsl_beta.rs` (the WSL2
+beta landing), `notify/toast_identity.rs` (the AppUserModelID), `chimaera_core::proc` and `paths`,
+`chimaera_remote` (ssh options), CI `windows` job (clippy, tests, native daemon smoke).
 
 ## Menu bar & tray
 
@@ -737,9 +786,9 @@ app-build` (never the root `cargo`).
 
 ## Status: partial
 
-- **Windows is beta**: the native daemon, terminals, agents, `/stop` and restart were driven live
-  on a Windows 11 ARM VM (x64 build under emulation) and CI runs a native daemon smoke; the
-  askpass path and the updater have not been hand-driven on retail Windows hardware.
+- **Windows**: the native daemon, terminals, agents, `/stop` and restart were driven live on a
+  Windows machine and CI runs a native daemon smoke; the updater's round trip on an installed,
+  signed release has not been hand-driven.
 - **The unsaved-edits guard on close and quit** has unit-tested decisions (the shell's `Guard`,
   the page's dialog controller) and CI's bundle builds, but has not yet been hand-driven in the
   app; the macOS `applicationShouldTerminate:` hook (Dock › Quit, logout) is compile-checked only.
@@ -816,8 +865,10 @@ _Captured 2026-07-11 (from the maintainer, confirming a draft read from the #44 
   about the first-run wizard or the askpass interop chain is a promise either — it's how it works for
   now.
 - **Deliberate / non-obvious.** **Linux is advertised & shipped** (AppImage/deb/rpm, auto-updating);
-  **Windows is beta and deliberately unadvertised** until a real-hardware pass of the wizard + the
-  interop/Duo askpass chain — a quality gate, not a permanent stance. Release jobs are **serialized**
+  **Windows was beta and deliberately unadvertised** until a real-hardware pass of the wizard + the
+  interop/Duo askpass chain — a quality gate, not a permanent stance. That pass has happened: the
+  Windows app was developed and tested on a real Windows machine (December 2026), so Windows no
+  longer carries the label. Release jobs are **serialized**
   because parallel bundle jobs race on `latest.json` and a platform silently loses auto-update. A
   standing gotcha: on Windows ssh runs *inside the distro*, so aliases/keys resolve against the
   **distro's** `~/.ssh`, not the Windows-side config the user's terminal uses.

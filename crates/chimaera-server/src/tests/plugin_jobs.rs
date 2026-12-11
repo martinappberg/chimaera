@@ -15,7 +15,6 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-#[cfg(unix)]
 use super::plugin_updates::FakeReleases;
 use super::support::*;
 #[cfg(unix)]
@@ -27,7 +26,6 @@ const PID: &str = "test-privileged";
 /// The tests that point the process-wide download override at their own
 /// server run one at a time (in parallel, one would fetch from the other's
 /// server after it stopped).
-#[cfg(unix)]
 static TOOL_DOWNLOADS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 #[cfg(unix)]
 const TOOL: &[u8] = include_bytes!("../../../../plugins/test-privileged/fixture-tool-1.0.0.tar.gz");
@@ -895,14 +893,13 @@ async fn a_plugin_tool_supplies_the_agent_browser_where_it_is_on() {
 }
 
 /// The fixture's data pack, as committed beside its tool archive.
-#[cfg(unix)]
 const PACK: &[u8] = include_bytes!("../../../../plugins/test-privileged/shapes-1.0.0.tar.gz");
 
 /// A data pack end to end, from inside the sandbox (API 0.6): the fixture
 /// component sees nothing of a pack until the person's click installs it,
 /// then reads it through `tool-read` in bounded pieces, and only as plain
-/// relative paths inside that one pack; the pack is never a program.
-#[cfg(unix)] // the fixture's tool downloads are served as the POSIX ones are
+/// relative paths inside that one pack; the pack is never a program. Every
+/// platform: a pack is `platform = "any"`.
 #[tokio::test]
 async fn a_component_reads_its_data_pack_only_once_installed() {
     let _one = TOOL_DOWNLOADS.lock().await;

@@ -14,6 +14,16 @@ pub async fn run(cfg: ServerConfig) -> anyhow::Result<()> {
     // replaces the disposition) or starts a child that would inherit it.
     #[cfg(unix)]
     let sighup_ignored = sighup_ignored();
+    // A daemon started from a PowerShell 7 terminal inherits 7's module
+    // path, under which Windows PowerShell can't load its own modules (the
+    // terminals, the prelude capture, agents' commands). Before anything is
+    // started: each PowerShell then builds its own from the registry. The
+    // registry follower never puts it back (only what changes there), and a
+    // prelude capture carries no value PowerShell sets for itself.
+    #[cfg(windows)]
+    if chimaera_core::win::drop_powershell7_module_path() {
+        tracing::info!("left out PowerShell 7's module path, which Windows PowerShell can't use");
+    }
     // This process's own path, resolved before an update can replace the
     // file under us (`agent_hook::live_exe`); the build's pinned copy that
     // sessions' hooks run is started below, past the one-daemon refusal.

@@ -9,7 +9,7 @@
 
 use std::ffi::OsString;
 use std::fs::{File, Metadata};
-use std::path::{Component, Path as FsPath, PathBuf};
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -337,54 +337,24 @@ async fn list_zip_directory(
         let metadata = directory.metadata()?;
         let mut names = Vec::new();
         let mut retained_name_bytes = 0;
-        #[cfg(unix)]
-        {
-            use std::ffi::OsStr;
-            use std::os::unix::ffi::OsStrExt;
-            let mut listing = match rustix::fs::Dir::read_from(&directory) {
-                Ok(listing) => listing,
-                Err(_) => return Ok(None),
+        let listing = match crate::confined::Dir::from_file(directory).entries() {
+            Ok(listing) => listing,
+            Err(_) => return Ok(None),
+        };
+        for name in listing {
+            let Ok(name) = name else {
+                break; // unreadable remainder: preserve the usable prefix
             };
-            while let Some(entry) = listing.read() {
-                let Ok(entry) = entry else {
-                    break; // unreadable remainder: preserve the usable prefix
-                };
-                let bytes = entry.file_name().to_bytes();
-                if bytes == b"." || bytes == b".." {
-                    continue;
-                }
-                if names.len() >= remaining {
-                    anyhow::bail!("more than {MAX_ZIP_ENTRIES} entries — refusing to zip");
-                }
-                charge_directory_name_bytes(
-                    &mut retained_name_bytes,
-                    bytes.len(),
-                    MAX_ZIP_DIRECTORY_NAME_BYTES,
-                )?;
-                names.push(OsStr::from_bytes(bytes).to_os_string());
+            if names.len() >= remaining {
+                anyhow::bail!("more than {MAX_ZIP_ENTRIES} entries — refusing to zip");
             }
-        }
-        #[cfg(windows)]
-        {
-            let listing = match cap_dir(&directory).and_then(|dir| dir.entries()) {
-                Ok(listing) => listing,
-                Err(_) => return Ok(None),
-            };
-            for entry in listing {
-                let Ok(entry) = entry else {
-                    break; // unreadable remainder: preserve the usable prefix
-                };
-                let name = entry.file_name();
-                if names.len() >= remaining {
-                    anyhow::bail!("more than {MAX_ZIP_ENTRIES} entries — refusing to zip");
-                }
-                charge_directory_name_bytes(
-                    &mut retained_name_bytes,
-                    name.as_encoded_bytes().len(),
-                    MAX_ZIP_DIRECTORY_NAME_BYTES,
-                )?;
-                names.push(name);
-            }
+            // Bytes on Unix; on Windows the WTF-8 encoding.
+            charge_directory_name_bytes(
+                &mut retained_name_bytes,
+                name.as_encoded_bytes().len(),
+                MAX_ZIP_DIRECTORY_NAME_BYTES,
+            )?;
+            names.push(name);
         }
         Ok(Some((metadata, names)))
     })
@@ -418,216 +388,9 @@ async fn open_zip_entry(
     .map_err(|e| anyhow::anyhow!("zip entry task failed: {e}"))?
 }
 
-/// What the last component of [`open_beneath`] / [`open_nofollow`] must be.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Beneath {
-    /// A directory.
-    Dir,
-    /// Anything, opened read-only (non-blocking on Unix, so a FIFO planted
-    /// in the walk cannot park the worker); callers classify it by its
-    /// metadata.
-    Any,
-}
-
-#[cfg(unix)]
-impl Beneath {
-    fn flags(self) -> rustix::fs::OFlags {
-        use rustix::fs::OFlags;
-        match self {
-            Beneath::Dir => OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Beneath::Any => OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-        }
-    }
-}
-
-/// Open `path` itself, refusing a link (symlink, or on Windows a junction
-/// or any other name-surrogate reparse point) at its last component; the
-/// components before it resolve as usual.
-pub(crate) fn open_nofollow(path: &FsPath, kind: Beneath) -> std::io::Result<File> {
-    #[cfg(unix)]
-    {
-        Ok(File::from(rustix::fs::open(
-            path,
-            kind.flags(),
-            rustix::fs::Mode::empty(),
-        )?))
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        };
-        // OPEN_REPARSE_POINT opens a link itself instead of its target, so
-        // the metadata check below sees it; BACKUP_SEMANTICS lets a
-        // directory open at all.
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-            .open(path)?;
-        refuse_links(file, kind)
-    }
-}
-
-/// A directory opened by path, following links as `File::open` does: the
-/// root a confined walk starts from. Windows needs backup semantics to open
-/// a directory at all.
-pub(crate) fn open_dir_path(path: &FsPath) -> std::io::Result<File> {
-    #[cfg(unix)]
-    {
-        File::open(path)
-    }
-    #[cfg(windows)]
-    {
-        cap_std::fs::Dir::open_ambient_dir(path, cap_std::ambient_authority())
-            .map(cap_std::fs::Dir::into_std_file)
-    }
-}
-
-/// `dir` (an open directory) as a cap-std directory: every path through it
-/// resolves beneath it, and a link that would leave it is an error.
 #[cfg(windows)]
-pub(crate) fn cap_dir(dir: &File) -> std::io::Result<cap_std::fs::Dir> {
-    Ok(cap_std::fs::Dir::from_std_file(dir.try_clone()?))
-}
-
-/// The last check of a Windows no-follow open: a handle opened on a link
-/// itself is refused, and `Dir` must be a directory.
-///
-/// `FILE_FLAG_OPEN_REPARSE_POINT` opens every reparse point as itself, not
-/// only links, and a read through such a handle skips the filter that owns
-/// the tag: a OneDrive online-only file (Cloud Files), a deduplicated file
-/// or an App Execution Alias reads as its empty stub. Only a name surrogate
-/// (symlink, junction: what `is_symlink` means on Windows) is a link, so any
-/// other reparse point is opened again through its filter, relative to this
-/// handle (`ReOpenFile`, no path lookup to race).
-#[cfg(windows)]
-fn refuse_links(file: File, kind: Beneath) -> std::io::Result<File> {
-    let meta = file.metadata()?;
-    if meta.file_type().is_symlink() {
-        return Err(std::io::Error::other(
-            "a symbolic link or junction (links are never followed here)",
-        ));
-    }
-    let file = if is_reparse_point(&meta) {
-        reopen_through_filter(&file)?
-    } else {
-        file
-    };
-    if kind == Beneath::Dir && !meta.is_dir() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::NotADirectory,
-            "not a directory",
-        ));
-    }
-    Ok(file)
-}
-
-#[cfg(windows)]
-fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-}
-
-/// `file` opened again, read-only, with reparse processing: the tag's
-/// filter (Cloud Files, dedup) serves the data, and a tag nothing on this
-/// machine handles fails as a plain open of the path would.
-#[cfg(windows)]
-fn reopen_through_filter(file: &File) -> std::io::Result<File> {
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::Storage::FileSystem::{
-        ReOpenFile, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE,
-    };
-    // SAFETY: the handle is a live file handle `file` owns for this call;
-    // ReOpenFile returns a new handle (or INVALID_HANDLE_VALUE) we take.
-    let handle = unsafe {
-        ReOpenFile(
-            file.as_raw_handle(),
-            GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            FILE_FLAG_BACKUP_SEMANTICS,
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: a fresh, valid handle owned by nothing else.
-    Ok(File::from(unsafe { OwnedHandle::from_raw_handle(handle) }))
-}
-
-/// Open `relative` by walking from an already-open root descriptor. Every
-/// intermediate and final component is no-follow (`O_NOFOLLOW`; on Windows
-/// a cap-std open that refuses junctions and other reparse points); no
-/// path lookup is ever restarted from the process cwd after the root is
-/// anchored.
-pub(crate) fn open_beneath(root: &File, relative: &FsPath, kind: Beneath) -> std::io::Result<File> {
-    if relative.as_os_str().is_empty() {
-        return root.try_clone();
-    }
-    #[cfg(unix)]
-    {
-        let mut directory = root.try_clone()?;
-        let mut components = relative.components().peekable();
-        while let Some(component) = components.next() {
-            let Component::Normal(name) = component else {
-                return Err(non_normal());
-            };
-            let flags = if components.peek().is_none() {
-                kind.flags()
-            } else {
-                Beneath::Dir.flags()
-            };
-            directory = File::from(
-                rustix::fs::openat(&directory, name, flags, rustix::fs::Mode::empty())
-                    .map_err(std::io::Error::from)?,
-            );
-        }
-        Ok(directory)
-    }
-    #[cfg(windows)]
-    {
-        use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
-        let mut directory = cap_dir(root)?;
-        let mut components = relative.components().peekable();
-        while let Some(component) = components.next() {
-            let Component::Normal(name) = component else {
-                return Err(non_normal());
-            };
-            if components.peek().is_some() {
-                directory = directory.open_dir_nofollow(name)?;
-                continue;
-            }
-            let file = match kind {
-                Beneath::Dir => directory.open_dir_nofollow(name)?.into_std_file(),
-                // A file open refuses a directory on Windows; retry as one,
-                // keeping the first error for a name that is neither.
-                Beneath::Any => {
-                    let mut options = cap_std::fs::OpenOptions::new();
-                    options.read(true).follow(FollowSymlinks::No);
-                    match directory.open_with(name, &options) {
-                        Ok(file) => file.into_std(),
-                        Err(err) => match directory.open_dir_nofollow(name) {
-                            Ok(sub) => sub.into_std_file(),
-                            Err(_) => return Err(err),
-                        },
-                    }
-                }
-            };
-            return refuse_links(file, kind);
-        }
-        Err(non_normal())
-    }
-}
-
-fn non_normal() -> std::io::Error {
-    std::io::Error::new(
-        std::io::ErrorKind::InvalidInput,
-        "zip path contains a non-normal component",
-    )
-}
+pub(crate) use crate::confined::cap_dir;
+pub(crate) use crate::confined::{open_beneath, open_dir_path, open_nofollow, Beneath};
 
 /// One filesystem name as a safe cross-platform ZIP path component. ZIP uses
 /// `/` separators, but Windows extractors commonly also treat `\` as one;

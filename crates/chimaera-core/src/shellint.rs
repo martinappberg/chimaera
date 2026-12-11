@@ -351,10 +351,13 @@ fn is_msys_bash(shell: &str) -> bool {
     if !path.contains('\\') {
         return false;
     }
-    let windir = std::env::var("SystemRoot")
-        .or_else(|_| std::env::var("windir"))
-        .unwrap_or_else(|_| r"C:\Windows".to_string())
+    #[cfg(windows)]
+    let windir = crate::win::windows_dir()
+        .to_string_lossy()
         .to_ascii_lowercase();
+    // Pure elsewhere: the Windows paths its tests name.
+    #[cfg(not(windows))]
+    let windir = r"c:\windows".to_string();
     !path.starts_with(&format!("{}\\", windir.trim_end_matches('\\')))
 }
 

@@ -19,14 +19,14 @@
     test,
     allow(
         clippy::disallowed_methods,
-        reason = "unit tests spawn under the test runner's console; production code is linted in the non-test build"
+        reason = "unit tests spawn under the test runner's console and may use std's canonicalize and home; production code is linted in the non-test build"
     )
 )]
 
 pub mod cluster;
 pub mod hosts;
 // Read only on Windows; its classifier is unit-tested everywhere.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 mod key_agent;
 pub mod relay;
 mod ssh_stdin;
@@ -2860,7 +2860,8 @@ async fn resolve_binary_for(
         if candidate.is_file() {
             return Ok(candidate);
         }
-        if let Some(stash) = dirs::home_dir().map(|h| h.join(".chimaera").join("dist").join(&name))
+        if let Some(stash) =
+            chimaera_core::paths::home_dir().map(|h| h.join(".chimaera").join("dist").join(&name))
         {
             if stash.is_file() {
                 return Ok(stash);

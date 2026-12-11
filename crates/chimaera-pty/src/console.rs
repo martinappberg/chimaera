@@ -60,7 +60,9 @@ pub(crate) fn take_ctrl_c(owner: &str) {
 }
 
 /// The just-spawned console child's tree as a Job Object, adopted at once (a
-/// grandchild started before this is outside the job). Kill-on-close for as
+/// grandchild started before this is outside the job: portable-pty makes
+/// the `CreateProcessW` call, so the child can't be started suspended as
+/// `chimaera_core::proc::TreePolicy::contain` does). Kill-on-close for as
 /// long as the returned tree is held, so a daemon that dies without closing
 /// the console (a crash, a forced kill) leaves nothing of it behind, which a
 /// Unix pty's hangup would see to. An explicit breakaway (`chimaera serve
@@ -74,13 +76,78 @@ pub(crate) fn adopt_tree(
     let tree = chimaera_core::proc::ProcessTree::adopt(pid?)
         .map_err(|e| tracing::warn!(owner = %owner, error = %e, "no job object for the terminal's process tree"))
         .ok()?;
-    if let Err(e) = tree.end_with_owner() {
+    if let Err(e) = tree.set_end_with_owner(true) {
         tracing::warn!(owner = %owner, error = %e, "the terminal's processes may outlive the daemon");
     }
     if let Err(e) = tree.allow_breakaway() {
         tracing::warn!(owner = %owner, error = %e, "a daemon started in the terminal will die with it");
     }
     Some(tree)
+}
+
+/// How long the programs on a closed console get to take the close and go
+/// before its host is ended: the time Windows gives a console program's
+/// close handler.
+#[cfg(windows)]
+pub(crate) const CLOSE_SETTLE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The console host (`conhost.exe`) one pseudo console runs in, pinned by a
+/// handle, so the pid can't name another process later.
+///
+/// Closing a pseudo console sends its programs the close and its host then
+/// exits once none is attached. A program that is still starting as the
+/// console closes (a shell a moment old, an agent its launcher is starting)
+/// attaches without ever getting the close (probed on Windows Server 2025:
+/// a close within the first milliseconds of a program's life leaves it
+/// running, its host with it, for good). Ending the host ends that console
+/// under it, and such a program exits at its next console read or write,
+/// as a Unix program does once its terminal is hung up.
+#[cfg(windows)]
+pub(crate) struct ConsoleHost(std::os::windows::io::OwnedHandle);
+
+#[cfg(windows)]
+impl ConsoleHost {
+    /// After the console was closed: wait up to `settle` for the host to
+    /// exit, and end it when it is still there. True when it had to.
+    pub(crate) fn end_if_stuck(&self, settle: std::time::Duration) -> bool {
+        use std::os::windows::io::AsHandle;
+        if chimaera_core::win::wait_exit(self.0.as_handle(), settle) {
+            return false;
+        }
+        chimaera_core::win::terminate(self.0.as_handle());
+        true
+    }
+}
+
+/// Run `open`, which opens a pseudo console, and find the console host it
+/// started: the one `conhost.exe` child of this process that was not there
+/// before. Opens take turns, so two never take each other's host; `None`
+/// when there is not exactly one new host (a console host started another
+/// way at the same moment), and the console then goes without.
+#[cfg(windows)]
+pub(crate) fn open_with_host<T>(open: impl FnOnce() -> T) -> (T, Option<ConsoleHost>) {
+    static OPENING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let hosts = || -> Vec<u32> {
+        let me = std::process::id();
+        chimaera_core::win::processes()
+            .into_iter()
+            .filter(|p| p.parent == me && p.exe.eq_ignore_ascii_case("conhost.exe"))
+            .map(|p| p.pid)
+            .collect()
+    };
+    let _turn = crate::lock_unpoisoned(&OPENING);
+    let before = hosts();
+    let opened = open();
+    let new: Vec<u32> = hosts()
+        .into_iter()
+        .filter(|pid| !before.contains(pid))
+        .collect();
+    // The console is open, so its host is alive and the pid still its own.
+    let host = match new.as_slice() {
+        [pid] => chimaera_core::win::open_process_to_end(*pid).map(ConsoleHost),
+        _ => None,
+    };
+    (opened, host)
 }
 
 #[cfg(test)]

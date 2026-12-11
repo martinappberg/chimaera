@@ -222,7 +222,7 @@ fn grants(object: &File, user: &User) -> io::Result<Option<bool>> {
 
 fn set_owner_only(folder: &File, user: &User) -> io::Result<()> {
     let sddl = format!("D:P(A;OICI;FA;;;{})(A;OICI;FA;;;SY)", user.sddl);
-    let wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+    let wide = chimaera_core::win::wide(&sddl);
     let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
     // SAFETY: a NUL-terminated string; `descriptor` receives a LocalAlloc'd
     // descriptor, freed by `Local`.

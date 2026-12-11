@@ -37,7 +37,7 @@
 //! `cursor-agent` launchers above; the real 2026.12.04-3564be9 zip, fetched
 //! 2026-12-06, holds `cursor-agent.cmd` and `.ps1` around a bundled
 //! `node.exe` + `index.js` and no `.exe`, so a spawn runs that node
-//! directly: `chimaera_core::script_launcher`); grok
+//! directly: `chimaera_agent::cursor_launcher`); grok
 //! `grok-<version>-windows-<arch>.exe`. Not installed on Windows: agy's
 //! separate chat runtime (an agy this new chats through `agy acp`) and
 //! grok's optional hook helpers and bundled Git.
@@ -456,6 +456,7 @@ pub(crate) const CURSOR_INSTALLER: &str = "https://cursor.com/install";
 /// Single-quote `s` for sh (`'` becomes `'\''`): every path interpolated
 /// into a generated shim lands inside one of these — a quote in
 /// the prefix must not terminate the quoting context.
+#[cfg(any(not(windows), test))]
 pub(crate) fn sq(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
@@ -890,8 +891,7 @@ fn ask_managed_cursor_then_regenerate(state: &AppState, explicit: HashMap<AgentK
 /// `agents.<kind>.path`. Otherwise the shim is REMOVED (or never created), so
 /// typing `<bin>` resolves through the user's own PATH exactly like a plain
 /// terminal — chimaera never shadows an install it doesn't own and then fails.
-#[cfg_attr(not(unix), allow(dead_code))]
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn write_shims(
     shim_dir: &Path,
     managed_bin: &Path,
@@ -979,7 +979,7 @@ fn write_atomic(path: &Path, contents: &[u8], mode: u32) -> anyhow::Result<()> {
 /// then the user's own install — with the shim dir stripped from PATH so the
 /// shim never finds itself — then a chimaera-managed install), then exec with
 /// the scheme-matched theme when inside a chimaera session.
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg(not(windows))]
 fn shim_script(
     kind: AgentKind,
     shim_dir: &Path,
