@@ -218,9 +218,12 @@
   });
 </script>
 
+<!-- Over the stage (a window too narrow to dock it), the card is an overlay
+     to a pane view: a native page is drawn above the DOM and would cover it. -->
 <aside
   class="chipanel"
   class:overlay
+  data-overlay={overlay ? "" : undefined}
   class:resizing={dragWidth !== null}
   style:width="{width + (overlay ? 16 : 8)}px"
   aria-label="kai, the workspace assistant"
