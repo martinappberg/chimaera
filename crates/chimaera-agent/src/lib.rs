@@ -895,6 +895,9 @@ struct DriverLink {
     kill_tx: watch::Sender<bool>,
     /// The child's pid once spawned (0 before); see [`DriverIo::pid`].
     pid: Arc<AtomicU32>,
+    /// Windows: the child's Job Object once spawned; see [`DriverIo::tree`].
+    #[cfg(windows)]
+    tree: Arc<std::sync::OnceLock<chimaera_core::proc::TreeView>>,
 }
 
 /// Where a session stands with its agent process. A session outlives its
@@ -967,14 +970,12 @@ struct ChatSession {
     /// an idle timeout counts from. Events an idle agent keeps reporting
     /// (usage, limits) do not move it.
     last_activity_ms: AtomicU64,
-    /// The running process's commands that have started and not settled,
-    /// by tool-call id, with when each started (epoch ms). An agent that
-    /// reports no background work (Codex, the ACP agents) still leaves a
-    /// command it did not wait for as such a row: the one sign that
-    /// stopping the process would end something. At most
-    /// `OPEN_COMMANDS_MAX`; past it the oldest stay, which is the careful
-    /// side.
-    open_commands: Mutex<HashMap<String, u64>>,
+    /// When the running process's first turn started (epoch ms; 0 before
+    /// one). What the process started before it (its helpers, its MCP
+    /// servers) is the agent's own; a program still running that started
+    /// since was started for the conversation, which a stop would end
+    /// unreported ([`ChatManager::first_turn_since_spawn`]).
+    first_turn_ms: AtomicU64,
     /// Daemon-authored events for a session with no pump, in the order
     /// they were handed over (`annotate`).
     annotations: Mutex<VecDeque<AgentEvent>>,
@@ -999,38 +1000,7 @@ struct ChatSession {
     command_budget: Mutex<CommandBudget>,
 }
 
-/// Bound on `ChatSession::open_commands`.
-const OPEN_COMMANDS_MAX: usize = 64;
-
-/// Fold one tool row's status into a session's open commands. Only a
-/// command's own row (`opens`) adds one; an update settles a row that is
-/// there and never adds, since updates carry no tool kind.
-fn fold_command(
-    open: &mut HashMap<String, u64>,
-    id: &str,
-    status: model::ToolStatus,
-    opens: bool,
-    now_ms: u64,
-) {
-    use model::ToolStatus::{Completed, Failed, InProgress, Pending};
-    match status {
-        Completed | Failed => {
-            open.remove(id);
-        }
-        Pending | InProgress => {
-            if opens && (open.contains_key(id) || open.len() < OPEN_COMMANDS_MAX) {
-                open.entry(id.to_string()).or_insert(now_ms);
-            }
-        }
-    }
-}
-
 impl ChatSession {
-    fn track_command(&self, id: &str, status: model::ToolStatus, opens: bool) {
-        let mut open = self.open_commands.lock().expect("open commands lock");
-        fold_command(&mut open, id, status, opens, now_ms());
-    }
-
     fn is_asleep(&self) -> bool {
         self.info.lock().expect("info lock").asleep
     }
@@ -1430,6 +1400,8 @@ impl ChatManager {
             query_tx,
             kill_tx,
             pid: Arc::new(AtomicU32::new(0)),
+            #[cfg(windows)]
+            tree: Arc::default(),
         };
 
         let handle = adapter
@@ -1443,6 +1415,8 @@ impl ChatManager {
                     native_ui_events: native_ui_events.clone(),
                     queries: query_rx,
                     pid: Arc::clone(&link.pid),
+                    #[cfg(windows)]
+                    tree: Arc::clone(&link.tree),
                 },
             )
             .context("spawn agent driver")?;
@@ -1479,11 +1453,7 @@ impl ChatManager {
                     state.process = Process::Live(link);
                 }
                 session.initialized.store(false, Ordering::Relaxed);
-                session
-                    .open_commands
-                    .lock()
-                    .expect("open commands lock")
-                    .clear();
+                session.first_turn_ms.store(0, Ordering::Relaxed);
                 session.last_activity_ms.store(now_ms(), Ordering::Relaxed);
                 let info = {
                     let mut info = session.info.lock().expect("info lock");
@@ -1497,7 +1467,7 @@ impl ChatManager {
                     unused_startup: AtomicBool::new(journal.last_seq() == 0),
                     initialized: AtomicBool::new(false),
                     last_activity_ms: AtomicU64::new(now_ms()),
-                    open_commands: Mutex::new(HashMap::new()),
+                    first_turn_ms: AtomicU64::new(0),
                     annotations: Mutex::new(VecDeque::new()),
                     annotation_order: tokio::sync::Mutex::new(()),
                     process: Mutex::new(ProcessState {
@@ -1608,17 +1578,13 @@ impl ChatManager {
                 .expect("process lock")
                 .sleep_journaled = true;
         }
-        match &ev {
-            AgentEvent::ToolCall {
-                id,
-                kind: model::ToolKind::Execute,
-                status,
-                ..
-            } => session.track_command(id, *status, true),
-            AgentEvent::ToolCallUpdate { id, status, .. } => {
-                session.track_command(id, *status, false)
-            }
-            _ => {}
+        if matches!(ev, AgentEvent::TurnStarted { .. }) {
+            let _ = session.first_turn_ms.compare_exchange(
+                0,
+                now_ms(),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
         }
         if matches!(ev, AgentEvent::Init { .. }) {
             session.initialized.store(true, Ordering::Relaxed);
@@ -2247,14 +2213,24 @@ impl ChatManager {
         (pid != 0).then_some(pid)
     }
 
-    /// When the oldest command the running process started and has not
-    /// settled began (epoch ms); `None` when every command settled, and for
-    /// a session without a process.
-    pub fn open_command_since(&self, id: &str) -> Option<u64> {
+    /// When the running process's first turn started (epoch ms): a process
+    /// in its tree that started since, other than the agent, was started
+    /// for the conversation. `None` before that turn, and for a session
+    /// without a process. Each process has its own: a wake starts over.
+    pub fn first_turn_since_spawn(&self, id: &str) -> Option<u64> {
         let session = self.get_session(id).ok()?;
         session.link(|_| ())?;
-        let open = session.open_commands.lock().expect("open commands lock");
-        open.values().copied().min()
+        let ms = session.first_turn_ms.load(Ordering::Relaxed);
+        (ms != 0).then_some(ms)
+    }
+
+    /// Windows: the live process's Job Object, to ask which processes a
+    /// stop would end (`TreeView::ended_by_stop`). `None` without a spawned
+    /// process, or when its tree was not adopted.
+    #[cfg(windows)]
+    pub fn tree_view(&self, id: &str) -> Option<chimaera_core::proc::TreeView> {
+        let session = self.get_session(id).ok()?;
+        session.link(|link| link.tree.get().cloned())?
     }
 
     /// Whether the session is asleep with its process gone: what a wake
@@ -2330,7 +2306,7 @@ impl ChatManager {
             unused_startup: AtomicBool::new(false),
             initialized: AtomicBool::new(false),
             last_activity_ms: AtomicU64::new(now_ms()),
-            open_commands: Mutex::new(HashMap::new()),
+            first_turn_ms: AtomicU64::new(0),
             annotations: Mutex::new(VecDeque::new()),
             annotation_order: tokio::sync::Mutex::new(()),
             process: Mutex::new(ProcessState {
@@ -2577,27 +2553,6 @@ pub(crate) fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn open_commands_hold_what_started_and_did_not_settle() {
-        use model::ToolStatus::{Completed, Failed, InProgress};
-        let mut open = HashMap::new();
-        fold_command(&mut open, "a", InProgress, true, 10);
-        fold_command(&mut open, "b", InProgress, true, 20);
-        // A repeat keeps the first start; another tool's update adds nothing.
-        fold_command(&mut open, "a", InProgress, true, 30);
-        fold_command(&mut open, "read-1", InProgress, false, 40);
-        assert_eq!(open.values().copied().min(), Some(10));
-        assert_eq!(open.len(), 2);
-        fold_command(&mut open, "a", Completed, false, 50);
-        assert_eq!(open.values().copied().min(), Some(20));
-        fold_command(&mut open, "b", Failed, false, 60);
-        assert!(open.is_empty());
-        for n in 0..OPEN_COMMANDS_MAX + 5 {
-            fold_command(&mut open, &format!("c{n}"), InProgress, true, n as u64);
-        }
-        assert_eq!(open.len(), OPEN_COMMANDS_MAX);
-    }
 
     fn chat_info_with_metadata(model: Option<&str>, mode: Option<&str>) -> ChatInfo {
         ChatInfo {

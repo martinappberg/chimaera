@@ -88,7 +88,7 @@ which the free plans still have. Once available, the host's account-specific cat
   the daemon's own `CLAUDE_CODE_*`/`CLAUDE_AGENT_*` markers so a spawned claude doesn't think it's
   a nested child; a daemon started from inside a Claude Code session (`CLAUDECODE` or
   `CLAUDE_CODE_SESSION_ID` set) also drops every other `CLAUDE*` name but `CLAUDE_CONFIG_DIR`, and
-  every `ANTHROPIC_*` name (`api::env::claude_code_context`). `CLAUDE_CODE_GIT_BASH_PATH` is never dropped: it names a program, and it is the variable Chimaera itself reads to find Git Bash on Windows. Terminal `resume` is accepted for Claude, Codex and Antigravity
+  every `ANTHROPIC_*` name (`api::env::claude_code_context`). `CLAUDE_CODE_GIT_BASH_PATH` is never dropped: it names a program, and it is the variable Chimaera itself reads to find Git Bash on Windows. On Windows a variable the user saved in Windows' environment settings is never dropped either, when the daemon holds the saved value unchanged (`CLAUDE_CODE_USE_BEDROCK=1`, an `ANTHROPIC_*` value): the user's `HKCU\Environment`, else the machine's, expanded as Windows does (`environment::registry::saved`, read at each start). A value a Claude Code session added or changed has no saved value, or another one, and still goes. Terminal `resume` is accepted for Claude, Codex and Antigravity
   (`AgentKind::terminal_resume`; 400 for other agents); all five chat adapters resume saved
   native sessions. Codex TUI resumes map to `codex resume <thread-id>`, Antigravity's to
   `agy --conversation <id>` (in agy since 1.2.16). Chat is gated to
@@ -262,7 +262,11 @@ which the free plans still have. Once available, the host's account-specific cat
   Shared and legacy roots are checked together before any files are removed.
 - **Key behaviors.** The installer is part of the daemon, written in Rust, and the same on
   macOS, Linux and Windows: no shell script, no sudo, nothing a client sends reaches a URL.
-  Sources are pinned per agent and HTTPS-only, redirects included. Each download is streamed to
+  An install takes the vendor's latest release (Grok Build's `stable` channel). The pinned agent
+  version (`TESTED_CLAUDE_VERSION` and the other `TESTED_*_VERSION` constants in
+  `chimaera-agent`) is the version Chimaera's chat mode was checked against; the agent Chimaera
+  installs can be newer than it (Claude Code 2.1.345 installed while the pin read 2.1.341).
+  Download sources are pinned per agent and HTTPS-only, redirects included. Each download is streamed to
   disk under a size ceiling (2 GiB) and a 15-minute clock; Claude Code, Codex and Antigravity are
   checked against the vendor's published sha256/sha512 before anything is unpacked, and a wrong
   or missing checksum installs nothing. A version string is charset-checked before it names a
@@ -996,7 +1000,8 @@ which the free plans still have. Once available, the host's account-specific cat
   agy's default line (a custom line without it replaces the default, seen live), so the TUI looks
   as it did. Their command rides a 0600 file beside the session's settings (`--passthrough-file`),
   so quotes, `$(…)`, backslashes and line breaks reach their shell as written; it runs through the
-  agent's own shell (on Windows the one that ran Chimaera's command) and is stopped after 30 s
+  agent's own shell (on Windows the `shell` their entry names, else the one that ran Chimaera's
+  command) and is stopped after 30 s
   with everything it started: on Unix it stays in the hook's process group (a foreground process
   on the agent's terminal, so a line that reads `/dev/tty` or runs `stty` doesn't stop) and its
   tree is found by parent ids at the limit; on Windows it runs in a job that also ends when the

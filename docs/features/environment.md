@@ -88,6 +88,8 @@ has no shell to source it in.
   registry; PATH entries added there join the end of the daemon's PATH, removed ones leave it,
   and what the launcher put in front stays in front. Every spawn after it sees the change
   (terminals too: their environment is the daemon's, never the registry read again at the spawn;
+  the saved values are read once more only to tell which `CLAUDE_CODE_*` names are the user's own,
+  `registry::saved`: [agents](agents.md);
   a plugin job's cached environment is keyed on the daemon's, so it is captured again), and
   so do the daemon's own PATH lookups (which PowerShell a terminal gets, where an agent is
   installed). Values are never logged, only how many changed. Unit-tested (`merge`,

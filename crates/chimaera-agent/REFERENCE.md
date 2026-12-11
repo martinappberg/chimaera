@@ -180,7 +180,10 @@ for, so the same holds while the old process is still going
 it held through `take_held`, for the successor; `fail_wake` ends a sleeping
 session once and says whether it did. The sleep's stop is the ordinary stop
 above, on Windows too: Ctrl+Break for Claude, the stdin close, then the Job
-Object ends what is left, windowed programs excepted. The whole contract:
+Object ends what is left, windowed programs excepted. For the host's own
+check of programs left running, `first_turn_since_spawn` gives when the
+running process's first turn started (new with each process), and on
+Windows `tree_view` a question-only handle on its Job Object. The whole contract:
 [cross-agent.md](protocol/cross-agent.md#sleep-and-wake).
 
 ### Remote Control is process-owned

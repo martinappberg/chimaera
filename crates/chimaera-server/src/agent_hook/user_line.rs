@@ -1,11 +1,12 @@
 //! The user's own status line, which `agent-hook statusline` runs after its
-//! post: read from the session's passthrough file, run through the shell the
-//! agent would have used, fed the agent's input, and stopped with its whole
+//! post: read from the session's passthrough file, run through the shell
+//! the user's settings name for it (Windows), else the one the agent ran
+//! this command through, fed the agent's input, and stopped with its whole
 //! tree past [`USER_LINE_LIMIT`].
 
 use std::io::{Read, Write};
 use std::path::Path;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -52,17 +53,26 @@ pub(super) fn read_user_command(path: &Path) -> Option<String> {
 /// [`USER_LINE_LIMIT`]: what it printed so far is kept, and the code is
 /// [`TIMED_OUT`].
 ///
-/// The shell is the agent's ([`user_line_command`]): `sh -c` on Unix, where
+/// The shell is picked by [`user_line_command`]: `sh -c` on Unix, where
 /// Claude Code and Antigravity both run a status line through `/bin/sh`; on
-/// Windows the shell that ran this command, so a line written for Git Bash
-/// or PowerShell runs in the one it was written for.
+/// Windows the shell the user's settings name for the line (read from the
+/// file beside `passthrough`), else the shell that ran this command, so a
+/// line written for Git Bash or PowerShell runs in the one it was written
+/// for.
 pub(super) fn user_line(
     cmd: &str,
+    passthrough: &Path,
     input: &Input,
     rest: &mut (impl Read + Send),
     out: &mut impl Write,
 ) -> i32 {
-    run_user_line(user_line_command(cmd), input, rest, out, USER_LINE_LIMIT)
+    run_user_line(
+        user_line_command(cmd, passthrough),
+        input,
+        rest,
+        out,
+        USER_LINE_LIMIT,
+    )
 }
 
 fn run_user_line(
@@ -278,26 +288,97 @@ fn exits_by(child: &mut std::process::Child, deadline: Instant) -> bool {
     }
 }
 
-/// The command that runs the user's line. Unix: `sh -c`, as the agents do.
+/// The command that runs the user's line. Unix: `sh -c`, as the agents do;
+/// a `shell` in the settings is not looked at (the daemon writes no shell
+/// file there).
 #[cfg(unix)]
-fn user_line_command(cmd: &str) -> std::process::Command {
+fn user_line_command(cmd: &str, _passthrough: &Path) -> std::process::Command {
     let mut command = chimaera_core::proc::command("sh");
     command.arg("-c").arg(cmd);
     command
 }
 
-/// Windows: the user's command runs through the shell that ran this one
-/// (its parent process), as that shell's agent runs a status line, so it
-/// means what it meant there. Claude Code runs both through Git Bash when
-/// it finds one, else PowerShell (or the `shell` the settings name: the
-/// user's own, which the daemon keeps on its entry); an agent that starts
-/// it some other way gets `cmd.exe /d /s /c`, Node's `shell: true`.
+/// Windows: the user's command runs in the shell their settings entry
+/// names (`"shell": "bash"` or `"powershell"`), which the daemon writes
+/// beside their command (`agent_hook::user_shell_path`). The shell that ran
+/// this command (its parent process) can't stand in for it: Claude Code
+/// 2.1.337 runs a status line through Git Bash whenever it finds one,
+/// whatever `shell` the entry names (seen live: a `"powershell"` line ran
+/// in bash and drew nothing).
+///
+/// An entry that names no shell, or names one this host lacks (`bash` with
+/// no Git Bash), runs in the parent, as before: the parent is the shell the
+/// agent really used, so the line means what it would have meant without
+/// Chimaera. Claude Code uses Git Bash when it finds one, else PowerShell;
+/// an agent that starts this command some other way gets `cmd.exe /d /s
+/// /c`, Node's `shell: true`. When the parent already is the named kind of
+/// shell it is the one used, so no lookup runs on a repaint.
 #[cfg(windows)]
-fn user_line_command(cmd: &str) -> std::process::Command {
-    let shell = parent_shell_image()
-        .and_then(|image| ShellKind::of(&image).map(|kind| (kind, image)))
-        .unwrap_or_else(|| (ShellKind::Cmd, comspec()));
-    shell_command(shell.0, &shell.1, cmd)
+fn user_line_command(cmd: &str, passthrough: &Path) -> std::process::Command {
+    let parent = parent_shell_image().and_then(|image| ShellKind::of(&image).map(|k| (k, image)));
+    let (kind, image) = pick_shell(
+        read_named_shell(passthrough),
+        parent,
+        named_shell_image,
+        comspec,
+    );
+    shell_command(kind, &image, cmd)
+}
+
+/// The shell the user's line runs in: the `named` kind (found by `find`)
+/// unless the `parent` already is one; else the parent; else `cmd.exe`
+/// (`fallback`).
+#[cfg(any(windows, test))]
+fn pick_shell(
+    named: Option<ShellKind>,
+    parent: Option<(ShellKind, PathBuf)>,
+    find: impl FnOnce(ShellKind) -> Option<PathBuf>,
+    fallback: impl FnOnce() -> PathBuf,
+) -> (ShellKind, PathBuf) {
+    if let Some(kind) = named {
+        if parent.as_ref().map(|(k, _)| *k) != Some(kind) {
+            if let Some(image) = find(kind) {
+                return (kind, image);
+            }
+        }
+    }
+    parent.unwrap_or_else(|| (ShellKind::Cmd, fallback()))
+}
+
+/// The most of a shell file read: it holds one word.
+#[cfg(windows)]
+const MAX_SHELL_NAME: u64 = 64;
+
+/// The shell the user's settings name for their line, from the file beside
+/// its command; `None` when there is none (no `shell` in the entry, a
+/// session an older daemon started) or it names no shell Claude Code knows.
+#[cfg(windows)]
+fn read_named_shell(passthrough: &Path) -> Option<ShellKind> {
+    let mut text = String::new();
+    std::fs::File::open(super::user_shell_path(passthrough))
+        .ok()?
+        .take(MAX_SHELL_NAME)
+        .read_to_string(&mut text)
+        .ok()?;
+    ShellKind::named(&text)
+}
+
+/// Where the shell a settings entry names is on this host, as Claude Code
+/// would find it: Git Bash by its own lookup (`git_bash::claude_finds`, the
+/// settings' `CLAUDE_CODE_GIT_BASH_PATH` reaching this process through the
+/// agent's environment); PowerShell 7 on `PATH`, else Windows PowerShell.
+#[cfg(windows)]
+fn named_shell_image(kind: ShellKind) -> Option<PathBuf> {
+    match kind {
+        ShellKind::Posix => crate::git_bash::claude_finds(),
+        ShellKind::PowerShell => {
+            chimaera_core::paths::find_on_path("pwsh.exe", None).or_else(|| {
+                let inbox = chimaera_core::win::windows_powershell();
+                inbox.is_file().then_some(inbox)
+            })
+        }
+        ShellKind::Cmd => None,
+    }
 }
 
 /// A shell a status line command may have been run through, by how it
@@ -323,6 +404,15 @@ impl ShellKind {
             "bash" | "sh" | "dash" | "zsh" | "ksh" => Some(Self::Posix),
             "pwsh" | "powershell" => Some(Self::PowerShell),
             "cmd" => Some(Self::Cmd),
+            _ => None,
+        }
+    }
+
+    /// The kind a settings entry's `shell` names: Claude Code's two values.
+    fn named(shell: &str) -> Option<Self> {
+        match shell.trim().to_ascii_lowercase().as_str() {
+            "bash" => Some(Self::Posix),
+            "powershell" => Some(Self::PowerShell),
             _ => None,
         }
     }
@@ -513,7 +603,7 @@ mod tests {
 
     #[cfg(unix)]
     fn user_line_command_for_test(cmd: &str) -> std::process::Command {
-        user_line_command(cmd)
+        user_line_command(cmd, Path::new(""))
     }
 
     #[cfg(windows)]
@@ -642,7 +732,7 @@ mod tests {
         };
         let mut out = Vec::new();
         let code = run_user_line(
-            user_line_command(line),
+            user_line_command(line, Path::new("")),
             &whole(b"{}"),
             &mut std::io::empty(),
             &mut out,
@@ -662,7 +752,7 @@ mod tests {
     fn a_stopped_line_takes_its_grandchildren_along() {
         let mut out = Vec::new();
         let code = run_user_line(
-            user_line_command("sleep 60 & echo $!; sh -c 'sleep 60'"),
+            user_line_command("sleep 60 & echo $!; sh -c 'sleep 60'", Path::new("")),
             &whole(b"{}"),
             &mut std::io::empty(),
             &mut out,
@@ -791,5 +881,158 @@ mod tests {
                 (0, "sh:{\"model\":{\"id\":\"opus\"},\"cwd".to_string())
             );
         }
+    }
+
+    /// The shell a settings entry names wins over the shell that ran the
+    /// hook, which Claude Code picks by itself (Git Bash whenever it finds
+    /// one); with none named, or one this host lacks, the parent stays.
+    #[test]
+    fn a_named_shell_wins_over_the_shell_that_ran_the_hook() {
+        let bash = (ShellKind::Posix, PathBuf::from("parent-bash.exe"));
+        let ps = (
+            ShellKind::PowerShell,
+            PathBuf::from("parent-powershell.exe"),
+        );
+        let find = |kind| {
+            Some(PathBuf::from(match kind {
+                ShellKind::Posix => "found-bash.exe",
+                ShellKind::PowerShell => "found-pwsh.exe",
+                ShellKind::Cmd => "found-cmd.exe",
+            }))
+        };
+        let no_lookup = |_| -> Option<PathBuf> { panic!("the parent is the named kind") };
+        let cmd = || PathBuf::from("cmd.exe");
+        // PowerShell named, Git Bash ran the hook: PowerShell.
+        assert_eq!(
+            pick_shell(Some(ShellKind::PowerShell), Some(bash.clone()), find, cmd),
+            (ShellKind::PowerShell, PathBuf::from("found-pwsh.exe"))
+        );
+        // bash named, PowerShell ran the hook: Git Bash.
+        assert_eq!(
+            pick_shell(Some(ShellKind::Posix), Some(ps.clone()), find, cmd),
+            (ShellKind::Posix, PathBuf::from("found-bash.exe"))
+        );
+        // Named and the parent is that shell: the parent itself, no lookup.
+        assert_eq!(
+            pick_shell(Some(ShellKind::Posix), Some(bash.clone()), no_lookup, cmd),
+            bash
+        );
+        assert_eq!(
+            pick_shell(
+                Some(ShellKind::PowerShell),
+                Some(ps.clone()),
+                no_lookup,
+                cmd
+            ),
+            ps
+        );
+        // Named, and no shell ran the hook: the named one.
+        assert_eq!(
+            pick_shell(Some(ShellKind::PowerShell), None, find, cmd),
+            (ShellKind::PowerShell, PathBuf::from("found-pwsh.exe"))
+        );
+        // None named: the parent, as before; no parent shell: cmd.exe.
+        for parent in [bash.clone(), ps.clone()] {
+            assert_eq!(
+                pick_shell(None, Some(parent.clone()), no_lookup, cmd),
+                parent
+            );
+        }
+        assert_eq!(
+            pick_shell(None, None, no_lookup, cmd),
+            (ShellKind::Cmd, PathBuf::from("cmd.exe"))
+        );
+        // Named but not on this host (bash with no Git Bash): the parent.
+        assert_eq!(
+            pick_shell(Some(ShellKind::Posix), Some(ps.clone()), |_| None, cmd),
+            ps
+        );
+        assert_eq!(
+            pick_shell(Some(ShellKind::Posix), None, |_| None, cmd),
+            (ShellKind::Cmd, PathBuf::from("cmd.exe"))
+        );
+    }
+
+    #[test]
+    fn settings_shells_are_claude_codes_two() {
+        for (shell, kind) in [
+            ("bash", Some(ShellKind::Posix)),
+            ("powershell", Some(ShellKind::PowerShell)),
+            (" PowerShell\n", Some(ShellKind::PowerShell)),
+            ("pwsh", None),
+            ("cmd", None),
+            ("zsh", None),
+            ("", None),
+        ] {
+            assert_eq!(ShellKind::named(shell), kind, "{shell:?}");
+        }
+    }
+
+    /// Windows, real shells: the line runs in the shell the file beside the
+    /// user's command names, whichever shell ran the hook; with no file, in
+    /// the hook's parent.
+    #[cfg(windows)]
+    #[test]
+    fn the_named_shell_runs_the_line_whoever_ran_the_hook() {
+        let dir = chimaera_core::test_support::temp_path("chimaera-agent-hook-named-shell");
+        std::fs::create_dir_all(&dir).unwrap();
+        let passthrough = dir.join("s-test1-statusline.user");
+        let shell_file = super::super::user_shell_path(&passthrough);
+        let run = |parent: (ShellKind, PathBuf), cmd: &str| {
+            let (kind, image) = pick_shell(
+                read_named_shell(&passthrough),
+                Some(parent),
+                named_shell_image,
+                comspec,
+            );
+            let mut out = Vec::new();
+            let code = run_user_line(
+                shell_command(kind, &image, cmd),
+                &whole(b"{}\n"),
+                &mut std::io::empty(),
+                &mut out,
+                Duration::from_secs(30),
+            );
+            (
+                kind,
+                code,
+                String::from_utf8_lossy(&out).trim_end().to_string(),
+            )
+        };
+        let git_bash = crate::git_bash::claude_finds();
+
+        // PowerShell named, Git Bash ran the hook (the live case). Without
+        // Git a stand-in parent, never started.
+        std::fs::write(&shell_file, "powershell").unwrap();
+        let bash_parent = git_bash
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(r"C:\no-git\bin\bash.exe"));
+        assert_eq!(
+            run((ShellKind::Posix, bash_parent), "Write-Output ps-line"),
+            (ShellKind::PowerShell, 0, "ps-line".to_string())
+        );
+
+        // bash named, PowerShell ran the hook: Git Bash, where there is one.
+        std::fs::write(&shell_file, "bash").unwrap();
+        let ps_parent = (
+            ShellKind::PowerShell,
+            chimaera_core::win::windows_powershell(),
+        );
+        if git_bash.is_some() {
+            assert_eq!(
+                run(
+                    ps_parent,
+                    "printf sh-line; [ -n \"$BASH_VERSION\" ] && printf :bash"
+                ),
+                (ShellKind::Posix, 0, "sh-line:bash".to_string())
+            );
+        }
+
+        // No shell named: the hook's parent, as before.
+        std::fs::remove_file(&shell_file).unwrap();
+        assert_eq!(
+            run((ShellKind::Cmd, comspec()), "echo cmd-line"),
+            (ShellKind::Cmd, 0, "cmd-line".to_string())
+        );
     }
 }

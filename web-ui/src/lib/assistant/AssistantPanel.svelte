@@ -390,7 +390,15 @@
     color: var(--accent-text);
     margin-right: 5px;
   }
+  /* The one part of the header that gives way: on Windows the header also
+     leaves the window buttons' room (App's `.chipanel` title-row rules), and
+     a large interface font can then squeeze it at the narrowest width; the
+     buttons never shrink. */
   .name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     font-family: var(--name-font);
     font-size: var(--text-sm);
     color: var(--muted);

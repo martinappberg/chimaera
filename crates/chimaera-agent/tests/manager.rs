@@ -134,6 +134,18 @@ async fn full_turn_with_permission_allow_and_gap_replay() {
         })
         .await;
     }
+    // No turn yet in this process: nothing it runs was started for the
+    // conversation.
+    assert_eq!(fx.manager.first_turn_since_spawn("s-1"), None);
+    #[cfg(windows)]
+    assert!(
+        fx.manager.tree_view("s-1").is_some(),
+        "the agent's Job Object is readable"
+    );
+    let before_turn = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_millis() as u64;
 
     fx.manager
         .command(
@@ -158,6 +170,11 @@ async fn full_turn_with_permission_allow_and_gap_replay() {
         matches!(ev, AgentEvent::TurnStarted { .. })
     })
     .await;
+    let first_turn = fx
+        .manager
+        .first_turn_since_spawn("s-1")
+        .expect("the first turn's start is known once it is seen");
+    assert!(first_turn >= before_turn);
     let AgentEvent::TurnStarted { turn_id: turn } = &started.ev else {
         unreachable!()
     };

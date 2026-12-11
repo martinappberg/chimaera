@@ -391,7 +391,8 @@ pub(crate) fn write_fork_context(
 
 /// Every per-session file under the runtime folder for `session_id`: the
 /// generated settings and MCP config, the fork context, the key's header
-/// file, the user's own status line command ([`user_line_path`]) and the
+/// file, the user's own status line command ([`user_line_path`]) and its
+/// shell ([`user_shell_file_path`]), and the
 /// status line's two stamp files (`agent_hook::stamp_paths`, written by the
 /// `agent-hook` command). A new kind of per-session file
 /// belongs here, or it outlives its session. On Unix also the statusline
@@ -409,6 +410,7 @@ pub(crate) fn session_file_paths(runtime: &std::path::Path, session_id: &str) ->
         conv,
         header,
         user_line_path(runtime, session_id),
+        user_shell_file_path(runtime, session_id),
     ];
     if cfg!(unix) {
         paths.extend(OLD_SCRIPT_SUFFIXES.map(|suffix| dir.join(format!("{session_id}{suffix}"))));
@@ -545,16 +547,24 @@ pub(crate) fn user_line_path(runtime: &std::path::Path, session_id: &str) -> Pat
     agents_runtime_dir(runtime).join(format!("{session_id}-statusline.user"))
 }
 
+/// Path to the file (mode 0600, Windows only) naming the shell the user's
+/// statusLine entry gives their command, beside [`user_line_path`]
+/// (`agent_hook::user_shell_path`).
+pub(crate) fn user_shell_file_path(runtime: &std::path::Path, session_id: &str) -> PathBuf {
+    crate::agent_hook::user_shell_path(&user_line_path(runtime, session_id))
+}
+
 /// What follows `{session_id}` in each file name [`session_file_paths`]
 /// lists, on either platform (the stamps are the status line's own throttle
 /// files; the scripts are [`OLD_SCRIPT_SUFFIXES`]).
-const RUNTIME_FILE_SUFFIXES: [&str; 9] = [
+const RUNTIME_FILE_SUFFIXES: [&str; 10] = [
     "-settings.json",
     "-mcp.json",
     "-fork-context.txt",
     "-statusline.sh",
     "-statusline.hdr",
     "-statusline.user",
+    "-statusline.shell",
     "-statusline.stamp",
     "-statusline.conv",
     "-hook.sh",
@@ -710,8 +720,11 @@ pub(crate) struct Compaction {
 /// `"powershell"` on a Windows host without Git Bash, where claude runs
 /// them in PowerShell anyway but warns in the session for each one that
 /// does not name its shell. `None` leaves claude's default (bash). The
-/// user's own statusLine `shell` wins on the status line: their command
-/// runs in the shell that ran the hook, so it must be theirs.
+/// user's own statusLine `shell` stays on the status line, and on Windows
+/// it is also written beside their command ([`user_shell_file_path`]):
+/// claude 2.1.337 runs a status line through Git Bash whenever it has one,
+/// whatever the entry names, so `agent-hook` reads the user's shell from
+/// that file rather than trusting the shell that ran it.
 ///
 /// `interrupt_hook` ([`claude_has_interrupt_hook`]) adds the `Interrupt`
 /// event. It is an `http` hook like `Stop`, no command, so it needs no
@@ -782,13 +795,22 @@ pub(crate) fn write_settings(
         settings["permissions"] = claude_mcp_permissions(mastermind, plugin_tools);
     }
     if let Some(passthrough) = statusline_passthrough(user_statusline) {
-        match statusline_command(runtime, session_id, key, port, passthrough.as_deref())? {
+        match statusline_command(
+            runtime,
+            session_id,
+            key,
+            port,
+            passthrough.as_deref(),
+            statusline_shell(user_statusline),
+        )? {
             Some(command) => {
                 // The user's own keys stay as they set them (`padding`, and
-                // `shell`: `agent-hook` runs their line in the shell that ran
-                // it, so their shell must be the one that does); only the
-                // command is ours. Chimaera's `hook_shell` fills in a shell
-                // only where they named none.
+                // `shell`, which claude may honour for the wrapper; their
+                // line's shell comes from its own file either way); only
+                // the command is ours. Chimaera's `hook_shell` fills in a
+                // shell only where they named none, and that one is not
+                // written to the file: a line that names no shell runs in
+                // the shell claude really used.
                 let mut statusline = user_statusline
                     .and_then(|s| s.as_object())
                     .cloned()
@@ -905,17 +927,19 @@ fn unwritable_command(session_id: &str, what: &str) {
 /// header file written: it posts the agent's status line JSON to the ingest
 /// route (`?event=statusline`: usage for TUI rows, agy's conversation id),
 /// throttled, and prints the user's own status line through `passthrough`
-/// (its command written to [`user_line_path`]). `Ok(None)` when the
-/// command can't be written.
+/// (its command written to [`user_line_path`], the `shell` its entry names
+/// to [`user_shell_file_path`]). `Ok(None)` when the command can't be
+/// written.
 fn statusline_command(
     runtime: &std::path::Path,
     session_id: &str,
     key: &str,
     port: u16,
     passthrough: Option<&str>,
+    shell: Option<&str>,
 ) -> anyhow::Result<Option<String>> {
     let header = write_header_file(runtime, session_id, key)?;
-    let user_line = write_user_line_file(runtime, session_id, passthrough)?;
+    let user_line = write_user_line_file(runtime, session_id, passthrough, shell)?;
     Ok(crate::agent_hook::command(
         crate::agent_hook::Mode::StatusLine,
         port,
@@ -927,13 +951,28 @@ fn statusline_command(
 
 /// Write the user's own status line command to [`user_line_path`] (0600),
 /// or remove a file an earlier spawn left when there is none. Returns the
-/// path when written.
+/// path when written. On Windows the `shell` their entry names goes to
+/// [`user_shell_file_path`] beside it (removed when it names none), written
+/// first, so a repaint that finds the command finds its shell. Unix keeps
+/// no such file: there the line runs in `sh`, as the agents run it.
 pub(crate) fn write_user_line_file(
     runtime: &std::path::Path,
     session_id: &str,
     command: Option<&str>,
+    shell: Option<&str>,
 ) -> anyhow::Result<Option<PathBuf>> {
     let path = user_line_path(runtime, session_id);
+    let shell_path = user_shell_file_path(runtime, session_id);
+    let shell = shell
+        .map(str::trim)
+        .filter(|s| cfg!(windows) && command.is_some() && !s.is_empty() && s.len() <= 64);
+    match shell {
+        Some(shell) => {
+            ensure_agents_dir(runtime)?;
+            write_private_file(&shell_path, shell.as_bytes(), 0o600)?;
+        }
+        None => remove_if_there(&shell_path)?,
+    }
     match command {
         Some(command) => {
             ensure_agents_dir(runtime)?;
@@ -941,15 +980,25 @@ pub(crate) fn write_user_line_file(
             Ok(Some(path))
         }
         None => {
-            if let Err(error) = std::fs::remove_file(&path) {
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    return Err(error)
-                        .with_context(|| format!("failed to remove {}", path.display()));
-                }
-            }
+            remove_if_there(&path)?;
             Ok(None)
         }
     }
+}
+
+/// Remove `path`; one that is not there is fine.
+fn remove_if_there(path: &std::path::Path) -> anyhow::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(error).with_context(|| format!("failed to remove {}", path.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The `shell` the user's statusLine entry names, as they wrote it.
+fn statusline_shell(user: Option<&serde_json::Value>) -> Option<&str> {
+    user?.get("shell")?.as_str()
 }
 
 /// Bring a reused settings file's user status line up to date (a respawn
@@ -963,7 +1012,8 @@ pub(crate) fn refresh_user_line(
     user_statusline: Option<&serde_json::Value>,
 ) -> anyhow::Result<()> {
     let command = statusline_passthrough(user_statusline).flatten();
-    write_user_line_file(runtime, session_id, command.as_deref()).map(|_| ())
+    let shell = statusline_shell(user_statusline);
+    write_user_line_file(runtime, session_id, command.as_deref(), shell).map(|_| ())
 }
 
 /// Write an Antigravity terminal's session settings (`agy --settings <file>`,
@@ -989,7 +1039,14 @@ pub(crate) fn write_agy_settings(
     let Some(passthrough) = statusline_passthrough(user) else {
         return Ok(None);
     };
-    let Some(command) = statusline_command(runtime, session_id, key, port, passthrough.as_deref())?
+    let Some(command) = statusline_command(
+        runtime,
+        session_id,
+        key,
+        port,
+        passthrough.as_deref(),
+        statusline_shell(user),
+    )?
     else {
         unwritable_command(session_id, "status line");
         return Ok(None);
@@ -1137,8 +1194,9 @@ pub(crate) fn refresh_settings_compaction(
 /// `None` = the user's statusLine can't be reproduced faithfully (not a
 /// `command`), so injection is skipped entirely and their own config
 /// applies untouched. Any command string is: it rides a file
-/// ([`user_line_path`]), never the settings command line, and runs through
-/// the shell the agent ran the wrapper through (`agent_hook::user_line`).
+/// ([`user_line_path`]), never the settings command line, and runs in the
+/// shell its entry names on Windows, else the shell the agent ran the
+/// wrapper through (`agent_hook::user_line`).
 fn statusline_passthrough(user: Option<&serde_json::Value>) -> Option<Option<String>> {
     let Some(user) = user else {
         return Some(None);
@@ -1716,6 +1774,14 @@ pub(crate) fn spawn_agent_watch(
     started_by: crate::history::StartedBy,
 ) {
     crate::history::open(&state, &session_id, started_by);
+    // The record this watch serves (every caller inserts it first). A
+    // successor under the same id gets a fresh record, with a fresh key, and
+    // a watch of its own; this one then ends and never retires it. Without
+    // that, a Mastermind parked and woken within one poll was retired by its
+    // old watch in the moment before its new driver registered.
+    let key = crate::lock(&state.agents)
+        .get(&session_id)
+        .map(|r| r.key.clone());
     tokio::spawn(async move {
         let mut tailed: Option<PathBuf> = None;
         let mut cursor = TailCursor::default();
@@ -1725,6 +1791,15 @@ pub(crate) fn spawn_agent_watch(
         let mut last_osc: Option<String> = None;
         loop {
             tokio::time::sleep(poll_interval()).await;
+
+            let succeeded = key.as_deref().is_some_and(|key| {
+                crate::lock(&state.agents)
+                    .get(&session_id)
+                    .is_some_and(|r| r.key != key)
+            });
+            if succeeded {
+                return;
+            }
 
             // Liveness spans BOTH registries: an agent session may run as a
             // PTY TUI or as a structured chat driver (and hop between them
@@ -1744,9 +1819,10 @@ pub(crate) fn spawn_agent_watch(
                 crate::lock(&state.tui_episodes).forget(&session_id);
                 state.comms.forget_session(&session_id);
                 crate::plugins::runtime::session_ended(&state, &session_id);
-                crate::recents::retire(
+                crate::recents::retire_own(
                     &state,
                     &session_id,
+                    key.as_deref(),
                     last_pin.as_deref(),
                     last_osc.as_deref(),
                     chimaera_agent::model::SessionUi::Term,
@@ -2592,16 +2668,19 @@ mod tests {
     }
 
     /// The user's own statusLine keeps its shell, whichever Chimaera would
-    /// pick: `agent-hook` runs their line in the shell that ran it, so a
-    /// PowerShell line on a host with Git Bash must still run in
-    /// PowerShell. Their other keys stay too; the command is ours.
+    /// pick, and on Windows that shell is also written beside their command
+    /// for `agent-hook`, which runs their line there whatever shell claude
+    /// ran it through (claude 2.1.337 uses Git Bash whenever it has one). A
+    /// shell only Chimaera filled in is not written: that line runs in the
+    /// shell claude used. Their other keys stay too; the command is ours.
     #[test]
     fn the_users_statusline_shell_wins_over_the_hook_shell() {
         let rt = run_dir();
         let write = |user: &serde_json::Value, shell: Option<&str>| {
+            let sid = fresh_session_id();
             let path = write_settings(
                 &rt,
-                &fresh_session_id(),
+                &sid,
                 &fresh_agent_key(),
                 43999,
                 None,
@@ -2613,9 +2692,18 @@ mod tests {
                 false,
             )
             .unwrap();
-            serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(path).unwrap())
-                .unwrap()
+            let value =
+                serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&path).unwrap())
+                    .unwrap();
+            let shell_file = user_shell_file_path(&rt, &sid);
+            let named = std::fs::read_to_string(&shell_file).ok();
+            for file in session_file_paths(&rt, &sid) {
+                std::fs::remove_file(file).ok();
+            }
+            (value, named)
         };
+        // What the file beside the command names: Windows only.
+        let named = |shell: &str| cfg!(windows).then(|| shell.to_string());
         let theirs = json!({
             "type": "command",
             "command": "Write-Output hi",
@@ -2624,8 +2712,9 @@ mod tests {
             "refreshInterval": 5,
         });
         // Git Bash present: Chimaera names no shell, theirs stays.
-        let value = write(&theirs, None);
+        let (value, file) = write(&theirs, None);
         assert_eq!(value["statusLine"]["shell"], "powershell");
+        assert_eq!(file, named("powershell"));
         assert_eq!(value["statusLine"]["padding"], 1);
         assert_eq!(value["statusLine"]["refreshInterval"], 5);
         assert_eq!(value["statusLine"]["type"], "command");
@@ -2633,16 +2722,42 @@ mod tests {
         assert!(command.contains(" agent-hook statusline "), "{command}");
         // The reverse: a bash line where Chimaera would say PowerShell.
         let bash = json!({"type": "command", "command": "echo hi", "shell": "bash"});
-        let value = write(&bash, Some("powershell"));
+        let (value, file) = write(&bash, Some("powershell"));
         assert_eq!(value["statusLine"]["shell"], "bash");
+        assert_eq!(file, named("bash"));
         assert_eq!(
             value["hooks"]["SessionStart"][0]["hooks"][0]["shell"],
             "powershell"
         );
-        // No shell of theirs: Chimaera's.
+        // No shell of theirs: Chimaera's in the settings, none in the file.
         let plain = json!({"type": "command", "command": "echo hi"});
-        let value = write(&plain, Some("powershell"));
+        let (value, file) = write(&plain, Some("powershell"));
         assert_eq!(value["statusLine"]["shell"], "powershell");
+        assert_eq!(file, None);
+        // A shell but no command: nothing to run, no file.
+        let empty = json!({"type": "command", "command": " ", "shell": "bash"});
+        assert_eq!(write(&empty, None).1, None);
+
+        // A respawn that reuses the settings writes the shell file again
+        // from their statusLine as it is now, and removes it once the entry
+        // names no shell.
+        let sid = fresh_session_id();
+        let shell_file = user_shell_file_path(&rt, &sid);
+        refresh_user_line(&rt, &sid, Some(&theirs)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&shell_file).ok(),
+            named("powershell")
+        );
+        refresh_user_line(&rt, &sid, Some(&plain)).unwrap();
+        assert!(!shell_file.exists());
+        assert!(user_line_path(&rt, &sid).exists());
+        refresh_user_line(&rt, &sid, None).unwrap();
+        assert!(!user_line_path(&rt, &sid).exists());
+        // The hook finds it beside the command it is given.
+        assert_eq!(
+            crate::agent_hook::user_shell_path(&user_line_path(&rt, &sid)),
+            shell_file
+        );
     }
 
     /// The statusline heartbeat: the settings point `statusLine` at this
@@ -2793,6 +2908,7 @@ mod tests {
             "s-1-statusline.conv".into(),
             "s-1-statusline.hdr".into(),
             "s-1-statusline.user".into(),
+            "s-1-statusline.shell".into(),
         ];
         if cfg!(unix) {
             expected.extend(["s-1-statusline.sh".into(), "s-1-hook.sh".into()]);

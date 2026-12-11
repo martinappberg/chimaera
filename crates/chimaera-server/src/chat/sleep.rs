@@ -120,10 +120,7 @@ pub(crate) async fn sleep(state: &Arc<AppState>, id: &str) -> Result<(), String>
     if state.stopping.load(std::sync::atomic::Ordering::Relaxed) {
         return Err("Chimaera is stopping".into());
     }
-    let Some((kind, agent_state)) = crate::lock(&state.agents)
-        .get(id)
-        .map(|r| (r.kind, r.state))
-    else {
+    let Some(agent_state) = crate::lock(&state.agents).get(id).map(|r| r.state) else {
         return Err("it is closing".into());
     };
     // Same words as the engine's `busy` for a pending ask, which a turn in
@@ -148,11 +145,11 @@ pub(crate) async fn sleep(state: &Arc<AppState>, id: &str) -> Result<(), String>
     if !crate::lock(&state.chat_recipes).contains_key(id) {
         return Err("it could not be started again".into());
     }
-    // Claude reports the work it leaves running (`busy` above). Codex and
-    // the ACP agents report none, so the processes themselves are looked
-    // at: the stop ends every one of them.
-    if kind != AgentKind::Claude && info.has_process() && leaves_processes(state, id).await {
-        return Err("a command it started is still running".into());
+    // No agent reports a program it started and left running (a dev server
+    // it was asked to leave up, a command it did not wait for), and the
+    // stop ends it with the tree: the processes themselves are looked at.
+    if info.has_process() && leaves_programs(state, id).await {
+        return Err("a program it started is still running".into());
     }
     state
         .chat
@@ -163,49 +160,87 @@ pub(crate) async fn sleep(state: &Arc<AppState>, id: &str) -> Result<(), String>
     Ok(())
 }
 
-/// Whether a command the agent started is still running: Codex and the ACP
-/// agents report no background work, and stopping the process ends it. The
-/// sign is a command row that started and never settled (the engine's
-/// `open_command_since`), confirmed against the process table so a row the
-/// agent forgot to close does not keep a chat awake for good: some
-/// descendant of the agent must be as young as that row. The agent's own
-/// helpers and MCP servers are older than any command still open, except
-/// one started with the very command that is, which is busy either way. An
-/// unreadable table counts as running.
-async fn leaves_processes(state: &Arc<AppState>, id: &str) -> bool {
-    let Some(since_ms) = state.chat.open_command_since(id) else {
+/// Whether a program the agent started for the conversation still runs in
+/// the tree the stop would end. The agent's own helpers and MCP servers
+/// start with the process, before its first turn; what started since, other
+/// than the agent itself, was started for the conversation. Asked only
+/// after a turn in this process, and of the processes the stop acts on (the
+/// Job Object on Windows, the process group on Unix), not by walking parent
+/// pids: a program whose shell exited is an orphan the stop still ends.
+async fn leaves_programs(state: &Arc<AppState>, id: &str) -> bool {
+    let first_turn_ms = state.chat.first_turn_since_spawn(id);
+    let Some(agent) = state.chat.process_group(id) else {
         return false;
     };
-    let Some(root) = state.chat.process_group(id) else {
-        return false;
+    let members = match first_turn_ms {
+        Some(_) => stop_would_end(state, id, agent).await,
+        None => None,
     };
-    let Some(table) = process_table(root).await else {
-        return true;
-    };
-    let now = crate::session_view::now_ms();
-    // Ages are whole seconds: a second of slack, on the careful side.
-    started_since(&table, root, now, since_ms.saturating_sub(1000))
+    keeps_awake(first_turn_ms, agent, members.as_deref())
 }
 
-/// One row of the process table: pid, parent pid, seconds since it started.
+/// One process a stop would end: its pid, and when it started (epoch ms;
+/// `None` when it can't be asked, such as another account's).
+type Member = (u32, Option<u64>);
+
+/// Start times are read in whole seconds: a second of slack, on the careful
+/// side.
+const START_SLACK_MS: u64 = 1000;
+
+/// The rule, over what [`stop_would_end`] read: with no turn yet in this
+/// process nothing was started for the conversation; an unreadable table
+/// (`None`) counts as running; otherwise any member other than the agent
+/// that started at or after the first turn, or whose start is unknown.
+fn keeps_awake(first_turn_ms: Option<u64>, agent: u32, members: Option<&[Member]>) -> bool {
+    let Some(first_turn_ms) = first_turn_ms else {
+        return false;
+    };
+    let Some(members) = members else {
+        return true;
+    };
+    let since = first_turn_ms.saturating_sub(START_SLACK_MS);
+    members
+        .iter()
+        .any(|&(pid, started)| pid != agent && started.is_none_or(|ms| ms >= since))
+}
+
+/// Unix: the members of the agent's process group, which the stop signals
+/// (the group's id is the agent's pid). An orphan is reparented to pid 1
+/// and stays in the group.
+#[cfg(unix)]
+async fn stop_would_end(_state: &Arc<AppState>, _id: &str, agent: u32) -> Option<Vec<Member>> {
+    group_members(agent).await
+}
+
+/// Windows: the processes in the agent's Job Object that the stop ends
+/// (`ProcessTree::end_except_windowed`: programs showing windows of their
+/// own are let go, and so not counted). `None` when the job can't be asked.
+#[cfg(windows)]
+async fn stop_would_end(state: &Arc<AppState>, id: &str, _agent: u32) -> Option<Vec<Member>> {
+    let view = state.chat.tree_view(id)?;
+    let ended = tokio::task::spawn_blocking(move || view.ended_by_stop())
+        .await
+        .ok()??;
+    Some(
+        ended
+            .into_iter()
+            .map(|(pid, started_s)| (pid, started_s.map(|s| s.saturating_mul(1000))))
+            .collect(),
+    )
+}
+
+/// One row of `ps`: pid, process group id, seconds since it started.
+#[cfg(any(unix, test))]
 type ProcessRow = (u32, u32, u64);
 
-/// Whether any descendant of `root` started at or after `since_ms`.
-fn started_since(table: &[ProcessRow], root: u32, now_ms: u64, since_ms: u64) -> bool {
-    let mut queue = vec![root];
-    let mut seen = std::collections::HashSet::from([root]);
-    while let Some(parent) = queue.pop() {
-        for &(pid, ppid, age_s) in table {
-            if ppid != parent || !seen.insert(pid) {
-                continue;
-            }
-            if now_ms.saturating_sub(age_s.saturating_mul(1000)) >= since_ms {
-                return true;
-            }
-            queue.push(pid);
-        }
-    }
-    false
+/// The rows of `table` in group `pgid`, each with its start (epoch ms).
+#[cfg(any(unix, test))]
+fn in_group(table: &[ProcessRow], pgid: u32, now_ms: u64) -> Vec<Member> {
+    table
+        .iter()
+        .filter(|&&(_, group, _)| group == pgid)
+        .map(|&(pid, _, age_s)| (pid, Some(now_ms.saturating_sub(age_s.saturating_mul(1000)))))
+        .collect()
 }
 
 /// `ps`'s elapsed time, `[[dd-]hh:]mm:ss`, in seconds.
@@ -230,20 +265,19 @@ fn parse_process_table(text: &str) -> Vec<ProcessRow> {
         .filter_map(|line| {
             let mut fields = line.split_whitespace();
             let pid = fields.next()?.parse().ok()?;
-            let ppid = fields.next()?.parse().ok()?;
+            let pgid = fields.next()?.parse().ok()?;
             let age = parse_etime(fields.next()?)?;
-            Some((pid, ppid, age))
+            Some((pid, pgid, age))
         })
         .collect()
 }
 
-/// The rows [`started_since`] walks from `root`: every process's pid,
-/// parent and age (`ps`). `None` when it cannot be read or did not answer
-/// in time.
+/// The members of process group `pgid` (`ps`), each with its start. `None`
+/// when the table cannot be read or did not answer in time.
 #[cfg(unix)]
-async fn process_table(_root: u32) -> Option<Vec<ProcessRow>> {
+async fn group_members(pgid: u32) -> Option<Vec<Member>> {
     let mut ps = tokio::process::Command::from(chimaera_core::proc::command("ps"));
-    ps.args(["-A", "-o", "pid=,ppid=,etime="])
+    ps.args(["-A", "-o", "pid=,pgid=,etime="])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
@@ -251,78 +285,11 @@ async fn process_table(_root: u32) -> Option<Vec<ProcessRow>> {
         .await
         .ok()?
         .ok()?;
-    out.status
-        .success()
-        .then(|| parse_process_table(&String::from_utf8_lossy(&out.stdout)))
-}
-
-/// The rows [`started_since`] walks from `root`: the agent's descendants
-/// from one process snapshot, each aged from its creation time. Asking a
-/// process its age opens it, so only the agent's own tree is asked. `None`
-/// when no snapshot could be taken.
-#[cfg(windows)]
-async fn process_table(root: u32) -> Option<Vec<ProcessRow>> {
-    tokio::task::spawn_blocking(move || {
-        let table: Vec<(u32, u32)> = chimaera_core::win::processes()
-            .into_iter()
-            .map(|p| (p.pid, p.parent))
-            .collect();
-        if table.is_empty() {
-            return None;
-        }
-        let now_s = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?
-            .as_secs();
-        Some(descendants(
-            &table,
-            chimaera_core::proc::pid_started_at,
-            root,
-            now_s,
-        ))
-    })
-    .await
-    .ok()
-    .flatten()
-}
-
-/// `root`'s descendants in `table` (pid, recorded parent pid) as
-/// [`ProcessRow`]s, `started` giving a process's creation time in seconds
-/// since the epoch. Windows never re-parents: an entry keeps the pid of a
-/// parent that has exited, and that pid can name a newer process since, so
-/// a process created before the one now holding its parent's pid is not its
-/// child. One whose age can't be read (another account's, such as a sandbox
-/// user's) counts as just started, the careful side, and is not walked
-/// into. An agent that has exited leaves nothing.
-#[cfg(any(windows, test))]
-fn descendants(
-    table: &[(u32, u32)],
-    started: impl Fn(u32) -> Option<u64>,
-    root: u32,
-    now_s: u64,
-) -> Vec<ProcessRow> {
-    let Some(root_start) = started(root) else {
-        return Vec::new();
-    };
-    let mut rows = Vec::new();
-    let mut queue = vec![(root, root_start)];
-    let mut seen = std::collections::HashSet::from([root]);
-    while let Some((parent, parent_start)) = queue.pop() {
-        for &(pid, ppid) in table {
-            if ppid != parent || !seen.insert(pid) {
-                continue;
-            }
-            let start = started(pid);
-            if start.is_some_and(|s| s < parent_start) {
-                continue;
-            }
-            rows.push((pid, parent, start.map_or(0, |s| now_s.saturating_sub(s))));
-            if let Some(s) = start {
-                queue.push((pid, s));
-            }
-        }
+    if !out.status.success() {
+        return None;
     }
-    rows
+    let table = parse_process_table(&String::from_utf8_lossy(&out.stdout));
+    Some(in_group(&table, pgid, crate::session_view::now_ms()))
 }
 
 /// Start a sleeping chat's process again. One wake per chat at a time; a
@@ -488,46 +455,70 @@ mod tests {
         assert_eq!(parse_etime("a:b"), None);
     }
 
+    /// The agent is 10, started at 1 000 s; its first turn began at
+    /// 2 000 s.
+    const AGENT: u32 = 10;
+    const FIRST_TURN: u64 = 2_000_000;
+
     #[test]
-    fn only_a_descendant_started_after_the_first_tool_call_counts() {
-        let now = 1_000_000;
-        // 10 is the agent; 11 its MCP server (100 s old); 12 a shell a tool
-        // started 20 s ago with its child 13; 99 someone else's process.
-        let table =
-            parse_process_table("10 1 02:00\n11 10 01:40\n12 10 00:20\n13 12 00:20\n99 1 00:01\n");
-        assert!(started_since(&table, 10, now, now - 60_000));
-        // Nothing of the agent's is younger than 10 s.
-        assert!(!started_since(&table, 10, now, now - 10_000));
-        // The MCP server alone.
-        assert!(!started_since(&table[..2], 10, now, now - 60_000));
+    fn a_program_whose_shell_exited_keeps_the_chat_awake() {
+        // 12 was started by a shell during the turn; the shell has exited,
+        // so nothing names 12's parent, but it is in the tree the stop ends.
+        let members = [(AGENT, Some(1_000_000)), (12, Some(2_050_000))];
+        assert!(keeps_awake(Some(FIRST_TURN), AGENT, Some(&members)));
     }
 
     #[test]
-    fn descendants_skip_a_reused_parent_pid_and_count_an_unreadable_one_as_new() {
-        let now = 10_000;
-        // 10 is the agent (started at 1000); 11 its helper; 12 a command the
-        // helper started; 20 names 11 as its parent but is older than 11, so
-        // 11 took a pid 20's real parent once held; 30 can't be opened; 99
-        // is outside the tree.
-        let started = |pid| match pid {
-            10 => Some(1_000),
-            11 => Some(2_000),
-            12 => Some(9_990),
-            20 => Some(1_500),
-            99 => Some(9_999),
-            _ => None,
-        };
-        let table = [(10, 1), (11, 10), (12, 11), (20, 11), (30, 10), (99, 1)];
-        let mut rows = descendants(&table, started, 10, now);
-        rows.sort_unstable();
-        assert_eq!(rows, vec![(11, 10, 8_000), (12, 11, 10), (30, 10, 0)]);
-        // An agent that has exited leaves nothing.
-        assert!(descendants(&table, |_| None, 10, now).is_empty());
-        // The command (10 s old) is what makes the tree younger than a row
-        // opened 60 s ago; the helper alone is not.
-        let now_ms = now * 1000;
-        assert!(started_since(&rows, 10, now_ms, now_ms - 60_000));
-        assert!(!started_since(&rows[..1], 10, now_ms, now_ms - 60_000));
+    fn a_helper_older_than_the_first_turn_does_not() {
+        // 11 is an MCP server the agent started with itself.
+        let members = [(AGENT, Some(1_000_000)), (11, Some(1_001_000))];
+        assert!(!keeps_awake(Some(FIRST_TURN), AGENT, Some(&members)));
+        // One that started within the second before the turn is counted:
+        // starts are read in whole seconds.
+        let members = [(AGENT, Some(1_000_000)), (11, Some(FIRST_TURN - 500))];
+        assert!(keeps_awake(Some(FIRST_TURN), AGENT, Some(&members)));
+    }
+
+    #[test]
+    fn nothing_running_but_the_agent_sleeps() {
+        let members = [(AGENT, Some(1_000_000))];
+        assert!(!keeps_awake(Some(FIRST_TURN), AGENT, Some(&members)));
+        assert!(!keeps_awake(Some(FIRST_TURN), AGENT, Some(&[])));
+    }
+
+    #[test]
+    fn no_turn_yet_sleeps_whatever_runs() {
+        let members = [(AGENT, Some(1_000_000)), (12, Some(2_050_000))];
+        assert!(!keeps_awake(None, AGENT, Some(&members)));
+        assert!(!keeps_awake(None, AGENT, None));
+    }
+
+    #[test]
+    fn an_unreadable_table_or_start_stays_awake() {
+        assert!(keeps_awake(Some(FIRST_TURN), AGENT, None));
+        // A process this daemon may not ask (another account's).
+        let members = [(AGENT, Some(1_000_000)), (30, None)];
+        assert!(keeps_awake(Some(FIRST_TURN), AGENT, Some(&members)));
+    }
+
+    #[test]
+    fn the_group_is_read_from_ps() {
+        let now = 1_000_000;
+        // 10 leads the group; 11 its MCP server; 13 an orphan of the group
+        // (its parent is 1); 99 is another group's.
+        let table = parse_process_table("10 10 02:00\n11 10 01:40\n13 10 00:20\n99 99 00:01\n");
+        let mut members = in_group(&table, 10, now);
+        members.sort_unstable();
+        assert_eq!(
+            members,
+            vec![
+                (10, Some(now - 120_000)),
+                (11, Some(now - 100_000)),
+                (13, Some(now - 20_000)),
+            ]
+        );
+        assert!(keeps_awake(Some(now - 60_000), 10, Some(&members)));
+        assert!(!keeps_awake(Some(now - 10_000), 10, Some(&members)));
     }
 
     #[test]
@@ -538,49 +529,31 @@ mod tests {
         assert!(!sleeps_by_itself(AgentKind::Cursor));
     }
 
-    /// The Windows table: a command a child started shows up under this
-    /// process, young, with its parent.
-    #[cfg(windows)]
+    /// Unix: a program a shell left running (`&`) is still in the group
+    /// after the shell has exited, and the group is what is read. No wait on
+    /// time: the shell has started the program before it exits.
+    #[cfg(unix)]
     #[tokio::test]
-    async fn the_windows_table_finds_a_command_a_child_started() {
-        let mut child = chimaera_core::proc::command("cmd")
-            .args(["/d", "/c", "ping -n 30 127.0.0.1 >nul"])
+    async fn the_group_holds_a_program_whose_shell_exited() {
+        let before = crate::session_view::now_ms();
+        let mut cmd = chimaera_core::proc::command("sh");
+        cmd.args(["-c", "sleep 600 >/dev/null 2>&1 & exit 0"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("start cmd");
-        let shell = child.id();
-        let me = std::process::id();
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        let rows = loop {
-            let rows = process_table(me).await.expect("a snapshot");
-            if rows.iter().any(|&(_, parent, _)| parent == shell) {
-                break rows;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "no ping under cmd: {rows:?}"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        };
-        let ping: Vec<u32> = rows
-            .iter()
-            .filter(|&&(_, parent, _)| parent == shell)
-            .map(|&(pid, _, _)| pid)
-            .collect();
-        for pid in &ping {
-            chimaera_core::proc::kill_pid(*pid);
-        }
-        let _ = child.kill();
-        let _ = child.wait();
+            .stderr(std::process::Stdio::null());
+        let (mut shell, tree) =
+            chimaera_core::proc::spawn_tree(&mut cmd, chimaera_core::proc::TreePolicy::default())
+                .expect("start sh");
+        let leader = shell.id();
+        let status = shell.wait().expect("sh exits");
+        let members = group_members(leader).await;
+        tree.kill();
+        assert!(status.success());
+        let members = members.expect("ps answers");
         assert!(
-            rows.iter()
-                .any(|&(pid, parent, age)| pid == shell && parent == me && age <= 5),
-            "cmd under this process: {rows:?}"
+            members.iter().any(|&(pid, _)| pid != leader),
+            "the orphan is in the group: {members:?}"
         );
-        assert!(!ping.is_empty());
-        let now = crate::session_view::now_ms();
-        assert!(started_since(&rows, me, now, now - 10_000));
+        assert!(keeps_awake(Some(before), leader, Some(&members)));
     }
 }

@@ -747,6 +747,36 @@ async fn claude_mcp_retry_preserves_the_failed_chat_and_its_resume_handle() {
     assert!(recipes[id].mcp_config.is_none());
 }
 
+/// An agent watch retires only the record it was started for. A successor
+/// under the same id (a parked Mastermind woken: a fresh record, a watch of
+/// its own) whose driver has not registered yet is left alone, and the old
+/// watch ends. Before, the old watch's next poll found no process under the
+/// id and retired the successor, which then failed its spawn ("retired
+/// before spawn") and stayed dormant with the Mastermind on: the flake in
+/// `quick_mastermind_switches_converge_and_keep_the_entry`.
+#[tokio::test]
+async fn an_agent_watch_never_retires_a_successors_record() {
+    let state = test_state();
+    let record = |key: &str| agents::AgentRecord::new(key.into(), agents::AgentKind::Claude);
+    let (id, gone) = ("s-watch-successor", "s-watch-ended");
+    for sid in [id, gone] {
+        lock(&state.agents).insert(sid.into(), record(&format!("{sid}-old")));
+        agents::spawn_agent_watch(state.clone(), sid.into(), history::StartedBy::You);
+    }
+    // No PTY and no chat under either id. `id` has a successor's record.
+    lock(&state.agents).insert(id.into(), record("new"));
+    tokio::time::sleep(agents::poll_interval() * 4).await;
+    assert_eq!(
+        lock(&state.agents)
+            .get(id)
+            .map(|r| r.key.clone())
+            .as_deref(),
+        Some("new")
+    );
+    // A watch whose own record is still there retires it, as before.
+    assert!(!lock(&state.agents).contains_key(gone));
+}
+
 /// A session's runtime files (settings, MCP config, the key's header) go
 /// when its identity ends, and not before.
 #[tokio::test]

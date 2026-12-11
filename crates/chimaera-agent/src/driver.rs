@@ -253,6 +253,10 @@ pub struct DriverIo {
     /// The child's pid once it is spawned (0 before): the root of the tree
     /// a stop ends, so the host can see what a stop would end.
     pub pid: Arc<std::sync::atomic::AtomicU32>,
+    /// Windows: the child's Job Object once it is spawned, for the host to
+    /// ask which processes a stop would end (`ChatManager::tree_view`).
+    #[cfg(windows)]
+    pub tree: Arc<std::sync::OnceLock<chimaera_core::proc::TreeView>>,
 }
 
 /// Most grants a session keeps ([`SessionGrants`]); later ones are asked
@@ -617,6 +621,10 @@ pub async fn run_driver<D: Driver>(driver: D, spec: SpawnSpec, mut io: DriverIo)
                 child.pid().unwrap_or(0),
                 std::sync::atomic::Ordering::Relaxed,
             );
+            #[cfg(windows)]
+            if let Some(view) = child.tree_view() {
+                let _ = io.tree.set(view);
+            }
             child
         }
         Err(err) => {
