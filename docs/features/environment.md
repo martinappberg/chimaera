@@ -86,7 +86,9 @@ has no shell to source it in.
   expanded against the registry's own new values first, then the daemon's, in any order they are stored, so an installer that adds `JAVA_HOME` and a `%JAVA_HOME%\bin` PATH entry in one change gets the entry resolved) and lays what changed **since the daemon started** over its own environment. A
   value the daemon's launcher set its own way stays unless that same variable changes in the
   registry; PATH entries added there join the end of the daemon's PATH, removed ones leave it,
-  and what the launcher put in front stays in front. Every spawn after it sees the change, and
+  and what the launcher put in front stays in front. Every spawn after it sees the change
+  (terminals too: their environment is the daemon's, never the registry read again at the spawn;
+  a plugin job's cached environment is keyed on the daemon's, so it is captured again), and
   so do the daemon's own PATH lookups (which PowerShell a terminal gets, where an agent is
   installed). Values are never logged, only how many changed. Unit-tested (`merge`,
   `compose`). A user variable or user PATH entry set with

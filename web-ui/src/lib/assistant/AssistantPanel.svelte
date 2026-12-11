@@ -17,10 +17,13 @@
   import type { Session } from "../workspace/sessions";
   import {
     mastermindPanel,
+    panelOverlays,
+    setMastermindPanelDrag,
     setMastermindPanelWidth,
     PANEL_DEFAULT,
     PANEL_MAX,
     PANEL_MIN,
+    STAGE_MIN,
   } from "../dashboard/mastermindPanelState.svelte";
   import { untrack } from "svelte";
   import { acquireChat, releaseChat } from "../chat/chatPool";
@@ -50,12 +53,9 @@
   }
   let { session, hostWidth, onOpenFile, onOpenPath, onSpinOff, agents, onUseAgent }: Props = $props();
 
-  /** What the panes keep beside a docked pane before it overlays instead. */
-  const STAGE_MIN = 560;
-
-  let dragWidth = $state<number | null>(null);
+  const dragWidth = $derived(mastermindPanel.dragWidth);
   const preferred = $derived(dragWidth ?? mastermindPanel.width);
-  const overlay = $derived(hostWidth > 0 && hostWidth - preferred < STAGE_MIN);
+  const overlay = $derived(panelOverlays(hostWidth, preferred));
   const maxWidth = $derived(
     hostWidth > 0 ? Math.max(PANEL_MIN, Math.min(PANEL_MAX, hostWidth - (overlay ? 48 : STAGE_MIN))) : PANEL_MAX,
   );
@@ -64,7 +64,7 @@
   function onResizeDown(e: PointerEvent): void {
     if (e.button !== 0) return;
     const startW = width;
-    dragWidth = startW;
+    setMastermindPanelDrag(startW);
     startResizeDrag(e, {
       axis: "x",
       initial: startW,
@@ -73,11 +73,11 @@
       cancelRestores: false,
       compute: (x, startX) => Math.min(Math.max(startW + (startX - x), PANEL_MIN), maxWidth),
       apply: (w) => {
-        dragWidth = w;
+        setMastermindPanelDrag(w);
       },
       onEnd: () => {
         if (dragWidth !== null) setMastermindPanelWidth(dragWidth);
-        dragWidth = null;
+        setMastermindPanelDrag(null);
       },
     });
   }

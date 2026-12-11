@@ -31,7 +31,9 @@ while no client is attached, and the queries a ConPTY passes on (which ones depe
 build; conhost answers the cursor report and DA itself) while no client shows the terminal: a
 parked tab shows nothing, so a TUI started in a background tab still gets its answers, and a tab
 unparked after one went by repaints instead of answering it again (`chimaera_pty::View`). A terminal is named after its program, in lower case without `.exe`
-("powershell"; "ping" for `PING.EXE`). What a closed terminal ends, and what outlives it, is in
+("powershell"; "ping" for `PING.EXE`). A terminal starts with the daemon's environment, which
+follows the user's variables in Windows settings while the daemon runs, the same environment chat
+agents and plugin jobs get; the terminal does not read the registry itself. What a closed terminal ends, and what outlives it, is in
 [Kill & last words](#kill--last-words).
 
 **A terminal that runs one program.** `POST /api/v1/sessions` `{"argv": [...]}` (kind "shell")

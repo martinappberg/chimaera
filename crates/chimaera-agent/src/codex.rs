@@ -6889,6 +6889,16 @@ impl CodexMapper {
                             params[k] = v.clone();
                         }
                     }
+                    // Clearing the collaboration mode leaves the thread
+                    // announcing `effort: null` (live 0.176.0: every mode
+                    // change, the wake's re-applied mode included, was
+                    // followed by `thread/settings/updated` with a null
+                    // effort), which the driver adopts and the next turn
+                    // then omits. The effort in effect rides the same patch,
+                    // so a mode change never changes the effort.
+                    if let Some(effort) = &self.pending_effort {
+                        params["effort"] = json!(effort);
+                    }
                     self.pending_mode = Some((id, mode_id.clone()));
                     self.pending_rpcs.insert(
                         id,
@@ -11005,6 +11015,33 @@ mod tests {
                 chosen: true,
             }]
         );
+    }
+
+    /// A mode change carries the effort in effect, so clearing the
+    /// collaboration mode cannot leave the thread at the model's default
+    /// (the handshake re-applies a sleeping chat's mode the same way).
+    #[test]
+    fn mode_change_keeps_the_effort_in_effect() {
+        let mut m = mapper();
+        let bare = m.on_command(AgentCommand::SetMode {
+            mode_id: "auto".into(),
+        });
+        assert!(
+            bare.outbound[0]["params"].get("effort").is_none(),
+            "no effort in effect: none is invented"
+        );
+
+        let mut m = mapper();
+        m.pending_effort = Some("low".into());
+        m.bootstrapping = true;
+        let mode = m.on_command(AgentCommand::SetMode {
+            mode_id: "read-only".into(),
+        });
+        m.bootstrapping = false;
+        let params = &mode.outbound[0]["params"];
+        assert_eq!(params["permissions"], ":read-only");
+        assert_eq!(params["collaborationMode"], Value::Null);
+        assert_eq!(params["effort"], "low");
     }
 
     #[test]

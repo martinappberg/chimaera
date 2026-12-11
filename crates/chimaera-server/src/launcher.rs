@@ -1221,6 +1221,19 @@ fn path_without_shims(bin: &str) -> Option<std::ffi::OsString> {
 
 impl BinarySearch {
     fn current(kind: AgentKind) -> Self {
+        // This crate's test build searches nothing of the host's: an agent
+        // found on the developer's PATH or in an installer's folder is their
+        // real CLI, signed in to their account, and a test that starts it
+        // runs it against their own config (one rewrote the developer's
+        // stored sign-in). A test's agent is a preset, an explicit path
+        // setting, or an install under its state's own managed root.
+        if cfg!(test) {
+            return Self {
+                shell: login_shell(),
+                path: None,
+                well_known: Vec::new(),
+            };
+        }
         let home = chimaera_core::paths::home_dir();
         Self {
             shell: login_shell(),
@@ -1248,8 +1261,18 @@ async fn resolve_bin(
         let _ = (probes, shell_budget);
         std::future::ready(Ok(None))
     };
+    // A test build never asks the login shell either: it would answer with
+    // the developer's real CLI ([`BinarySearch::current`]).
     #[cfg(not(windows))]
-    let probe = probes.answer(&search.shell, kind, shell_budget);
+    let probe = {
+        let shell = &search.shell;
+        async move {
+            if cfg!(test) {
+                return Ok(None);
+            }
+            probes.answer(shell, kind, shell_budget).await
+        }
+    };
     resolve_with_search(kind, managed_bin, explicit, &search, probe).await
 }
 
@@ -1441,6 +1464,11 @@ pub(crate) async fn probe_version(bin: &Path) -> Option<String> {
         .env(VERSION_PROBE_ENV.0, VERSION_PROBE_ENV.1)
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
+    // The agent starts like any other: nothing of a Claude Code session
+    // around the daemon is handed on (`api::launcher_context_env`).
+    for name in crate::api::launcher_context_env() {
+        cmd.env_remove(name);
+    }
     let output = cmd.output();
     let out = tokio::time::timeout(VERSION_TIMEOUT, output)
         .await

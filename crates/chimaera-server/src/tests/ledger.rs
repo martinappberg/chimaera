@@ -72,6 +72,7 @@ async fn ledger_resurrects_sessions_across_restart() {
             model: None,
             carryover: None,
             lineage: Default::default(),
+            asleep: false,
         }),
     });
     ledger::restore(&state2, boot).await;
@@ -175,6 +176,7 @@ async fn ledger_restore_disabled_still_lands_recents() {
                     model: None,
                     carryover: None,
                     lineage: Default::default(),
+                    asleep: false,
                 }),
             },
         ],
@@ -276,6 +278,7 @@ async fn journal_budget_spares_chats_the_ledger_resurrects() {
             model: None,
             carryover: None,
             lineage: Default::default(),
+            asleep: false,
         }),
     };
     let boot = ledger::BootLedger {
@@ -589,6 +592,7 @@ async fn mid_restore_ledger(
                 ..Default::default()
             }),
             lineage: Default::default(),
+            asleep: false,
         }),
     };
     let shell = ledger::LedgerEntry {

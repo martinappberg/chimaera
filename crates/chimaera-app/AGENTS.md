@@ -43,7 +43,7 @@ One line each; the full ownership per file is in the
 | `shell/cluster.rs` | The cluster page's `cluster_*` commands, jobs and their workspaces, the login-node terminal (`ssh -t`, or over the relay the `--relay-terminal` bridge), the job watcher. An attached job is held as a `chimaera_remote::RemoteChild`: an ssh child with a pid, or over the relay transport a stream with none, in which case quitting closes the host's relay connection (`end_attached_jobs`; `RemoteChild::rides_relay_connection` says which, since over the relay the job runs on a pty stream the relay hangs up even when it is killed outright). |
 | `shell/restore.rs` | `open_ui_window`, the tunnel health monitor, launch-time restore. |
 | `shell/unsaved.rs` | Window close / quit never drop unsaved editor text. |
-| `shell/title_bar.rs` | Windows: the frameless window, the caption-button window behind snap layouts, the app menu's About and Edit keys. |
+| `shell/title_bar.rs` | Windows: the frameless window (full screen over the whole monitor, from maximized too), the caption-button window behind snap layouts, the app menu's About and Edit keys. |
 | `shell/notices.rs` | Notices → OS notifications, suppression, click routing, badges ([feature](../../docs/features/notifications.md)). |
 | `shell/office.rs` | "Open in PowerPoint": in place locally, a hash-guarded round trip for another host's deck. |
 | `shell/native_view.rs` + `shell/native_view/mac.rs` · `win.rs` | Pane views as web views the shell owns (a `WKWebView` on macOS, a WebView2 controller on Windows), and the agent browser's app engine (`native_view_drive`); `native_view/bridge.rs` is the platform-neutral half ([reference](REFERENCE.md#file-map-in-full)). |

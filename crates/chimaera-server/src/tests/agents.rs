@@ -3530,6 +3530,23 @@ async fn a_sleeping_chat_stays_open_wakes_on_a_message_and_closes() {
     let (s, i) = (state.clone(), id.clone());
     settle("the handshake", Box::new(move || s.chat.busy(&i).is_none())).await;
 
+    // A pending approval card and a turn each keep it awake, in their own words.
+    let set_state = |to: crate::agent_state::AgentState| {
+        lock(&state.agents).get_mut(&id).expect("record").state = to;
+    };
+    set_state(crate::agent_state::AgentState::NeedsPermission);
+    assert_eq!(
+        chat::sleep::sleep(&state, &id).await,
+        Err("it is waiting for an answer".to_string())
+    );
+    set_state(crate::agent_state::AgentState::Running);
+    assert_eq!(
+        chat::sleep::sleep(&state, &id).await,
+        Err("it is working".to_string())
+    );
+    set_state(crate::agent_state::AgentState::Finished);
+    assert!(state.chat.get(&id).is_some_and(|c| c.has_process()));
+
     let sleep_path = format!("/api/v1/sessions/{id}/sleep");
     let (status, body) = request(&state, Method::POST, &sleep_path, None).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
@@ -3551,9 +3568,16 @@ async fn a_sleeping_chat_stays_open_wakes_on_a_message_and_closes() {
         .expect("still in the roster");
     assert_eq!(listed["asleep"], true);
     assert_eq!(listed["alive"], true);
-    // Already asleep: said, not repeated.
+    // Already asleep: a repeat Sleep succeeds quietly and changes nothing.
+    let journal_len = state.chat.attach(&id, 0).expect("attach").replay.len();
     let (status, body) = request(&state, Method::POST, &sleep_path, None).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert!(state.chat.is_asleep(&id));
+    assert_eq!(
+        state.chat.attach(&id, 0).expect("attach").replay.len(),
+        journal_len,
+        "no second asleep event"
+    );
 
     // Any sender's message starts the process again.
     state
@@ -3637,4 +3661,182 @@ async fn a_sleeping_chat_stays_open_wakes_on_a_message_and_closes() {
     assert!(!lock(&state.agents).contains_key(&second));
     assert!(!lock(&state.chat_recipes).contains_key(&second));
     state.chat.kill(&id);
+}
+
+/// A ledger entry for a chat the previous daemon held, `asleep` as it was.
+fn asleep_chat_entry(
+    id: &str,
+    workspace_id: &str,
+    cwd: &std::path::Path,
+    kind: agents::AgentKind,
+    resume: &str,
+    transcript: Option<std::path::PathBuf>,
+    asleep: bool,
+) -> ledger::LedgerEntry {
+    ledger::LedgerEntry {
+        id: id.to_string(),
+        workspace_id: workspace_id.to_string(),
+        cwd: cwd.to_path_buf(),
+        pinned_name: None,
+        cols: 120,
+        rows: 40,
+        theme: "dark".to_string(),
+        created_at: 0,
+        shell: None,
+        agent: Some(ledger::LedgerAgent {
+            kind,
+            resume: Some(resume.to_string()),
+            transcript,
+            title: "slept by hand".to_string(),
+            ui: chimaera_agent::model::SessionUi::Chat,
+            model: None,
+            carryover: Some(Default::default()),
+            lineage: Default::default(),
+            asleep,
+        }),
+    }
+}
+
+/// A chat of an agent that sleeps only when asked (Cursor everywhere,
+/// Antigravity on Windows), asleep at the stop, comes back asleep: no agent
+/// process starts, its row says `asleep`, and the next ledger keeps it so.
+#[tokio::test]
+async fn a_chat_slept_by_hand_comes_back_asleep_after_a_restart() {
+    let state = test_state();
+    let ws = make_workspace(&state, "asleep-restart").await;
+    let root = lock(&state.workspaces).get(&ws).unwrap().root;
+    // Never started: a start would fail on this stand-in and end the chat.
+    preset_agent(
+        &state,
+        agents::AgentKind::Cursor,
+        Ok(write_fake_claude("asleep-restart-bin")),
+        Some("9.9.9-fake"),
+    );
+    let boot = ledger::BootLedger {
+        sessions: vec![asleep_chat_entry(
+            "s-slept",
+            &ws,
+            &root,
+            agents::AgentKind::Cursor,
+            "cursor-conv-1",
+            None,
+            true,
+        )],
+        links: std::collections::HashMap::new(),
+        written_at: 0,
+    };
+    state.restored.send_replace(false);
+    ledger::consume_boot(&state, boot).await;
+
+    let info = state.chat.get("s-slept").expect("restored");
+    assert!(info.alive && info.asleep && !info.has_process());
+    assert!(state.chat.is_asleep("s-slept"));
+    assert_eq!(
+        state.chat.process_group("s-slept"),
+        None,
+        "no agent process"
+    );
+    assert!(
+        lock(&state.chat_recipes).contains_key("s-slept"),
+        "it can wake"
+    );
+    let (_, sessions) = request(&state, Method::GET, "/api/v1/sessions", None).await;
+    let row = sessions["sessions"]
+        .as_array()
+        .or(sessions.as_array())
+        .and_then(|rows| rows.iter().find(|r| r["id"] == "s-slept"))
+        .cloned()
+        .expect("in the roster");
+    assert_eq!(row["asleep"], true);
+    assert_eq!(row["alive"], true);
+    let (entries, _) = ledger::snapshot(&state);
+    let entry = entries
+        .iter()
+        .find(|e| e.id == "s-slept")
+        .expect("ledgered");
+    assert!(
+        entry.agent.as_ref().unwrap().asleep,
+        "asleep at the next stop too"
+    );
+    state.chat.kill("s-slept");
+}
+
+/// With `agents.sleepAfterMinutes` at 0 nothing sleeps by itself, but a
+/// chat that was asleep at the stop still comes back asleep, and the first
+/// message wakes it as it wakes a swept one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sleeping_chat_stays_asleep_across_a_restart_with_sleeping_off() {
+    use chimaera_agent::model::{AgentCommand, AgentEvent, ContentBlock};
+    let state = test_state();
+    let ws = make_workspace(&state, "asleep-restart-off").await;
+    let root = lock(&state.workspaces).get(&ws).unwrap().root;
+    let (status, body) = request(
+        &state,
+        Method::PUT,
+        "/api/v1/settings",
+        Some(serde_json::json!({"agents.sleepAfterMinutes": 0})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert!(lock(&state.settings).sleep_after().is_none());
+    preset_agent(
+        &state,
+        agents::AgentKind::Claude,
+        Ok(write_fake_claude("asleep-restart-off-bin")),
+        Some("9.9.9-fake"),
+    );
+    // Claude resumes only a conversation whose transcript is on disk.
+    let transcripts = test_dir("asleep-restart-off-transcripts");
+    let conv = "0193a1b2-0000-7000-8000-00000000a51e";
+    let transcript = transcripts.join(format!("{conv}.jsonl"));
+    std::fs::write(&transcript, "{}\n").unwrap();
+    let boot = ledger::BootLedger {
+        sessions: vec![asleep_chat_entry(
+            "s-slept-off",
+            &ws,
+            &root,
+            agents::AgentKind::Claude,
+            conv,
+            Some(transcript),
+            true,
+        )],
+        links: std::collections::HashMap::new(),
+        written_at: 0,
+    };
+    state.restored.send_replace(false);
+    ledger::consume_boot(&state, boot).await;
+    let info = state.chat.get("s-slept-off").expect("restored");
+    assert!(info.alive && info.asleep && !info.has_process());
+
+    state
+        .chat
+        .command_as(
+            "s-slept-off",
+            AgentCommand::Send {
+                blocks: vec![ContentBlock::Text {
+                    text: "are you there".into(),
+                }],
+            },
+            None,
+        )
+        .await
+        .expect("a sleeping chat takes the message");
+    let s = state.clone();
+    tokio::time::timeout(std::time::Duration::from_secs(20), async move {
+        loop {
+            let woke = s.chat.get("s-slept-off").is_some_and(|c| c.has_process())
+                && s.chat.attach("s-slept-off", 0).is_ok_and(|att| {
+                    att.replay
+                        .iter()
+                        .any(|e| matches!(e.ev, AgentEvent::Init { .. }))
+                });
+            if woke {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the first message wakes it");
+    state.chat.kill("s-slept-off");
 }

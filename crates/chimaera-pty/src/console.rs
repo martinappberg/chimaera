@@ -48,6 +48,47 @@ pub(crate) fn answer_cursor_queries(
     Some(out)
 }
 
+/// A pty command for `program` whose environment is the daemon's own, as
+/// every other spawn of the daemon gets it; the caller adds the session's
+/// changes on top.
+///
+/// On Windows portable-pty's `CommandBuilder::new` also lays every value of
+/// `HKLM\…\Session Manager\Environment` and `HKCU\Environment` over the
+/// process environment, read again at each spawn. That would bypass the
+/// daemon's registry watcher (`chimaera-server` `registry.rs`), which is
+/// the one path from the registry into sessions: it keeps a value the
+/// launcher set unless the user changes that name, leaves out a value no
+/// environment can hold, and expands `%NAME%` against the same change. So
+/// the builder's environment is replaced with the daemon's. Names stay
+/// case-insensitive (the builder's `env` keys them so). On Unix the builder
+/// starts from the process environment already (plus `SHELL` from the
+/// password database when unset, which its spawn sets anyway), so it is
+/// left as is.
+pub(crate) fn pty_command(program: impl AsRef<std::ffi::OsStr>) -> portable_pty::CommandBuilder {
+    #[cfg(windows)]
+    {
+        with_env(program, std::env::vars_os())
+    }
+    #[cfg(not(windows))]
+    {
+        portable_pty::CommandBuilder::new(program)
+    }
+}
+
+/// A pty command for `program` whose environment is exactly `env`.
+#[cfg(windows)]
+fn with_env(
+    program: impl AsRef<std::ffi::OsStr>,
+    env: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> portable_pty::CommandBuilder {
+    let mut cmd = portable_pty::CommandBuilder::new(program);
+    cmd.env_clear();
+    for (name, value) in env {
+        cmd.env(name, value);
+    }
+    cmd
+}
+
 /// The daemon may have been started ignoring Ctrl+C (a new process group
 /// is), and a console child would inherit that. Cheap and idempotent, so
 /// every spawn makes sure, right before it. `owner` names the spawn in the
@@ -173,5 +214,36 @@ mod tests {
         assert_eq!(out.as_deref(), Some(&b"ab\x1b[6nc"[..]));
         assert_eq!(rx.try_recv().unwrap(), CURSOR_REPLY);
         assert!(rx.try_recv().is_err());
+    }
+
+    /// The registry's values (`ComSpec`, `Path`, `windir` are in
+    /// `HKLM\…\Session Manager\Environment` on every Windows) are gone from
+    /// the builder: only the given environment is left, still matched
+    /// without regard to case.
+    #[cfg(windows)]
+    #[test]
+    fn a_pty_command_holds_only_the_given_environment() {
+        let cmd = with_env("cmd.exe", [("Chimaera_Pty_Only".into(), "given".into())]);
+        for name in ["ComSpec", "Path", "windir"] {
+            assert_eq!(cmd.get_env(name), None, "{name} came from the registry");
+        }
+        assert_eq!(
+            cmd.get_env("CHIMAERA_PTY_ONLY"),
+            Some(std::ffi::OsStr::new("given"))
+        );
+        assert_eq!(
+            cmd.iter_full_env_as_str().collect::<Vec<_>>(),
+            [("Chimaera_Pty_Only", "given")]
+        );
+    }
+
+    /// Every variable of the daemon's reaches the builder with its value.
+    #[cfg(windows)]
+    #[test]
+    fn a_pty_command_holds_the_daemons_environment() {
+        let cmd = pty_command("cmd.exe");
+        for (name, value) in std::env::vars_os() {
+            assert_eq!(cmd.get_env(&name), Some(value.as_os_str()), "{name:?}");
+        }
     }
 }

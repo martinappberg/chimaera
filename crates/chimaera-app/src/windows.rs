@@ -518,7 +518,8 @@ mod tests {
             "chimaera-windows-fullscreen-{}",
             std::process::id()
         ));
-        let mut reg = WindowRegistry::load(dir.join("windows.json"));
+        let path = dir.join("windows.json");
+        let mut reg = WindowRegistry::load(path.clone());
         let record = WindowRecord::new(None, None);
         let id = record.id.clone();
         reg.upsert(record);
@@ -528,6 +529,15 @@ mod tests {
         let row = &reg.list()[0];
         assert!(row.fullscreen && row.maximized);
         assert_eq!((row.width, row.physical_x), (Some(1280.0), Some(15)));
+        // Quit while full screen from maximized: the next launch places the
+        // normal frame, maximizes on that monitor, then enters full screen,
+        // so leaving it returns to maximized.
+        reg.save_if_dirty();
+        let rows = WindowRegistry::load(path).list();
+        let row = &rows[0];
+        assert!(row.fullscreen && row.maximized);
+        assert_eq!(row.maximized_on, Some((0, 0)));
+        assert_eq!((row.x, row.width), (Some(10.0), Some(1280.0)));
         // Leaving full screen for the maximized window it was.
         reg.set_maximized(&id, Some((0, 0)));
         assert!(!reg.list()[0].fullscreen);

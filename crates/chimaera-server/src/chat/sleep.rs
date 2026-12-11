@@ -108,11 +108,15 @@ async fn sweep(state: &Arc<AppState>) {
 }
 
 /// Stop `id`'s agent process and keep the chat. `Err` says why not, in
-/// words that finish "This chat stays awake because …".
+/// words that finish "This chat stays awake because …". A chat already
+/// asleep, or on its way there, is left as it is: `Ok`.
 pub(crate) async fn sleep(state: &Arc<AppState>, id: &str) -> Result<(), String> {
     let Some(info) = state.chat.get(id) else {
         return Err("it is not a chat".into());
     };
+    if info.alive && info.asleep {
+        return Ok(());
+    }
     if state.stopping.load(std::sync::atomic::Ordering::Relaxed) {
         return Err("Chimaera is stopping".into());
     }
@@ -122,10 +126,12 @@ pub(crate) async fn sleep(state: &Arc<AppState>, id: &str) -> Result<(), String>
     else {
         return Err("it is closing".into());
     };
-    if matches!(
-        agent_state,
-        AgentState::Running | AgentState::NeedsPermission
-    ) {
+    // Same words as the engine's `busy` for a pending ask, which a turn in
+    // flight would otherwise hide behind "it is working".
+    if agent_state == AgentState::NeedsPermission || info.pending_permission {
+        return Err("it is waiting for an answer".into());
+    }
+    if agent_state == AgentState::Running {
         return Err("it is working".into());
     }
     if crate::lock(&state.chat_switching).contains_key(id)

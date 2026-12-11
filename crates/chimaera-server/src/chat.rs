@@ -4729,7 +4729,10 @@ pub(crate) async fn resurrect_chat(
     // thing said to it (`sleep`) — a restart no longer starts every open
     // chat's agent together. One the restart cut off mid-work, or that
     // holds scheduled work, a running goal or the Remote Control bridge,
-    // starts now as before.
+    // starts now as before. A chat that was asleep at the stop comes back
+    // asleep even where chats do not sleep by themselves (an agent that
+    // sleeps only when asked, or `agents.sleepAfterMinutes` at 0): the user
+    // or the sweep put it there, and a restart is no reason to wake it.
     let nothing_waits = carry.as_ref().is_none_or(|c| {
         !c.interrupted_work()
             && !c.remote_control
@@ -4737,11 +4740,13 @@ pub(crate) async fn resurrect_chat(
             && c.goal.as_ref().is_none_or(|g| g.status == "paused")
     });
     let bridge_at_start = carry.is_none() && crate::lock(&state.settings).remote_control_at_start();
+    let sleeps_now = agent.asleep
+        || (sleep::sleeps_by_itself(agent.kind)
+            && crate::lock(&state.settings).sleep_after().is_some());
     if let (true, Some(native)) = (
         nothing_waits
             && !bridge_at_start
-            && sleep::sleeps_by_itself(agent.kind)
-            && crate::lock(&state.settings).sleep_after().is_some()
+            && sleeps_now
             && !state.stopping.load(std::sync::atomic::Ordering::Relaxed),
         recipe.resume.clone(),
     ) {

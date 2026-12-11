@@ -2689,3 +2689,17 @@ Method: each CLI updated to its latest release, then three raw-client probes (st
 
 - Live on `agy acp` 1.5.28 with Gemini 4 Neon: `antigravity_long_fork_copy_keeps_the_users_words` (a 250 KB copy, a code word in the user's message and another in the newest copied row: the reply named both) and `antigravity_stream_replay_and_resume` passed. Grok and Cursor were not run: their adapters have no cap and their prompts are unchanged.
 - Live in the app (isolated daemon, a stand-in Claude chat forked to `agy acp`): the UI without the fix journaled "This agent does not support that chat control" on opening the fork; with the fix, none.
+
+## Pass 87 — 2026-12-11 — Codex: a mode change announces a null effort (codex 0.176.0)
+
+### Findings
+
+- Read from a live chat's journal (Windows, `gpt-6.2-sol` at effort `low`): every `thread/settings/update` that set a mode (`permissions`, `approvalPolicy`, `approvalsReviewer`, `collaborationMode: null`, no `effort`) was followed within 20 ms by `thread/settings/updated` with `effort: null`. That held for a user's pick and for the handshake's re-applied mode after a sleep's wake. The next `thread/resume` still answered `reasoningEffort: "low"`. Whether the turns between ran at the model's default was not told apart: this model's default is `low` ([codex.md](codex.md#approvals-and-permission-modes)).
+
+### Adopted
+
+- A mode's `thread/settings/update` also carries the effort in effect (`effort`, when the driver holds one), so a mode change never moves the effort.
+
+### Gate (Pass 87)
+
+- Not yet run: `just chat-smoke` and a live set_mode on a chat at a non-default effort (expect no `effort_state` without an effort after `mode_changed`).

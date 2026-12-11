@@ -26,11 +26,23 @@ const TURN: Duration = Duration::from_secs(120);
 /// Cheapest real model; keeps a full smoke run in single-digit cents.
 const CLAUDE_TEST_MODEL: &str = "haiku";
 
-fn tmpdir() -> tempfile::TempDir {
-    tempfile::Builder::new()
-        .prefix("chimaera-chat-smoke-")
-        .tempdir()
-        .expect("create tempdir")
+/// A smoke test's folder, removed when the test ends (a `tempfile` guard
+/// swallows a removal an agent process still blocks, and leaves the folder).
+struct TmpDir(std::path::PathBuf);
+
+impl TmpDir {
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+fn tmpdir() -> TmpDir {
+    let path = chimaera_core::test_support::temp_path(format!(
+        "chimaera-chat-smoke-{}",
+        &chimaera_core::generate_token()[..8]
+    ));
+    std::fs::create_dir_all(&path).expect("create tempdir");
+    TmpDir(path)
 }
 
 /// A shell command that idles `secs` seconds without being a bare `sleep`,
@@ -3913,7 +3925,7 @@ async fn drive_until(
     }
 }
 
-fn claude_manager(dir: &tempfile::TempDir, id: &str) -> std::sync::Arc<ChatManager> {
+fn claude_manager(dir: &TmpDir, id: &str) -> std::sync::Arc<ChatManager> {
     let manager = std::sync::Arc::new(ChatManager::new(
         dir.path().join("chat"),
         Box::new(|_, _| {}),

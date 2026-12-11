@@ -150,20 +150,25 @@ PTY snapshot-on-attach ([terminals.md](terminals.md)) and the chat seq-journal g
   process, and Claude Code's `SessionStart` hooks run again as for a resumed conversation.
 - **Which chats.** Claude Code, Codex and Antigravity sleep by themselves. Cursor and Grok Build do
   not (a Cursor resume takes several seconds); the rail's right-click **Sleep** works for
-  every chat and says why when a chat has to stay awake.
+  every chat and says why when a chat has to stay awake. Sleep on a chat that is already asleep
+  does nothing and reports no error.
 - **On Windows.** A sleep stops the agent with its whole process tree (its Job Object), as
   closing the chat does: Claude Code first gets Ctrl+Break, and a window the agent opened, such
   as a sign-in browser, stays open. Codex and Antigravity commands still running are read from
-  the Windows process table. Antigravity chats sleep only when asked, and a restart starts them
-  at once: on Windows `agy` takes 29 to 75 seconds to start while the computer is busy.
+  the Windows process table. Antigravity chats sleep only when asked, and a restart starts one
+  that was awake at once: on Windows `agy` takes 29 to 75 seconds to start while the computer is
+  busy.
 - **Setting.** `agents.sleepAfterMinutes` (Settings → Agents; default 60, 0 = never). The hour is
   how long Claude's prompt cache lasts on a subscription, so a chat woken later would have paid to
   read its context again either way.
 - **After a daemon restart.** A restored chat with nothing to pick up comes back asleep: its row
   and transcript are there at once and its process starts with the first thing said to it, so a
-  restart no longer starts every open chat's agent together. A chat the restart cut off mid-work,
-  or one holding scheduled work, a running goal or the Remote Control bridge, starts at once as
-  before ([Restart carryover](#restart-carryover-chat-sessions)).
+  restart no longer starts every open chat's agent together. A chat that was asleep when the
+  daemon stopped comes back asleep for every agent, Cursor and Grok Build included and with the
+  setting at 0 (the session ledger records it); an awake one comes back asleep only where chats
+  sleep by themselves. A chat the restart cut off mid-work, or one holding scheduled work, a
+  running goal or the Remote Control bridge, starts at once as before
+  ([Restart carryover](#restart-carryover-chat-sessions)).
 - **Where wired.** `crates/chimaera-server/src/chat/sleep.rs` (the idle sweep, the wake,
   `POST /api/v1/sessions/{id}/sleep`), `ChatManager::{sleep, wake, busy}` in
   `crates/chimaera-agent/src/lib.rs`, each driver's session grants, and the chat store's `asleep`

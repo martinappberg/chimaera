@@ -8,8 +8,8 @@
 //! run of the daemon's suite left thousands of folders, and nothing ever
 //! removed them.
 //!
-//! What can't be removed at once is retried: on Unix by a sweep when the test
-//! process exits, on Windows (where a file a process still holds can't be
+//! What can't be removed at once is retried: by a sweep when the test process
+//! exits, and on Windows (where a file a process still holds can't be
 //! deleted) by a hidden helper process that keeps trying for about 2 minutes
 //! after the test process is gone (`remove_later`).
 
@@ -50,15 +50,16 @@ thread_local! {
 /// calling thread ends. libtest runs each test on a thread of its own and
 /// joins it, so that is the end of the test, whether it passed or panicked.
 ///
-/// Every path is removed once more when the process exits (unix): the daemon
+/// Every path is removed once more when the process exits: the daemon
 /// writes from threads no test joins (the timeline's writer), and one of them
 /// can make a test's folder again just after the test ended.
 ///
-/// Windows has no exit sweep, and refuses to delete a file a process still
-/// holds open (a browser a test ended, still being torn down): a path that
-/// can't be removed when its thread ends goes to a hidden helper process
-/// that retries for about 2 minutes, after the test and the test process
-/// have moved on, then exits either way.
+/// Windows refuses to delete a file a process still holds open (a browser a
+/// test ended, still being torn down): a path that can't be removed when its
+/// thread ends, or at the exit sweep, goes to a hidden helper process that
+/// retries for about 2 minutes, after the test and the test process have
+/// moved on, then exits either way. A helper that can't start says so on
+/// stderr, with the path.
 ///
 /// Nothing is created here, and the name is used as given, so a leftover from
 /// a killed run still says which test made it.
@@ -274,7 +275,12 @@ fn remove_later(path: &Path) {
             .push((path.to_path_buf(), pid));
     }
     #[cfg(not(test))]
-    let _ = spawned;
+    if let Err(code) = spawned {
+        eprintln!(
+            "test_support: left {} behind (helper failed to start, os error {code})",
+            path.display()
+        );
+    }
 }
 
 /// Best effort, and silent: this runs while a thread or the process ends,
@@ -314,10 +320,17 @@ fn unlock(dir: &Path) {
     }
 }
 
-/// Remove every path this process handed out, once, as it exits.
-#[cfg(unix)]
+/// Remove every path this process handed out, once, as it exits. On Windows
+/// what still can't be removed then goes to `remove_later`.
 fn sweep_at_exit() {
     static ONCE: std::sync::Once = std::sync::Once::new();
+    #[cfg(unix)]
+    use nix::libc::atexit;
+    #[cfg(windows)]
+    extern "C" {
+        /// The C runtime's, which Rust's own startup links on Windows.
+        fn atexit(callback: extern "C" fn()) -> i32;
+    }
     ONCE.call_once(|| {
         SWEEPER.store(std::process::id(), Ordering::Relaxed);
         // SAFETY: `atexit` asks for a function pointer that stays valid
@@ -325,27 +338,25 @@ fn sweep_at_exit() {
         // panics (the lock's poison is taken, not unwrapped): a panic leaving
         // an `extern "C"` fn would abort a run that was exiting cleanly.
         unsafe {
-            nix::libc::atexit(sweep);
+            atexit(sweep);
         }
     });
 }
 
-#[cfg(not(unix))]
-fn sweep_at_exit() {}
-
 /// The process that registered [`sweep`]. A forked child that calls `exit`
 /// runs the parent's exit handlers: it must not remove the folders of tests
 /// still running in the parent.
-#[cfg(unix)]
 static SWEEPER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-#[cfg(unix)]
 extern "C" fn sweep() {
     if SWEEPER.load(Ordering::Relaxed) != std::process::id() {
         return;
     }
     let paths = PATHS.lock().unwrap_or_else(PoisonError::into_inner);
     for path in paths.keys() {
+        #[cfg(windows)]
+        remove_now_or_later(path);
+        #[cfg(not(windows))]
         remove(path);
     }
 }
@@ -667,7 +678,6 @@ mod tests {
             run("panic", false, threads);
         }
         run("pass", true, "1");
-        #[cfg(unix)]
         run("parked", false, "1");
     }
 }

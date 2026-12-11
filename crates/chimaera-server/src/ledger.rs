@@ -105,6 +105,10 @@ pub(crate) struct LedgerAgent {
     /// Where the conversation sits among threads, so a restart keeps a
     /// thread under its parent. Additive: an older ledger has none.
     pub(crate) lineage: crate::agent_state::Lineage,
+    /// A chat that was asleep (no agent process) when this was written. It
+    /// comes back asleep whatever the sleep settings say: a chat the user
+    /// put to sleep stays so. Additive: an older ledger reads `false`.
+    pub(crate) asleep: bool,
 }
 
 /// What the previous daemon left behind.
@@ -139,6 +143,7 @@ impl LedgerEntry {
                 "model": a.model,
                 "carryover": a.carryover,
                 "lineage": a.lineage.to_json(),
+                "asleep": a.asleep,
             })),
         })
     }
@@ -166,6 +171,10 @@ impl LedgerEntry {
                     .filter(|c| !c.is_null())
                     .and_then(|c| serde_json::from_value(c.clone()).ok()),
                 lineage: crate::agent_state::Lineage::from_json(a.get("lineage")),
+                asleep: a
+                    .get("asleep")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
             }),
         };
         Some(LedgerEntry {
@@ -610,6 +619,7 @@ pub(crate) fn snapshot(state: &AppState) -> (Vec<LedgerEntry>, HashMap<String, S
                 model: None,
                 carryover: None,
                 lineage: record.lineage.clone(),
+                asleep: false,
             });
             Some(LedgerEntry {
                 id: info.id.clone(),
@@ -685,6 +695,7 @@ pub(crate) fn snapshot(state: &AppState) -> (Vec<LedgerEntry>, HashMap<String, S
                     model: c.model.clone(),
                     carryover: carries.get(&c.id).cloned(),
                     lineage: record.map(|r| r.lineage.clone()).unwrap_or_default(),
+                    asleep: c.asleep,
                 }),
             })
         })
@@ -1460,6 +1471,7 @@ mod tests {
                 model: None,
                 carryover: None,
                 lineage: Default::default(),
+                asleep: false,
             }),
             ..shell_entry()
         }
@@ -1728,6 +1740,7 @@ mod tests {
             rank: Some(3),
             proposed: true,
         };
+        chat.agent.as_mut().unwrap().asleep = true;
         chat.agent.as_mut().unwrap().carryover = Some(chimaera_agent::Carryover {
             remote_control: true,
             ultracode: true,
@@ -1808,6 +1821,11 @@ mod tests {
             .sessions
             .iter()
             .all(|e| e.agent.as_ref().unwrap().carryover.is_none()));
+        // Nor does it say the chat was asleep.
+        assert!(old
+            .sessions
+            .iter()
+            .all(|e| !e.agent.as_ref().unwrap().asleep));
 
         // Unchanged snapshots skip the write (mtime stays put).
         let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();

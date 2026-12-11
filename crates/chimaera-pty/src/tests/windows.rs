@@ -292,6 +292,85 @@ async fn ctrl_c_helper() {
     println!("\n{CTRL_C_DONE}");
 }
 
+/// Set on the copy of this test binary that runs [`env_helper`].
+const ENV_HELPER_ENV: &str = "CHIMAERA_TEST_PTY_ENV_HELPER";
+/// A variable only the helper daemon's own environment holds.
+const DAEMON_ONLY_ENV: &str = "CHIMAERA_TEST_PTY_DAEMON_ONLY";
+/// What [`env_helper`] prints once its terminal's environment was checked.
+const ENV_DONE: &str = "env-helper: checked";
+
+/// A terminal's environment is the daemon's, not the registry's laid over
+/// it: `PROCESSOR_IDENTIFIER`, which Windows keeps in
+/// `HKLM\…\Session Manager\Environment`, taken out of the daemon's
+/// environment does not come back in its terminal, and a variable only the
+/// daemon holds is there. The daemon is a copy of this test binary
+/// ([`env_helper`]) started without the variable, so nothing in the
+/// registry or this process's environment is changed.
+#[tokio::test]
+async fn a_terminal_gets_the_daemons_environment_not_the_registrys() {
+    let exe = std::env::current_exe().expect("test binary");
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "tests::windows::env_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(ENV_HELPER_ENV, "1")
+            .env(DAEMON_ONLY_ENV, "daemon-value")
+            .env_remove("PROCESSOR_IDENTIFIER")
+            .stdin(std::process::Stdio::null())
+            .output()
+    })
+    .await
+    .expect("run the helper")
+    .expect("start the helper");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.contains(ENV_DONE),
+        "the helper ran nothing: {stdout}"
+    );
+}
+
+/// The daemon [`a_terminal_gets_the_daemons_environment_not_the_registrys`]
+/// starts; a no-op unless [`ENV_HELPER_ENV`] is set.
+#[tokio::test]
+#[ignore = "a fixture a_terminal_gets_the_daemons_environment_not_the_registrys starts"]
+async fn env_helper() {
+    if std::env::var_os(ENV_HELPER_ENV).is_none() {
+        return;
+    }
+    assert!(std::env::var_os("PROCESSOR_IDENTIFIER").is_none());
+    let (mgr, id) = mgr_spawn(opts(Some(vec![
+        "cmd.exe".to_string(),
+        "/d".to_string(),
+        "/c".to_string(),
+        format!("echo id=[%PROCESSOR_IDENTIFIER%] own=[%{DAEMON_ONLY_ENV}%]"),
+    ])));
+    wait_gone(&mgr, &id).await;
+    let words = mgr.last_words(&id).expect("last words remembered");
+    let term = replay_snapshot(&words.snapshot, words.info.cols, words.info.rows);
+    // cmd.exe leaves an undefined `%NAME%` as typed.
+    let text = visible_text(&term).join("\n");
+    assert!(
+        text.contains("id=[%PROCESSOR_IDENTIFIER%]"),
+        "the registry's value reached the terminal: {text:?}"
+    );
+    assert!(
+        text.contains("own=[daemon-value]"),
+        "the daemon's variable is missing: {text:?}"
+    );
+    // libtest may already have written `test … ... ` on this line.
+    println!("\n{ENV_DONE}");
+}
+
 /// The PowerShell integration's marks survive ConPTY: the prompt reads as
 /// ready, a typed command lands in the journal with its command line and
 /// native exit code, and an agent exec runs in integrated mode.

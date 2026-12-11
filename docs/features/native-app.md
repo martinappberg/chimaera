@@ -685,7 +685,10 @@ beta landing), `notify/toast_identity.rs` (the AppUserModelID), `chimaera_core::
 - **Key behaviors.**
   - *The frame.* The window is undecorated with a shadow (tao keeps the resize border and the
     rounded corners and shadow through DWM; maximize fits the work area and leaves an auto-hidden
-    taskbar's edge free). The row's free space is a real caption: CSS `-webkit-app-region: drag`,
+    taskbar's edge free). Full screen covers the whole monitor, entered from a maximized window too:
+    tao keeps a full-screen window maximized and would fit it to the work area, so the window's own
+    subclass (`title_bar.rs` `full_screen`) answers its size calculation while it has no caption
+    style. The row's free space is a real caption: CSS `-webkit-app-region: drag`,
     which WebView2 turns into `HTCAPTION`, so drag, snap, double-click and the system menu are the
     OS's own. Anything that acts (tabs, buttons, fields) is `no-drag`; the gaps between controls stay
     caption. Every pane's tab bar in the row and the rail's header keep at least 40 px of caption
@@ -748,7 +751,9 @@ beta landing), `notify/toast_identity.rs` (the AppUserModelID), `chimaera_core::
     actions menu, rather than slide under the buttons; Home's narrow layout starts below the row); a tab drag starts on a
     tab, not the bar's free space (that is the caption now), and the pane menu is on Pane actions
     there. kai attached as the side pane holds the corner instead, starting below the row with a
-    caption band above it; kai's floating card stays below the row. Focus mode and a
+    caption band above it; laid over the panes in a narrow window it holds no corner (the
+    top-right pane keeps the buttons' room and the row's tab strips stay in reach), and kai's
+    floating card stays below the row. Focus mode and a
     detached window promote the strip into the row, as on macOS.
   - *The inactive look.* An unfocused window dims the glyphs and the mark, as Windows draws them.
   - *Every window, however it opened.* The row is the page's and the frame is set in

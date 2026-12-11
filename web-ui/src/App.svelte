@@ -76,6 +76,7 @@
   // never in the always-loaded entry bundle.
   import type AssistantSurface from "./lib/assistant/Assistant.svelte";
   import type AssistantSidePanel from "./lib/assistant/AssistantPanel.svelte";
+  import { mastermindPanel, panelOverlays } from "./lib/dashboard/mastermindPanelState.svelte";
   import {
     assistantUi,
     setAssistantAvailable,
@@ -1368,12 +1369,18 @@
       activeWsId !== null &&
       !detachedWindow,
   );
+  /** kai beside the panes, not over them: a narrow window overlays it, and
+   *  the panes then still reach the window's right edge. */
+  const chiBeside = $derived(
+    chiDocked && !panelOverlays(bodyWidth, mastermindPanel.dragWidth ?? mastermindPanel.width),
+  );
   /** The Windows title bar row: the top panes whose tab strips are in it
-   *  (none while the focus strip is the row). The docked kai pane holds the
-   *  corner under the window buttons and reserves its own top for them. */
+   *  (none while the focus strip is the row). kai docked beside the panes
+   *  holds the corner under the window buttons and reserves its own top for
+   *  them; overlaid, it starts below the row and the corner stays a pane's. */
   const titleBarSet = $derived.by(() => {
     if (!windowsShell || !layoutReady || activeWsId === null || layout.focusMode) return null;
-    return titleBarPanes(zoomedPane ?? layout.root, chiDocked);
+    return titleBarPanes(zoomedPane ?? layout.root, chiBeside);
   });
   const chiAttention = $derived(
     mmSession !== null && mmSession.alive && (needsAttention(mmSession) || isUnread(mmSession.id)),
@@ -8844,6 +8851,18 @@
   /* Its resize edge starts with its card, so the band stays all caption. */
   .windows-title-bar .body.title-row :global(.chipanel > .resize) {
     top: var(--title-bar-height);
+  }
+
+  /* Over the panes (a narrow window) it holds no corner: it starts below the
+     row, whose tab strips and reserved corner stay the panes' to use. */
+  .windows-title-bar .body.title-row :global(.chipanel.overlay) {
+    top: var(--title-bar-height);
+    padding-top: 0;
+    -webkit-app-region: no-drag;
+  }
+
+  .windows-title-bar .body.title-row :global(.chipanel.overlay > .resize) {
+    top: 0;
   }
 
   .windows-title-bar .strip {

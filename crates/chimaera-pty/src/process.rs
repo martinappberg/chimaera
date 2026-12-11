@@ -304,10 +304,11 @@ impl PtyInput {
 
 /// `command` as portable-pty's builder: program, arguments, working
 /// directory, and each environment change (a removal included) on top of
-/// the inherited environment. `get_envs` reports changes only, never an
-/// `env_clear()`: a cleared command gets the daemon's full environment here.
+/// the daemon's environment (`console::pty_command`). `get_envs` reports
+/// changes only, never an `env_clear()`: a cleared command gets the
+/// daemon's full environment here.
 fn builder(command: &std::process::Command) -> CommandBuilder {
-    let mut cmd = CommandBuilder::new(command.get_program());
+    let mut cmd = crate::console::pty_command(command.get_program());
     cmd.args(command.get_args());
     if let Some(cwd) = command.get_current_dir() {
         cmd.cwd(cwd);
