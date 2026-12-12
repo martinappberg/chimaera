@@ -28,6 +28,15 @@
 //! a shell. `exit` in a dot-sourced script leaves that script only, so it
 //! ends the prelude there and what ran before it applies.
 //!
+//! **A Group Policy that allows only signed scripts is respected.** The
+//! capture's script is Chimaera's own unsigned text, sent as an encoded
+//! command no policy governs, so where the managed policy for the shell is
+//! `AllSigned` or `Restricted` (`chimaera_core::win::powershell_policy_refuses`,
+//! read from the registry) no prelude file is written ([`refused_here`])
+//! and no capture runs: sessions, probes and plugin jobs start as with no
+//! prelude, the warning is logged once, and Settings → Environment says why
+//! ([`not_run_reason`]).
+//!
 //! **The user's profile runs first**, as a Unix prelude runs after the rc
 //! files: the PowerShell profiles a terminal of this shell loads
 //! (`$PROFILE`'s four, all users then current user), dot-sourced in that
@@ -511,6 +520,9 @@ enum Failure {
     Stopped(Option<i32>),
     /// The daemon is stopping (`end_all`): not started, or ended mid-run.
     DaemonStopping,
+    /// A Group Policy allows only signed scripts in this PowerShell: not
+    /// started (`policy_refuses`). Its words are what Settings shows.
+    PolicyRefuses,
 }
 
 impl std::fmt::Display for Failure {
@@ -526,6 +538,10 @@ impl std::fmt::Display for Failure {
             Self::Stopped(Some(code)) => write!(f, "it stopped early (exit code {code})"),
             Self::Stopped(None) => f.write_str("it stopped early"),
             Self::DaemonStopping => f.write_str("the daemon is stopping"),
+            Self::PolicyRefuses => f.write_str(
+                "This computer's PowerShell policy allows only signed scripts, so the \
+                 environment setup was not run.",
+            ),
         }
     }
 }
@@ -569,7 +585,8 @@ fn capture_blocking(
         "-NoProfile",
         "-NonInteractive",
         // This process only: the default policy on client Windows refuses
-        // every script file. A policy pinned by Group Policy still wins.
+        // every script file. A Group Policy outranks it; where that one
+        // refuses unsigned scripts no capture starts (`policy_refuses`).
         "-ExecutionPolicy",
         "Bypass",
         "-EncodedCommand",
@@ -1023,11 +1040,29 @@ static CAPTURES: LazyLock<Arc<Captures>> = LazyLock::new(Arc::default);
 /// folder, shared by every spawn that asks meanwhile). None when the file is
 /// gone or the capture failed — the spawn then starts without the prelude,
 /// as a failed prelude file write does on Unix.
+/// Not run at all where a managed policy refuses unsigned scripts
+/// (`policy_refuses`): the spawn starts without it, nothing is kept, so
+/// nothing is retried on a timer, and the warning is logged once.
 #[cfg(windows)]
 pub(crate) async fn captured(prelude: &Path, cwd: &Path) -> Option<Arc<PreludeEnv>> {
+    captured_with(prelude, cwd, policy_refuses).await
+}
+
+/// [`captured`] with the policy's answer for a shell given (tests force it).
+#[cfg(windows)]
+async fn captured_with(
+    prelude: &Path,
+    cwd: &Path,
+    refuses: fn(&str) -> bool,
+) -> Option<Arc<PreludeEnv>> {
     let path = prelude.to_path_buf();
     let (shell, text, inputs) = tokio::task::spawn_blocking(move || {
         let shell = powershell()?;
+        if refuses(&shell) {
+            note_refused(true);
+            return None;
+        }
+        note_refused(false);
         let text = read_capped(&path)?;
         let inputs = capture_inputs(&shell);
         Some((shell, text, inputs))
@@ -1069,6 +1104,52 @@ pub(crate) async fn captured(prelude: &Path, cwd: &Path) -> Option<Arc<PreludeEn
             Ok(found.env)
         })
         .await
+}
+
+/// Whether the managed (Group Policy) execution policy refuses unsigned
+/// scripts for `shell`. The capture's script is Chimaera's own unsigned
+/// text, sent as an encoded command no policy governs: running it there
+/// would step around the administrator's policy, so it is not run.
+/// Blocking: registry reads, no process.
+#[cfg(windows)]
+fn policy_refuses(shell: &str) -> bool {
+    chimaera_core::win::powershell_policy_refuses(shell)
+}
+
+/// Whether the last look found the policy refusing: the warning is logged
+/// when that starts, not at every spawn.
+static REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn note_refused(refused: bool) {
+    if REFUSED.swap(refused, Ordering::AcqRel) != refused && refused {
+        tracing::warn!(
+            reason = %Failure::PolicyRefuses,
+            "the environment prelude did not apply; sessions start without it"
+        );
+    }
+}
+
+/// Whether the PowerShell a prelude would run in is refused unsigned
+/// scripts by a managed policy now: then no prelude file is written at all
+/// (`environment::write_prelude`), so terminals, agents, probes and plugin
+/// jobs all start as with no prelude rather than as with a failed one (a
+/// probe or a job treats a failed capture as an error). Logged once when
+/// it starts. Always false off Windows. Blocking: registry reads.
+pub(crate) fn refused_here() -> bool {
+    #[cfg(windows)]
+    if let Some(shell) = powershell() {
+        let refused = policy_refuses(&shell);
+        note_refused(refused);
+        return refused;
+    }
+    false
+}
+
+/// Why no prelude runs on this host, when that is a standing fact rather
+/// than one run's failure: Settings → Environment shows it. None when
+/// preludes run (or this is not Windows). Blocking: registry reads.
+pub(crate) fn not_run_reason() -> Option<String> {
+    refused_here().then(|| Failure::PolicyRefuses.to_string())
 }
 
 /// The user asked to look again (Extensions' re-check): the next spawn runs
@@ -1651,6 +1732,37 @@ mod tests {
             .path
             .as_deref()
             .is_some_and(|p| p.starts_with(r"C:\prelude-bin;")));
+    }
+
+    /// Where a Group Policy allows only signed scripts, no PowerShell
+    /// starts for the prelude: the spawn gets nothing from it at once (no
+    /// budget spent, nothing kept to retry), and the reason reads as
+    /// Settings shows it. Where the policy lets it, the same prelude runs.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_refusing_managed_policy_runs_no_prelude() {
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-prelude-refused-{}",
+            std::process::id()
+        ));
+        let prelude = prelude_file(&dir, "$env:REFUSED_TEST = 'ran'\n");
+        let started = Instant::now();
+        assert!(captured_with(&prelude, &dir, |_| true).await.is_none());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // Nothing was kept: a second spawn asks the policy again, and
+        // still starts no PowerShell.
+        assert!(captured_with(&prelude, &dir, |_| true).await.is_none());
+        assert!(
+            Failure::PolicyRefuses
+                .to_string()
+                .starts_with("This computer's PowerShell policy allows only signed scripts"),
+            "{}",
+            Failure::PolicyRefuses
+        );
+        let ran = captured_with(&prelude, &dir, |_| false)
+            .await
+            .expect("captured");
+        assert_eq!(ran.vars, pairs(&[("REFUSED_TEST", "ran")]));
     }
 
     /// A prelude that throws applies nothing of its own; one that prints

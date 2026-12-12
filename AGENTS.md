@@ -89,6 +89,7 @@ node scripts/change-impact.mjs     # feature pages + area maps this diff (origin
 node scripts/check-dependency-direction.mjs # crate edges (core depends on nothing internal, server never on app) + shared/ and net/ UI imports against scripts/dependency-direction-exceptions.json
 node scripts/check-test-temp.mjs   # no hand-built `temp_dir().join(..)` / `prefix("chimaera-` paths in Rust; tests use `test_support::temp_path`; a deliberate use says `temp-ok: <reason>`
 node scripts/check-spawn-flags.mjs # every Windows creation_flags(...) keeps CREATE_NO_WINDOW (or TREE_/DETACHED_CREATION_FLAGS); a deliberate console says `console-ok: <reason>`
+node scripts/check-unix-only-tests.mjs # a test module gated to Unix says why (`unix-only: <reason>`): Windows CI never runs it
 scripts/worktree-gc                # which worktrees are idle + what cleanup frees (dry run)
 bash scripts/worktree-gc.test.sh   # worktree-gc's rules on a throwaway repo; skips real-process cases where ps is denied
 ```

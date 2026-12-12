@@ -246,7 +246,10 @@ selection references (see [terminals.md](terminals.md)): a path dropped on a ter
   leading `-` goes, and a stem of nothing but separators becomes `upload` (`???.png` →
   `upload.png`, never a dotfile), and a Windows device name gets `upload-` in front (`con.png` →
   `upload-con.png`, `nul.txt`, `com1.log`: on Windows 10 such a file is the device, so its bytes
-  would go there). The cases live in one fixture both sides test
+  would go there). The device is named by what stands before the first dot, spaces at its end
+  dropped (`con .md`, `nul.tar.gz`), with `COM0`–`COM9`, `LPT0`–`LPT9` and their superscript
+  digits, `CONIN$` and `CONOUT$` (`upload::windows_device_stem`; the web UI's twin is
+  `shared/fsNames.ts` `windowsDeviceStem`). The cases live in one fixture both sides test
   (`web-ui/src/lib/net/uploadNames.fixture.json`: the Rust test pins the rename, the Vitest suite
   reads each result back through `extractFileRefs` and a pinned copy of claude's extractor). A
   taken name dedupes with a short random prefix instead of clobbering. Uploads land

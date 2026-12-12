@@ -11,6 +11,7 @@
   import type { Snippet } from "svelte";
   import { type FileChunk } from "./files";
   import { basename } from "../shared/paths";
+  import { avoidDeviceName } from "../shared/fsNames";
   import { MERMAID_MAX_SOURCE, MermaidError, renderMermaid } from "../shared/mermaid";
   import { activeTheme } from "../settings/store.svelte";
   import Spinner from "./Spinner.svelte";
@@ -126,7 +127,7 @@
   function exportSvg(): void {
     const doc = svgDocument();
     if (doc === null) return;
-    save(new Blob([doc], { type: "image/svg+xml" }), `${stem()}.svg`);
+    save(new Blob([doc], { type: "image/svg+xml" }), avoidDeviceName(`${stem()}.svg`, "-diagram"));
   }
 
   /** Rasterize through an <img> (the SVG never runs anything there) onto a
@@ -151,7 +152,7 @@
       ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
       const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
       if (blob === null) throw new Error("no image");
-      save(blob, `${stem()}.png`);
+      save(blob, avoidDeviceName(`${stem()}.png`, "-diagram"));
     } catch {
       // A diagram with HTML labels taints the canvas in some engines.
       note("PNG export isn't available for this diagram — export SVG instead");

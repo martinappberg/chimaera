@@ -33,15 +33,6 @@ pub(crate) struct MenuState {
     settings: MenuItem<Wry>,
 }
 
-/// Reload Window's chord. Off macOS, Ctrl+R is the shell's reverse history
-/// search (the terminal owns bare Ctrl) and Ctrl+Shift+R is the pinned
-/// reference chord, so it takes F5, the platform's reload key. Mirrored in
-/// web-ui's keys.ts `APP_MENU`.
-#[cfg(target_os = "macos")]
-const RELOAD_WINDOW_CHORD: &str = "CmdOrCtrl+R";
-#[cfg(all(not(target_os = "macos"), not(windows)))]
-const RELOAD_WINDOW_CHORD: &str = "F5";
-
 /// Reload Window runs in the page, not as a webview reload: the page's gate
 /// holds it while unsaved edits or unsent chat drafts would be lost (a native
 /// reload skips beforeunload, which wry never prompts for), and the window's
@@ -154,12 +145,17 @@ fn install_menu_bar(app: &App) -> tauri::Result<()> {
         .item(&PredefinedMenuItem::select_all(handle, None)?)
         .build()?;
 
+    // Reload Window's native accelerator is macOS's only (mirrored in web-ui's
+    // keys.ts `APP_MENU`). On Linux its key is F5 (Ctrl+R is the shell's
+    // reverse history search, Ctrl+Shift+R the pinned reference chord) and
+    // the page runs it (keys.ts `windowKey`): a GTK accelerator would take
+    // the key before the web view sees it, and a focused terminal keeps bare
+    // F5 for its program.
+    let reload = MenuItemBuilder::with_id("reload-window", "Reload Window");
+    #[cfg(target_os = "macos")]
+    let reload = reload.accelerator("CmdOrCtrl+R");
     let view = SubmenuBuilder::new(handle, "View")
-        .item(
-            &MenuItemBuilder::with_id("reload-window", "Reload Window")
-                .accelerator(RELOAD_WINDOW_CHORD)
-                .build(handle)?,
-        )
+        .item(&reload.build(handle)?)
         .separator()
         .item(&PredefinedMenuItem::fullscreen(handle, None)?)
         .build()?;

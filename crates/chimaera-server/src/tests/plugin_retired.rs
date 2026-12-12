@@ -28,8 +28,17 @@ fn plant_agent_notes(root: &std::path::Path) {
         local_build(&v, &toml, &v1_wasm(), Some(&sums_of(&v1_wasm(), &toml)));
         std::fs::write(v.join("source-github"), REPO).unwrap();
     }
-    std::os::unix::fs::symlink("0.1.4", dir.join("current")).unwrap();
-    std::os::unix::fs::symlink("0.1.3", dir.join("previous")).unwrap();
+    point(&dir, "current", "0.1.4");
+    point(&dir, "previous", "0.1.3");
+}
+
+/// A version link as the daemon writes one (`plugins::installed`): a
+/// symlink on Unix, a pointer file holding the version name on Windows.
+fn point(dir: &std::path::Path, name: &str, version: &str) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(version, dir.join(name)).unwrap();
+    #[cfg(windows)]
+    std::fs::write(dir.join(name), version).unwrap();
 }
 
 async fn card(state: &Arc<AppState>, ws: &str, id: &str) -> Value {

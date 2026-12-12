@@ -99,9 +99,15 @@ pub(super) fn windows_name_error(name: &str) -> Option<String> {
 /// The device a name stands for on Windows (`CON` for `con.png`), or `None`.
 /// Device names are reserved with any extension (`nul.txt` is NUL; Windows
 /// 10 writes such a file's bytes to the device), the superscript-digit ports
-/// included.
+/// included. Spaces between the name and the first dot do not save it
+/// (`con .md` is CON), as `shared/fsNames.ts` also has it.
 fn windows_device_stem(name: &str) -> Option<String> {
-    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
     let numbered = |prefix: &str| {
         stem.strip_prefix(prefix).is_some_and(|rest| {
             let mut chars = rest.chars();

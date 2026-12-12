@@ -8,14 +8,39 @@
 import { isWindowsHost } from "./paths";
 
 const WINDOWS_RESERVED_CHAR_RE = /[\\:*?"<>|]/;
-// Device names are reserved with any extension (`nul.txt` is still NUL).
-const WINDOWS_DEVICE_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+
+// The names Windows opens as a device. `crates/chimaera-server/src/upload.rs`
+// (`windows_device_stem`) holds the same list: keep the two in step. The
+// superscript digits are ports too; /i folds ASCII only (`ı` is not `i`).
+const WINDOWS_DEVICE_RE = /^(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]|conin\$|conout\$)$/i;
+
+/**
+ * The device a file or folder name stands for on Windows, or null. Windows
+ * reads the part before the FIRST dot, ignoring trailing spaces, whatever
+ * follows: `nul.tar.zip` is still NUL. Returned as written, trimmed.
+ */
+export function windowsDeviceStem(name: string): string | null {
+  const stem = name.split(".")[0].replace(/ +$/, "");
+  return WINDOWS_DEVICE_RE.test(stem) ? stem : null;
+}
+
+/**
+ * `name` made safe to create on Windows: a reserved device stem gets
+ * `suffix` before the first dot (`nul.tar.zip` → `nul-document.tar.zip`);
+ * any other name comes back unchanged.
+ */
+export function avoidDeviceName(name: string, suffix: string): string {
+  const stem = windowsDeviceStem(name);
+  if (stem === null) return name;
+  return `${stem}${suffix}${name.slice(name.split(".")[0].length)}`;
+}
 
 /** Windows' extra rules for one path segment, or null when it is allowed. */
 function windowsSegmentError(segment: string): string | null {
   if (WINDOWS_RESERVED_CHAR_RE.test(segment)) return 'name cannot contain \\ : * ? " < > |';
   if (/[. ]$/.test(segment)) return "name cannot end with a dot or space";
-  if (WINDOWS_DEVICE_RE.test(segment)) return `“${segment}” is a reserved name on Windows`;
+  const device = windowsDeviceStem(segment);
+  if (device !== null) return `“${device}” is a reserved name on Windows`;
   return null;
 }
 

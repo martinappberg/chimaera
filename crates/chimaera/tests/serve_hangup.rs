@@ -1,4 +1,5 @@
-//! Unix: a `chimaera serve` whose terminal goes away (SIGHUP) stops the way
+//! Unix only: SIGHUP is a Unix signal (a Windows daemon is stopped in-band).
+//! A `chimaera serve` whose terminal goes away (SIGHUP) stops the way
 //! SIGTERM stops it: exit 0 with its manifest removed, which only the graceful
 //! stop does (a killed daemon leaves it behind). A daemon that started with
 //! SIGHUP ignored (`--daemonize`, `nohup`) keeps ignoring it.

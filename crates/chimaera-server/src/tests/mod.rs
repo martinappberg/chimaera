@@ -1,6 +1,4 @@
 mod agent_browser;
-// Every agent-probe test drives sh stand-ins for the agent CLIs.
-#[cfg(unix)]
 mod agent_probe;
 mod agent_view;
 mod agents;
@@ -36,7 +34,6 @@ mod plugin_offers;
 mod plugin_package;
 mod plugin_packs;
 mod plugin_platform;
-#[cfg(unix)]
 mod plugin_retired;
 mod plugin_status;
 mod plugin_trust;

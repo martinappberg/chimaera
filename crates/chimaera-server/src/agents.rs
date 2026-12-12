@@ -235,24 +235,63 @@ fn agents_runtime_dir(runtime: &std::path::Path) -> PathBuf {
 /// or `$XDG_RUNTIME_DIR/chimaera` pointing elsewhere) is followed once, and
 /// its target held to the same rules; a link another user made is refused,
 /// since only its owner could have put it there. Returns the `agents/` folder.
+///
+/// The error's own message (outermost context) is what the person reads
+/// where the agent failed to start (the session-create reply sends
+/// `to_string()`, which drops the chain), so it says the folder, what went
+/// wrong and what to do ([`not_private_message`]).
 pub(crate) fn ensure_agents_dir(runtime: &std::path::Path) -> anyhow::Result<PathBuf> {
     let agents = agents_runtime_dir(runtime);
     for dir in [runtime, agents.as_path()] {
+        // Unix: this is the privacy check (mode 0700, owned by this user).
+        #[cfg(unix)]
+        private_dir(dir).map_err(|e| anyhow::anyhow!(not_private_message(dir, &e.to_string())))?;
+        // Windows: it only makes the folder; `owner_only` makes it private.
+        #[cfg(windows)]
         private_dir(dir).with_context(|| {
             format!(
-                "refusing to write agent session files under {}",
+                "Chimaera could not make the folder for agent session files, {}",
                 dir.display()
             )
         })?;
     }
     #[cfg(windows)]
-    owner_only::protect(&agents).with_context(|| {
-        format!(
-            "refusing to write agent session files under {}: it can't be made private to this user",
-            agents.display()
-        )
-    })?;
+    owner_only::protect(&agents).map_err(|refused| agents_dir_refusal(&agents, refused))?;
     Ok(agents)
+}
+
+/// Windows: the error for an `agents/` folder `owner_only` could not make
+/// private, the cause kept as its source.
+#[cfg(windows)]
+fn agents_dir_refusal(agents: &std::path::Path, refused: owner_only::Refused) -> anyhow::Error {
+    let problem = match &refused {
+        owner_only::Refused::NoPermissions(fs) => {
+            format!("This drive cannot do that: it keeps no file permissions ({fs}, not NTFS)")
+        }
+        owner_only::Refused::Denied(_) => "Windows refused to change who can read it \
+             (access denied), as it does on a network share or in a folder another \
+             account owns"
+            .to_string(),
+        owner_only::Refused::Failed(e) => format!("Windows could not make it private ({e})"),
+    };
+    anyhow::Error::new(refused).context(not_private_message(agents, &problem))
+}
+
+/// What a person reads when `dir`, the folder that holds agent session
+/// keys, can't be made private: the folder, `problem`, and the remedy.
+/// `CHIMAERA_RUNTIME_DIR` (`chimaera_core::runtime_dir`) moves the runtime
+/// folder; the daemon reads it at start.
+fn not_private_message(dir: &std::path::Path, problem: &str) -> String {
+    let remedy = if cfg!(windows) {
+        "Set CHIMAERA_RUNTIME_DIR to a folder on an NTFS drive of this computer"
+    } else {
+        "Set CHIMAERA_RUNTIME_DIR to a folder of your own that only you can open"
+    };
+    format!(
+        "Chimaera keeps each agent session's key in {}, and that folder must be readable \
+         only by you. {problem}. {remedy}, then start chimaera again.",
+        dir.display()
+    )
 }
 
 #[cfg(windows)]
@@ -2400,15 +2439,18 @@ mod tests {
             (0o700, 0o700)
         );
 
-        // One that is not a folder is refused with the reason, and nothing
+        // One that is not a folder is refused with the reason and the
+        // remedy in the error's own message (what the UI shows), and nothing
         // is written.
         let rt = run_dir();
         std::fs::create_dir_all(&rt).unwrap();
         std::fs::write(outside.join("file"), "").unwrap();
         std::os::unix::fs::symlink(outside.join("file"), rt.join("agents")).unwrap();
-        let refused = format!("{:#}", ensure_agents_dir(&rt).unwrap_err());
+        let refused = ensure_agents_dir(&rt).unwrap_err().to_string();
         assert!(
-            refused.contains("refusing") && refused.contains("not a directory"),
+            refused.contains(&rt.join("agents").display().to_string())
+                && refused.contains("not a directory")
+                && refused.contains("CHIMAERA_RUNTIME_DIR"),
             "{refused}"
         );
         assert!(write_header_file(&rt, "s-1", "k").is_err());

@@ -450,6 +450,10 @@ fn windows_names_follow_the_create_inputs_rules() {
         "com¹.txt",
         "CONIN$",
         "conout$.txt",
+        "COM0",
+        "lpt³.txt",
+        "con .md",
+        "nul  .tar.gz",
     ] {
         assert!(upload::windows_name_error(bad).is_some(), "{bad}");
     }

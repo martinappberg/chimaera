@@ -38,6 +38,16 @@
 //! - **Activation** is `activation::point`, last, after everything is on
 //!   disk. Windows differences (the pointer file, a folder per install) are
 //!   that module's.
+//! - **An automatic update** (`Ctx::expected`, from
+//!   `agent_updates::after_launch` through `agent_setup::auto_update`)
+//!   installs exactly the release its background check saw: a vendor release
+//!   that moved since fails the install where the version is read
+//!   ([`check_release`]), and the staged build must report that version
+//!   itself before anything is activated ([`check_candidate`]). Each pointer
+//!   it moves first keeps what it named as `bin/.<name>.previous`
+//!   (`activation::remember_previous`), whose package `runtime_retention`
+//!   keeps, so a person can go back by setting that build's path. A person's
+//!   install has no expected version and keeps no previous.
 //!
 //! What differs from the scripts on Unix, on purpose: an archive's files
 //! land 0755 or 0644 (the unpacker's rule) with the time of the install,
@@ -340,6 +350,11 @@ pub(crate) struct Ctx {
     pub(crate) scratch: Option<PathBuf>,
     /// One artifact's ceiling: [`ARTIFACT_MAX`] outside tests.
     pub(crate) artifact_max: u64,
+    /// An automatic update's release, as its background check read it:
+    /// [`check_release`] and [`check_candidate`] hold the install to it,
+    /// and each pointer it moves remembers its previous target. `None` for
+    /// a person's install.
+    pub(crate) expected: Option<String>,
 }
 
 impl Ctx {
@@ -409,6 +424,7 @@ async fn claude(ctx: &Ctx, scratch: &Scratch) -> Result<(), String> {
     if !dotted_version(version) {
         return Err(format!("unexpected version '{version}' from {base}/latest"));
     }
+    check_release(ctx, version)?;
     let manifest = fetch_text(ctx, &format!("{base}/{version}/manifest.json")).await?;
     let checksum = claude_checksum(&manifest, &platform)
         .ok_or_else(|| format!("no checksum for {platform} in the release manifest"))?;
@@ -423,7 +439,8 @@ async fn claude(ctx: &Ctx, scratch: &Scratch) -> Result<(), String> {
         ));
     }
     let package = single_binary_package(ctx, kind, version).await?;
-    place_binary(ctx, kind, &package, file).await?;
+    let placed = place_binary(ctx, kind, &package, file).await?;
+    check_candidate(ctx, kind, &placed).await?;
     activate(ctx, kind, &package).await?;
     ctx.say(format!(
         "installed claude -> {}",
@@ -498,6 +515,8 @@ async fn codex(ctx: &Ctx, scratch: &Scratch) -> Result<(), String> {
     if !plain_version(&version) {
         return Err("unexpected codex version string".into());
     }
+    // Read from the staged build itself: this is its candidate check too.
+    check_release(ctx, &version)?;
     // Every activation has its own tree, a same-version repair included: a
     // running session still opens companions relative to its own binary.
     let package = stamped(&version);
@@ -547,6 +566,7 @@ async fn agy(ctx: &Ctx, scratch: &Scratch) -> Result<(), String> {
     if !plain_version(&version) {
         return Err("unexpected version string in the release manifest".into());
     }
+    check_release(ctx, &version)?;
     if !hex_of(&sha, 128) {
         return Err("the release manifest's sha512 is not a sha512".into());
     }
@@ -585,6 +605,7 @@ async fn agy(ctx: &Ctx, scratch: &Scratch) -> Result<(), String> {
             .kill_on_drop(true);
         let _ = tokio::time::timeout(Duration::from_secs(10), xattr.status()).await;
     }
+    check_candidate(ctx, kind, &placed).await?;
     // Google distributes chat as a separate runtime. Its companion harness
     // stays beside the server, and it is activated only once the whole
     // package is there.
@@ -680,9 +701,15 @@ async fn agy_chat(ctx: &Ctx, scratch: &Scratch, package: &str) -> Result<(), Str
         activation::rename_settled(&from, &to).map_err(|e| e.to_string())
     })
     .await?;
-    let root = ctx.root.clone();
+    let (root, automatic) = (ctx.root.clone(), ctx.expected.is_some());
     let target = format!("../agy/{package}/chat/{release}/agy_acp_server.par");
-    blocking(move || activation::point(&root, "agy-acp", &target).map_err(|e| e.to_string())).await
+    blocking(move || {
+        if automatic {
+            activation::remember_previous(&root, "agy-acp", &target).map_err(|e| e.to_string())?;
+        }
+        activation::point(&root, "agy-acp", &target).map_err(|e| e.to_string())
+    })
+    .await
 }
 
 /// The release the official installer names, the whole package (a bundled
@@ -703,6 +730,7 @@ async fn cursor(ctx: &Ctx, scratch: &Scratch) -> Result<(), String> {
     if !dotted_version(version) {
         return Err("invalid Cursor CLI release version".into());
     }
+    check_release(ctx, version)?;
     let package_path = ctx.platform.cursor();
     let url = format!("{}/{version}/{package_path}", ctx.sources.cursor_downloads);
     let dir = ctx.agent_dir(kind);
@@ -731,7 +759,15 @@ async fn cursor(ctx: &Ctx, scratch: &Scratch) -> Result<(), String> {
     // opening the package's node and native modules by path.
     let package = stamped(version);
     let dest = dir.join(&package);
-    blocking(move || activation::rename_settled(&stage, &dest).map_err(|e| e.to_string())).await?;
+    let moved = dest.clone();
+    blocking(move || activation::rename_settled(&stage, &moved).map_err(|e| e.to_string())).await?;
+    if ctx.expected.is_some() {
+        let look = dest.clone();
+        let entry = blocking(move || Ok(activation::package_entry(kind, &look)))
+            .await?
+            .ok_or("the Cursor CLI package has no cursor-agent entrypoint")?;
+        check_candidate(ctx, kind, &dest.join(entry)).await?;
+    }
     activate(ctx, kind, &package).await?;
     ctx.say(format!(
         "installed the Cursor CLI -> {}",
@@ -823,6 +859,7 @@ async fn grok(ctx: &Ctx, scratch: &Scratch) -> Result<(), String> {
     if !dotted_version(version) {
         return Err("invalid Grok release version".into());
     }
+    check_release(ctx, version)?;
     if ctx.platform.musl {
         return Err("Grok requires glibc on Linux".into());
     }
@@ -840,7 +877,8 @@ async fn grok(ctx: &Ctx, scratch: &Scratch) -> Result<(), String> {
         fetch_file(ctx, &url, &file, Hash::None).await?;
     }
     let package = single_binary_package(ctx, kind, version).await?;
-    place_binary(ctx, kind, &package, file).await?;
+    let placed = place_binary(ctx, kind, &package, file).await?;
+    check_candidate(ctx, kind, &placed).await?;
     activate(ctx, kind, &package).await?;
     print_version(ctx, kind, version).await
 }
@@ -957,22 +995,73 @@ async fn place_binary(
 /// Point `bin/<agent>` at `package`'s entrypoint.
 async fn activate(ctx: &Ctx, kind: AgentKind, package: &str) -> Result<(), String> {
     ctx.stopped()?;
-    let (root, dir, package) = (
+    let (root, dir, package, automatic) = (
         ctx.root.clone(),
         ctx.agent_dir(kind).join(package),
         package.to_string(),
+        ctx.expected.is_some(),
     );
     blocking(move || {
         let entry = activation::package_entry(kind, &dir)
             .ok_or_else(|| format!("the {} package has no entrypoint", kind.product_name()))?;
-        activation::point(
-            &root,
-            kind.as_str(),
-            &activation::target(kind, &package, &entry),
-        )
-        .map_err(|e| format!("{}: {e}", root.join("bin").display()))
+        let target = activation::target(kind, &package, &entry);
+        let name = kind.as_str();
+        if automatic {
+            activation::remember_previous(&root, name, &target)
+                .map_err(|e| format!("{}: {e}", root.join("bin").display()))?;
+        }
+        activation::point(&root, name, &target)
+            .map_err(|e| format!("{}: {e}", root.join("bin").display()))
     })
     .await
+}
+
+/// The error of an automatic update whose release moved after its check.
+pub(crate) const RELEASE_CHANGED: &str = "release changed since the update check";
+
+/// An automatic update installs the release its check saw, or nothing: a
+/// vendor release that moved meanwhile is not silently activated in its
+/// place. Called where each install reads the version it is about to fetch
+/// (Codex: from the staged build itself).
+fn check_release(ctx: &Ctx, version: &str) -> Result<(), String> {
+    match &ctx.expected {
+        Some(expected) if expected != version => Err(format!(
+            "{RELEASE_CHANGED} (expected {expected}, the vendor now offers {version}); nothing was changed"
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The version a build reports: the first numeric word of the first line of
+/// its `--version`, as the catalog reads it (`agent_updates::bare_version`).
+fn reported_version(stdout: &str) -> Option<&str> {
+    stdout
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .and_then(crate::agent_updates::bare_version)
+}
+
+/// An automatic update's staged build must report the expected version
+/// before anything points at it. Its `--version` runs with the managed
+/// agent's updater pins (agy, Cursor), as every managed run does, and within
+/// the same bound as [`print_version`]; a build that does not answer in
+/// time is not one this update can vouch for.
+async fn check_candidate(ctx: &Ctx, kind: AgentKind, exe: &Path) -> Result<(), String> {
+    let Some(expected) = &ctx.expected else {
+        return Ok(());
+    };
+    let env: Vec<(String, String)> = super::managed_agent_env(kind, true).into_iter().collect();
+    let ran = run_program(ctx, exe, &["--version"], &env).await?;
+    let reported = reported_version(&ran.stdout).filter(|_| ran.success);
+    if reported == Some(expected.as_str()) {
+        return Ok(());
+    }
+    ctx.show(&ran);
+    Err(format!(
+        "the downloaded {} did not report the expected version {expected} ({}); nothing was activated",
+        kind.product_name(),
+        reported.map_or_else(|| "no version".to_string(), |v| format!("it reported {v}")),
+    ))
 }
 
 /// The scripts' last line: the installed version, through the pointer. A

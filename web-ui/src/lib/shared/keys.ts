@@ -544,9 +544,10 @@ export const APP_MENU = {
   newWindow: isMac ? "⇧⌘N" : isWindows ? "" : "Ctrl+Shift+N",
   // F5 off macOS: Ctrl+R is the shell's reverse history search (the terminal
   // owns bare Ctrl), and Ctrl+Shift+R is the pinned reference chord there.
+  // The page runs it (`windowKey`), except in a focused terminal.
   reloadWindow: isMac ? "⌘R" : "F5",
-  // Windows only: the page's menu shows it (macOS and Linux draw the native
-  // item with its own chord).
+  // Windows only: the page's menu shows it (macOS draws the native item with
+  // its own chord). Likewise left to a focused terminal.
   fullScreen: "F11",
 } as const;
 
@@ -558,6 +559,33 @@ export function isReloadWindowKey(e: KeyboardEvent): boolean {
 /** Bare F11 in the Windows app: Toggle Full Screen (APP_MENU). */
 export function isFullScreenKey(e: KeyboardEvent): boolean {
   return isWindows && e.key === "F11" && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey;
+}
+
+export type WindowKey = "reload-window" | "fullscreen";
+
+/**
+ * The window command a bare function key runs in the native app off macOS:
+ * F5 Reload Window, F11 (Windows) Toggle Full Screen. A focused terminal
+ * keeps both, as it keeps Ctrl+W/Ctrl+T (`menuChord`): `mc` and `htop` bind
+ * them. Both stay in the app menu, so the window can still be reloaded or
+ * made full screen from there. macOS chords carry a modifier and are the
+ * native menu's, never this.
+ */
+export function windowKey(e: KeyboardEvent, inTerminal: boolean): WindowKey | null {
+  if (inTerminal) return null;
+  if (isReloadWindowKey(e)) return "reload-window";
+  if (isFullScreenKey(e)) return "fullscreen";
+  return null;
+}
+
+/** Keyboard focus is in a terminal: xterm's helper textarea is its key sink. */
+export function isTerminalKeyTarget(t: EventTarget | null): boolean {
+  return (
+    typeof t === "object" &&
+    t !== null &&
+    "classList" in t &&
+    (t as Element).classList.contains("xterm-helper-textarea")
+  );
 }
 
 export type MenuChord = "close-view" | "new-terminal" | "new-agent" | "settings";

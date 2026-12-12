@@ -634,7 +634,9 @@ pub(crate) async fn uninstall_agent(
                     .with_context(|| format!("failed to remove {}", kind.as_str()))?;
             }
             remove_if_exists(&bin.join(kind.as_str()))?;
+            remove_if_exists(&bin.join(format!(".{}.previous", kind.as_str())))?;
             if kind == AgentKind::Antigravity {
+                remove_if_exists(&bin.join(".agy-acp.previous"))?;
                 remove_if_exists(&bin.join("agy-acp"))?;
             }
             activation::sweep_gone_root(root, Some(kind));
@@ -1252,7 +1254,8 @@ mod updater_tests {
     }
 }
 
-/// The managed installs and shims are POSIX programs these tests run.
+/// unix-only: the managed installs and shims are POSIX programs these tests
+/// run.
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;

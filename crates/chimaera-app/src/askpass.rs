@@ -1102,6 +1102,9 @@ mod portable_tests {
     }
 }
 
+// unix-only: the relay here is a Unix domain socket (its `sun_path` cap,
+// its private `/tmp` fallback, the exec shim); the TCP relay Windows uses
+// is tested in the module above, on every platform.
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;

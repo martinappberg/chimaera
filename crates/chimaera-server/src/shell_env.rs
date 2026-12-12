@@ -610,7 +610,8 @@ pub(crate) fn invalidate() {
     CACHE.invalidate();
 }
 
-// The captures drive sh stand-ins; Windows never captures (`ready`).
+// unix-only: the captures drive sh stand-ins; Windows never captures
+// (`ready`).
 #[cfg(all(test, unix))]
 #[path = "shell_env_tests.rs"]
 mod tests;

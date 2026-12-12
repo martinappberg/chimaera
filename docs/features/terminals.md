@@ -21,8 +21,18 @@ picks another. PowerShell gets shell integration
 PowerShell loads the user's profiles as usual, and the integration script then puts the shim dir
 back in front of PATH and loads the [Environment](environment.md#windows-powershell-preludes)
 prelude, as a Unix terminal does after the rc files. Both scripts are read as text and run as script
-blocks, which the execution policy does not gate, so a Group Policy `AllSigned` cannot leave a tab with
-no marks, shims or prelude (`-ExecutionPolicy Bypass` stays only for the user's own `$PROFILE`); a program stopped
+blocks, so the person's own execution policy never refuses them (`-ExecutionPolicy Bypass` is only for
+the user's own `$PROFILE`). When a Group Policy allows only signed PowerShell scripts (`AllSigned`, or
+`Restricted`), Chimaera respects it: a PowerShell terminal starts as a plain `powershell -NoLogo`
+(or `pwsh`), with no integration script, so it has no command marks or cwd reports from it, the shim
+dir stays where the spawn put it on PATH (a profile may move it), and no prelude runs
+([Environment](environment.md#windows-powershell-preludes) says why). The terminal row still says
+PowerShell, so Run buttons and dropped paths quote for it, and an agent's exec there uses the
+sentinel mode, as in cmd.exe. Settings → Terminal → Shell lists that PowerShell as "(no
+integration)". The policy is read from the registry (`chimaera_core::win::powershell_policy_refuses`:
+`HKLM`, then `HKCU`, `SOFTWARE\Policies\Microsoft\Windows\PowerShell` for Windows PowerShell and
+`…\PowerShellCore` for PowerShell 7) at each terminal's start, never by starting PowerShell; a
+person's own `Set-ExecutionPolicy` does not count. A program stopped
 with Ctrl+C reports exit 130 there, as in a POSIX shell, so it is not listed as a failed command;
 `cmd.exe` has no command marks and uses the sentinel exec mode, but its `PROMPT` starts with an
 OSC 7 (`$E]7;file://localhost/$P$E\`, ahead of the user's own `PROMPT` or the default `$P$G`),
@@ -362,6 +372,11 @@ official `@xterm/addon-search`; shared routing is described in
   on it runs glued to the command: Ctrl-U in a POSIX shell, End then Ctrl+Home on a Windows host
   (PSReadLine's Windows edit mode binds no Ctrl-U and would type it in; cmd.exe reads Ctrl+Home the
   same way; `runCommand.ts` `lineClear`). One chat's runs go one after another, in click order.
+- **Which shell.** The block's fence language travels with the run and is checked against the
+  receiving terminal's `shell_flavor` just before typing, not against the guess the button was
+  drawn with: a changed default shell or a busy terminal can put the run in a new terminal with
+  another shell. An incompatible pair types nothing and shows one message naming both
+  (`chat/runFit.ts`; the rule is on the [chat mode](chat-mode.md) page).
 - **Where it lives.** App's `runCommandFromPane` (the per-chat queue) / `runOnce` /
   `waitForPrompt`, through the pane controller's `runCommandFrom`; the text goes through
   `sendText`, else a one-shot `typeIntoDetachedSession`.

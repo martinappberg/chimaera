@@ -121,6 +121,7 @@
   import { copyLabel, copyPayload, decorateCopyTargets } from "../shared/copyDecor";
   import {
     decorateRunTargets,
+    fenceLanguage,
     isRunButton,
     runCommandKey,
     runPayload,
@@ -694,7 +695,8 @@
     const runBtn = target?.closest?.("button.md-run");
     if (runBtn instanceof HTMLElement && runCommand !== undefined && isRunButton(runBtn)) {
       const command = runPayload(runBtn);
-      if (command.length > 0) runCommand.run(command);
+      const pre = runBtn.closest("pre");
+      if (command.length > 0 && pre !== null) runCommand.run(command, fenceLanguage(pre));
       return;
     }
     const copyBtn = target?.closest?.("button.md-copy");

@@ -99,6 +99,7 @@ jobs:
       - run: node scripts/check-feature-registry.mjs
       - run: node scripts/check-dependency-direction.mjs
       - run: node scripts/check-spawn-flags.mjs
+      - run: node scripts/check-unix-only-tests.mjs
       - run: node scripts/check-test-temp.mjs
       - run: bash .claude/hooks/doc-drift.test.sh
       - run: node --test scripts/*.test.mjs
@@ -179,8 +180,9 @@ jobs:
   # own workspace, linted and tested here so -D warnings and the Command::new
   # rule bind it; app.yml's Windows leg still bundles it). The plugins/
   # workspace has no Windows code and is not built here. Then a live smoke of
-  # the real chimaera.exe -- start, authenticate, round-trip a PowerShell PTY, stop via
-  # the session-preserving /api/v1/stop and require the process to exit.
+  # the real chimaera.exe (scripts/smoke-windows.ps1): a PowerShell PTY round
+  # trip and its replay, a stop with the terminal open, a restart that
+  # restores it; each daemon run must exit with code 0.
   windows:
     needs: ui-build
     runs-on: windows-latest
@@ -221,38 +223,16 @@ jobs:
         working-directory: crates/chimaera-app
       - run: cargo test --no-fail-fast
         working-directory: crates/chimaera-app
+      # Two daemon runs: a terminal in a workspace whose path has spaces and
+      # non-ASCII letters, its output read back from a second connection's
+      # replay, a stop with that terminal still open, then a restart that must
+      # bring it back. Each run must exit with code 0 by itself.
       - name: Native daemon smoke
         shell: pwsh
         run: |
           cargo build -p chimaera
-          $env:CHIMAERA_HOME = Join-Path $env:RUNNER_TEMP 'chimaera-home'
-          $workspace = Join-Path $env:RUNNER_TEMP 'smoke-workspace'
-          New-Item -ItemType Directory -Force $env:CHIMAERA_HOME, $workspace | Out-Null
-          $daemon = Start-Process -FilePath (Resolve-Path target/debug/chimaera.exe) `
-            -ArgumentList 'serve' -PassThru -NoNewWindow `
-            -RedirectStandardOutput (Join-Path $env:RUNNER_TEMP 'daemon.out') `
-            -RedirectStandardError (Join-Path $env:RUNNER_TEMP 'daemon.err')
-          $manifest = Join-Path $env:CHIMAERA_HOME 'data/manifest.json'
-          $deadline = (Get-Date).AddSeconds(60)
-          while (-not (Test-Path $manifest)) {
-            if ($daemon.HasExited -or (Get-Date) -gt $deadline) {
-              Get-Content (Join-Path $env:RUNNER_TEMP 'daemon.err') -ErrorAction SilentlyContinue
-              throw 'daemon did not write its manifest'
-            }
-            Start-Sleep -Milliseconds 250
-          }
-          # --stop ends with POST /api/v1/stop; the process must then exit by itself.
-          node scripts/smoke-daemon.mjs $manifest $workspace --stop
-          if ($LASTEXITCODE -ne 0) {
-            $daemon.Kill()
-            Get-Content (Join-Path $env:RUNNER_TEMP 'daemon.err') -ErrorAction SilentlyContinue
-            throw 'smoke failed'
-          }
-          if (-not $daemon.WaitForExit(15000)) {
-            $daemon.Kill()
-            throw 'daemon still running 15 s after /api/v1/stop'
-          }
-          Write-Host "daemon exited with code $($daemon.ExitCode)"
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
+          ./scripts/smoke-windows.ps1 -Daemon target/debug/chimaera.exe -Scratch $env:RUNNER_TEMP
 
   musl:
     needs: ui-build

@@ -266,7 +266,7 @@ impl ProbeState {
     }
 
     /// Tests: every cached answer is `by` older (past [`CACHE_TTL`]: stale).
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) fn age_for_tests(&self, by: Duration) {
         for entry in crate::lock(&self.cache).values_mut() {
             entry.at = entry.at.checked_sub(by).unwrap_or(entry.at);
@@ -274,13 +274,13 @@ impl ProbeState {
     }
 
     /// Tests: probes running now.
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) fn flights_for_tests(&self) -> usize {
         crate::lock(&self.flights).len()
     }
 
     /// Tests: take every gate slot (a probe queued behind it waits).
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) async fn hold_gate_for_tests(&self) -> tokio::sync::SemaphorePermit<'_> {
         self.gate.0.acquire_many(GATE_WIDE).await.unwrap()
     }

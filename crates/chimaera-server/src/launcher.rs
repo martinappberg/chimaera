@@ -2687,6 +2687,8 @@ pub(crate) fn build_acp_chat_command(
     argv
 }
 
+// unix-only: the fixtures are `sh` scripts made executable by mode bits,
+// found through a login shell.
 #[cfg(all(test, unix))]
 #[path = "launcher_detection_tests.rs"]
 mod detection_tests;

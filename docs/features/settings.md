@@ -31,7 +31,9 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
   frame re-read the file, and a PUT installs at once; the daemon's own readers use the cache
   and never touch the disk. A change bumps a content generation that `/ws/events` diffs against. Daemon-consumed keys include
   `git.path`, `agents.*.path`, `agents.communication.*`, `agents.openItems.enabled`, `agents.threads.enabled`, `agents.threads.reportsWake`, `mastermind.enabled`, `notifications.*`,
-  `daemon.scrollbackLines`, `daemon.restoreSessions`, `agents.autoCompact` (Agent default, the
+  `daemon.scrollbackLines`, `daemon.restoreSessions`, `agents.autoUpdate` (on by default for
+  [managed agent launches](agents.md#managed-runtimes--install--update--theming-shims) when
+  `update.autoCheck` is on), `agents.autoCompact` (Agent default, the
   default, writes nothing, leaving the user's own Claude Code settings in charge; On / Off write
   `autoCompactEnabled` into each new Claude session's generated `--settings` file; a conversation's own
   pick wins over it), `agents.autoCompactAt` (Agent default writes nothing; 50–90% in 5s goes
@@ -155,7 +157,8 @@ The app update warns about fresh local shells and attached Slurm jobs. Connected
   over Home acts on the host whose daemon serves the window (this machine for local Home, the
   remote host for its own Home).
   Installation progress follows the daemon's retained setup result (the install runs inside the
-  daemon, never in a terminal), with bounded polling only while
+  daemon, never in a terminal, and the daemon checks the executable once it ends well), with
+  bounded polling only while
   Settings is visible. Re-checking and saving another row preserve unfinished path edits. The
   panel reads the catalog when it shows and again whenever the window regains focus while it is
   shown, so an agent installed in another terminal appears without Check for updates
@@ -164,6 +167,10 @@ The app update warns about fresh local shells and attached Slurm jobs. Connected
   managed. Cursor's custom executable is `agents.cursor.path`; a dated Cursor
   build reads as its date and is "Up to date" only when the installed build is the latest one.
   See [agents.md](agents.md).
+- **Automatically update managed agents** is on by default. A new chat or agent terminal
+  starts immediately. If an update is available, the daemon installs it for later sessions.
+  Turn this off to keep update notifications and install updates manually. Turning off
+  **Check for Updates** also stops background release checks.
 - **Chimaera MCP tools** has an **Automatic** or **Off** choice per provider on the
   connected workspace host. **Off** starts that provider without Chimaera’s tools.
   The provider’s own MCP configuration still applies. Changes take effect when the

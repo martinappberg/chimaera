@@ -110,7 +110,8 @@
     type LinkCtrl,
   } from "./lib/workspace/agentLinks";
   import { typeIntoDetachedSession } from "./lib/terminal/ws";
-  import { lineClear, terminalInput } from "./lib/chat/runCommand";
+  import { deliverRun, terminalInput } from "./lib/chat/runCommand";
+  import { runFit } from "./lib/chat/runFit";
   import { shellFlavorOf, type ShellFlavor } from "./lib/shared/shell";
   import { reconnectingSockets } from "./lib/net/reconnect";
   import { followToBottom, insertIntoComposer } from "./lib/chat/composerBus";
@@ -240,7 +241,7 @@
   import type { UrlTarget } from "./lib/terminal/urlLinks";
   import { setUrlPaneOpener, urlMenuEntries } from "./lib/shared/urlOpen";
   import { fileTabTitles, fsProbe, viewKindFor } from "./lib/previews/files";
-  import { basename, relativeTo } from "./lib/shared/paths";
+  import { basename, isWindowsHost, relativeTo } from "./lib/shared/paths";
   import {
     CLOSE_SAVE_DEADLINE_MS,
     dirtyFiles,
@@ -337,11 +338,11 @@
     chordDigit,
     fontChord,
     isMac,
-    isReloadWindowKey,
-    isFullScreenKey,
+    isTerminalKeyTarget,
     matchChord,
     menuChord,
     REFERENCE_CHORD,
+    windowKey as windowKeyCommand,
   } from "./lib/shared/keys";
   import {
     isCapturing,
@@ -2961,8 +2962,8 @@
    *  type ahead of the first command. */
   const runQueues = new Map<string, Promise<void>>();
 
-  function runCommandFromPane(paneId: string, chatId: string, command: string): void {
-    const next = (runQueues.get(chatId) ?? Promise.resolve()).then(() => runOnce(paneId, chatId, command));
+  function runCommandFromPane(paneId: string, chatId: string, command: string, lang: string): void {
+    const next = (runQueues.get(chatId) ?? Promise.resolve()).then(() => runOnce(paneId, chatId, command, lang));
     const settled = next.catch(() => {});
     runQueues.set(chatId, settled);
     void settled.then(() => {
@@ -2976,9 +2977,11 @@
    * and sits at its prompt; else a new shell in the chat's folder (its live
    * cwd), on the chat's own host. It opens beside the chat (the adjacent
    * pane, or a split), never over it, so the block and its output read side
-   * by side.
+   * by side. The block's fence language (`lang`) is checked against the shell
+   * of the terminal that receives it, read just before typing: the guess the
+   * button was drawn with can be wrong (`runFit.ts`).
    */
-  async function runOnce(paneId: string, chatId: string, command: string): Promise<void> {
+  async function runOnce(paneId: string, chatId: string, command: string, lang: string): Promise<void> {
     const input = terminalInput(command);
     const chat = sessionsById.get(chatId);
     if (input === "" || chat === undefined) return;
@@ -2990,6 +2993,7 @@
     const reuse =
       prior !== undefined && prior.alive && prior.phase === "ready" && (prior.exec_stage ?? null) === null;
     let shellId: string;
+    let created: Session | undefined;
     if (reuse) {
       shellId = prior.id;
     } else {
@@ -3000,6 +3004,7 @@
         recentlyCreated.add(s.id);
         if (needsAppend(sessions, s)) sessions.push(s);
         shellId = s.id;
+        created = s;
         runShells.set(chatId, shellId);
       } catch (e) {
         createError = e instanceof ApiError ? e.message : "failed to start terminal";
@@ -3012,16 +3017,35 @@
     }
     layout = openSession(layout, shellId);
     pool.focusTerminal(shellId);
+    // The receiving terminal's own row: an incompatible shell gets nothing
+    // typed, and the person one plain message. Said before the wait below:
+    // a shell with no integration never reports a prompt, and the message
+    // would come a quarter of a minute after the click.
+    const dest = sessionsById.get(shellId) ?? (reuse ? prior : created);
+    const windows = isWindowsHost(dest?.cwd ?? chat.cwd);
+    const fit = runFit(lang, shellFlavorOf(dest), windows);
+    if (!fit.ok) {
+      showFlash(fit.message);
+      return;
+    }
     // A new shell gets the text once it reaches its prompt (OSC 133), so its
     // rc files never read it and it is not echoed twice; a shell without the
     // integration gets it after the wait, as typed-ahead input.
     if (!reuse) await waitForPrompt(shellId, RUN_PROMPT_WAIT_MS);
-    // A reused prompt may hold something half-typed: the line is cleared
-    // first (`lineClear`), so the command never runs glued to it.
-    const text = reuse ? `${lineClear(shellFlavorOf(prior))}${input}` : input;
-    // No pooled socket yet (the tab is still mounting): the one-shot socket
-    // sends once the server is ready.
-    if (!pool.sendText(shellId, text)) typeIntoDetachedSession(shellId, text);
+    // Checked again on the row as it stands now, immediately before typing.
+    deliverRun({
+      lang,
+      input,
+      shell: shellFlavorOf(sessionsById.get(shellId) ?? dest),
+      windows,
+      reuse,
+      // No pooled socket yet (the tab is still mounting): the one-shot
+      // socket sends once the server is ready.
+      send: (text) => {
+        if (!pool.sendText(shellId, text)) typeIntoDetachedSession(shellId, text);
+      },
+      refuse: showFlash,
+    });
   }
 
   const RUN_PROMPT_WAIT_MS = 15_000;
@@ -3030,7 +3054,9 @@
    * The shell a Run from `chatId` types into, as `runOnce` picks it: the
    * shell the chat last ran in while it lives, else what a new terminal in
    * the chat's workspace starts, read off the newest live terminal there
-   * (both start from `terminal.shell`). Null when no terminal says.
+   * (both start from `terminal.shell`). Null when no terminal says. Only a
+   * guess, for which fences get a Run button: `runOnce` checks the terminal
+   * that actually receives the text.
    */
   function runShellFor(chatId: string): ShellFlavor | null {
     const priorId = runShells.get(chatId);
@@ -3211,24 +3237,18 @@
   function onKeydown(e: KeyboardEvent): void {
     // A settings row is recording a chord — the press is the recorder's.
     if (isCapturing()) return;
-    // Reload Window's F5 (native Windows/Linux). The menu accelerator carries
-    // it, but WebView2 reloads on F5 itself (wry leaves its browser
-    // accelerator keys on) and can see the key first: claiming it here lands
-    // both paths in the safety gate — ahead of the modal stand-down, which
-    // would otherwise hand F5 to WebView2's ungated reload. A browser tab
-    // keeps its own F5.
-    if (isNativeShell() && isReloadWindowKey(e)) {
+    // Reload Window's F5 (the native app on Windows and Linux) and Toggle
+    // Full Screen's F11 (Windows): no native accelerator carries either, so
+    // the page runs them, modal or not, as a menu would; the reload goes
+    // through the unsaved-work gate. A focused terminal keeps both keys for
+    // its program (`windowKey`), and the app menu keeps both items. A
+    // browser tab keeps its own F5.
+    const windowCommand = isNativeShell() ? windowKeyCommand(e, isTerminalKeyTarget(e.target)) : null;
+    if (windowCommand !== null) {
       e.preventDefault();
       e.stopPropagation();
-      requestWindowReload();
-      return;
-    }
-    // Toggle Full Screen's F11 in the Windows app: the page has the menu
-    // there, so it runs the chord, modal or not, as the native menu would.
-    if (isNativeShell() && isFullScreenKey(e)) {
-      e.preventDefault();
-      e.stopPropagation();
-      void nativeMenuAction("fullscreen");
+      if (windowCommand === "reload-window") requestWindowReload();
+      else void nativeMenuAction("fullscreen");
       return;
     }
     // A shown modal owns the keyboard: workbench chords stand down behind it
@@ -4932,8 +4952,8 @@
     openSubagentFrom(paneId, sessionId, agentId, title, newSplit) {
       openSubagentFromPane(paneId, sessionId, agentId, title, newSplit);
     },
-    runCommandFrom(paneId, sessionId, command) {
-      void runCommandFromPane(paneId, sessionId, command);
+    runCommandFrom(paneId, sessionId, command, lang) {
+      void runCommandFromPane(paneId, sessionId, command, lang);
     },
     runShellFor(sessionId) {
       return runShellFor(sessionId);

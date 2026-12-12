@@ -238,6 +238,15 @@ pub(crate) fn prune_locked(root: &Path, kind: AgentKind) -> anyhow::Result<()> {
     if kind == AgentKind::Antigravity && root.join("bin/agy-acp").exists() {
         keep.push(active_version(root, kind, "agy-acp")?);
     }
+    // The package an automatic update replaced stays, whole (an agy chat
+    // runtime inside it included), for a person to go back to.
+    let mut protected = keep.clone();
+    for name in [kind.as_str(), "agy-acp"] {
+        if name == "agy-acp" && kind != AgentKind::Antigravity {
+            continue;
+        }
+        protected.extend(previous_version(root, kind, name));
+    }
     for entry in bounded_entries(&tree)? {
         let name = entry.file_name();
         let Some(version) = name.to_str().filter(|name| valid_version(name)) else {
@@ -245,7 +254,7 @@ pub(crate) fn prune_locked(root: &Path, kind: AgentKind) -> anyhow::Result<()> {
         };
         // Never follow a version-directory symlink or delete an unfamiliar
         // directory. Staging trees are owned exclusively by the installer.
-        if keep.iter().any(|current| current == version)
+        if protected.iter().any(|current| current == version)
             || !entry.file_type()?.is_dir()
             || crate::runtimes::activation::package_entry(kind, &entry.path()).is_none()
         {
@@ -368,6 +377,31 @@ fn active_version(root: &Path, kind: AgentKind, executable: &str) -> anyhow::Res
         "agent activation link leaves its version directory"
     );
     Ok(version.to_string())
+}
+
+/// The package folder `bin/<name>`'s previous record names
+/// (`activation::previous_name`), read through the activation module, so a
+/// link (Unix) and a pointer file (Windows) alike. Read by name only: it
+/// keeps a folder and never removes one, so a record whose package is gone
+/// (or one that is unreadable) protects nothing and stops no cleanup.
+fn previous_version(root: &Path, kind: AgentKind, name: &str) -> Option<String> {
+    let record = root
+        .join("bin")
+        .join(crate::runtimes::activation::previous_name(name));
+    let target = crate::runtimes::activation::read_target(&record).ok()?;
+    let mut parts = target.components();
+    if parts.next() != Some(Component::ParentDir)
+        || parts.next() != Some(Component::Normal(kind.as_str().as_ref()))
+    {
+        return None;
+    }
+    match parts.next() {
+        Some(Component::Normal(version)) => version
+            .to_str()
+            .filter(|version| valid_version(version))
+            .map(str::to_string),
+        _ => None,
+    }
 }
 
 fn bounded_entries(path: &Path) -> anyhow::Result<Vec<std::fs::DirEntry>> {

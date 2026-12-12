@@ -18,33 +18,26 @@
 
 import { copyPayload } from "../shared/copyDecor";
 import type { ShellFlavor } from "../shared/shell";
+import { runFit } from "./runFit";
 
 /** The context key under which a chat hands its Markdown the run action. */
 export const runCommandKey = Symbol("chimaera.runCommand");
 
-export type RunCommand = (command: string) => void;
+/** Run `command`, a block whose fence language is `lang`: the language
+ *  travels with it so the destination terminal's shell is checked against
+ *  it before anything is typed (`runFit.ts`). */
+export type RunCommand = (command: string, lang: string) => void;
 
 /** The shell a chat's Run types into, as the daemon names it on the
  *  terminal's row (`shared/shell.ts`); null when not known. */
 export type RunShell = ShellFlavor | null;
 
 /** What a chat hands its Markdown under `runCommandKey`: the action, and
- *  which shell it types into (read when a block settles). */
+ *  which shell it is expected to type into (read when a block settles). */
 export interface RunTarget {
   run: RunCommand;
   shell: () => RunShell;
 }
-
-/** Fence names a shell reads: the block is commands, not a script to save. */
-const SHELL_FENCES = new Set(["bash", "sh", "shell", "zsh", "ksh", "fish", "sbatch", "slurm"]);
-
-/** Fences only PowerShell reads, offered only where Run types into it. POSIX
- *  fences stay runnable there, since agents on Windows write simple commands
- *  as `bash` blocks. */
-const POWERSHELL_FENCES = new Set(["powershell", "pwsh", "ps1", "ps", "posh"]);
-
-/** Fences only cmd.exe reads (`%VAR%`, `set X=1`), likewise. */
-const CMD_FENCES = new Set(["cmd", "bat", "batch"]);
 
 /** Fence names for a terminal transcript: only the `$ ` lines are commands,
  *  so a block of these with no prompt is output and runs nothing. */
@@ -57,10 +50,35 @@ export function fenceLanguage(pre: Element): string {
   return "";
 }
 
+/** Whether a `lang` block gets a Run button where Run is expected to type
+ *  into `shell`: the same rule the destination is checked by (`runFit`). */
 export function isShellFence(lang: string, shell: RunShell = null): boolean {
-  const l = lang.toLowerCase();
-  if (SHELL_FENCES.has(l) || TRANSCRIPT_FENCES.has(l)) return true;
-  return (shell === "powershell" && POWERSHELL_FENCES.has(l)) || (shell === "cmd" && CMD_FENCES.has(l));
+  return runFit(lang, shell).ok;
+}
+
+/**
+ * Type a queued run into the terminal that receives it, or refuse it. `shell`
+ * is that terminal's flavor, read immediately before typing; an incompatible
+ * pair sends nothing at all and `refuse` gets one plain message. A reused
+ * prompt's line is cleared first (`lineClear`). True when text was sent.
+ */
+export function deliverRun(run: {
+  lang: string;
+  input: string;
+  shell: RunShell;
+  windows: boolean;
+  reuse: boolean;
+  send: (text: string) => void;
+  refuse: (message: string) => void;
+}): boolean {
+  if (run.input === "") return false;
+  const fit = runFit(run.lang, run.shell, run.windows);
+  if (!fit.ok) {
+    run.refuse(fit.message);
+    return false;
+  }
+  run.send(run.reuse ? `${lineClear(run.shell)}${run.input}` : run.input);
+  return true;
 }
 
 /**

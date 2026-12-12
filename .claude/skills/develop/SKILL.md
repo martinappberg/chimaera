@@ -33,7 +33,9 @@ Check these first. Report each gap; do not claim a check you cannot run.
   `CHIMAERA_HOME` to a folder inside the worktree, then run `target\debug\chimaera.exe serve`
   from PowerShell and read its `#token=` URL from the output. `cargo`, `npm`, `node` and
   `just` (`just check`, `just win-check`) run in PowerShell; `scripts/smoke-daemon.mjs` needs
-  only node.
+  only node. `scripts/smoke-windows.ps1 -Daemon target\debug\chimaera.exe` is the smoke CI's
+  `windows` job runs: a terminal round trip in a folder with spaces and non-ASCII letters, a
+  stop with the terminal open, and a restart that must bring it back.
 
 ## Isolated per-worktree run (coding agents — use this in a worktree)
 

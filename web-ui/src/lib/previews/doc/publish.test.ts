@@ -105,11 +105,27 @@ describe("paths", () => {
     expect(stemOf("C:/ws/report.md")).toBe("report");
   });
 
+  it("roots the archive in a name Windows accepts", () => {
+    const plan = planBundle("/ws/nul.tar.md", "/ws", []);
+    expect(plan.doc).toBe("nul-document.tar/nul.tar.md");
+  });
+
   it("names exports Windows accepts", () => {
     expect(stemOf("/ws/CON.md")).toBe("CON-document");
-    expect(stemOf("/ws/nul.tar.md")).toBe("nul.tar-document");
+    expect(stemOf("/ws/NUL.md")).toBe("NUL-document");
+    expect(stemOf("/ws/nul.tar.md")).toBe("nul-document.tar");
+    expect(stemOf("/ws/con .md")).toBe("con-document");
+    expect(stemOf("/ws/con .tar.md")).toBe("con-document.tar");
     expect(stemOf("/ws/lpt1.md")).toBe("lpt1-document");
-    expect(stemOf("/ws/console.md")).toBe("console");
+    expect(stemOf("/ws/COM0.md")).toBe("COM0-document");
+    expect(stemOf("/ws/com\u00b2.md")).toBe("com\u00b2-document");
+    expect(stemOf("/ws/LPT\u00b3.txt")).toBe("LPT\u00b3-document");
+    expect(stemOf("/ws/CONIN$.md")).toBe("CONIN$-document");
+    expect(stemOf("/ws/conout$.tar.gz")).toBe("conout$-document.tar");
+    expect(stemOf("/ws/nul")).toBe("nul-document");
+    for (const kept of ["null.md", "console.md", "com10.md", "com\u00b9\u00b2.md", "conin.md", "my.nul.md"]) {
+      expect(stemOf(`/ws/${kept}`)).toBe(kept.replace(/\.md$/, ""));
+    }
     expect(stemOf("/ws/notes. .md")).toBe("notes");
     expect(stemOf("/ws/....md")).toBe("document");
   });

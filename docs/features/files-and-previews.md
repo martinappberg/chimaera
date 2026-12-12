@@ -665,7 +665,10 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
     along, not what they link in turn. Folders, files outside the workspace and files past
     **500 files / 100 MB** are left out and counted in the note. Built client-side with
     `jszip` (already shipped for Office files; already-compressed formats are stored), four
-    reads at a time.
+    reads at a time. The download name and the folder in the archive are safe on Windows: a
+    document whose name starts, before its first dot, with a device name (`nul.tar.md`, `COM².md`,
+    `CONIN$.md`) gets `-document` there (`nul-document.tar.zip`); board and Mermaid image exports
+    do the same.
 - **Tables (CSV/TSV and bioinformatics text, incl. gzip).**
   `GET /api/v1/fs/table?path=&offset_rows=&limit_rows=&delim=auto` returns one page (header row +
   string cells; rows cap 1000/page; delimiter from the name, else sniffed from the first line that is
