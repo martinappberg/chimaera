@@ -85,6 +85,16 @@ pub(crate) const APP_ASKPASS_ENV: &[&str] = &[
 ];
 pub(crate) const SCOPE_FRAME: &str = "chimaera-askpass-scope-v1";
 
+/// The frame of a request that also names the process that asked (the ssh
+/// that ran the helper): marker, alias, that pid, then the prompt. A helper
+/// that does not know its asker sends [`SCOPE_FRAME`].
+const ASKER_FRAME: &str = "chimaera-askpass-scope-v2";
+
+/// Env var carrying the asking ssh's pid from the unix shim to the helper it
+/// runs (the helper's own parent is the shim).
+#[cfg(unix)]
+const ASKER_ENV: &str = "CHIMAERA_ASKPASS_ASKER";
+
 /// Exit status of `--askpass` for a prompt that got no answer (cancelled,
 /// timed out, or its window gone). The shim ends the asking ssh on it.
 pub(crate) const CANCELLED_EXIT: i32 = 75;
@@ -443,10 +453,15 @@ fn shim_path() -> PathBuf {
 /// ssh runs `$SSH_ASKPASS "<prompt>"` with exactly one arg, so a tiny shim
 /// re-invokes us in --askpass mode (`$@` forwards that single prompt arg) and
 /// then acts on the helper's status (see [`cancel_epilogue`]). No `exec`: the
-/// shim has to outlive the helper to end ssh after it.
+/// shim has to outlive the helper to end ssh after it. The helper is told who
+/// asked ([`ASKER_ENV`]: the shim's parent, ssh), so the relay can withdraw
+/// the prompt when that ssh is gone.
 #[cfg(unix)]
 fn shim_script(exe: &Path) -> String {
-    format!("#!/bin/sh\n{exe:?} --askpass \"$@\"\n{}", cancel_epilogue())
+    format!(
+        "#!/bin/sh\n{ASKER_ENV}=\"$PPID\" {exe:?} --askpass \"$@\"\n{}",
+        cancel_epilogue()
+    )
 }
 
 /// Wire ssh/scp spawned from this process (and their ControlMaster children)
@@ -533,6 +548,40 @@ fn split_prompt_request(input: String) -> (Option<String>, String) {
         (!alias.is_empty()).then(|| alias.to_string()),
         prompt.to_string(),
     )
+}
+
+/// One prompt request, as the relay reads it.
+#[derive(Debug, PartialEq)]
+struct PromptRequest {
+    alias: Option<String>,
+    /// The process that asked, when the helper named it ([`ASKER_FRAME`]).
+    asker: Option<u32>,
+    prompt: String,
+}
+
+/// Read a request in either frame. One in [`ASKER_FRAME`] that is cut short
+/// stays unscoped like any unknown framing.
+fn parse_request(input: String) -> PromptRequest {
+    let framed = input
+        .strip_prefix(ASKER_FRAME)
+        .and_then(|rest| rest.strip_prefix('\n'))
+        .and_then(|rest| {
+            let mut lines = rest.splitn(3, '\n');
+            Some((lines.next()?, lines.next()?, lines.next()?))
+        });
+    if let Some((alias, asker, prompt)) = framed {
+        return PromptRequest {
+            alias: (!alias.is_empty()).then(|| alias.to_string()),
+            asker: asker.parse().ok().filter(|&pid| pid != 0),
+            prompt: prompt.to_string(),
+        };
+    }
+    let (alias, prompt) = split_prompt_request(input);
+    PromptRequest {
+        alias,
+        asker: None,
+        prompt,
+    }
 }
 
 /// Windows: a token-gated loopback TCP listener, and this executable as
@@ -638,9 +687,10 @@ async fn serve_one_tcp(
     let Some(request) = request else {
         return;
     };
-    let (alias, prompt) = split_prompt_request(request);
-    let answer = resolve_prompt(&app, alias, prompt).await;
-    let _ = stream.write_all(&encode_reply(answer.as_deref())).await;
+    let answer = resolve_prompt(&app, parse_request(request)).await;
+    if let Some(reply) = answer.reply() {
+        let _ = stream.write_all(&reply).await;
+    }
     let _ = stream.shutdown().await;
 }
 
@@ -739,16 +789,21 @@ async fn serve_one(
     let Some(request) = request else {
         return;
     };
-    let (alias, prompt) = split_prompt_request(request);
-    let answer = resolve_prompt(&app, alias, prompt).await;
-    let _ = stream.write_all(&encode_reply(answer.as_deref())).await;
+    let answer = resolve_prompt(&app, parse_request(request)).await;
+    if let Some(reply) = answer.reply() {
+        let _ = stream.write_all(&reply).await;
+    }
     let _ = stream.shutdown().await;
 }
 
-/// Register the prompt, ask the UI, wait out the timeout — the transport-
+/// Register the prompt, ask the UI, wait for how it ends — the transport-
 /// agnostic middle both the unix socket and the Windows TCP relay feed.
-/// `None` = no answer was given.
-async fn resolve_prompt(app: &AppHandle, alias: Option<String>, prompt: String) -> Option<String> {
+async fn resolve_prompt(app: &AppHandle, request: PromptRequest) -> Answer {
+    let PromptRequest {
+        alias,
+        asker,
+        prompt,
+    } = request;
     let state = app.state::<Askpass>();
     let (tx, rx) = oneshot::channel();
     let prompt = prompt.trim_end().to_string();
@@ -758,17 +813,73 @@ async fn resolve_prompt(app: &AppHandle, alias: Option<String>, prompt: String) 
     // mount later find this prompt through the equally scoped list command;
     // zero targets at emit time is fine during startup restore.
     emit_scoped(app, "ssh-askpass", event.clone(), event.alias.as_deref());
-    match tokio::time::timeout(PROMPT_TIMEOUT, rx).await {
-        Ok(Ok(Some(secret))) => Some(secret),
-        // Cancelled, timed out, or the app dropped the sender: no answer, so
-        // the helper ends the waiting ssh rather than leave it hanging (or
-        // asking again). Windows still showing the prompt must drop it —
-        // there is no one left to receive an answer.
-        _ => {
-            state.discard(id);
-            emit_done(app, id, event.alias.as_deref());
-            None
+    let answer = wait_for_answer(rx, asker, PROMPT_TIMEOUT, ASKER_POLL).await;
+    // Cancelled, timed out, the app dropped the sender, or the asker is
+    // gone: no answer. Windows still showing the prompt must drop it —
+    // there is no one left to receive an answer.
+    if !matches!(answer, Answer::Secret(_)) {
+        state.discard(id);
+        emit_done(app, id, event.alias.as_deref());
+    }
+    answer
+}
+
+/// How a prompt ended.
+#[derive(Debug, PartialEq)]
+enum Answer {
+    Secret(String),
+    /// Cancelled or timed out: the helper ends the waiting ssh rather than
+    /// leave it hanging (or asking again).
+    Unanswered,
+    /// The process that asked has exited (the server closed the sign-in, the
+    /// connect was dropped): nobody is left to answer, or to end.
+    AskerGone,
+}
+
+impl Answer {
+    /// What goes back to the helper. Nothing for a gone asker: the helper
+    /// reads that as [`Reply::Unanswered`] and ends no one, where a cancel
+    /// would have it signal a pid that is no longer its ssh.
+    fn reply(&self) -> Option<Vec<u8>> {
+        match self {
+            Answer::Secret(secret) => Some(encode_reply(Some(secret.as_str()))),
+            Answer::Unanswered => Some(encode_reply(None)),
+            Answer::AskerGone => None,
         }
+    }
+}
+
+/// How often a waiting prompt looks whether its asker still runs.
+const ASKER_POLL: Duration = Duration::from_secs(1);
+
+/// Wait for the UI's answer, for at most `timeout`, or until the asker is
+/// gone. An answer that is already there wins over a gone asker.
+async fn wait_for_answer(
+    rx: oneshot::Receiver<Option<String>>,
+    asker: Option<u32>,
+    timeout: Duration,
+    poll: Duration,
+) -> Answer {
+    tokio::select! {
+        biased;
+        answer = tokio::time::timeout(timeout, rx) => match answer {
+            Ok(Ok(Some(secret))) => Answer::Secret(secret),
+            _ => Answer::Unanswered,
+        },
+        () = asker_gone(asker, poll) => Answer::AskerGone,
+    }
+}
+
+/// Resolves once `asker` has exited; never for an unknown asker, or one that
+/// was not seen running at the start (a pid this process cannot look at reads
+/// as not running, and must not withdraw a live prompt: the timeout still
+/// bounds it). A recycled pid reads as running, which leaves the timeout too.
+async fn asker_gone(asker: Option<u32>, poll: Duration) {
+    let Some(pid) = asker.filter(|&pid| chimaera_core::proc::pid_alive(pid)) else {
+        return std::future::pending().await;
+    };
+    while chimaera_core::proc::pid_alive(pid) {
+        tokio::time::sleep(poll).await;
     }
 }
 
@@ -786,7 +897,11 @@ pub fn run_helper() {
     let alias = std::env::var(chimaera_remote::ASKPASS_ALIAS_ENV)
         .ok()
         .filter(|alias| !alias.is_empty());
-    match ask(&sock, alias.as_deref(), &prompt, HELPER_REPLY_WAIT) {
+    // The shim's parent: the ssh that ran it.
+    let asker = std::env::var(ASKER_ENV)
+        .ok()
+        .and_then(|pid| pid.parse().ok());
+    match ask(&sock, alias.as_deref(), asker, &prompt, HELPER_REPLY_WAIT) {
         Ok(Reply::Secret(secret)) => print!("{secret}"),
         Ok(Reply::Cancelled) => cancelled(),
         Ok(Reply::Unanswered) | Err(_) => {}
@@ -817,7 +932,16 @@ pub fn run_helper() {
     let alias = std::env::var(chimaera_remote::ASKPASS_ALIAS_ENV)
         .ok()
         .filter(|alias| !alias.is_empty());
-    match ask_tcp(port, token, alias.as_deref(), &prompt, HELPER_REPLY_WAIT) {
+    // This helper's parent: the ssh that ran it.
+    let asker = chimaera_core::win::open_parent().map(|(pid, _)| pid);
+    match ask_tcp(
+        port,
+        token,
+        alias.as_deref(),
+        asker,
+        &prompt,
+        HELPER_REPLY_WAIT,
+    ) {
         Ok(Reply::Secret(secret)) => print!("{secret}"),
         Ok(Reply::Cancelled) => cancelled(),
         Ok(Reply::Unanswered) | Err(_) => {}
@@ -832,6 +956,7 @@ fn ask_tcp(
     port: u16,
     token: &str,
     alias: Option<&str>,
+    asker: Option<u32>,
     prompt: &str,
     wait: Duration,
 ) -> Result<Reply> {
@@ -841,7 +966,7 @@ fn ask_tcp(
         std::net::TcpStream::connect(("127.0.0.1", port)).context("connect askpass relay")?;
     stream.write_all(token.as_bytes())?;
     stream.write_all(b"\n")?;
-    stream.write_all(&scoped_request(alias, prompt))?;
+    stream.write_all(&scoped_request(alias, asker, prompt))?;
     stream.shutdown(Shutdown::Write)?;
     let deadline = std::time::Instant::now() + wait;
     let mut bytes = Vec::new();
@@ -870,10 +995,15 @@ fn ask_tcp(
     Ok(decode_reply(&reply))
 }
 
-/// The scope frame, the alias and the prompt, one per line (the prompt may
-/// span several).
-fn scoped_request(alias: Option<&str>, prompt: &str) -> Vec<u8> {
-    format!("{SCOPE_FRAME}\n{}\n{prompt}", alias.unwrap_or_default()).into_bytes()
+/// The scope frame, the alias, the asker when known, and the prompt, one per
+/// line (the prompt may span several).
+fn scoped_request(alias: Option<&str>, asker: Option<u32>, prompt: &str) -> Vec<u8> {
+    let alias = alias.unwrap_or_default();
+    match asker {
+        Some(pid) => format!("{ASKER_FRAME}\n{alias}\n{pid}\n{prompt}"),
+        None => format!("{SCOPE_FRAME}\n{alias}\n{prompt}"),
+    }
+    .into_bytes()
 }
 
 /// How long the helper waits for the relay's reply. The relay gives up on the
@@ -946,9 +1076,15 @@ fn read_to_eof(stream: &mut StdUnixStream, within: Duration) -> std::io::Result<
 
 /// One relay round trip: the prompt out, the relay's reply back within `wait`.
 #[cfg(unix)]
-fn ask(sock: &std::ffi::OsStr, alias: Option<&str>, prompt: &str, wait: Duration) -> Result<Reply> {
+fn ask(
+    sock: &std::ffi::OsStr,
+    alias: Option<&str>,
+    asker: Option<u32>,
+    prompt: &str,
+    wait: Duration,
+) -> Result<Reply> {
     let mut stream = StdUnixStream::connect(sock).context("connect askpass socket")?;
-    stream.write_all(&scoped_request(alias, prompt))?;
+    stream.write_all(&scoped_request(alias, asker, prompt))?;
     // Half-close so the server's read-to-EOF returns the whole prompt.
     stream.shutdown(Shutdown::Write)?;
     match read_to_eof(&mut stream, wait) {
@@ -977,13 +1113,154 @@ mod portable_tests {
 
     #[test]
     fn a_scoped_request_round_trips_through_the_relays_parser() {
-        let request = String::from_utf8(scoped_request(Some("cluster"), "Passcode:\nDuo")).unwrap();
-        let (alias, prompt) = split_prompt_request(request);
-        assert_eq!(alias.as_deref(), Some("cluster"));
-        assert_eq!(prompt, "Passcode:\nDuo");
-        let (alias, _) =
-            split_prompt_request(String::from_utf8(scoped_request(None, "Password:")).unwrap());
-        assert_eq!(alias, None);
+        let sent = |alias, asker, prompt| {
+            parse_request(String::from_utf8(scoped_request(alias, asker, prompt)).unwrap())
+        };
+        let request = sent(Some("cluster"), None, "Passcode:\nDuo");
+        assert_eq!(request.alias.as_deref(), Some("cluster"));
+        assert_eq!(request.asker, None);
+        assert_eq!(request.prompt, "Passcode:\nDuo");
+        assert_eq!(sent(None, None, "Password:").alias, None);
+
+        // With the asker named, and a prompt that itself spans lines.
+        assert_eq!(
+            sent(Some("cluster"), Some(4242), "Passcode:\nDuo"),
+            PromptRequest {
+                alias: Some("cluster".into()),
+                asker: Some(4242),
+                prompt: "Passcode:\nDuo".into(),
+            }
+        );
+        assert_eq!(sent(None, Some(7), "Password:").alias, None);
+    }
+
+    /// An asker that is no number, or zero, is no asker; a frame cut short
+    /// is shown unscoped, as unknown framing always was.
+    #[test]
+    fn a_malformed_asker_frame_names_no_asker() {
+        let parse = |text: &str| parse_request(text.to_string());
+        for asker in ["", "0", "ssh", "-4", "99999999999"] {
+            let request = parse(&format!("{ASKER_FRAME}\ncluster\n{asker}\nPassword:"));
+            assert_eq!(request.alias.as_deref(), Some("cluster"), "{asker:?}");
+            assert_eq!(request.asker, None, "{asker:?}");
+            assert_eq!(request.prompt, "Password:");
+        }
+        let cut = format!("{ASKER_FRAME}\ncluster\n4242");
+        assert_eq!(
+            parse(&cut),
+            PromptRequest {
+                alias: None,
+                asker: None,
+                prompt: cut.clone(),
+            }
+        );
+    }
+
+    /// A process that runs until it is killed, for the asker tests.
+    fn long_lived_process() -> std::process::Child {
+        let mut cmd = if cfg!(windows) {
+            let mut cmd = chimaera_core::proc::command("ping");
+            cmd.args(["-n", "120", "127.0.0.1"]);
+            cmd
+        } else {
+            let mut cmd = chimaera_core::proc::command("sleep");
+            cmd.arg("120");
+            cmd
+        };
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("start a long-lived process")
+    }
+
+    /// THE bug: the server closed an unanswered sign-in, ssh exited, and the
+    /// prompt stayed on screen until its 3 minute timeout. A prompt now ends
+    /// when the process that asked is gone.
+    #[tokio::test]
+    async fn a_prompt_ends_when_its_asker_exits() {
+        let mut asker = long_lived_process();
+        let (_tx, rx) = oneshot::channel();
+        let waiting = tokio::spawn(wait_for_answer(
+            rx,
+            Some(asker.id()),
+            Duration::from_secs(60),
+            Duration::from_millis(50),
+        ));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!waiting.is_finished(), "the asker still runs");
+
+        asker.kill().unwrap();
+        asker.wait().unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(20), waiting)
+            .await
+            .expect("the prompt ends soon after its asker")
+            .unwrap();
+        assert_eq!(answer, Answer::AskerGone);
+        // Nothing goes back: the helper must not end a pid that is no
+        // longer its ssh.
+        assert_eq!(answer.reply(), None);
+    }
+
+    /// An answer, a cancel and the timeout are what they were, asker or not.
+    #[tokio::test]
+    async fn an_answer_or_a_cancel_wins_while_the_asker_runs() {
+        let mut asker = long_lived_process();
+        let poll = Duration::from_millis(50);
+        let long = Duration::from_secs(60);
+
+        let (tx, rx) = oneshot::channel();
+        tx.send(Some("hunter2".to_string())).unwrap();
+        let answer = wait_for_answer(rx, Some(asker.id()), long, poll).await;
+        assert_eq!(answer, Answer::Secret("hunter2".into()));
+        assert_eq!(answer.reply(), Some(encode_reply(Some("hunter2"))));
+
+        let (tx, rx) = oneshot::channel();
+        tx.send(None).unwrap();
+        let answer = wait_for_answer(rx, Some(asker.id()), long, poll).await;
+        assert_eq!(answer, Answer::Unanswered);
+        assert_eq!(answer.reply(), Some(encode_reply(None)));
+
+        // The sender dropped (a cancelled connect withdrew the prompt).
+        let (tx, rx) = oneshot::channel::<Option<String>>();
+        drop(tx);
+        assert_eq!(
+            wait_for_answer(rx, Some(asker.id()), long, poll).await,
+            Answer::Unanswered
+        );
+
+        let (_tx, rx) = oneshot::channel();
+        assert_eq!(
+            wait_for_answer(rx, Some(asker.id()), Duration::from_millis(200), poll).await,
+            Answer::Unanswered,
+            "the timeout"
+        );
+        asker.kill().unwrap();
+        asker.wait().unwrap();
+    }
+
+    /// No asker named, or one that was never seen running, leaves the
+    /// prompt to its timeout: it is never withdrawn on a guess.
+    #[tokio::test]
+    async fn an_unknown_asker_never_withdraws_a_prompt() {
+        let mut gone = long_lived_process();
+        let pid = gone.id();
+        gone.kill().unwrap();
+        gone.wait().unwrap();
+
+        for asker in [None, Some(pid)] {
+            let (tx, rx) = oneshot::channel();
+            let waiting = tokio::spawn(wait_for_answer(
+                rx,
+                asker,
+                Duration::from_secs(60),
+                Duration::from_millis(20),
+            ));
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(!waiting.is_finished(), "{asker:?}");
+            tx.send(Some("late".to_string())).unwrap();
+            assert_eq!(waiting.await.unwrap(), Answer::Secret("late".into()));
+        }
     }
 
     /// The Windows helper's framing against a stand-in relay: token line
@@ -1012,13 +1289,14 @@ mod portable_tests {
                 port,
                 "tok",
                 Some("cluster"),
+                Some(4242),
                 "Password:",
                 Duration::from_secs(30),
             )
             .unwrap();
             assert_eq!(
                 server.join().unwrap(),
-                "tok\nchimaera-askpass-scope-v1\ncluster\nPassword:"
+                "tok\nchimaera-askpass-scope-v2\ncluster\n4242\nPassword:"
             );
             assert_eq!(got, want);
         }
@@ -1041,7 +1319,15 @@ mod portable_tests {
             let _ = held.recv();
         });
         let started = std::time::Instant::now();
-        let got = ask_tcp(port, "tok", None, "Password:", Duration::from_millis(300)).unwrap();
+        let got = ask_tcp(
+            port,
+            "tok",
+            None,
+            None,
+            "Password:",
+            Duration::from_millis(300),
+        )
+        .unwrap();
         assert_eq!(got, Reply::Cancelled);
         assert!(started.elapsed() < Duration::from_secs(10));
         done.send(()).unwrap();
@@ -1170,6 +1456,7 @@ mod tests {
         let got = ask(
             sock.as_os_str(),
             Some("cluster"),
+            None,
             "user@host's password:",
             ROUND_TRIP_WAIT,
         )
@@ -1216,6 +1503,7 @@ mod tests {
         let started = std::time::Instant::now();
         let got = ask(
             sock.as_os_str(),
+            None,
             None,
             "Password:",
             Duration::from_millis(300),

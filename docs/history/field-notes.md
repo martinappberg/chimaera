@@ -93,6 +93,18 @@ old to have the toast. Home screen's version mark now says `daemon dev·<ref>` f
 builds instead of posing as an ordinary `v0.0.1` (field confusion: an app reinstall
 attached to a still-running dev daemon and nothing on screen said so).
 
+## Field notes: a sign-in prompt outlived its ssh (2026-12-12)
+
+Seen on Windows Server 2025 against a host with a two-factor prompt, then again on a password
+host: the prompt was left unanswered, the server closed the sign-in after about two minutes, ssh
+exited and the host row showed "Connection closed by …", and the prompt stayed on screen for up to
+another minute. Nothing tied a prompt to the ssh that asked for it; only the relay's 3 minute
+timeout ended it. A prompt now carries the pid of its asker and is withdrawn when that process is
+gone (`askpass.rs`, `asker_gone`). The helper gets no reply in that case, not a cancel: a cancel
+makes the unix shim signal `$PPID`, which by then is no longer its ssh. Only Windows was seen
+doing this: its ssh exited while its askpass still ran. The watch is the same on every platform,
+and also covers an ssh the app itself ends while it is asking.
+
 ## Field notes: cancelling an SSH prompt asked again (2026-10-05)
 
 Cancelling the in-app password/Duo prompt brought the prompt straight back, several times.

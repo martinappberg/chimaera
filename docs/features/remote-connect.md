@@ -348,6 +348,15 @@ registry `Start` value and the `\\.\pipe\` listing: no administrator, and nothin
   stop the connect: an unreachable host reads as "nothing running" and would carry on into a
   fresh ssh (version probe, release download, scp), each asking again.
   The row shows "authentication cancelled"; there is no automatic retry, only the normal Retry.
+- **A prompt ends with the ssh that asked.** On Windows a server that closes a sign-in left
+  unanswered (about two minutes on the hosts tried) ends ssh and the row shows the failure; the
+  prompt used to stay on screen until its own 3 minute timeout, taking a code that went nowhere.
+  The same held for any ssh the app ended on a deadline while it was asking. The helper names the
+  process that asked (its parent on Windows; on unix the shim's parent, passed as
+  `CHIMAERA_ASKPASS_ASKER`) in a `chimaera-askpass-scope-v2` request, and the relay looks once a
+  second whether it still runs: when it is gone the prompt is withdrawn in every window showing it
+  and the helper gets no reply, so it ends no one. An asker that was never seen running, or a
+  request in the older frame, keeps the timeout alone.
 - **Liveness is an authenticated HTTP state machine, not a bare TCP connect.** After laptop sleep an
   ssh forward's local listener still accepts while the connection behind it is dead. Initial
   tunnel bring-up, native reuse, and monitoring all require a bearer-authenticated health 200
