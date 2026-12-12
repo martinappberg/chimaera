@@ -1252,7 +1252,8 @@ mod updater_tests {
     }
 }
 
-/// The managed installs and shims are POSIX programs these tests run.
+/// unix-only: the managed installs and shims are POSIX programs these tests
+/// run.
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;

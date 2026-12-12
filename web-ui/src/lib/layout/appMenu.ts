@@ -111,7 +111,8 @@ export function appMenuSections(ctx: AppMenuContext): AppMenuSection[] {
         item("reload-window", "Reload Window", APP_MENU.reloadWindow),
         "separator",
         // muda has no full screen on Windows: the shell toggles it
-        // (menu.rs `run_for_window`), and App runs F11.
+        // (menu.rs `run_for_window`), and App runs F11. F5 and F11 go to a
+        // focused terminal instead (`windowKey`); these items always work.
         item("fullscreen", "Toggle Full Screen", APP_MENU.fullScreen),
       ],
     },

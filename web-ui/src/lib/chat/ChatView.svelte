@@ -238,10 +238,11 @@
     /** Open one of this chat's subagents as a view of its own. */
     onOpenSubagent?: (agentId: string, title: string, newSplit: boolean) => void;
     /** Type a shell block from the transcript into this chat's terminal
-     *  and run it (the block's Run button; `runCommand.ts`). */
-    onRunCommand?: (command: string) => void;
-    /** The shell that Run types into, null when not known: which fences get
-     *  a Run button (`runCommand.ts` `isShellFence`). */
+     *  and run it (the block's Run button; `runCommand.ts`). `lang` is the
+     *  block's fence language, checked against the receiving terminal. */
+    onRunCommand?: (command: string, lang: string) => void;
+    /** The shell that Run is expected to type into, null when not known:
+     *  which fences get a Run button (`runCommand.ts` `isShellFence`). */
     runShell?: () => RunShell;
     /** Start a thread of this chat (a conversation under it): a suggestion
      *  card's Start thread, or the composer's New thread. */
@@ -276,7 +277,7 @@
   const runShellNow = $derived(runShell?.() ?? null);
   if (untrack(() => onRunCommand) !== undefined) {
     setContext<RunTarget>(runCommandKey, {
-      run: (command) => onRunCommand?.(command),
+      run: (command, lang) => onRunCommand?.(command, lang),
       shell: () => runShellNow,
     });
   }

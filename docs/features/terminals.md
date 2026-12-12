@@ -362,6 +362,11 @@ official `@xterm/addon-search`; shared routing is described in
   on it runs glued to the command: Ctrl-U in a POSIX shell, End then Ctrl+Home on a Windows host
   (PSReadLine's Windows edit mode binds no Ctrl-U and would type it in; cmd.exe reads Ctrl+Home the
   same way; `runCommand.ts` `lineClear`). One chat's runs go one after another, in click order.
+- **Which shell.** The block's fence language travels with the run and is checked against the
+  receiving terminal's `shell_flavor` just before typing, not against the guess the button was
+  drawn with: a changed default shell or a busy terminal can put the run in a new terminal with
+  another shell. An incompatible pair types nothing and shows one message naming both
+  (`chat/runFit.ts`; the rule is on the [chat mode](chat-mode.md) page).
 - **Where it lives.** App's `runCommandFromPane` (the per-chat queue) / `runOnce` /
   `waitForPrompt`, through the pane controller's `runCommandFrom`; the text goes through
   `sendText`, else a one-shot `typeIntoDetachedSession`.

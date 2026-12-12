@@ -20,6 +20,7 @@ import { isMath } from "../mdMath";
 import { classifyHref, parseFrontmatter } from "../mdDoc";
 import { resolveDocPath } from "../files";
 import { basename, dirname, isAbsolute, isUnder, isWindowsHost, rootOf } from "../../shared/paths";
+import { avoidDeviceName } from "../../shared/fsNames";
 import { bodyText, docText } from "./model";
 import { docParser } from "./parser";
 import { escapeHref, escapeText, hrefFor, wikilinkHref } from "./render";
@@ -192,8 +193,9 @@ export function commonDir(dirs: readonly string[]): string {
 
 /** A file name without its last extension, safe as a download or folder
  *  name on any OS the browser runs on: no Windows-reserved characters, no
- *  trailing dot or space, and never a device name (`CON`, `nul`, `COM1` …),
- *  which Windows refuses whatever extension follows. */
+ *  trailing dot or space, and never a device name (`CON`, `nul`, `COM1` …).
+ *  Windows reads the part before the FIRST dot, so `nul.tar.md` becomes
+ *  `nul-document.tar` (the export adds `.zip`; the archive root is the same). */
 export function stemOf(path: string): string {
   const name = basename(path);
   const dot = name.lastIndexOf(".");
@@ -202,7 +204,7 @@ export function stemOf(path: string): string {
     .trim()
     .replace(/[. ]+$/, "");
   if (stem === "") return "document";
-  return /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(stem) ? `${stem}-document` : stem;
+  return avoidDeviceName(stem, "-document");
 }
 
 // --- the bundle ---------------------------------------------------------------------

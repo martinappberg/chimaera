@@ -447,7 +447,8 @@ mod windows_tests {
     }
 }
 
-// The trust prompt is the bash script's.
+// unix-only: the trust prompt is the bash script's; `windows_tests` above
+// covers the PowerShell script's.
 #[cfg(all(test, unix))]
 mod tests {
     use super::SCRIPT;

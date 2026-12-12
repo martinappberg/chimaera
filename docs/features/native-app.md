@@ -641,7 +641,8 @@ beta landing), `notify/toast_identity.rs` (the AppUserModelID), `chimaera_core::
   page action bound to the same chord wins, and a focused terminal keeps Ctrl+W (delete word) and
   Ctrl+T (transpose); Ctrl+Shift+T and Ctrl+, work there too. New Window and Quit have no chord on
   Windows: Ctrl+Shift+N is New Empty Pane, Ctrl+Q belongs to the shell, and Quit is the File menu's
-  item (Alt+F4 closes a window, as in VS Code). F11 toggles full screen (`isFullScreenKey`), as View's Toggle Full Screen does:
+  item (Alt+F4 closes a window, as in VS Code). F11 toggles full screen (`windowKey`), as View's Toggle Full Screen does, except
+  in a focused terminal, which gets bare F5 and F11 for its program (`mc`, `htop`); the menu items always work:
   muda has no native item for it on Windows, so the shell's `menu_action` sets it (`menu.rs`
   `run_for_window`). On Linux GTK fires accelerators before the page, so Ctrl+W/Ctrl+T still reach the menu
   from a terminal there. The Windows path is unit-tested and compile-checked only so far.
@@ -782,9 +783,10 @@ beta landing), `notify/toast_identity.rs` (the AppUserModelID), `chimaera_core::
   debug daemon (which reads `web-ui/dist` from disk), without quitting the app.
 - **How it's used.** View › **Reload Window**, ⌘R on macOS and **F5** on Windows/Linux: Ctrl+R is the
   shell's reverse history search there (the terminal owns bare Ctrl), and Ctrl+Shift+R is the pinned
-  reference chord. The browser UI offers the same action as the Quick Open command "Reload Window"
+  reference chord. F5 is the page's (`shared/keys.ts` `windowKey`), not a native accelerator, so a
+  focused terminal gets bare F5 for its program; the menu item works from anywhere. The browser UI offers the same action as the Quick Open command "Reload Window"
   and leaves ⌘R/F5 to the browser. Settings › Keyboard lists the chord under "chimaera app menu".
-- **Where it lives.** `menu.rs` (`reload-window`, `RELOAD_WINDOW_CHORD`, `RELOAD_WINDOW_JS`);
+- **Where it lives.** `menu.rs` (`reload-window`, its macOS-only accelerator, `RELOAD_WINDOW_JS`);
   `web-ui/src/lib/layout/windowReload.ts` (the `window.__chimaeraReloadWindow` hook, installed by
   `main.ts` before App mounts), `layout/assetTransition.ts` (`requestWindowReload` /
   `cancelWindowReload`, reason `manual`), `AssetTransitionNotice.svelte`, the Quick Open command in
@@ -801,8 +803,8 @@ beta landing), `notify/toast_identity.rs` (the AppUserModelID), `chimaera_core::
   re-issue a navigation in flight); the plain path ignores repeats within a second. The shell
   script calls the hook when it exists; a page with no interface mounted (a failed load, a UI
   build half-written) reloads plainly, and a rendered interface without the hook (an older daemon's
-  UI) is left alone because it may hold edits it cannot report. On Windows the page also claims F5 itself, because WebView2's own browser accelerator
-  keys (on in wry) would otherwise reload ungated. Every app window also turns those keys off
+  UI) is left alone because it may hold edits it cannot report. On Windows and Linux the page claims F5 itself outside a terminal (a GTK accelerator
+  would take it before the page, terminal or not). Every Windows app window turns WebView2's own browser accelerator keys off
   (`restore.rs` `browser_keys_to_page`, as pane views already did): Ctrl+R, Ctrl+Shift+R, Shift+F5
   and Ctrl+F5 reloaded past the gate, Ctrl+P opened WebView2's print preview of the workbench, and
   Alt+Left/Right navigated the window. WebView2's DevTools keys (F12, Ctrl+Shift+I) go with them.
@@ -817,7 +819,9 @@ beta landing), `notify/toast_identity.rs` (the AppUserModelID), `chimaera_core::
   app; the macOS `applicationShouldTerminate:` hook (Dock › Quit, logout) is compile-checked only.
 - **Reload Window** was hand-driven on macOS (⌘R, the held and cancelled notice, a page that never
   booted), and on Windows (F5 through the gate; Ctrl+R, Ctrl+Shift+R, Shift+F5, Ctrl+F5, Ctrl+P and
-  Alt+Left do nothing); its F5 path on Linux (GTK accelerator) is compile-checked only.
+  Alt+Left do nothing). F5 and F11 going to a focused terminal (the page's `windowKey`, the Linux
+  accelerator removed) are unit-tested only; on Linux F5 in a page that never booted no longer reloads
+  (only the menu item does).
 
 ---
 

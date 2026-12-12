@@ -493,7 +493,7 @@
             ctrl.revealWorktreeSession(forked.id, forked.workspace_id)}
           onOpenSubagent={(agentId: string, title: string, newSplit: boolean) =>
             ctrl.openSubagentFrom(node.id, s.id, agentId, title, newSplit)}
-          onRunCommand={(command: string) => ctrl.runCommandFrom(node.id, s.id, command)}
+          onRunCommand={(command: string, lang: string) => ctrl.runCommandFrom(node.id, s.id, command, lang)}
           runShell={() => ctrl.runShellFor(s.id)}
           onStartThread={(first: Parameters<LayoutCtrl["startThreadFrom"]>[1]) => ctrl.startThreadFrom(s.id, first)}
           onOpenThread={(origin: string) => ctrl.openByOrigin(origin)}
@@ -596,7 +596,7 @@
           visible={active}
           onOpenFile={(p: string) => ctrl.openFileFrom(node.id, p, false)}
           onOpenPath={(p: string, k: "file" | "dir") => ctrl.openPathFrom(node.id, p, k, false)}
-          onRunCommand={(command: string) => ctrl.runCommandFrom(node.id, parent.id, command)}
+          onRunCommand={(command: string, lang: string) => ctrl.runCommandFrom(node.id, parent.id, command, lang)}
           runShell={() => ctrl.runShellFor(parent.id)}
         />
       {:else if viewErrors.chat}

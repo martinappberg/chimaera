@@ -13,7 +13,7 @@
   import { listSessions } from "../workspace/sessions";
   import { loadSettings } from "../settings/store.svelte";
   import { closeThisWindow, isNativeShell, nativeMenuAction } from "../net/native";
-  import { isFullScreenKey, isMac, isReloadWindowKey } from "../shared/keys";
+  import { isMac, isTerminalKeyTarget, windowKey } from "../shared/keys";
   import { reloadWindow } from "../layout/windowReload";
   import { focusOnMount } from "../shared/focusOnMount";
   import ContextMenuHost from "../shared/ContextMenuHost.svelte";
@@ -73,21 +73,19 @@
     document.title = name !== "" ? name : "chimaera";
   });
 
-  /** Reload Window's F5 and Toggle Full Screen's F11, as App runs them: the
-   *  Windows shell's menu leaves both to the page, and in capture so the
-   *  terminal never receives them. No App gate here, so the reload is plain:
-   *  this window holds no edits or drafts to lose. */
+  /** Reload Window's F5 and Toggle Full Screen's F11, as App runs them
+   *  (`windowKey`): no native accelerator carries them, so the page does,
+   *  in capture, and only while focus is not in the terminal, which keeps
+   *  both for its program. No App gate here, so the reload is plain: this
+   *  window holds no edits or drafts to lose. */
   function onWindowKey(e: KeyboardEvent): void {
     if (!isNativeShell()) return;
-    if (isReloadWindowKey(e)) {
-      e.preventDefault();
-      e.stopPropagation();
-      reloadWindow();
-    } else if (isFullScreenKey(e)) {
-      e.preventDefault();
-      e.stopPropagation();
-      void nativeMenuAction("fullscreen");
-    }
+    const command = windowKey(e, isTerminalKeyTarget(e.target));
+    if (command === null) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (command === "reload-window") reloadWindow();
+    else void nativeMenuAction("fullscreen");
   }
 
   function close(): void {

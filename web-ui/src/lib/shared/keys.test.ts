@@ -280,3 +280,59 @@ describe("primary-modifier labels", () => {
     expect(schema.sanitize(modifier, "cmd")).toBeNull();
   });
 });
+
+describe("bare F5 and F11 in the native app", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.resetModules();
+  });
+
+  async function on(platform: string) {
+    vi.stubGlobal("window", { __TAURI__: {} });
+    vi.stubGlobal("navigator", { platform });
+    vi.resetModules();
+    return import("./keys");
+  }
+  const key = (k: string, mods: Partial<KeyboardEvent> = {}) =>
+    ({ key: k, code: k, metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, ...mods }) as KeyboardEvent;
+
+  it("runs Reload Window and Full Screen outside a terminal on Windows", async () => {
+    const keys = await on("Win32");
+    expect(keys.windowKey(key("F5"), false)).toBe("reload-window");
+    expect(keys.windowKey(key("F11"), false)).toBe("fullscreen");
+  });
+
+  it("leaves both to a focused terminal", async () => {
+    for (const platform of ["Win32", "Linux x86_64"]) {
+      const keys = await on(platform);
+      expect(keys.windowKey(key("F5"), true), platform).toBeNull();
+      expect(keys.windowKey(key("F11"), true), platform).toBeNull();
+    }
+  });
+
+  it("takes F5 but not F11 on Linux, and neither on macOS", async () => {
+    const linux = await on("Linux x86_64");
+    expect(linux.windowKey(key("F5"), false)).toBe("reload-window");
+    expect(linux.windowKey(key("F11"), false)).toBeNull();
+    const mac = await on("MacIntel");
+    expect(mac.windowKey(key("F5"), false)).toBeNull();
+    expect(mac.windowKey(key("F11"), false)).toBeNull();
+  });
+
+  it("takes only the bare key", async () => {
+    const keys = await on("Win32");
+    for (const mods of [{ ctrlKey: true }, { shiftKey: true }, { altKey: true }, { metaKey: true }]) {
+      expect(keys.windowKey(key("F5", mods), false)).toBeNull();
+      expect(keys.windowKey(key("F11", mods), false)).toBeNull();
+    }
+    expect(keys.windowKey(key("F6"), false)).toBeNull();
+  });
+
+  it("knows a terminal's key sink by xterm's helper textarea", async () => {
+    const keys = await on("Win32");
+    const el = (cls: string) => ({ classList: { contains: (c: string) => c === cls } }) as unknown as EventTarget;
+    expect(keys.isTerminalKeyTarget(el("xterm-helper-textarea"))).toBe(true);
+    expect(keys.isTerminalKeyTarget(el("cm-content"))).toBe(false);
+    expect(keys.isTerminalKeyTarget(null)).toBe(false);
+  });
+});

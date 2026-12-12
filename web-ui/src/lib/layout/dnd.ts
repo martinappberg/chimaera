@@ -173,11 +173,12 @@ export interface LayoutCtrl {
   /**
    * Run `command` (a chat's shell block) for the chat `sessionId` shown in
    * `paneId`: in the terminal that chat last ran in while it lives, else a
-   * new shell in the chat's folder, beside the chat.
+   * new shell in the chat's folder, beside the chat. `lang`, the block's
+   * fence language, is checked against that terminal's shell before typing.
    */
-  runCommandFrom(paneId: string, sessionId: string, command: string): void;
-  /** The shell a Run from the chat `sessionId` would type into, null when
-   *  not known (which fences get a Run button follow from it). */
+  runCommandFrom(paneId: string, sessionId: string, command: string, lang: string): void;
+  /** The shell a Run from the chat `sessionId` is expected to type into,
+   *  null when not known (which fences get a Run button follow from it). */
   runShellFor(sessionId: string): ShellFlavor | null;
   /** Persist a Finder instance's current directory (its navigation state). */
   navigateFinder(id: string, path: string): void;

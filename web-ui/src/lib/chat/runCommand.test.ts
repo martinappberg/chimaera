@@ -22,10 +22,16 @@ describe("isShellFence", () => {
     }
   });
 
-  it("keeps POSIX fences runnable in every shell, Git Bash on a Windows host included", () => {
+  it("keeps generic fences runnable in every shell, Git Bash on a Windows host included", () => {
     for (const shell of ["powershell", "cmd", "bash", "zsh", "fish", "sh", null] as const) {
-      for (const l of ["bash", "sh", "console"]) expect(isShellFence(l, shell), `${l} ${shell}`).toBe(true);
+      for (const l of ["sh", "shell", "console"]) expect(isShellFence(l, shell), `${l} ${shell}`).toBe(true);
       for (const l of ["python", "json", ""]) expect(isShellFence(l, shell), `${l} ${shell}`).toBe(false);
+    }
+  });
+
+  it("takes POSIX-shell fences in every shell", () => {
+    for (const shell of ["bash", "zsh", "fish", "sh", "powershell", "cmd", null] as const) {
+      expect(isShellFence("bash", shell), String(shell)).toBe(true);
     }
   });
 });
