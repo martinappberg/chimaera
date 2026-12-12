@@ -668,7 +668,9 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
     reads at a time. The download name and the folder in the archive are safe on Windows: a
     document whose name starts, before its first dot, with a device name (`nul.tar.md`, `COM².md`,
     `CONIN$.md`) gets `-document` there (`nul-document.tar.zip`); board and Mermaid image exports
-    do the same.
+    do the same. Every file and folder name inside the archive follows the rule too (`con.png` is
+    stored as `con-file.png`, two names that would meet get `-2`), and the document's links follow
+    the renames; a wiki link to a renamed note stays as written.
 - **Tables (CSV/TSV and bioinformatics text, incl. gzip).**
   `GET /api/v1/fs/table?path=&offset_rows=&limit_rows=&delim=auto` returns one page (header row +
   string cells; rows cap 1000/page; delimiter from the name, else sniffed from the first line that is
