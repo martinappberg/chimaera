@@ -48,9 +48,9 @@ use crate::model::{
 use crate::model::{RemoteControlSnapshot, RemoteControlState};
 use crate::ndjson::{JsonlChild, JsonlSink, JsonlStream};
 
-/// CLI version these frame shapes were verified against (2026-12-10, the
-/// Claude part of chat-smoke; PROTOCOL.md Pass 85).
-pub const TESTED_CLAUDE_VERSION: &str = "2.1.341";
+/// CLI version these frame shapes were verified against (2026-12-11, the
+/// Claude part of chat-smoke, PROTOCOL.md Pass 88).
+pub const TESTED_CLAUDE_VERSION: &str = "2.1.346";
 
 /// The environment variable that lowers Claude Code's auto-compact
 /// threshold to a percentage of its window (PROTOCOL.md Pass 55). Chimaera

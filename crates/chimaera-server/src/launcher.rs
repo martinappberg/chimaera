@@ -46,13 +46,12 @@ use serde_json::json;
 use crate::agents::AgentKind;
 use crate::AppState;
 
-/// Curated per-agent model list: `(id, label)` pairs, default first. The id
-/// is passed verbatim as `--model <id>` (all three CLIs take the flag). This
-/// is the FALLBACK: once a chat session of that kind has handshaked, the
-/// catalog the agent itself advertised (`ChatManager::latest_models`) is what
-/// `GET /api/v1/agents` returns — the agent's list is account-specific and
-/// tracks releases without a chimaera change.
-pub(crate) fn models(kind: AgentKind) -> &'static [(&'static str, &'static str)] {
+/// Launch choices until the first chat supplies the account's own catalog
+/// through `ChatManager::latest_models`. An explicit pick uses the id verbatim.
+fn fallback_models(
+    kind: AgentKind,
+    version: Option<&str>,
+) -> &'static [(&'static str, &'static str)] {
     match kind {
         // Claude Code resolves the family aliases to the latest snapshots
         // itself (`claude --help`: "an alias for the latest model, e.g.
@@ -63,20 +62,30 @@ pub(crate) fn models(kind: AgentKind) -> &'static [(&'static str, &'static str)]
             ("sonnet", "Sonnet"),
             ("haiku", "Haiku"),
         ],
-        // Fresh-launch fallback; the account's model/list replaces it after
-        // a handshake. GPT-6.2 Sol is the catalog default from codex 0.171.0
-        // (`isDefault` in a live 0.172.0 `model/list`); the 6.2 models are not
-        // on the free plans, so GPT-6.1 Sol stays listed right after them.
-        AgentKind::Codex => &[
-            ("gpt-6.2-sol", "GPT-6.2 Sol"),
-            ("gpt-6.2-astra", "GPT-6.2 Astra"),
-            ("gpt-6.1-sol", "GPT-6.1 Sol"),
-            ("gpt-6-astra", "GPT-6 Astra"),
-            ("gpt-6.1-terra", "GPT-6.1 Terra"),
-            ("gpt-6-sol", "GPT-6 Sol"),
-            ("gpt-6-luna", "GPT-6 Luna"),
-            ("gpt-5.6-sol", "GPT-5.6 Sol"),
-        ],
+        AgentKind::Codex => {
+            const MODELS: &[(&str, &str)] = &[
+                ("gpt-6.3-astra", "GPT-6.3 Astra"),
+                ("gpt-6.2-sol", "GPT-6.2 Sol"),
+                ("gpt-6.2-astra", "GPT-6.2 Astra"),
+                ("gpt-6.1-sol", "GPT-6.1 Sol"),
+                ("gpt-6-astra", "GPT-6 Astra"),
+                ("gpt-6.1-terra", "GPT-6.1 Terra"),
+                ("gpt-6-sol", "GPT-6 Sol"),
+                ("gpt-6-luna", "GPT-6 Luna"),
+                ("gpt-5.6-luna", "GPT-5.6 Luna"),
+            ];
+            // ChatGPT sign-in requires Codex 0.177.1 for GPT-6.3 Astra.
+            // If the version probe failed, wait for model/list to offer it.
+            if version
+                .and_then(crate::agent_updates::bare_version)
+                .and_then(chimaera_core::parse_version)
+                .is_some_and(|v| v >= (0, 177, 1))
+            {
+                MODELS
+            } else {
+                &MODELS[1..]
+            }
+        }
         // ACP catalogs come from the signed-in session; never guess a model.
         AgentKind::Antigravity | AgentKind::Grok | AgentKind::Cursor => &[],
         // Static list (gemini is not installed here to probe): the models
@@ -1624,7 +1633,7 @@ pub(crate) async fn list_agents(
             // carries the vendor's descriptions.
             let live = state.chat.latest_models(kind.as_str());
             let models: Vec<_> = if live.is_empty() {
-                models(kind)
+                fallback_models(kind, detection.version.as_deref())
                     .iter()
                     .map(|(id, label)| json!({"id": id, "label": label}))
                     .collect()
@@ -3675,6 +3684,23 @@ mod tests {
     }
 
     #[test]
+    fn codex_fallback_waits_for_astra_support() {
+        let current = fallback_models(AgentKind::Codex, Some("codex-cli 0.177.1"));
+        assert_eq!(current[0].0, "gpt-6.3-astra");
+        assert_eq!(fallback_models(AgentKind::Codex, Some("0.178.0")), current);
+        for version in [
+            None,
+            Some("unknown"),
+            Some("codex-cli 0.177.0"),
+            Some("0.176.0"),
+        ] {
+            let older = fallback_models(AgentKind::Codex, version);
+            assert_eq!(older, &current[1..]);
+            assert_eq!(older[0].0, "gpt-6.2-sol");
+        }
+    }
+
+    #[test]
     fn curated_lists_cover_every_agent() {
         for kind in AgentKind::ALL {
             // agy has no curated model list (empty is fine); install and
@@ -3690,9 +3716,9 @@ mod tests {
         assert!(!is_outdated(AgentKind::Claude, Some("0.1.99")));
         // The curated FALLBACK lists (the live Init catalog wins once seen):
         // claude's family aliases, which the CLI resolves itself; codex's
-        // model/list ids (0.172.0), which thread/start accepts verbatim.
+        // visible model/list ids (0.177.3).
         assert_eq!(
-            models(AgentKind::Claude),
+            fallback_models(AgentKind::Claude, None),
             [
                 ("fable", "Fable"),
                 ("opus", "Opus"),
@@ -3701,8 +3727,9 @@ mod tests {
             ]
         );
         assert_eq!(
-            models(AgentKind::Codex),
+            fallback_models(AgentKind::Codex, Some("codex-cli 0.177.3")),
             [
+                ("gpt-6.3-astra", "GPT-6.3 Astra"),
                 ("gpt-6.2-sol", "GPT-6.2 Sol"),
                 ("gpt-6.2-astra", "GPT-6.2 Astra"),
                 ("gpt-6.1-sol", "GPT-6.1 Sol"),
@@ -3710,7 +3737,7 @@ mod tests {
                 ("gpt-6.1-terra", "GPT-6.1 Terra"),
                 ("gpt-6-sol", "GPT-6 Sol"),
                 ("gpt-6-luna", "GPT-6 Luna"),
-                ("gpt-5.6-sol", "GPT-5.6 Sol")
+                ("gpt-5.6-luna", "GPT-5.6 Luna")
             ]
         );
         // Claude's context-window suffix is a legal model id in argv.

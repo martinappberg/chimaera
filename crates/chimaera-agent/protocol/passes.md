@@ -2702,4 +2702,20 @@ Method: each CLI updated to its latest release, then three raw-client probes (st
 
 ### Gate (Pass 87)
 
-- Not yet run: `just chat-smoke` and a live set_mode on a chat at a non-default effort (expect no `effort_state` without an effort after `mode_changed`).
+- Pass 88 exercised this change on Codex 0.177.3. The journal kept a non-default effort across a mode switch.
+
+## Pass 88 — 2026-12-11 — GPT-6.3 Astra and the five chat providers
+
+Compared the release feeds used by the daemon with the installed CLIs on macOS. Ran the Codex app-server and Claude Code initialization probes in a disposable workspace. The Windows check cross-compiles the workspace. The live observations below are from macOS.
+
+### Findings and changes
+
+- Codex 0.176.0 → 0.177.3. The experimental TypeScript schema diff changes only the telemetry exporter and thread turn metadata types. The adapter already reads the new model and its seven effort choices from [the account catalog](codex.md#models-effort-and-settings). The launcher offers GPT-6.3 Astra before the first chat from CLI 0.177.1, the [ChatGPT sign-in minimum](https://help.openai.com/en/articles/12003714-chatgpt-business-models-and-limits). The fallback now lists Luna for 5.6. A live catalog still replaces the fallback in full.
+- In the isolated workbench, Astra at `persistent` kept that effort when switched to Plan. Switching to GPT-6.2 Sol selected `low`, its own default. Back on Astra, switching to Read only kept `low`. The reply to 6 × 7 was 42 and survived reload with the model, effort and mode. The new mapper test covers the effort in both Plan settings fields. The picker now fits `ultra` and `persistent` side by side and showed all seven levels at 375 px.
+- Claude Code 2.1.341 → 2.1.346. The native release feed was ahead of npm. Verified the native binary against the manifest SHA-256. Compared both binaries by explicit path. CLI help, model IDs and effort choices matched. Model descriptions changed and one [command](claude-code.md#handshake-and-initialize) appeared intermittently.
+
+### Gates (Pass 88)
+
+- `just chat-smoke` passed 45/45 on Codex 0.177.3 and the installed Claude Code. The Claude symlink moved from 2.1.341 to 2.1.346 during the run. Reran all 28 Claude cases against the native 2.1.346 release with the same live test binary (`--ignored --skip codex --test-threads=3`). All 28 passed. `just chat-mods-smoke` also passed on 2.1.346. The Claude and Codex pins move to 2.1.346 and 0.177.3.
+- `just chat-smoke-acp` ran twice. All three Antigravity cases passed on both 1.5.28 and 1.5.29. Grok 1.0.106 passed both times. Cursor reached the first prompt and returned "Upgrade your plan to continue" on both 2026.12.10-878bda3 and 2026.12.10-bbb5732. Each run finished 4/5. The Antigravity CLI pin moves to 1.5.29. Cursor stays at 2026.12.04-3564be9 until a turn can be verified.
+- `just win-check`, the UI build, Svelte check and Vitest passed. `just check` passed with `RUST_TEST_THREADS=4` after the unchanged relay test `a_terminal_moves_more_than_a_window_each_way` failed on its output count in the first run and in isolation. The separate daemon suite passed too.
