@@ -55,7 +55,7 @@ One line each; the full ownership per file is in the
 | `appearance.rs` | The per-host first-paint palette cache. |
 | `notify.rs` · `notify/win.rs` · `notify/taskbar.rs` · `notify/toast_identity.rs` | The platform notifier and the bundled sounds a notification plays; on Windows WinRT toasts, the taskbar badge and flash, and the AppUserModelID ([reference](REFERENCE.md#file-map-in-full), [feature](../../docs/features/notifications.md)). |
 | `windows.rs` | The per-window registry (frame; on Windows also the physical position, the maximized flag and its monitor, and `fullscreen`: F11 keeps the frame and `maximized` from before, and a restore re-enters full screen last, after placing and maximizing) and the pure work-area fit. |
-| `update.rs` | The auto-updater intent chain and the last signed-update check. |
+| `update.rs` | The one-use update intent includes connected aliases. Restore reconnects saved aliases without forcing an update. `shell/connect.rs` polls a deferred host through its tunnel every 30 seconds until idle, replaced or disconnected. |
 | `wsl_beta.rs` | Windows: the one-time Home landing for an update from the WSL2 beta (detected from files and the registry, never `wsl.exe`; the old daemon stopped only on a click). |
 | `telemetry.rs` | The once-a-day anonymous active-install ping, its gate (opt-out: on from the first launch; the Home notice gates nothing) and `telemetry.json` ([feature](../../docs/features/telemetry.md)). App only: no daemon sends anything. |
 | `menu.rs` · `tray.rs` | The menu bar (Help last on every platform; none on Windows: the page's title bar opens the same menu and runs its chords); the tray status item. |

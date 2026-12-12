@@ -45,6 +45,10 @@ PTY snapshot-on-attach ([terminals.md](terminals.md)) and the chat seq-journal g
 
 ## Session ledger + restart handoff
 
+An [automatic remote update](remote-connect.md) can restart an idle daemon with restorable
+sessions. Open shell tabs return in new processes. The remote update waits if a child job is
+detected or the daemon cannot establish that the shell is at a prompt.
+
 - **What & when.** A daemon restart ends its children — the ledger makes it survivable. A
   continuously-reconciled `sessions.json` records each session's *semantic* identity (workspace, cwd,
   agent kind, **surface** (term/chat), native conversation/thread id + transcript path, chat model,

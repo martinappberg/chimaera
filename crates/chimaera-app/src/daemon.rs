@@ -404,6 +404,45 @@ fn daemon_command(exe: &std::path::Path, user: &[(String, String)]) -> std::proc
 mod tests {
     use super::*;
 
+    /// The app end runs on Windows too. Only an authenticated, understood
+    /// idle response can initiate the non-forced SSH update.
+    #[tokio::test]
+    async fn remote_idle_probe_fails_closed() {
+        use std::io::{BufRead, BufReader, Write};
+        for (status, body, idle) in [
+            ("200 OK", "[]", true),
+            ("200 OK", r#"[{"alive":true}]"#, false),
+            ("200 OK", "[{}]", false),
+            ("409 Conflict", "[]", false),
+        ] {
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = server.local_addr().unwrap().port();
+            let response = std::thread::spawn(move || {
+                let (mut stream, _) = server.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let lines: Vec<_> = BufReader::new(&stream)
+                    .lines()
+                    .map_while(Result::ok)
+                    .take_while(|line| !line.is_empty())
+                    .collect();
+                assert!(lines[0].starts_with("GET /api/v1/sessions?for_update=true "));
+                assert!(lines
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case("authorization: Bearer test")));
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            });
+            assert_eq!(remote_idle(port, "test").await, idle);
+            response.join().unwrap();
+        }
+    }
+
     fn daemon(port: u16) -> LocalDaemon {
         LocalDaemon {
             port,

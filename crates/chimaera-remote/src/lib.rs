@@ -1728,7 +1728,12 @@ async fn resolve_daemon(
             // An installed binary of another release that could not be
             // replaced (see `ensure_remote_binary`), or an explicit
             // `--binary`, serves fine — but not as our build.
-            if !chimaera_core::builds_match(local_build, started.build.as_deref()) {
+            if !chimaera_core::builds_match(local_build, started.build.as_deref())
+                && !(ops.home() == RemoteHome::Dev
+                    && ops
+                        .matches_dev_binary(host, started.pid, opts.binary.as_deref())
+                        .await)
+            {
                 tracing::warn!(
                     "the daemon started on {host} is build {}, not ours ({local_build}); connecting to it as outdated",
                     started.build.as_deref().unwrap_or("pre-build-id")
@@ -6544,6 +6549,18 @@ mod tests {
         assert_eq!(manifest.pid, 999);
         assert!(outdated, "a mismatched daemon is never reported as current");
         assert_eq!(live, None);
+    }
+
+    #[tokio::test]
+    async fn a_fresh_dev_start_accepts_the_selected_artifact() {
+        let fake = FakeOps {
+            home: RemoteHome::Dev,
+            matches_binary: true,
+            start_manifest: fake_manifest(Some("separate.1"), 999),
+            ..FakeOps::base()
+        };
+        let ((_, outdated, _), _) = run_resolve(&fake, false).await;
+        assert!(!outdated);
     }
 
     #[test]

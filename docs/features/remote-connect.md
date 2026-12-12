@@ -11,11 +11,33 @@ just a local one.
 `relay/`; the CLI driver is `crates/chimaera/src/connect.rs`; the native app's
 host management wraps it in `crates/chimaera-app/src/shell/connect.rs` + `askpass.rs`. UI:
 `web-ui/src/lib/net/native.ts` (the Tauri bridge), `web-ui/src/lib/workspace/{AskpassModal,
-ReauthOverlay}.svelte`, and the remote-hosts section of `HomeScreen.svelte`. This crate **can't
-be live-verified in CI** (no remote host) — its decision phase is characterization-tested behind
-a `RemoteOps` trait. See also [native-app.md](native-app.md) for the windows/host-management UI.
+ReauthOverlay}.svelte`, and the remote-hosts section of `HomeScreen.svelte`. CI exercises both transports against loopback sshd.
+The decision phase uses a fake `RemoteOps` for repeatable failure cases. See also [native-app.md](native-app.md) for the windows/host-management UI.
 
 ## Connection settings and repair
+
+**Automatic updates.** When the desktop app relaunches after an update, it reconnects to
+previously connected, still-saved hosts, including ones without an open window. Other hosts
+are checked on their next connection. A configured Slurm cluster refreshes the binary for
+future jobs without restarting running jobs.
+
+For a different daemon build, the app checks for work before deployment and again before
+stopping the daemon. An integrated shell at a prompt can restart if it owns the foreground
+and has no detected jobs. Restorable chats can restart between turns if the sleep checks
+pass and no child processes are detected. Active or scheduled work, plugin jobs, agent
+terminals and uncertain results defer the restart. An older daemon that ignores the probe
+option counts all live sessions.
+
+While connected, the desktop app checks a deferred update every 30 seconds through the
+tunnel. It waits for saved edits and an idle host, then retries without forcing a restart.
+Opening the remote window offers **Keep working** or **Restart and update**. The latter can
+end background commands and watchers. Chats and tabs can return, but shell processes start
+fresh. Older remote UIs retain their own update controls until upgraded.
+
+For separate development builds on Linux the client can compare the running executable
+under `/proc` with the selected artifact by SHA-256. A new PID after deployment and a
+different build stamp are separate facts. The same PID still indicates an incomplete restart,
+and release builds still require a matching build.
 
 Every saved remote's Home row has a **⋯** connection-settings action. Detected clusters
 also show the scheduled-jobs/login-host switch on first connection; see
