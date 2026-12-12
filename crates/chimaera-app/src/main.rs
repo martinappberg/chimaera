@@ -5,6 +5,13 @@
 //! host management — without forking the UI.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// A release build moves a command's future by value about sixteen times
+// between the IPC handler and the runtime, all on the main thread, and the
+// handler's own frame holds one copy of every command's future. Futures that
+// grew to 25 KB overflowed the 1 MB main stack Windows gives a program (the
+// app died on "connect"; debug builds box the future and never showed it).
+// Await a large future through Box::pin. build.rs raises that stack as well.
+#![warn(clippy::large_futures)]
 #![cfg_attr(
     test,
     allow(

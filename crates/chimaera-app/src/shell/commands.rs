@@ -172,7 +172,7 @@ pub(super) async fn connect_host(
             .compute_login()
             .filter(|_| scope.alias.as_deref() == Some(alias.as_str()))
         {
-            let port = super::cluster::update_job_workspace(&app, login, &alias).await?;
+            let port = Box::pin(super::cluster::update_job_workspace(&app, login, &alias)).await?;
             return Ok(HostState::compute(alias, port));
         }
     }

@@ -478,7 +478,12 @@ pub(super) async fn do_connect(
         // We own the complete invocation, including the healthy-tunnel probe.
         // Publishing the flight before that first await keeps the only Home
         // fallback alive in case this path proceeds into password/2FA SSH.
-        let owned = async {
+        //
+        // Boxed: the flight is the bulk of every future that can connect
+        // (connect_host, each cluster command through ensure_cluster), and a
+        // command's future is moved by value many times on the main thread on
+        // its way to the runtime (the stack note in build.rs).
+        let owned = Box::pin(async {
             let reused = if update_daemon {
                 None
             } else {
@@ -507,7 +512,7 @@ pub(super) async fn do_connect(
                 Some(reply) => Ok(reply),
                 None => run_flight(app, &alias, update_daemon, &cancel).await,
             }
-        };
+        });
         // Every owner path lands in the shared cleanup below so joiners never
         // hang: a reused tunnel, a new one, a failure, or a cancel.
         let result = cancellable(&cancel, owned).await;
@@ -705,7 +710,7 @@ fn wait_for_idle(app: AppHandle, alias: String, port: u16, token: String) {
             else {
                 continue;
             };
-            let refresh = async {
+            let refresh = Box::pin(async {
                 if !current().await {
                     return Ok(false);
                 }
@@ -742,7 +747,7 @@ fn wait_for_idle(app: AppHandle, alias: String, port: u16, token: String) {
                     }
                 }
                 Ok(retry)
-            };
+            });
             let result = cancellable(&cancel, refresh).await;
             finish_flight(
                 &state.connecting,

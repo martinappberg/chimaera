@@ -811,7 +811,11 @@ pub(super) async fn ensure_binary(
         .or_default()
         .binary
         .clone();
-    binary.ensure(recheck, install_binary(app, alias)).await
+    // Boxed: the copy's future would otherwise sit, twice over, inside every
+    // future that browses a folder or starts a job.
+    binary
+        .ensure(recheck, Box::pin(install_binary(app, alias)))
+        .await
 }
 
 async fn install_binary(app: &AppHandle, alias: &str) -> Result<(), String> {
