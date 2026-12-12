@@ -34,10 +34,10 @@ use sha2::{Digest, Sha256};
 
 use crate::ndjson::JsonlChild;
 
-/// CLI version these frame shapes were verified against (2026-12-10, the
+/// CLI version these frame shapes were verified against (2026-12-11, the
 /// codex chat-smoke cases through the driver + generated-schema diff from
-/// 0.172.0; PROTOCOL.md Pass 85).
-pub const TESTED_CODEX_VERSION: &str = "0.176.0";
+/// 0.176.0; PROTOCOL.md Pass 88).
+pub const TESTED_CODEX_VERSION: &str = "0.177.3";
 
 /// The collab `wait` row's title. The main-thread fold (`lib.rs`) reads it
 /// as "waiting on a subagent": a steer ends that wait at once (0.162.1, live,
@@ -10794,6 +10794,38 @@ mod tests {
             assert!(params.get("approvalPolicy").is_none());
             assert!(params.get("approvalsReviewer").is_none());
         }
+    }
+
+    #[test]
+    fn switching_away_from_astra_replaces_persistent_with_the_target_default() {
+        let mut m = mapper();
+        m.catalog.models = vec![
+            model_with_efforts("gpt-6.3-astra", &["medium", "persistent"], Some("medium")),
+            model_with_efforts("gpt-6.2-sol", &["low", "medium"], Some("low")),
+        ];
+        m.model = Some("gpt-6.3-astra".into());
+        m.current_mode = "plan".into();
+        let pick = m.on_command(AgentCommand::SetEffort {
+            effort_id: "persistent".into(),
+        });
+        let params = &pick.outbound[0]["params"];
+        assert_eq!(params["effort"], "persistent");
+        assert_eq!(
+            params["collaborationMode"]["settings"]["reasoning_effort"],
+            "persistent"
+        );
+        m.on_frame(&json!({"id":pick.outbound[0]["id"],"result":{}}));
+        assert_eq!(m.pending_effort.as_deref(), Some("persistent"));
+
+        let switch = m.on_command(AgentCommand::SetModel {
+            model_id: "gpt-6.2-sol".into(),
+        });
+        let params = &switch.outbound[0]["params"];
+        assert_eq!(params["effort"], "low");
+        assert_eq!(
+            params["collaborationMode"]["settings"]["reasoning_effort"],
+            "low"
+        );
     }
 
     #[test]

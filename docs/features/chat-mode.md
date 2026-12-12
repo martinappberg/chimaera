@@ -309,15 +309,18 @@ providers' native boundaries are verified. See [integration design](../agent-gui
   Below 480px each pill is its mark alone (the dot, and a browser pane's globe) and the count
   loses its word (`ChatHeader.svelte`'s `context` snippet, filled by
   `layout/Pane.svelte`). Pickers open at the
-  current choice; the effort selector keeps its connected faster-to-smarter scale. Arrow keys
+  current choice. The effort selector sizes each step to its label and stacks the choices
+  in windows up to 420 pixels wide. Arrow keys
   and Home/End move focus, Enter selects, and Escape returns
   focus to the trigger. The agent's *live* catalog (claude `initialize.models` / codex
   `model/list`) beats the daemon's curated list — and once any chat of that agent has handshaked,
-  `GET /api/v1/agents` serves that live catalog for launch-time choices too (fallback: `fable`,
-  `opus`, `sonnet`, `haiku`; `gpt-6.2-sol`, `gpt-6.1-sol`, `gpt-5.6-sol`). Claude's bracketed ids (`opus[1m]`,
+  `GET /api/v1/agents` serves that live catalog for launch-time choices too.
+  Before then, the [launcher](agents.md) offers Claude family aliases and a short
+  Codex list based on the host's CLI version. Claude's bracketed ids (`opus[1m]`,
   `claude-fable-5-1[1m]`) are accepted everywhere a model id is. The permission-mode chip is
-  seeded at the handshake from `initialize.current_permission_mode` (2.1.259). Effort is per-model (codex falls back to the
-  `minimal…xhigh` ladder; **`xhigh` is never relabeled** — canonical vocabulary is sacred).
+  seeded at the handshake from `initialize.current_permission_mode` (2.1.259). Effort choices
+  come from each model's catalog entry. The picker keeps native names such as `xhigh`
+  and shows `persistent` only when the model advertises it.
   Codex exposes Read only / Auto / Auto review / Full access / Plan; every switch sends a complete
   settings tuple so a prior reviewer, sandbox, approval policy, or collaboration mode cannot stay
   invisibly active. Antigravity's own modes are the ones agy lists. On `agy acp` that includes Auto
