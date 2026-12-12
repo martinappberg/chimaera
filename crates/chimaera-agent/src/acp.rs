@@ -20,9 +20,9 @@ pub const TESTED_GROK_VERSION: &str = "1.0.106";
 pub const TESTED_AGY_VERSION: &str = "1.4.5";
 /// The agy CLI whose own `agy acp` server was probed (PROTOCOL.md Pass 62
 /// on 1.5.12, Pass 64 on 1.5.18, Pass 73 on 1.5.26, Pass 78 on the
-/// earlier 1.5.25 on native Windows, Pass 85 on 1.5.28). Chat
+/// earlier 1.5.25 on native Windows, Pass 85 on 1.5.28, Pass 88 on 1.5.29). Chat
 /// prefers it from [`AGY_CLI_CHAT_MIN`] (the daemon's launcher).
-pub const TESTED_AGY_CLI_VERSION: &str = "1.5.28";
+pub const TESTED_AGY_CLI_VERSION: &str = "1.5.29";
 /// The first agy CLI whose `agy acp` keeps a turn open while a subagent it
 /// started still runs: 1.5.12 ended the turn first, and 1.5.15 fixed it per
 /// agy's changelog. Verified live on 1.5.18 (Pass 64: `end_turn` came after

@@ -41,9 +41,11 @@ enterprise MCP configuration. See [the MCP server](linked-terminals.md#the-mcp-s
 Claude Code 2.1.277+ reads `AGENTS.md` as a fallback when `CLAUDE.md` is absent.
 Existing explicit `CLAUDE.md` → `AGENTS.md` bridges remain useful for older
 runtimes and Claude-specific additions; Chimaera does not rewrite them at launch.
-Before the first live model catalog arrives, Codex's curated fallback starts with
-GPT-6.2 Sol and GPT-6.2 Astra (the catalog default from Codex 0.171.0), then GPT-6.1 Sol,
-which the free plans still have. Once available, the host's account-specific catalog replaces it.
+Before the first Codex chat opens, the launcher lists GPT-6.3 Astra first if the host
+reports Codex CLI 0.177.1 or later. [ChatGPT sign-in requires that version for Astra](https://help.openai.com/en/articles/12003714-chatgpt-business-models-and-limits).
+If the CLI is older or its version is unknown, the list starts with GPT-6.2 Sol.
+The first live catalog replaces the entire list with the models available to the account.
+The list order does not override a saved choice or the CLI's configured default.
 
 ## Launching an agent
 
