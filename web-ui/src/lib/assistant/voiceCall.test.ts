@@ -1,8 +1,39 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { assistantUi, setAssistantOpen, summonAssistant } from "./assistantState.svelte";
 import { decodeVoiceFrame, textViews, voiceContext, VoiceActivity, VoiceCall, VoiceCaptions } from "./voiceCall.svelte";
+import { voiceView } from "./voiceView";
+import * as visual from "../shared/visualView";
 
 describe("kai voice", () => {
+  it("crops a rendered mark unless the tool explicitly asks for the surrounding view", async () => {
+    const target = {
+      node: {} as HTMLElement, info: { label: "slide 1" },
+      box: {} as DOMRect, mark: {} as HTMLElement,
+    };
+    const snapshot = {
+      ctx: { focused: "deck", open: [], agents: [], selection: { where: "slide 1", text: "", image: false } },
+      region: true, image: null, label: "deck",
+    };
+    const focus = vi.spyOn(visual, "focusedVisual").mockReturnValue(target);
+    const capture = vi.spyOn(visual, "captureVisual").mockImplementation(async (_, detail) => ({
+      toDataURL: () => "data:image/jpeg;base64," + (detail ? "crop" : "overview"),
+    } as HTMLCanvasElement));
+    try {
+      const selection = await voiceView(snapshot, false);
+      expect(selection.jpeg).toBe("crop");
+      expect(selection.context).not.toContain("Visible preview");
+      const view = await voiceView(snapshot, true);
+      expect(view.jpeg).toBe("overview");
+      expect(view.context).toContain("selection outlined");
+      capture.mockResolvedValueOnce(null);
+      expect((await voiceView(snapshot, false)).jpeg).toBeNull();
+      expect(capture).toHaveBeenCalledTimes(3);
+    } finally {
+      focus.mockRestore();
+      capture.mockRestore();
+    }
+  });
+
   it("keeps the view and selection bounded and points to the workspace tool for pixels", () => {
     const ctx = voiceContext({
       focused: "diff of notes", open: [], agents: [],

@@ -47,12 +47,15 @@ export async function voiceView(snapshot: AssistantSnapshot, include: boolean) {
   const marked = !!target?.mark && !!snapshot.region && !!snapshot.ctx.selection;
   let overview = false;
   try {
-    // Prefer native crop resolution for a selection. A view request includes
-    // the surroundings, with the marked region outlined in the same still.
-    let canvas = target && (include || (marked && !snapshot.image)) &&
-      (!snapshot.image || marked) ? await captureVisual(marked ? target : { ...target, mark: null }) : null;
-    if (canvas && focusedVisual()?.node !== target?.node) canvas = null;
-    overview = !!canvas;
+    // A selection-only request must never fall back to the surrounding view.
+    let canvas: HTMLCanvasElement | null = null;
+    if (target && include && (!snapshot.image || marked)) {
+      canvas = await captureVisual(marked ? target : { ...target, mark: null });
+      overview = !!canvas;
+    } else if (target && marked && !snapshot.image) {
+      canvas = await captureVisual(target, true);
+    }
+    if (canvas && focusedVisual()?.node !== target?.node) return { context: "Window unavailable.", jpeg: null };
     if (!canvas && snapshot.image) canvas = await crop(snapshot.image);
     if (canvas) {
       for (const quality of [0.85, 0.55]) {
@@ -68,6 +71,7 @@ export async function voiceView(snapshot: AssistantSnapshot, include: boolean) {
   }
   let context = viewText(withVisualLabel(snapshot.ctx, target?.info.label), !!jpeg);
   if (jpeg && overview) context += marked ? "\nVisible preview, selection outlined in green." : "\nVisible preview attached.";
+  if (jpeg && !overview && !snapshot.ctx.selection?.image) context += "\nSelected region attached.";
   if (!jpeg && (snapshot.image || include || marked)) context += "\nPreview unavailable.";
   return { context, jpeg };
 }
