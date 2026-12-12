@@ -44,7 +44,9 @@ impl ShellChoice {
         ShellChoice {
             path: chimaera_core::paths::wire_path(path),
             name: display_name(&raw),
-            integrated: Flavor::of(&raw).integrated(),
+            // A PowerShell whose Group Policy allows only signed scripts
+            // starts plain (`shellint::integrates`).
+            integrated: chimaera_core::shellint::integrates(&raw),
         }
     }
 }

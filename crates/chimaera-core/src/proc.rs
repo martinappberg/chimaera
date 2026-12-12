@@ -44,6 +44,8 @@ use std::io;
 
 #[cfg(windows)]
 mod suspended;
+#[cfg(windows)]
+mod tray;
 
 /// How a tree started by [`spawn_tree`] or [`spawn_tree_with`] is held. The
 /// default is a plain kill tree: its own group or job, no limits, outliving
@@ -325,6 +327,10 @@ pub struct ProcessTree {
     pgid: i32,
     #[cfg(windows)]
     job: windows::OwnedHandle,
+    /// The adopted child (the agent or shell) by pid and creation time:
+    /// never spared as the user's notification-area program.
+    #[cfg(windows)]
+    root: Option<(u32, u64)>,
 }
 
 impl ProcessTree {
@@ -344,8 +350,10 @@ impl ProcessTree {
         }
         #[cfg(windows)]
         {
+            let job = windows::job_for(pid)?;
             Ok(Self {
-                job: windows::job_for(pid)?,
+                job,
+                root: windows::created_ticks_of(pid).map(|created| (pid, created)),
             })
         }
     }
@@ -510,10 +518,15 @@ impl ProcessTree {
     /// subsystem (`IMAGE_SUBSYSTEM_WINDOWS_GUI`) and that shows a visible
     /// top-level window when the tree ends: a GUI-subsystem program with
     /// none (`pythonw` or `javaw` running a server, `wscript` running a
-    /// background script) ends like a console program. A console program
-    /// that a windowed one started (an editor's language server, its
-    /// terminal's shell) is kept with it. Each process is asked and ended
-    /// through one handle, so a recycled pid is never the one ended. When
+    /// background script) ends like a console program. A GUI program that
+    /// lives in the notification area with no visible window is kept only
+    /// where Windows lists it there (Windows 11 22H2 and later; the narrow
+    /// rule is in `proc/tray.rs`); elsewhere it ends. A daemon off the
+    /// interactive desktop (an SSH session, a service) sees no windows and
+    /// keeps nothing. A console program that a kept one started (an
+    /// editor's language server, its terminal's shell) is kept with it.
+    /// Each process is asked and ended through one handle, so a recycled
+    /// pid is never the one ended. When
     /// nothing is kept and a process could not be opened (another integrity
     /// level), the whole job is ended instead; when something is kept, such
     /// a process is let go with it. Unix: the same as
@@ -526,7 +539,7 @@ impl ProcessTree {
         }
         #[cfg(windows)]
         {
-            windows::end_except_windowed(&self.job);
+            windows::end_except_windowed(&self.job, self.root);
             let _ = windows::keep_on_close(&self.job);
         }
     }
@@ -847,14 +860,22 @@ mod windows {
         windowed: bool,
     }
 
-    pub(super) fn end_except_windowed(job: &OwnedHandle) {
-        use std::collections::HashMap;
+    pub(super) fn end_except_windowed(job: &OwnedHandle, root: Option<(u32, u64)>) {
+        use std::collections::{HashMap, HashSet};
+        use std::path::PathBuf;
         use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, WAIT_TIMEOUT};
         use windows_sys::Win32::System::Threading::{WaitForSingleObject, PROCESS_SYNCHRONIZE};
         let deadline = std::time::Instant::now() + SWEEP_WAIT;
+        // Read once per ending tree, not per process or round.
+        let tray = super::tray::TrayPrograms::read();
+        let own_dirs = if tray.is_empty() {
+            Vec::new()
+        } else {
+            super::tray::own_dirs()
+        };
         // Keyed by pid and creation time: a pid seen again is the same
         // process only while that time matches.
-        let mut gui: HashMap<(u32, u64), bool> = HashMap::new();
+        let mut images: HashMap<(u32, u64), (bool, Option<PathBuf>)> = HashMap::new();
         for _ in 0..SWEEP_ROUNDS {
             let pids = job_pids(job);
             if pids.is_empty() {
@@ -862,6 +883,12 @@ mod windows {
             }
             let parents = parent_pids();
             let shown = pids_with_visible_windows();
+            // Only the notification-area rule asks who owns hidden windows.
+            let owners = if tray.is_empty() {
+                HashSet::new()
+            } else {
+                super::tray::window_owners()
+            };
             let mut members = HashMap::new();
             // A member this process may not open (another integrity level)
             // can be neither asked nor ended one by one.
@@ -879,11 +906,24 @@ mod windows {
                     continue;
                 };
                 // A GUI-subsystem program counts only while it shows a
-                // window: `pythonw`, `javaw` or `wscript` running a
-                // background job has none, and ends like a console program.
-                let windowed = *gui.entry((pid, created)).or_insert_with(|| {
-                    image_path(process.as_handle()).is_some_and(|path| image_is_windowed(&path))
-                }) && shown.contains(&pid);
+                // window or Windows lists it in the notification area:
+                // `pythonw`, `javaw` or `wscript` running a background job
+                // has neither, and ends like a console program.
+                let (gui, image) = images.entry((pid, created)).or_insert_with(|| {
+                    let image = image_path(process.as_handle());
+                    (image.as_deref().is_some_and(image_is_windowed), image)
+                });
+                let windowed = super::tray::spared(
+                    &super::tray::Facts {
+                        image: image.as_deref(),
+                        gui: *gui,
+                        shows_window: shown.contains(&pid),
+                        owns_window: owners.contains(&pid),
+                        is_root: root == Some((pid, created)),
+                    },
+                    &tray,
+                    &own_dirs,
+                );
                 let parent = parents.get(&pid).copied();
                 members.insert(
                     pid,
@@ -1026,6 +1066,12 @@ mod windows {
         }
         let at = 4 + 20 + 68;
         Some(u16::from_le_bytes([head[at], head[at + 1]]))
+    }
+
+    /// `pid`'s creation time in `FILETIME` ticks, the unit the sweep keys
+    /// its members by.
+    pub(super) fn created_ticks_of(pid: u32) -> Option<u64> {
+        created_ticks(open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)?.as_handle())
     }
 
     pub(super) fn pid_started_at(pid: u32) -> Option<u64> {

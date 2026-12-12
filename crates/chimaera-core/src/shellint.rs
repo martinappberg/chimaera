@@ -5,7 +5,8 @@
 //! and returns the argv + env that spawn the user's shell with the
 //! integration injected (bash `--init-file`, zsh `ZDOTDIR` shim, fish
 //! `vendor_conf.d`; on Windows, PowerShell dot-sources its script after the
-//! user's profile, and Git Bash takes its own `--init-file`) while still
+//! user's profile, unless a Group Policy allows only signed scripts, which
+//! starts it plain; Git Bash takes its own `--init-file`) while still
 //! sourcing their normal rc files. The daemon picks which shell
 //! ([`crate::login_shell`] unless the user chose one). For remote
 //! hosts (where nothing is installed), [`snippet`] returns a self-contained
@@ -264,16 +265,17 @@ const PS_INTEGRATION_VAR: &str = "CHIMAERA_PS_INTEGRATION";
 /// ([`PS_INTEGRATION_VAR`], removed once read so the shell's children never
 /// see it).
 ///
-/// The script is read as text and dot-sourced as a script block, which the
-/// execution policy does not gate (it governs script files): a Group Policy
-/// setting (`MachinePolicy`/`UserPolicy`, such as `AllSigned`) outranks the
-/// process scope `-ExecutionPolicy` sets, and would otherwise refuse the
-/// unsigned file and leave the tab with no marks, cwd reports, shims or
-/// prelude. `integration.ps1` loads the prelude the same way. Its text is
-/// UTF-8 (Windows PowerShell reads a file without a BOM as the ANSI code
-/// page). `-ExecutionPolicy Bypass`, process scope, stays for the user's own
-/// `$PROFILE`, a file the default policy on client Windows refuses; Group
-/// Policy still decides that one, as in any other PowerShell window.
+/// The script is read as text and dot-sourced as a script block, so a
+/// `RemoteSigned` or `Restricted` policy set by the person themselves (the
+/// default on client Windows), which the process scope below outranks
+/// anyway, never matters to it. `integration.ps1` loads the prelude the same
+/// way. Its text is UTF-8 (Windows PowerShell reads a file without a BOM as
+/// the ANSI code page). `-ExecutionPolicy Bypass`, process scope, is for the
+/// user's own `$PROFILE`, a file the default policy on client Windows
+/// refuses. A managed (Group Policy) policy that refuses unsigned scripts
+/// outranks that flag, and then this launch is not used at all
+/// ([`shell_launch_for`]): the shell starts plain, as the administrator's
+/// policy says.
 fn powershell_launch(shell: &str, script: &Path) -> (Vec<String>, (String, String)) {
     let argv = vec![
         shell.to_string(),
@@ -414,7 +416,44 @@ impl Flavor {
 /// scripts under `base`. A [`Flavor::Plain`] shell launches as it is, except
 /// cmd.exe, whose execs run in sentinel mode: it gets a `PROMPT` that reports
 /// its cwd (`cmd_prompt`).
+///
+/// A PowerShell whose managed (Group Policy) execution policy refuses
+/// unsigned scripts starts plain ([`powershell_refused`]). Blocking: it
+/// writes the scripts when they changed and, on Windows, reads the policy.
 pub fn shell_launch_for(shell: &str, base: &Path) -> anyhow::Result<ShellLaunch> {
+    shell_launch_with(shell, base, powershell_refused(shell))
+}
+
+/// Whether `shell` is a PowerShell whose managed execution policy refuses
+/// unsigned scripts (`win::powershell_policy_refuses`). Chimaera then loads
+/// none of its own script text into that shell: the policy is the
+/// administrator's, and the script block the launch would run steps around
+/// it. Always false off Windows. Blocking (registry reads).
+pub fn powershell_refused(shell: &str) -> bool {
+    #[cfg(windows)]
+    {
+        Flavor::of(shell) == Flavor::PowerShell && crate::win::powershell_policy_refuses(shell)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = shell;
+        false
+    }
+}
+
+/// Whether a terminal running `shell` gets command marks and cwd reports:
+/// its [`Flavor`] is integrated and, for PowerShell, the policy lets the
+/// integration load. Blocking (registry reads on Windows).
+pub fn integrates(shell: &str) -> bool {
+    Flavor::of(shell).integrated() && !powershell_refused(shell)
+}
+
+/// [`shell_launch_for`] with the policy's answer given: `ps_refused` makes
+/// a PowerShell start as itself (`-NoLogo` only), with no integration, no
+/// prelude of its own and no `-ExecutionPolicy`, which no Group Policy
+/// yields to. The spawn then lays a captured prelude over it as for cmd.exe
+/// (none runs under that policy either).
+fn shell_launch_with(shell: &str, base: &Path, ps_refused: bool) -> anyhow::Result<ShellLaunch> {
     let dir = materialize_in(base)?;
     let mut launch = ShellLaunch {
         argv: vec![shell.to_string()],
@@ -423,6 +462,10 @@ pub fn shell_launch_for(shell: &str, base: &Path) -> anyhow::Result<ShellLaunch>
     };
     let flavor = Flavor::of(shell);
     match flavor {
+        Flavor::PowerShell if ps_refused => {
+            launch.argv.push("-NoLogo".to_string());
+            return Ok(launch);
+        }
         Flavor::PowerShell => {
             let (argv, var) = powershell_launch(shell, &dir.join("integration.ps1"));
             launch.argv = argv;
@@ -615,14 +658,15 @@ mod tests {
     fn windows_launch_shapes() {
         let base = test_base("winlaunch");
         let ps = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
-        let launch = shell_launch_for(ps, &base).unwrap();
+        let launch = shell_launch_with(ps, &base, false).unwrap();
         assert!(launch.sources_prelude);
         assert_eq!(launch.argv[0], ps);
         assert_eq!(launch.argv[5], "-Command");
         assert_eq!(launch.env.len(), 1);
         assert_eq!(launch.env[0].0, PS_INTEGRATION_VAR);
         assert!(launch.env[0].1.ends_with("integration.ps1"));
-        let pwsh = shell_launch_for("C:/Program Files/PowerShell/7/PWSH.EXE", &base).unwrap();
+        let pwsh =
+            shell_launch_with("C:/Program Files/PowerShell/7/PWSH.EXE", &base, false).unwrap();
         assert_eq!(pwsh.argv.len(), 7);
         let cmd = shell_launch_for(r"C:\Windows\system32\cmd.exe", &base).unwrap();
         assert_eq!(cmd.argv, vec![r"C:\Windows\system32\cmd.exe"]);
@@ -655,6 +699,41 @@ mod tests {
         ] {
             let launch = shell_launch_for(&wsl, &base).unwrap();
             assert_eq!(launch.argv, vec![wsl.clone()]);
+        }
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// Under a managed policy that refuses unsigned scripts, PowerShell
+    /// starts as itself: no script block, no variable naming a script, no
+    /// `-ExecutionPolicy`, no prelude of its own. Every other shell's launch
+    /// is unchanged by the answer.
+    #[test]
+    fn a_refusing_managed_policy_starts_powershell_plain() {
+        let base = test_base("ps-refused");
+        let shells = [
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            "C:/Program Files/PowerShell/7/pwsh.exe",
+            r"C:\Windows\system32\cmd.exe",
+            r"C:\Program Files\Git\bin\bash.exe",
+            "/bin/zsh",
+            "/bin/bash",
+        ];
+        for shell in shells {
+            let plain = shell_launch_with(shell, &base, true).unwrap();
+            let open = shell_launch_with(shell, &base, false).unwrap();
+            if Flavor::of(shell) == Flavor::PowerShell {
+                assert_eq!(plain.argv, [shell, "-NoLogo"]);
+                assert!(plain.env.is_empty(), "{:?}", plain.env);
+                assert!(!plain.sources_prelude);
+                assert!(open.argv.len() > 2 && open.sources_prelude);
+            } else {
+                assert_eq!(plain.argv, open.argv, "{shell}");
+                assert_eq!(plain.env, open.env, "{shell}");
+                assert_eq!(plain.sources_prelude, open.sources_prelude, "{shell}");
+            }
+        }
+        if !cfg!(windows) {
+            assert!(shells.iter().all(|s| !powershell_refused(s)));
         }
         std::fs::remove_dir_all(&base).ok();
     }
@@ -754,7 +833,7 @@ mod tests {
     #[cfg(windows)]
     fn powershell_launch_survives_a_curly_apostrophe_in_the_path() {
         let base = test_base("ps-O\u{2019}Brien \u{2018}x\u{201B}");
-        let launch = shell_launch_for("powershell.exe", &base).unwrap();
+        let launch = shell_launch_with("powershell.exe", &base, false).unwrap();
         assert!(launch.env[0].1.contains('\u{2019}'));
         let command = launch.argv.last().unwrap();
         let out = std::process::Command::new("powershell.exe")
@@ -786,18 +865,17 @@ mod tests {
         std::fs::remove_dir_all(&base).ok();
     }
 
-    /// A policy that refuses unsigned script files and that the launch's
-    /// `-ExecutionPolicy Bypass` cannot override (Group Policy's
-    /// `MachinePolicy`/`UserPolicy` outrank the process scope). The test
-    /// can't set Group Policy, so it sets the same refusal at process scope
-    /// (`PSExecutionPolicyPreference`) and leaves `-ExecutionPolicy` out:
-    /// the integration script and the prelude must still load, because they
-    /// run as script blocks read from their text, not as files.
+    /// A policy that refuses unsigned script files at process scope
+    /// (`PSExecutionPolicyPreference`), not a managed one, with
+    /// `-ExecutionPolicy` left out: the integration script and the prelude
+    /// still load, because they run as script blocks read from their text,
+    /// not as files. (A managed policy that refuses them starts the shell
+    /// plain instead: `a_refusing_managed_policy_starts_powershell_plain`.)
     #[test]
     #[cfg(windows)]
     fn powershell_integration_loads_where_the_policy_refuses_script_files() {
         let base = test_base("ps-allsigned");
-        let launch = shell_launch_for("powershell.exe", &base).unwrap();
+        let launch = shell_launch_with("powershell.exe", &base, false).unwrap();
         let prelude = base.join("prelude.ps1");
         std::fs::write(&prelude, "\u{FEFF}$env:FROM_PRELUDE = 'caf\u{e9}'\n").unwrap();
         let command = launch.argv.last().unwrap();

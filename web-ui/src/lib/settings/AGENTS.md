@@ -37,7 +37,7 @@ concurrent patches behind the store's disk gate (deliberately not its mutex,
 which is never held across I/O). An empty editor sends `null`, deleting
 its scope's entry rather than persisting `{text: ""}`. The editors stay live
 during a save; each sent scope's baseline becomes the text that was sent, so
-keystrokes typed meanwhile remain unsaved. The intro and placeholders follow the daemon's host: GET's `shell` (`getEnvironment` → `{map, shell}`) is `powershell` on Windows, where the copy shows PowerShell lines, says only environment variables carry over, and names `module load` as Linux/HPC only; a daemon that names no shell is POSIX.
+keystrokes typed meanwhile remain unsaved. The intro and placeholders follow the daemon's host: GET's `shell` (`getEnvironment` → `{map, shell}`) is `powershell` on Windows, where the copy shows PowerShell lines, says only environment variables carry over, and names `module load` as Linux/HPC only; a daemon that names no shell is POSIX. GET's `not_run` (`notRun`), present only when no prelude runs on the host at all (a Windows Group Policy that allows only signed PowerShell scripts), is the daemon's sentence, shown above the editors as is.
 
 **Exception — Documents.** Also store-backed: `DocumentsSettings.svelte` drives
 the opt-in "teach agents the document dialect" installs over

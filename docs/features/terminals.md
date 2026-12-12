@@ -21,8 +21,18 @@ picks another. PowerShell gets shell integration
 PowerShell loads the user's profiles as usual, and the integration script then puts the shim dir
 back in front of PATH and loads the [Environment](environment.md#windows-powershell-preludes)
 prelude, as a Unix terminal does after the rc files. Both scripts are read as text and run as script
-blocks, which the execution policy does not gate, so a Group Policy `AllSigned` cannot leave a tab with
-no marks, shims or prelude (`-ExecutionPolicy Bypass` stays only for the user's own `$PROFILE`); a program stopped
+blocks, so the person's own execution policy never refuses them (`-ExecutionPolicy Bypass` is only for
+the user's own `$PROFILE`). When a Group Policy allows only signed PowerShell scripts (`AllSigned`, or
+`Restricted`), Chimaera respects it: a PowerShell terminal starts as a plain `powershell -NoLogo`
+(or `pwsh`), with no integration script, so it has no command marks or cwd reports from it, the shim
+dir stays where the spawn put it on PATH (a profile may move it), and no prelude runs
+([Environment](environment.md#windows-powershell-preludes) says why). The terminal row still says
+PowerShell, so Run buttons and dropped paths quote for it, and an agent's exec there uses the
+sentinel mode, as in cmd.exe. Settings → Terminal → Shell lists that PowerShell as "(no
+integration)". The policy is read from the registry (`chimaera_core::win::powershell_policy_refuses`:
+`HKLM`, then `HKCU`, `SOFTWARE\Policies\Microsoft\Windows\PowerShell` for Windows PowerShell and
+`…\PowerShellCore` for PowerShell 7) at each terminal's start, never by starting PowerShell; a
+person's own `Set-ExecutionPolicy` does not count. A program stopped
 with Ctrl+C reports exit 130 there, as in a POSIX shell, so it is not listed as a failed command;
 `cmd.exe` has no command marks and uses the sentinel exec mode, but its `PROMPT` starts with an
 OSC 7 (`$E]7;file://localhost/$P$E\`, ahead of the user's own `PROMPT` or the default `$P$G`),

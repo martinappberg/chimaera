@@ -408,7 +408,12 @@ design record [windows-wsl-plan.md](../design/windows-wsl-plan.md) is superseded
     upstream's Restart Manager close ends whatever is left (an app window). Daemons from other
     folders, dev checkouts among them, are never touched. With nothing running, no PowerShell
     starts. The stop runs as an encoded command (`-EncodedCommand`), so a process-scope
-    `Restricted` or `AllSigned` policy does not refuse it. Because a daemon's pinned build is a
+    `Restricted` or `AllSigned` policy does not refuse it. When a Group Policy allows only signed
+    PowerShell scripts (`EnableScripts` 0, or 1 with `ExecutionPolicy` `AllSigned` or
+    `Restricted`, under `HKLM` then `HKCU` `SOFTWARE\Policies\Microsoft\Windows\PowerShell`, read
+    with `ReadRegStr` in the 64-bit view: `ChimaeraPolicyRefuses`), no PowerShell runs: the
+    daemon is not asked to stop in-band, and upstream's Restart Manager close is what ends it,
+    as upstream ends any program using the exe. Because a daemon's pinned build is a
     hard link to `chimaera.exe`, the installer renames the old exe aside
     (`chimaera.exe.old-<tick>`) before writing the new one instead of overwriting it, which would
     hand the pin the new bytes or fail while the image runs. The old exe goes only once the new
@@ -563,6 +568,20 @@ design record [windows-wsl-plan.md](../design/windows-wsl-plan.md) is superseded
 - **Sleeping chats.** An idle chat's agent stops with its whole process tree and starts again on
   the next message, as on macOS and Linux; an Antigravity chat sleeps only when asked
   ([sleeping chats](lifecycle-and-persistence.md#sleeping-chats)).
+- **What outlives a stopped agent or sign-in.** The agent and everything it runs end: the agent
+  runtimes (node, python, the agent CLIs), their helpers, shells and console hosts. Programs the
+  agent opened for you stay, without a prompt, and are yours to close
+  (`ProcessTree::end_except_windowed`), with what they started:
+  - a GUI program with a visible window on the daemon's desktop (a browser, an editor, a dialog);
+  - a GUI program that lives in the notification area with no window shown, where Windows lists
+    it there (Windows 11 22H2 and later keep that list per user, under `NotifyIconSettings`). It
+    must still own a window, and it is never the agent or shell itself, a console host, or
+    anything under Chimaera's own folders. On Windows 10 a tray-only program can't be told apart
+    and ends with the agent.
+
+  A daemon running off the interactive desktop (started from an SSH session, or as a service)
+  sees no windows, so nothing is spared there. This is about programs outside Chimaera; the
+  built-in browser pane is Chimaera's own.
 
 ### Remote hosts
 

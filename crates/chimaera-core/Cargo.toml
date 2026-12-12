@@ -22,8 +22,14 @@ nix = { workspace = true, features = ["user"] }
 
 [target.'cfg(windows)'.dependencies]
 # `Win32_UI_WindowsAndMessaging`: which processes own a visible top-level
-# window (`proc`'s `end_except_windowed`).
-windows-sys = { workspace = true, features = ["Win32_UI_WindowsAndMessaging"] }
+# window (`proc`'s `end_except_windowed`). `Win32_UI_Shell` and
+# `Win32_System_Com`: the known folders that the notification-area list's
+# paths name (`SHGetKnownFolderPath`, `CoTaskMemFree`; `proc/tray.rs`).
+windows-sys = { workspace = true, features = [
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+    "Win32_System_Com",
+] }
 
 # Tests only: `win`'s quoting checked against Windows' own split
 # (`CommandLineToArgvW`).

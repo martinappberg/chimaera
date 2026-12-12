@@ -22,6 +22,10 @@ pub(crate) fn session_env(
         ("CHIMAERA_THEME".to_string(), theme.to_string()),
         ("CHIMAERA_SHIMS".to_string(), shims),
     ];
+    // The user's saved value of a name the launcher scrub removes
+    // (`claude_code_context`); set here, so `spawn_env_remove` leaves that
+    // name off its remove-list. Empty off Windows.
+    env.extend(launcher_context().restore);
     // Windows has no shell that would source it: the spawn lays the
     // prelude's captured environment over this instead
     // (`environment::overlay_prelude`), and the variable is scrubbed.
@@ -62,6 +66,20 @@ pub(crate) fn spawn_env_remove(env: &[(String, String)]) -> Vec<String> {
 /// with none open), and any agent could raise a native prompt for a real
 /// host. A user's own `SSH_ASKPASS` is kept.
 pub(crate) fn launcher_context_env() -> Vec<String> {
+    launcher_context().remove
+}
+
+/// What a spawn does about the daemon's launcher context.
+struct LauncherContext {
+    /// Names to remove ([`launcher_context_env`]).
+    remove: Vec<String>,
+    /// For a removed name that has another value saved in Windows' settings,
+    /// that value: [`session_env`] sets it, which takes the name off that
+    /// spawn's remove-list. Empty off Windows.
+    restore: Vec<(String, String)>,
+}
+
+fn launcher_context() -> LauncherContext {
     let vars: Vec<(String, String)> = std::env::vars().collect();
     // Fixed for the daemon's life; `runtime_dir()` creates the directory, so
     // not once per spawn.
@@ -72,15 +90,15 @@ pub(crate) fn launcher_context_env() -> Vec<String> {
     // Unix: what the user saved comes back through the login-shell capture.
     #[cfg(not(windows))]
     let saved: Vec<(String, String)> = Vec::new();
-    let mut names = claude_code_context(&vars, &saved);
-    names.extend(app_askpass_env(&vars, app_shim));
-    names
+    let (mut remove, restore) = claude_code_context(&vars, &saved);
+    remove.extend(app_askpass_env(&vars, app_shim));
+    LauncherContext { remove, restore }
 }
 
 /// The names in the daemon's environment `vars` that a Claude Code session
-/// around the daemon put there, on every OS. `saved` is the environment
-/// saved in Windows' settings (`environment::registry::saved`; empty off
-/// Windows). One rule:
+/// around the daemon put there, on every OS, and the values to put back for
+/// them. `saved` is the environment saved in Windows' settings
+/// (`environment::registry::saved`; empty off Windows). One rule:
 ///
 /// - Always: `CLAUDECODE`, `CLAUDE_EFFORT`, `AI_AGENT` and every
 ///   `CLAUDE_CODE_*` / `CLAUDE_AGENT_*` name. Inherited, the session markers
@@ -108,41 +126,59 @@ pub(crate) fn launcher_context_env() -> Vec<String> {
 ///   `HKCU\Environment`, else the machine's), as `CLAUDE_CODE_USE_BEDROCK`
 ///   or an `ANTHROPIC_*` value the user saved there. That is the user's own;
 ///   nothing would bring it back, as the shell capture does on Unix. What a
-///   running Claude Code session added or changed has no saved value, or
-///   another one, and still goes.
+///   running Claude Code session added has no saved value and goes.
+/// - Put back, on Windows: a removed name that has another value saved
+///   there (the session changed `ANTHROPIC_BASE_URL` the user saved) gets
+///   the saved value, as the shell capture puts it back on Unix; without
+///   it the agent would start missing a variable the user saved.
 ///
 /// What the user set in their own profile comes back on Unix through the
 /// login-shell capture (`shell_env`), which a spawn's environment carries
 /// and this list then leaves alone (`spawn_env_remove`). A daemon not
 /// started from Claude Code keeps a user's own `ANTHROPIC_*` and other
 /// `CLAUDE*` variables.
-fn claude_code_context(vars: &[(String, String)], saved: &[(String, String)]) -> Vec<String> {
+fn claude_code_context(
+    vars: &[(String, String)],
+    saved: &[(String, String)],
+) -> (Vec<String>, Vec<(String, String)>) {
     let inside_claude_code = vars
         .iter()
         .any(|(name, _)| name == "CLAUDECODE" || name == "CLAUDE_CODE_SESSION_ID");
     // Windows names are case-insensitive; `saved` is empty elsewhere.
-    let users_own = |name: &str, value: &str| {
+    let saved_value = |name: &str| {
         saved
             .iter()
-            .any(|(k, v)| k.eq_ignore_ascii_case(name) && v == value)
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v)
     };
-    vars.iter()
-        .filter(|(name, value)| !users_own(name, value))
-        .map(|(name, _)| name)
-        .filter(|name| *name != "CLAUDE_CODE_GIT_BASH_PATH")
-        .filter(|name| {
-            let marker = *name == "CLAUDECODE"
-                || *name == "CLAUDE_EFFORT"
-                || *name == "AI_AGENT"
-                || name.starts_with("CLAUDE_CODE_")
-                || name.starts_with("CLAUDE_AGENT_");
-            let session = inside_claude_code
-                && ((name.starts_with("CLAUDE") && *name != "CLAUDE_CONFIG_DIR")
-                    || name.starts_with("ANTHROPIC_"));
-            marker || session
-        })
-        .cloned()
-        .collect()
+    let mut remove = Vec::new();
+    let mut restore = Vec::new();
+    for (name, value) in vars {
+        let saved = saved_value(name);
+        if saved == Some(value) || name == "CLAUDE_CODE_GIT_BASH_PATH" {
+            continue;
+        }
+        let marker = name == "CLAUDECODE"
+            || name == "CLAUDE_EFFORT"
+            || name == "AI_AGENT"
+            || name.starts_with("CLAUDE_CODE_")
+            || name.starts_with("CLAUDE_AGENT_");
+        let session = inside_claude_code
+            && ((name.starts_with("CLAUDE") && name != "CLAUDE_CONFIG_DIR")
+                || name.starts_with("ANTHROPIC_"));
+        if !(marker || session) {
+            continue;
+        }
+        // Removed even when a saved value comes back: a spawn that does not
+        // set it (`launcher_context_env`'s own callers) must not keep the
+        // session's. The daemon's spelling: `spawn_env_remove` matches the
+        // two lists exactly.
+        remove.push(name.clone());
+        if let Some(saved) = saved {
+            restore.push((name.clone(), saved.clone()));
+        }
+    }
+    (remove, restore)
 }
 
 /// The app's askpass variables present in `vars`. Its own markers always;
@@ -208,12 +244,16 @@ mod scrub_tests {
         names
     }
 
+    fn scrub_names(vars: &[(String, String)], saved: &[(String, String)]) -> Vec<String> {
+        super::claude_code_context(vars, saved).0
+    }
+
     /// A daemon not started from Claude Code loses only the session
     /// markers: the user's own `ANTHROPIC_*` and other `CLAUDE*` variables,
     /// and everything else it inherited, stay.
     #[test]
     fn outside_claude_code_only_the_markers_go() {
-        let scrub = super::claude_code_context(
+        let scrub = scrub_names(
             &vars(&[
                 "CLAUDE_CODE_CHILD_SESSION",
                 "CLAUDE_AGENT_SDK_VERSION",
@@ -248,7 +288,7 @@ mod scrub_tests {
     #[test]
     fn inside_claude_code_its_whole_context_goes_but_the_config_dir() {
         for marker in ["CLAUDECODE", "CLAUDE_CODE_SESSION_ID"] {
-            let scrub = super::claude_code_context(
+            let scrub = scrub_names(
                 &vars(&[
                     marker,
                     "CLAUDE_PID",
@@ -301,7 +341,7 @@ mod scrub_tests {
             ("ANTHROPIC_BASE_URL", "https://gateway.example"),
         ]);
         assert_eq!(
-            sorted(super::claude_code_context(&outside, &saved)),
+            sorted(scrub_names(&outside, &saved)),
             ["CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_MAX_OUTPUT_TOKENS"]
         );
 
@@ -314,11 +354,7 @@ mod scrub_tests {
                 "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
             ];
             want.sort();
-            assert_eq!(
-                sorted(super::claude_code_context(&inside, &saved)),
-                want,
-                "{marker}"
-            );
+            assert_eq!(sorted(scrub_names(&inside, &saved)), want, "{marker}");
             // The session pointed ANTHROPIC_BASE_URL at its own endpoint:
             // not the saved value, so it goes.
             let mut moved = inside.clone();
@@ -327,10 +363,43 @@ mod scrub_tests {
                 "ANTHROPIC_BASE_URL".to_string(),
                 "http://127.0.0.1:5000".to_string(),
             ));
-            assert!(super::claude_code_context(&moved, &saved)
+            assert!(scrub_names(&moved, &saved)
                 .iter()
                 .any(|n| n == "ANTHROPIC_BASE_URL"));
         }
+    }
+
+    /// Inside a Claude Code session: a value equal to the saved one is kept
+    /// (neither removed nor set); one the session changed is removed and the
+    /// saved value put back, under the daemon's spelling of the name; one
+    /// with nothing saved is only removed; names outside `CLAUDE*` and
+    /// `ANTHROPIC_*` are left alone, saved or not.
+    #[test]
+    fn a_saved_value_the_session_changed_is_put_back() {
+        let saved = pairs(&[
+            ("ANTHROPIC_MODEL", "opus"),
+            ("anthropic_base_url", "https://gateway.example"),
+            ("JAVA_HOME", r"C:\jdk21"),
+        ]);
+        let daemon = pairs(&[
+            ("CLAUDECODE", "1"),
+            ("ANTHROPIC_MODEL", "opus"),
+            ("ANTHROPIC_BASE_URL", "http://127.0.0.1:5000"),
+            ("ANTHROPIC_API_KEY", "session"),
+            ("JAVA_HOME", r"C:\jdk17"),
+            ("PATH", r"C:\Windows"),
+        ]);
+        let (remove, restore) = super::claude_code_context(&daemon, &saved);
+        assert_eq!(
+            sorted(remove),
+            ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CLAUDECODE"]
+        );
+        assert_eq!(
+            restore,
+            pairs(&[("ANTHROPIC_BASE_URL", "https://gateway.example")])
+        );
+        // Nothing saved (every OS but Windows): nothing comes back.
+        assert!(super::claude_code_context(&daemon, &[]).1.is_empty());
     }
 
     /// The live list reads the daemon's own environment.

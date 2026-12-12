@@ -1,7 +1,8 @@
 //! Windows helpers every crate shares, one copy each: UTF-16 strings, the
 //! system folders, Windows PowerShell (its path, its encoded commands, the
 //! module path a PowerShell 7 launcher leaves behind), a command line's
-//! quoting, the process table, and registry reads.
+//! quoting, the process table, registry reads, and whether a managed
+//! (Group Policy) execution policy refuses unsigned PowerShell scripts.
 //!
 //! Large FFI that belongs to one place (the app's pane views, title bar and
 //! notifications, the terminal bridge's console) stays where it is.
@@ -80,7 +81,9 @@ pub fn windows_powershell() -> PathBuf {
 
 /// `-EncodedCommand`'s argument: base64 of the script's UTF-16LE. A plain
 /// `-Command` goes through PowerShell's own re-parsing of its command line,
-/// which eats quotes, and no execution policy governs an encoded command.
+/// which eats quotes. No execution policy governs an encoded command, so a
+/// script of Chimaera's own is not sent this way where a managed policy
+/// refuses unsigned scripts ([`powershell_policy_refuses`]).
 pub fn encoded_command(script: &str) -> String {
     let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
     base64(&bytes)
@@ -509,6 +512,169 @@ pub fn reg_subkeys(hive: Hive, path: &str, max: usize) -> Vec<String> {
     names
 }
 
+// --- Managed PowerShell execution policy
+
+/// Which PowerShell a managed execution policy is read for: each edition
+/// has its own Group Policy key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerShellEdition {
+    /// Windows PowerShell 5.1 (`powershell.exe`).
+    Windows,
+    /// PowerShell 7 (`pwsh.exe`).
+    Core,
+}
+
+impl PowerShellEdition {
+    /// The edition a program path names: `pwsh` is PowerShell 7, anything
+    /// else Windows PowerShell.
+    pub fn of(program: &str) -> Self {
+        let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+        let name = name.to_ascii_lowercase();
+        if name.strip_suffix(".exe").unwrap_or(&name) == "pwsh" {
+            PowerShellEdition::Core
+        } else {
+            PowerShellEdition::Windows
+        }
+    }
+}
+
+/// The Group Policy key of Windows PowerShell's "Turn on Script Execution",
+/// under `HKLM` (MachinePolicy) and `HKCU` (UserPolicy).
+const WINDOWS_POWERSHELL_POLICY_KEY: &str = r"SOFTWARE\Policies\Microsoft\Windows\PowerShell";
+/// PowerShell 7's own, same values, under the same two roots.
+const POWERSHELL_CORE_POLICY_KEY: &str = r"SOFTWARE\Policies\Microsoft\PowerShellCore";
+
+/// The values one policy key holds, as read. A person's own
+/// `Set-ExecutionPolicy` (the `LocalMachine` and `CurrentUser` scopes,
+/// under `...\PowerShell\1\ShellIds`) is not here: it is not managed, and
+/// the process scope a launch sets outranks it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PolicyKey {
+    /// `EnableScripts`: 0 turns scripts off (Restricted), 1 turns them on
+    /// under `execution_policy`; absent or any other value, no policy.
+    pub enable_scripts: Option<u32>,
+    /// `ExecutionPolicy`: read only when `enable_scripts` is 1.
+    pub execution_policy: Option<String>,
+    /// `UseWindowsPowerShellPolicySetting` (PowerShell 7's key only): 1
+    /// makes PowerShell 7 read Windows PowerShell's key of the same root.
+    pub use_windows_powershell: Option<u32>,
+}
+
+/// The four policy keys a managed execution policy can come from.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ManagedPolicy {
+    pub machine_windows: PolicyKey,
+    pub user_windows: PolicyKey,
+    pub machine_core: PolicyKey,
+    pub user_core: PolicyKey,
+}
+
+/// The policy name one key sets, the way PowerShell reads it
+/// (`SecuritySupport.GetGroupPolicyValue`): `EnableScripts` 0 is
+/// Restricted, 1 is whatever `ExecutionPolicy` says, and without a valid
+/// `EnableScripts` the key sets nothing, whatever else it holds.
+fn key_policy(key: &PolicyKey) -> Option<&str> {
+    match key.enable_scripts? {
+        0 => Some("Restricted"),
+        1 => key.execution_policy.as_deref().map(str::trim),
+        _ => None,
+    }
+    .filter(|p| !p.is_empty())
+}
+
+/// The managed execution policy `edition` runs under, if any: the machine's
+/// key first (MachinePolicy outranks UserPolicy), then the user's. A
+/// PowerShell 7 key with `UseWindowsPowerShellPolicySetting` = 1 stands for
+/// Windows PowerShell's key of the same root.
+pub fn managed_policy(edition: PowerShellEdition, policy: &ManagedPolicy) -> Option<&str> {
+    key_policy(edition_key(
+        edition,
+        &policy.machine_core,
+        &policy.machine_windows,
+    ))
+    .or_else(|| {
+        key_policy(edition_key(
+            edition,
+            &policy.user_core,
+            &policy.user_windows,
+        ))
+    })
+}
+
+/// The key of one root that `edition` reads.
+fn edition_key<'a>(
+    edition: PowerShellEdition,
+    core: &'a PolicyKey,
+    windows: &'a PolicyKey,
+) -> &'a PolicyKey {
+    match edition {
+        PowerShellEdition::Core if core.use_windows_powershell != Some(1) => core,
+        _ => windows,
+    }
+}
+
+/// Whether a managed policy refuses unsigned scripts for `edition`: it is
+/// `AllSigned` or `Restricted` (any case). `RemoteSigned`, `Unrestricted`,
+/// `Bypass`, a name PowerShell doesn't know, or no managed policy at all do
+/// not refuse.
+pub fn policy_refuses_unsigned(edition: PowerShellEdition, policy: &ManagedPolicy) -> bool {
+    managed_policy(edition, policy).is_some_and(|p| {
+        p.eq_ignore_ascii_case("AllSigned") || p.eq_ignore_ascii_case("Restricted")
+    })
+}
+
+/// One policy key as the registry holds it now. `EnableScripts` is a DWORD
+/// as Group Policy writes it; a string holding a number counts too, as
+/// PowerShell compares the value's text.
+fn read_policy_key(hive: Hive, path: &str) -> PolicyKey {
+    let number = |name: &str| {
+        reg_dword(hive, path, name)
+            .or_else(|| reg_string(hive, path, name).and_then(|s| s.trim().parse().ok()))
+    };
+    PolicyKey {
+        enable_scripts: number("EnableScripts"),
+        execution_policy: reg_string(hive, path, "ExecutionPolicy"),
+        use_windows_powershell: reg_dword(hive, path, "UseWindowsPowerShellPolicySetting"),
+    }
+}
+
+/// The four policy keys as the registry holds them now. Blocking: eleven
+/// small registry reads, no process started.
+pub fn read_managed_policy() -> ManagedPolicy {
+    ManagedPolicy {
+        machine_windows: read_policy_key(Hive::LocalMachine, WINDOWS_POWERSHELL_POLICY_KEY),
+        user_windows: read_policy_key(Hive::CurrentUser, WINDOWS_POWERSHELL_POLICY_KEY),
+        machine_core: read_policy_key(Hive::LocalMachine, POWERSHELL_CORE_POLICY_KEY),
+        user_core: read_policy_key(Hive::CurrentUser, POWERSHELL_CORE_POLICY_KEY),
+    }
+}
+
+/// The variable a DEBUG build reads in place of the registry: `refuse`
+/// makes every PowerShell's managed policy refuse unsigned scripts, `allow`
+/// makes none. How a test or a live check stands in for a Group Policy it
+/// cannot set. A release build has no such switch.
+#[cfg(debug_assertions)]
+pub const TEST_POWERSHELL_POLICY_ENV: &str = "CHIMAERA_TEST_POWERSHELL_POLICY";
+
+/// Whether this machine's managed (Group Policy) execution policy refuses
+/// unsigned scripts for the PowerShell at `program`, read from the registry
+/// now ([`read_managed_policy`], [`policy_refuses_unsigned`]). Then Chimaera
+/// loads none of its own script text into it: no `-ExecutionPolicy` flag
+/// outranks such a policy, and a script block or an encoded command would
+/// only step around it. Blocking (registry reads).
+pub fn powershell_policy_refuses(program: &str) -> bool {
+    #[cfg(debug_assertions)]
+    if let Some(forced) = std::env::var_os(TEST_POWERSHELL_POLICY_ENV) {
+        if forced.eq_ignore_ascii_case("refuse") {
+            return true;
+        }
+        if forced.eq_ignore_ascii_case("allow") {
+            return false;
+        }
+    }
+    policy_refuses_unsigned(PowerShellEdition::of(program), &read_managed_policy())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -809,5 +975,237 @@ mod tests {
         assert_eq!(kept, None, "the daemon's start keeps {inherited}");
         let (out, err) = run(kept);
         assert_eq!(out, "ok", "{err}");
+    }
+
+    fn key(enable: Option<u32>, policy: Option<&str>) -> PolicyKey {
+        PolicyKey {
+            enable_scripts: enable,
+            execution_policy: policy.map(str::to_string),
+            use_windows_powershell: None,
+        }
+    }
+
+    const EDITIONS: [PowerShellEdition; 2] = [PowerShellEdition::Windows, PowerShellEdition::Core];
+
+    /// The same policy in one key of `edition`'s own (`machine` or user).
+    fn only(edition: PowerShellEdition, machine: bool, k: PolicyKey) -> ManagedPolicy {
+        let mut p = ManagedPolicy::default();
+        match (edition, machine) {
+            (PowerShellEdition::Windows, true) => p.machine_windows = k,
+            (PowerShellEdition::Windows, false) => p.user_windows = k,
+            (PowerShellEdition::Core, true) => p.machine_core = k,
+            (PowerShellEdition::Core, false) => p.user_core = k,
+        }
+        p
+    }
+
+    #[test]
+    fn the_edition_is_read_off_the_program() {
+        for (program, want) in [
+            ("pwsh", PowerShellEdition::Core),
+            (
+                r"C:\Program Files\PowerShell\7\PWSH.EXE",
+                PowerShellEdition::Core,
+            ),
+            (
+                "C:/Program Files/PowerShell/7/pwsh.exe",
+                PowerShellEdition::Core,
+            ),
+            ("powershell.exe", PowerShellEdition::Windows),
+            (
+                r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                PowerShellEdition::Windows,
+            ),
+            (
+                r"C:\tools\pwsh-preview\notpwsh.exe",
+                PowerShellEdition::Windows,
+            ),
+        ] {
+            assert_eq!(PowerShellEdition::of(program), want, "{program}");
+        }
+    }
+
+    /// Each policy name in each key of each edition, any case: only
+    /// AllSigned and Restricted refuse.
+    #[test]
+    fn only_allsigned_and_restricted_refuse_unsigned_scripts() {
+        let names = [
+            ("AllSigned", true),
+            ("allsigned", true),
+            (" ALLSIGNED ", true),
+            ("Restricted", true),
+            ("restricted", true),
+            ("RemoteSigned", false),
+            ("Unrestricted", false),
+            ("Bypass", false),
+            ("bypass", false),
+            ("Undefined", false),
+            ("NoSuchPolicy", false),
+            ("", false),
+        ];
+        for edition in EDITIONS {
+            for machine in [true, false] {
+                for (name, refuses) in names {
+                    let p = only(edition, machine, key(Some(1), Some(name)));
+                    assert_eq!(
+                        policy_refuses_unsigned(edition, &p),
+                        refuses,
+                        "{edition:?} machine={machine} {name:?}"
+                    );
+                }
+            }
+        }
+        for edition in EDITIONS {
+            assert!(!policy_refuses_unsigned(edition, &ManagedPolicy::default()));
+        }
+    }
+
+    /// `EnableScripts` 0 is Restricted whatever `ExecutionPolicy` says; 1
+    /// defers to it; absent or any other value sets no policy, so an
+    /// `ExecutionPolicy` on its own is not one.
+    #[test]
+    fn enable_scripts_gates_the_execution_policy() {
+        for edition in EDITIONS {
+            for machine in [true, false] {
+                let refuses = |k| policy_refuses_unsigned(edition, &only(edition, machine, k));
+                assert!(refuses(key(Some(0), None)));
+                assert!(refuses(key(Some(0), Some("Unrestricted"))));
+                assert!(refuses(key(Some(0), Some("Bypass"))));
+                assert!(refuses(key(Some(1), Some("AllSigned"))));
+                assert!(!refuses(key(Some(1), None)));
+                assert!(!refuses(key(Some(1), Some("RemoteSigned"))));
+                assert!(!refuses(key(None, Some("AllSigned"))));
+                assert!(!refuses(key(Some(2), Some("AllSigned"))));
+                assert!(!refuses(key(None, None)));
+            }
+        }
+    }
+
+    /// MachinePolicy outranks UserPolicy; a machine key that sets nothing
+    /// leaves the user's in force.
+    #[test]
+    fn the_machine_policy_outranks_the_users() {
+        for edition in EDITIONS {
+            let both = |m: PolicyKey, u: PolicyKey| {
+                let mut p = only(edition, true, m);
+                let user = only(edition, false, u);
+                p.user_windows = user.user_windows;
+                p.user_core = user.user_core;
+                policy_refuses_unsigned(edition, &p)
+            };
+            let all = || key(Some(1), Some("AllSigned"));
+            let open = || key(Some(1), Some("Unrestricted"));
+            assert!(!both(open(), all()), "{edition:?}");
+            assert!(both(all(), open()), "{edition:?}");
+            assert!(both(key(Some(0), None), open()), "{edition:?}");
+            assert!(!both(open(), key(Some(0), None)), "{edition:?}");
+            assert!(both(key(None, Some("Unrestricted")), all()), "{edition:?}");
+            assert!(both(key(Some(1), None), key(Some(0), None)), "{edition:?}");
+            assert!(both(PolicyKey::default(), all()), "{edition:?}");
+            assert!(!both(PolicyKey::default(), PolicyKey::default()));
+        }
+    }
+
+    /// Each edition reads its own key: Windows PowerShell's policy says
+    /// nothing about PowerShell 7 and the other way round, unless
+    /// PowerShell 7's key says `UseWindowsPowerShellPolicySetting` = 1, and
+    /// then for that root only.
+    #[test]
+    fn each_edition_reads_its_own_key_unless_told_to_use_windows_powershells() {
+        use PowerShellEdition::{Core, Windows};
+        let all = || key(Some(1), Some("AllSigned"));
+        let windows_only = ManagedPolicy {
+            machine_windows: all(),
+            ..Default::default()
+        };
+        assert!(policy_refuses_unsigned(Windows, &windows_only));
+        assert!(!policy_refuses_unsigned(Core, &windows_only));
+        let core_only = ManagedPolicy {
+            user_core: all(),
+            ..Default::default()
+        };
+        assert!(policy_refuses_unsigned(Core, &core_only));
+        assert!(!policy_refuses_unsigned(Windows, &core_only));
+
+        let fallback = PolicyKey {
+            use_windows_powershell: Some(1),
+            ..key(Some(1), Some("Unrestricted"))
+        };
+        // The machine's PowerShell 7 key defers to Windows PowerShell's.
+        let deferred = ManagedPolicy {
+            machine_core: fallback.clone(),
+            machine_windows: all(),
+            ..Default::default()
+        };
+        assert!(policy_refuses_unsigned(Core, &deferred));
+        // Deferring to a key that sets nothing: the user's root is next.
+        let empty = ManagedPolicy {
+            machine_core: fallback.clone(),
+            user_core: all(),
+            ..Default::default()
+        };
+        assert!(policy_refuses_unsigned(Core, &empty));
+        // The user's root defers on its own say only: the machine's switch
+        // leaves it reading PowerShell 7's own (empty) key.
+        let user_root = ManagedPolicy {
+            machine_core: fallback.clone(),
+            user_windows: all(),
+            ..Default::default()
+        };
+        assert!(!policy_refuses_unsigned(Core, &user_root));
+        let user_deferred = ManagedPolicy {
+            user_core: PolicyKey {
+                use_windows_powershell: Some(1),
+                ..PolicyKey::default()
+            },
+            user_windows: all(),
+            ..Default::default()
+        };
+        assert!(policy_refuses_unsigned(Core, &user_deferred));
+        let user_not_deferred = ManagedPolicy {
+            user_core: key(Some(1), Some("RemoteSigned")),
+            user_windows: all(),
+            ..Default::default()
+        };
+        assert!(!policy_refuses_unsigned(Core, &user_not_deferred));
+        // Any value but 1 does not defer.
+        let not_one = ManagedPolicy {
+            machine_core: PolicyKey {
+                use_windows_powershell: Some(0),
+                ..key(Some(1), Some("Unrestricted"))
+            },
+            machine_windows: all(),
+            ..Default::default()
+        };
+        assert!(!policy_refuses_unsigned(Core, &not_one));
+        // Windows PowerShell never reads PowerShell 7's switch.
+        let switch_on_windows = ManagedPolicy {
+            machine_windows: PolicyKey {
+                use_windows_powershell: Some(1),
+                ..key(Some(1), Some("RemoteSigned"))
+            },
+            machine_core: all(),
+            ..Default::default()
+        };
+        assert!(!policy_refuses_unsigned(Windows, &switch_on_windows));
+    }
+
+    /// The answer is the rule over what the registry holds, whatever this
+    /// machine's Group Policy is (the test sets none).
+    #[test]
+    fn the_policy_read_matches_the_rule_over_what_it_read() {
+        let read = read_managed_policy();
+        for edition in EDITIONS {
+            let program = match edition {
+                PowerShellEdition::Windows => "powershell.exe",
+                PowerShellEdition::Core => "pwsh.exe",
+            };
+            if std::env::var_os("CHIMAERA_TEST_POWERSHELL_POLICY").is_none() {
+                assert_eq!(
+                    powershell_policy_refuses(program),
+                    policy_refuses_unsigned(edition, &read)
+                );
+            }
+        }
     }
 }

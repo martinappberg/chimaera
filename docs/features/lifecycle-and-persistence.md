@@ -159,7 +159,9 @@ PTY snapshot-on-attach ([terminals.md](terminals.md)) and the chat seq-journal g
 - **On Windows.** A sleep stops the agent with its whole process tree (its Job Object), as
   closing the chat does: Claude Code first gets Ctrl+Break, and a window the agent opened, such
   as a sign-in browser, stays open. Codex and Antigravity commands still running are read from
-  the Windows process table. Antigravity chats sleep only when asked, and a restart starts one
+  the Windows process table; a process Chimaera may not ask its age (a command sandbox
+  account's) counts from when Chimaera first saw it, so one left over from an earlier command
+  no longer keeps the chat awake. Antigravity chats sleep only when asked, and a restart starts one
   that was awake at once: on Windows `agy` takes 29 to 75 seconds to start while the computer is
   busy.
 - **Setting.** `agents.sleepAfterMinutes` (Settings → Agents; default 60, 0 = never). The hour is

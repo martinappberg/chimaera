@@ -31,18 +31,87 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken}
 /// feature this crate has no other use for.
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 
+/// `FILE_PERSISTENT_ACLS` (winnt.h): the volume keeps file permissions.
+/// windows-sys keeps it behind a feature this crate has no other use for.
+const FILE_PERSISTENT_ACLS: u32 = 0x8;
+
+/// Why a folder could not be made private.
+#[derive(Debug)]
+pub(crate) enum Refused {
+    /// Its volume keeps no file permissions (FAT32, exFAT): the file
+    /// system's name, as Windows reports it.
+    NoPermissions(String),
+    /// Windows refused to change its permissions (a network share, a folder
+    /// another account owns).
+    Denied(io::Error),
+    Failed(io::Error),
+}
+
+impl Refused {
+    fn from_io(error: io::Error) -> Self {
+        if error.kind() == io::ErrorKind::PermissionDenied {
+            Refused::Denied(error)
+        } else {
+            Refused::Failed(error)
+        }
+    }
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Refused::NoPermissions(fs) => write!(f, "its drive ({fs}) keeps no file permissions"),
+            Refused::Denied(error) | Refused::Failed(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for Refused {}
+
 /// Give `dir` the owner-only DACL unless it has it already (a check, so a
 /// folder already private is never rewritten: setting a DACL walks every
-/// file below it). An error when the DACL can't be read or set (a volume
-/// without ACLs, a folder this user may not change): the caller then
-/// writes no key there.
-pub(crate) fn protect(dir: &Path) -> io::Result<()> {
-    let user = User::current()?;
-    let folder = open(dir)?;
-    if grants(&folder, &user)? == Some(true) {
+/// file below it). Refused when its volume keeps no permissions (checked
+/// first: a DACL call there may not fail, yet guards nothing), or the DACL
+/// can't be read or set: the caller then writes no key there.
+pub(crate) fn protect(dir: &Path) -> Result<(), Refused> {
+    let user = User::current().map_err(Refused::Failed)?;
+    let folder = open(dir).map_err(Refused::from_io)?;
+    if let Some(fs) = without_permissions(&folder) {
+        return Err(Refused::NoPermissions(fs));
+    }
+    if grants(&folder, &user).map_err(Refused::from_io)? == Some(true) {
         return Ok(());
     }
-    set_owner_only(&folder, &user)
+    set_owner_only(&folder, &user).map_err(Refused::from_io)
+}
+
+/// The file system's name when the volume holding `object` keeps no file
+/// permissions; None when it does, or when Windows can't say (the DACL calls
+/// then decide).
+fn without_permissions(object: &File) -> Option<String> {
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
+    let mut flags = 0u32;
+    let mut name = [0u16; 64];
+    // SAFETY: an open handle; `name` holds the length passed with it; the
+    // other buffers are not asked for.
+    let ok = unsafe {
+        GetVolumeInformationByHandleW(
+            object.as_raw_handle(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut flags,
+            name.as_mut_ptr(),
+            name.len() as u32,
+        )
+    };
+    if ok == 0 || flags & FILE_PERSISTENT_ACLS != 0 {
+        return None;
+    }
+    let len = name.iter().position(|&u| u == 0).unwrap_or(name.len());
+    let fs = String::from_utf16_lossy(&name[..len]);
+    Some(if fs.is_empty() { "unknown".into() } else { fs })
 }
 
 /// `dir`, opened to read and change its DACL. Following a link the user
@@ -290,6 +359,54 @@ mod tests {
 
         protect(&agents).unwrap();
         assert_eq!(grants(&open(&agents).unwrap(), &user).unwrap(), Some(true));
+    }
+
+    /// The temp folder's drive (NTFS here, as on every Windows system
+    /// drive) keeps permissions, so the DACL calls decide.
+    #[test]
+    fn an_ntfs_folder_keeps_permissions() {
+        let dir = chimaera_core::test_support::temp_path("chimaera-owner-only-volume");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(without_permissions(&open(&dir).unwrap()), None);
+    }
+
+    /// Access denied is told apart from other failures; each refusal's
+    /// message names the folder, what went wrong and the remedy, in the
+    /// error's own text (what the session-create reply carries).
+    #[test]
+    fn a_refusal_says_what_happened_and_what_to_do() {
+        let denied = io::Error::from_raw_os_error(5);
+        assert!(matches!(Refused::from_io(denied), Refused::Denied(_)));
+        let other = io::Error::from_raw_os_error(50);
+        assert!(matches!(Refused::from_io(other), Refused::Failed(_)));
+
+        let runtime = std::path::Path::new(r"E:\chimaera\run");
+        let agents = runtime.join("agents");
+        for (refused, says) in [
+            (
+                Refused::NoPermissions("exFAT".into()),
+                "it keeps no file permissions (exFAT, not NTFS)",
+            ),
+            (
+                Refused::Denied(io::Error::from_raw_os_error(5)),
+                "(access denied), as it does on a network share",
+            ),
+            (
+                Refused::Failed(io::Error::from_raw_os_error(50)),
+                "Windows could not make it private (",
+            ),
+        ] {
+            let message = super::super::agents_dir_refusal(&agents, refused).to_string();
+            assert!(message.contains(r"E:\chimaera\run\agents"), "{message}");
+            assert!(message.contains(says), "{message}");
+            assert!(
+                message.contains(
+                    "Set CHIMAERA_RUNTIME_DIR to a folder on an NTFS drive of this computer, \
+                     then start chimaera again."
+                ),
+                "{message}"
+            );
+        }
     }
 
     /// A folder whose ACL grants anyone else is not taken as private.

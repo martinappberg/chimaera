@@ -40,6 +40,8 @@
 
   let shell = $state<PreludeShell>("posix");
   const powershell = $derived(shell === "powershell");
+  // The daemon's sentence when no prelude runs on its host at all.
+  let notRun = $state<string | null>(null);
   let hostText = $state("");
   let wsText = $state("");
   // Last-saved baselines; an editor is dirty when it differs from its baseline.
@@ -59,6 +61,7 @@
         wsId !== null ? listWorkspaces() : Promise.resolve([]),
       ]);
       shell = env.shell;
+      notRun = env.notRun ?? null;
       hostText = env.map.host?.text ?? "";
       wsText = wsId !== null ? (env.map.workspaces?.[wsId]?.text ?? "") : "";
       savedHost = hostText;
@@ -125,6 +128,9 @@
       <button class="btn" onclick={() => void load()}>retry</button>
     </div>
   {:else}
+    {#if notRun !== null}
+      <p class="err" role="status">{notRun}</p>
+    {/if}
     <div class="scope" class:dirty={hostDirty}>
       <div class="gutter" title={hostDirty ? "unsaved changes" : undefined}></div>
       <div class="head">
