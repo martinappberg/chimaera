@@ -19,6 +19,11 @@ describe("settingRowHidden", () => {
 });
 
 describe("feature switches", () => {
+  it("enables managed updates on the host by default", () => {
+    expect(defaultValue("agents.autoUpdate")).toBe(true);
+    expect(settingDef("agents.autoUpdate")).toMatchObject({ category: "Agents", scope: "daemon" });
+  });
+
   it("ship the assistant, open items and threads on, all read by the daemon", () => {
     expect(defaultValue("mastermind.enabled")).toBe(true);
     expect(settingDef("mastermind.enabled")?.scope).toBe("daemon");
