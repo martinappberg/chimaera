@@ -1246,6 +1246,8 @@ pub async fn http_alive_authed(port: u16, token: &str) -> bool {
 /// Every op runs along `host`'s current [`Route`]; [`locate`] is the only
 /// place that changes it.
 trait RemoteOps {
+    fn home(&self) -> RemoteHome;
+    async fn matches_dev_binary(&self, host: &str, pid: u32, binary: Option<&Path>) -> bool;
     fn route(&self, host: &str) -> Route;
     fn set_route(&self, host: &str, route: Route);
     /// Where THIS machine resolves `node` (see [`routes_to`]).
@@ -1283,9 +1285,7 @@ trait RemoteOps {
 }
 
 /// The production [`RemoteOps`]: every method is a one-line delegation to the
-/// existing free function, so behavior is preserved by construction. Carries
-/// the [`RemoteHome`] so the whole decision phase is scoped to one root — the
-/// policy in [`resolve_daemon`] never needs to know which.
+/// existing free function. The whole decision phase is scoped to one home.
 struct SshOps {
     home: RemoteHome,
     /// The host isn't a cluster, by the user's word (`ConnectOpts::not_cluster`).
@@ -1293,6 +1293,12 @@ struct SshOps {
 }
 
 impl RemoteOps for SshOps {
+    fn home(&self) -> RemoteHome {
+        self.home
+    }
+    async fn matches_dev_binary(&self, host: &str, pid: u32, binary: Option<&Path>) -> bool {
+        matches_dev_binary(host, pid, binary).await.unwrap_or(false)
+    }
     fn route(&self, host: &str) -> Route {
         route_of(host)
     }
@@ -1603,6 +1609,19 @@ async fn resolve_daemon(
     }
     let manifest = match locate(ops, host, progress, Some(first)).await? {
         Some((m, true)) => {
+            // A dev app can ship a Linux artifact built from another commit.
+            // Check the running inode, since an install can change the path
+            // without changing the daemon. Explicit repair still always runs.
+            if !opts.update_daemon
+                && ops.home() == RemoteHome::Dev
+                && !chimaera_core::builds_match(local_build, m.build.as_deref())
+                && ops
+                    .matches_dev_binary(host, m.pid, opts.binary.as_deref())
+                    .await
+            {
+                tracing::info!("daemon on {host} (pid {}) matches the dev artifact", m.pid);
+                return Ok((m, false, None));
+            }
             // Only pay for the session-count round trip when it can change
             // the decision (build mismatch, or an explicit update request).
             let sessions = if opts.update_daemon
@@ -1640,6 +1659,15 @@ async fn resolve_daemon(
                         .resolve_local_binary(host, opts.binary.as_deref(), progress)
                         .await?;
                     ops.deploy_binary(host, &bin, progress).await?;
+                    // A transfer can take minutes. Work started during it
+                    // must survive an automatic update.
+                    if !opts.update_daemon {
+                        let current = ops.remote_sessions_count(host, &m).await?;
+                        if current != Some(0) {
+                            tracing::info!("deferring restart on {host}: no longer known idle");
+                            return Ok((m, true, current));
+                        }
+                    }
                     ops.stop_remote(host, m.pid).await?;
                     progress(Phase::Starting);
                     let started = ops.start_remote(host).await?;
@@ -1648,15 +1676,24 @@ async fn resolve_daemon(
                     // refuses to start beside it and the wait hands back the
                     // OLD manifest. That is a working daemon, so connect to
                     // it — but as outdated, never as a completed update.
-                    if started.pid == m.pid
-                        || !chimaera_core::builds_match(local_build, started.build.as_deref())
-                    {
+                    if started.pid == m.pid {
                         tracing::warn!(
                             "daemon on {host} was not replaced — the previous build (pid {}) is still serving; connecting to it as outdated",
                             started.pid
                         );
                         outdated = true;
                         live_sessions = sessions;
+                    } else if !chimaera_core::builds_match(local_build, started.build.as_deref()) {
+                        tracing::warn!(
+                            "replaced daemon on {host} (pid {} to {}), now running build {} after deployment, this app is build {local_build}",
+                            m.pid, started.pid, started.build.as_deref().unwrap_or("pre-build-id")
+                        );
+                        // Release binaries are published together. Dev clients
+                        // deliberately support a separately built Linux file.
+                        if ops.home() == RemoteHome::Real || started.build.is_none() {
+                            outdated = true;
+                            live_sessions = sessions;
+                        }
                     }
                     started
                 }
@@ -1691,7 +1728,12 @@ async fn resolve_daemon(
             // An installed binary of another release that could not be
             // replaced (see `ensure_remote_binary`), or an explicit
             // `--binary`, serves fine — but not as our build.
-            if !chimaera_core::builds_match(local_build, started.build.as_deref()) {
+            if !chimaera_core::builds_match(local_build, started.build.as_deref())
+                && !(ops.home() == RemoteHome::Dev
+                    && ops
+                        .matches_dev_binary(host, started.pid, opts.binary.as_deref())
+                        .await)
+            {
                 tracing::warn!(
                     "the daemon started on {host} is build {}, not ours ({local_build}); connecting to it as outdated",
                     started.build.as_deref().unwrap_or("pre-build-id")
@@ -2382,7 +2424,7 @@ pub async fn remote_sessions_count(
     // daemon token. (`-H @-` would be neater but needs curl >= 7.55;
     // `--config -` works on cluster-vintage curls too.)
     let cmd = format!(
-        "curl -fsS -m 5 --config - http://127.0.0.1:{}/api/v1/sessions",
+        "curl -fsS -m 5 --config - 'http://127.0.0.1:{}/api/v1/sessions?for_update=true'",
         manifest.port
     );
     // The command's stdin closes after the line, which ends the config for
@@ -2412,17 +2454,9 @@ pub async fn remote_sessions_count(
 /// `None` for anything that is not the expected JSON array.
 pub fn count_alive_sessions(payload: &str) -> Option<usize> {
     let value: serde_json::Value = serde_json::from_str(payload.trim()).ok()?;
-    Some(
-        value
-            .as_array()?
-            .iter()
-            .filter(|s| {
-                s.get("alive")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false)
-            })
-            .count(),
-    )
+    value.as_array()?.iter().try_fold(0, |count, row| {
+        Some(count + usize::from(row.get("alive")?.as_bool()?))
+    })
 }
 
 /// Gracefully stop the daemon on `host`: SIGTERM, then ONE remote exec waits
@@ -2805,6 +2839,19 @@ async fn sha256_file(file: &Path) -> anyhow::Result<String> {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect())
+}
+
+/// A missing /proc or checksum tool leaves the usual build comparison in force.
+async fn matches_dev_binary(host: &str, pid: u32, binary: Option<&Path>) -> anyhow::Result<bool> {
+    let path = resolve_local_binary(host, binary, RemoteHome::Dev, &|_| {}).await?;
+    let expected = sha256_file(&path).await?;
+    let cmd = sh_wrap(&format!("sha256sum < /proc/{pid}/exe"));
+    let output = transport::exec(host, transport::ExecSpec::new(&cmd)).await?;
+    Ok(output.status.success()
+        && String::from_utf8_lossy(&output.stdout)
+            .split_whitespace()
+            .next()
+            == Some(&expected))
 }
 
 /// Resolve the LOCAL binary to deploy to a host of the target inferred from
@@ -5089,8 +5136,7 @@ mod tests {
                 r#"[
                     {"id": "a", "alive": true},
                     {"id": "b", "alive": false},
-                    {"id": "c", "alive": true},
-                    {"id": "d"}
+                    {"id": "c", "alive": true}
                 ]"#
             ),
             Some(2)
@@ -5098,6 +5144,7 @@ mod tests {
         // Not the sessions payload => unknown, never zero.
         assert_eq!(count_alive_sessions(""), None);
         assert_eq!(count_alive_sessions("unauthorized"), None);
+        assert_eq!(count_alive_sessions(r#"[{"id":"d"}]"#), None);
         assert_eq!(count_alive_sessions(r#"{"error": "no"}"#), None);
     }
 
@@ -5144,6 +5191,9 @@ mod tests {
     /// with the route it ran along — and returns canned outcomes: no ssh, no
     /// host, no real binary.
     struct FakeOps {
+        home: RemoteHome,
+        matches_binary: bool,
+        busy_after_upload: bool,
         log: RefCell<Vec<(Call, Route)>>,
         route: RefCell<Route>,
         probe_manifest: Option<Manifest>,
@@ -5165,6 +5215,9 @@ mod tests {
     impl FakeOps {
         fn base() -> Self {
             FakeOps {
+                home: RemoteHome::Real,
+                matches_binary: false,
+                busy_after_upload: false,
                 log: RefCell::new(Vec::new()),
                 route: RefCell::new(Route::Alias),
                 probe_manifest: None,
@@ -5191,6 +5244,12 @@ mod tests {
     }
 
     impl RemoteOps for FakeOps {
+        fn home(&self) -> RemoteHome {
+            self.home
+        }
+        async fn matches_dev_binary(&self, _: &str, _: u32, _: Option<&Path>) -> bool {
+            self.matches_binary
+        }
         fn route(&self, _host: &str) -> Route {
             self.route.borrow().clone()
         }
@@ -5222,6 +5281,9 @@ mod tests {
             _manifest: &Manifest,
         ) -> anyhow::Result<Option<usize>> {
             self.record(Call::RemoteSessionsCount);
+            if self.busy_after_upload && self.calls().contains(&Call::DeployBinary) {
+                return Ok(Some(1));
+            }
             Ok(self.sessions)
         }
         async fn resolve_local_binary(
@@ -5475,6 +5537,7 @@ mod tests {
                 Call::RemoteSessionsCount,
                 Call::ResolveLocalBinary,
                 Call::DeployBinary,
+                Call::RemoteSessionsCount,
                 Call::StopRemote,
                 Call::StartRemote,
             ],
@@ -5511,6 +5574,62 @@ mod tests {
             ]
         );
         assert_eq!(phases, vec!["probing", "updating", "starting"]);
+    }
+
+    #[tokio::test]
+    async fn work_started_during_upload_defers_the_restart() {
+        let fake = FakeOps {
+            alive: true,
+            sessions: Some(0),
+            busy_after_upload: true,
+            probe_manifest: Some(fake_manifest(None, 42)),
+            ..FakeOps::base()
+        };
+        let ((m, stale, live), _) = run_resolve(&fake, false).await;
+        assert_eq!(m.pid, 42);
+        assert!(stale);
+        assert_eq!(live, Some(1));
+        assert!(!fake.calls().contains(&Call::StopRemote));
+    }
+
+    #[tokio::test]
+    async fn replacement_and_build_parity_are_separate() {
+        for (home, pid, outdated) in [
+            (RemoteHome::Dev, 43, false),
+            (RemoteHome::Dev, 42, true),
+            (RemoteHome::Real, 43, true),
+        ] {
+            let fake = FakeOps {
+                home,
+                alive: true,
+                sessions: Some(3),
+                probe_manifest: Some(fake_manifest(Some("old.1"), 42)),
+                start_manifest: fake_manifest(Some("ci-merge.2"), pid),
+                ..FakeOps::base()
+            };
+            let ((started, stale, live), _) = run_resolve(&fake, true).await;
+            assert_eq!(started.pid, pid);
+            assert_eq!(stale, outdated);
+            assert_eq!(live, outdated.then_some(3));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_matching_linux_artifact_survives_dev_reconnect_but_not_forced_repair() {
+        let fake = FakeOps {
+            home: RemoteHome::Dev,
+            alive: true,
+            sessions: Some(0),
+            matches_binary: true,
+            probe_manifest: Some(fake_manifest(Some("ci-merge.2"), 42)),
+            ..FakeOps::base()
+        };
+        let ((m, stale, _), _) = run_resolve(&fake, false).await;
+        assert_eq!(m.pid, 42);
+        assert!(!stale);
+        assert_eq!(fake.calls(), vec![Call::RemoteProbe]);
+        let ((m, _, _), _) = run_resolve(&fake, true).await;
+        assert_ne!(m.pid, 42);
     }
 
     /// Update whose stop went unconfirmed: the start-wait hands back the OLD
@@ -5746,6 +5865,7 @@ mod tests {
                 (Call::RemoteSessionsCount, ln01.clone()),
                 (Call::ResolveLocalBinary, ln01.clone()),
                 (Call::DeployBinary, ln01.clone()),
+                (Call::RemoteSessionsCount, ln01.clone()),
                 (Call::StopRemote, ln01.clone()),
                 (Call::StartRemote, ln01),
             ]
@@ -6429,6 +6549,18 @@ mod tests {
         assert_eq!(manifest.pid, 999);
         assert!(outdated, "a mismatched daemon is never reported as current");
         assert_eq!(live, None);
+    }
+
+    #[tokio::test]
+    async fn a_fresh_dev_start_accepts_the_selected_artifact() {
+        let fake = FakeOps {
+            home: RemoteHome::Dev,
+            matches_binary: true,
+            start_manifest: fake_manifest(Some("separate.1"), 999),
+            ..FakeOps::base()
+        };
+        let ((_, outdated, _), _) = run_resolve(&fake, false).await;
+        assert!(!outdated);
     }
 
     #[test]

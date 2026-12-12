@@ -1,4 +1,4 @@
-use axum::http::header;
+use axum::http::{header, HeaderMap, HeaderValue};
 use axum::response::{IntoResponse, Response};
 use embedded::Assets;
 
@@ -19,8 +19,28 @@ const BUILD_PLACEHOLDER: &str = "__CHIMAERA_BUILD_ID__";
 /// Serve one embedded UI file, if it exists. The routing rules around it —
 /// SPA fallback to index.html, the proxy rescue, the /assets 404 rule — live
 /// in `proxy::fallback` (the router's fallback handler).
-pub(crate) fn try_serve(path: &str) -> Option<Response> {
-    let file = Assets::get(path)?;
+pub(crate) fn try_serve(path: &str, headers: &HeaderMap) -> Option<Response> {
+    // Only public, hashed UI assets have prebuilt variants. Never compress
+    // authenticated data or proxied responses. Webviews advertise plain
+    // "gzip" in a list. Fall back to identity for weighted offers (incl. q=0).
+    let varies = path.starts_with("assets/") && (path.ends_with(".js") || path.ends_with(".css"));
+    let accepts_gzip = varies
+        && headers
+            .get_all(header::ACCEPT_ENCODING)
+            .iter()
+            .any(|value| {
+                value.to_str().is_ok_and(|list| {
+                    list.split(',')
+                        .any(|coding| coding.trim().eq_ignore_ascii_case("gzip"))
+                })
+            });
+    let compressed = if accepts_gzip {
+        Assets::get(&format!("{path}.gz"))
+    } else {
+        None
+    };
+    let gzip = compressed.is_some();
+    let file = compressed.or_else(|| Assets::get(path))?;
     let mime = mime_guess::from_path(path).first_or_octet_stream();
     // The entry document carries the identity of the exact asset graph that
     // supplied it. A later health response cannot provide this safely: the
@@ -44,14 +64,23 @@ pub(crate) fn try_serve(path: &str) -> Option<Response> {
     } else {
         "no-cache"
     };
-    Some(
-        (
-            [
-                (header::CONTENT_TYPE, mime.as_ref()),
-                (header::CACHE_CONTROL, cache),
-            ],
-            body,
-        )
-            .into_response(),
+    let mut response = (
+        [
+            (header::CONTENT_TYPE, mime.as_ref()),
+            (header::CACHE_CONTROL, cache),
+        ],
+        body,
     )
+        .into_response();
+    if varies {
+        response
+            .headers_mut()
+            .insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    }
+    if gzip {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
+    Some(response)
 }

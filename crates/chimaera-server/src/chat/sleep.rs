@@ -127,12 +127,24 @@ async fn sweep(state: &Arc<AppState>) {
 /// words that finish "This chat stays awake because …". A chat already
 /// asleep, or on its way there, is left as it is: `Ok`.
 pub(crate) async fn sleep(state: &Arc<AppState>, id: &str) -> Result<(), String> {
+    if !can_sleep(state, id).await? {
+        return Ok(());
+    }
+    state
+        .chat
+        .sleep(id)
+        .await
+        .map_err(|busy| busy.0.to_string())?;
+    state.changes.notify_waiters();
+    Ok(())
+}
+
+/// Also used by the remote update probe. An already sleeping chat is
+/// idle too, but needs no second stop.
+pub(crate) async fn can_sleep(state: &Arc<AppState>, id: &str) -> Result<bool, String> {
     let Some(info) = state.chat.get(id) else {
         return Err("it is not a chat".into());
     };
-    if info.alive && info.asleep {
-        return Ok(());
-    }
     if state.stopping.load(std::sync::atomic::Ordering::Relaxed) {
         return Err("Chimaera is stopping".into());
     }
@@ -156,6 +168,9 @@ pub(crate) async fn sleep(state: &Arc<AppState>, id: &str) -> Result<(), String>
     {
         return Err("it is still starting".into());
     }
+    if info.alive && info.asleep {
+        return Ok(false);
+    }
     if let Some(busy) = state.chat.busy(id) {
         return Err(busy.0.into());
     }
@@ -170,13 +185,7 @@ pub(crate) async fn sleep(state: &Arc<AppState>, id: &str) -> Result<(), String>
     if kind != AgentKind::Claude && info.has_process() && leaves_processes(state, id).await {
         return Err("a command it started is still running".into());
     }
-    state
-        .chat
-        .sleep(id)
-        .await
-        .map_err(|busy| busy.0.to_string())?;
-    state.changes.notify_waiters();
-    Ok(())
+    Ok(true)
 }
 
 /// Whether a command the agent started is still running: Codex and the ACP

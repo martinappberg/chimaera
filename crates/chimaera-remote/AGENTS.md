@@ -74,6 +74,10 @@ All state is per process. A relaunch relearns it.
 
 ## Invariants (breaking these is a review failure)
 
+- On an automatic update, recheck the authenticated idle probe after the upload. A busy
+  or unreadable result keeps the running daemon. Development connections can recognize
+  their selected Linux artifact by its running inode's digest despite different build IDs.
+
 - **Never name a real cluster or site.** No cluster, site or institution names go in code, comments, tests or docs. Use generic examples (`cluster`, `login.example.edu`).
 - **One connection per destination, through `transport.rs`.** A remote command, copy, forward or long-lived command goes through `transport::exec` / `upload` / `forward` / `spawn`, never an ssh command line built at the call site: that is what makes it work over both transports. Every ssh that is run goes through `ssh_opts` (`ControlMaster=auto`, `ControlPersist=10m` for the ControlMaster transport; `StrictHostKeyChecking=accept-new` unless the user's own config is stricter). A new connection can ask the user for a password or 2FA again.
 - **A failed relay connection reads as a failed ssh.** Exit status 255 and a stderr whose last line is the reason, so `fatal_ssh_failure`, `ProbeFailure::cancelled` / `network_level` and the 255 retries need no second code path. The last line is ssh's own when ssh failed by itself (it exited 255 during the dial, or printed something after the connection came up); otherwise it is ours, and what ssh printed (a login banner, a known_hosts note) stays above it, never as the reason. Keep it that way when adding a call.

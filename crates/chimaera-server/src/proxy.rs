@@ -1382,7 +1382,7 @@ pub(crate) async fn fallback(State(state): State<Arc<AppState>>, req: Request) -
 
     let trimmed = path.trim_start_matches('/');
     if !trimmed.is_empty() {
-        if let Some(resp) = assets::try_serve(trimmed) {
+        if let Some(resp) = assets::try_serve(trimmed, req.headers()) {
             return resp;
         }
     }
@@ -1456,7 +1456,8 @@ pub(crate) async fn fallback(State(state): State<Arc<AppState>>, req: Request) -
     if path.starts_with("/assets/") {
         return StatusCode::NOT_FOUND.into_response();
     }
-    assets::try_serve("index.html").unwrap_or_else(|| StatusCode::NOT_FOUND.into_response())
+    assets::try_serve("index.html", req.headers())
+        .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response())
 }
 
 /// The forwarder: dial, stream the request up, stream the response back,

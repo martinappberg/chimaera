@@ -37,6 +37,10 @@ const INTENT_MAX_AGE_SECS: u64 = 10 * 60;
 #[derive(Serialize, Deserialize)]
 struct UpdateIntent {
     written_at: u64,
+    /// Reconnect these saved hosts even if their last window was closed.
+    /// An older updater hands off only the local restart.
+    #[serde(default)]
+    connected: Vec<String>,
 }
 
 fn intent_path() -> PathBuf {
@@ -45,9 +49,10 @@ fn intent_path() -> PathBuf {
 
 /// Record that the user asked for the full update chain (called by
 /// `begin_update` right before the app installs + restarts).
-pub fn write_intent() -> anyhow::Result<()> {
+pub fn write_intent(connected: Vec<String>) -> anyhow::Result<()> {
     let intent = UpdateIntent {
         written_at: unix_now(),
+        connected,
     };
     let path = intent_path();
     let tmp = path.with_extension("json.tmp");
@@ -62,18 +67,15 @@ pub fn clear_intent() {
     std::fs::remove_file(intent_path()).ok();
 }
 
-/// Whether a fresh update intent is pending — consumed either way, so an
-/// intent can never act twice (or linger and fire weeks later).
-pub fn consume_intent() -> bool {
+/// A fresh intent, including one with no remotes, authorizes the local
+/// restart once. Remote reconnects always use the normal idle check.
+pub fn consume_intent() -> Option<Vec<String>> {
     let path = intent_path();
-    let Ok(contents) = std::fs::read_to_string(&path) else {
-        return false;
-    };
-    std::fs::remove_file(&path).ok();
-    let Ok(intent) = serde_json::from_str::<UpdateIntent>(&contents) else {
-        return false;
-    };
-    unix_now().saturating_sub(intent.written_at) <= INTENT_MAX_AGE_SECS
+    let contents = std::fs::read_to_string(&path).ok()?;
+    std::fs::remove_file(&path).ok()?;
+    let intent: UpdateIntent = serde_json::from_str(&contents).ok()?;
+    (unix_now().saturating_sub(intent.written_at) <= INTENT_MAX_AGE_SECS)
+        .then_some(intent.connected)
 }
 
 static INSTALL_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
@@ -358,23 +360,33 @@ mod tests {
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
+        let before = std::env::var_os("CHIMAERA_HOME");
         std::env::set_var("CHIMAERA_HOME", &dir);
 
-        assert!(!consume_intent(), "no intent yet");
-        write_intent().unwrap();
-        assert!(consume_intent(), "fresh intent acts");
-        assert!(!consume_intent(), "consume-once");
+        assert!(consume_intent().is_none(), "no intent yet");
+        write_intent(vec!["host".to_string()]).unwrap();
+        assert_eq!(consume_intent(), Some(vec!["host".to_string()]));
+        assert!(consume_intent().is_none(), "consume-once");
 
-        let stale = UpdateIntent { written_at: 1_000 };
+        let legacy = serde_json::json!({"written_at": unix_now()});
+        std::fs::write(intent_path(), legacy.to_string()).unwrap();
+        assert_eq!(consume_intent(), Some(vec![]));
+        let stale = UpdateIntent {
+            written_at: 1_000,
+            connected: vec!["host".to_string()],
+        };
         std::fs::write(intent_path(), serde_json::to_vec(&stale).unwrap()).unwrap();
-        assert!(!consume_intent(), "stale intent discarded");
+        assert!(consume_intent().is_none(), "stale intent discarded");
         assert!(!intent_path().exists());
 
-        write_intent().unwrap();
+        write_intent(vec!["host".to_string()]).unwrap();
         clear_intent();
-        assert!(!consume_intent(), "cleared intent never acts");
+        assert!(consume_intent().is_none(), "cleared intent never acts");
 
-        std::env::remove_var("CHIMAERA_HOME");
+        match before {
+            Some(value) => std::env::set_var("CHIMAERA_HOME", value),
+            None => std::env::remove_var("CHIMAERA_HOME"),
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 }

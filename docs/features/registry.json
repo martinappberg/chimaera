@@ -854,6 +854,8 @@
       "name": "Remote connect (SSH orchestration)",
       "page": "docs/features/remote-connect.md",
       "paths": [
+        "crates/chimaera-server/src/assets.rs",
+        "web-ui/vite.config.ts",
         "crates/chimaera-remote/src/**",
         "crates/chimaera/src/connect.rs",
         "crates/chimaera-app/src/shell/connect.rs",
@@ -865,6 +867,7 @@
         "crates/chimaera-app/AGENTS.md",
         "crates/chimaera/AGENTS.md",
         "crates/chimaera-remote/AGENTS.md",
+        "crates/chimaera-server/AGENTS.md",
         "web-ui/src/lib/workspace/AGENTS.md"
       ],
       "rules": [
@@ -876,6 +879,7 @@
         "just app-check",
         "cargo test -p chimaera",
         "cargo test -p chimaera-remote",
+        "cargo test -p chimaera-server tests::router",
         "npm --prefix web-ui run check",
         "npm --prefix web-ui run test"
       ]

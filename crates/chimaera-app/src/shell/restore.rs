@@ -843,7 +843,12 @@ async fn endpoint_is_current(shell: &Shell, endpoint: &TunnelEndpoint) -> bool {
 /// the background — an unreachable host must not hold up launch). A local
 /// home window is registered before those connects start whenever no restored
 /// home can receive their startup askpass prompts.
-pub(super) fn restore_windows(handle: &AppHandle, port: u16, token: &str) -> tauri::Result<()> {
+pub(super) fn restore_windows(
+    handle: &AppHandle,
+    port: u16,
+    token: &str,
+    reconnect: Vec<String>,
+) -> tauri::Result<()> {
     let records = {
         let shell = handle.state::<Shell>();
         let records = lock(&shell.registry).list();
@@ -859,7 +864,7 @@ pub(super) fn restore_windows(handle: &AppHandle, port: u16, token: &str) -> tau
     }
     let mut opened = false;
     let mut home_opened = false;
-    let mut remote_aliases: Vec<String> = Vec::new();
+    let mut remote_aliases = Vec::new();
     for record in &records {
         // A compute window was a view onto a walltime-bounded job tunnel that
         // did not survive the restart — walltime death is honest, and the
@@ -890,12 +895,16 @@ pub(super) fn restore_windows(handle: &AppHandle, port: u16, token: &str) -> tau
     // A local workspace is already visible, but deliberately cannot observe
     // another host's prompt; treating it as the startup fallback strands a
     // password/2FA connect until the 180-second askpass timeout.
-    if needs_startup_home(opened, home_opened, !remote_aliases.is_empty()) {
+    if needs_startup_home(
+        opened,
+        home_opened,
+        !remote_aliases.is_empty() || !reconnect.is_empty(),
+    ) {
         open_ui_window(handle, port, token, &WindowRecord::new(None, None))?;
         tracing::info!("startup home window open on 127.0.0.1:{port}");
     }
 
-    if remote_aliases.is_empty() {
+    if remote_aliases.is_empty() && reconnect.is_empty() {
         return Ok(());
     }
     let handle = handle.clone();
@@ -913,6 +922,14 @@ pub(super) fn restore_windows(handle: &AppHandle, port: u16, token: &str) -> tau
         .await
         .map_err(|e| tracing::warn!("could not read hosts.json to restore windows: {e}"))
         .ok();
+        // An intent alone cannot authorize dialing an unknown or forgotten host.
+        if let Some(saved) = &known {
+            for alias in reconnect {
+                if saved.contains(&alias) && !remote_aliases.contains(&alias) {
+                    remote_aliases.push(alias);
+                }
+            }
+        }
         let (restore, forgotten) = restorable_aliases(remote_aliases, known.as_ref());
         for alias in forgotten {
             tracing::info!("not restoring windows of {alias}: it is no longer a saved host");

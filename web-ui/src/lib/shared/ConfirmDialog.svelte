@@ -19,6 +19,8 @@
     title: string;
     body: string;
     confirmLabel: string;
+    cancelLabel?: string;
+    busy?: boolean;
     /** Err-tinted confirm button (delete). */
     danger?: boolean;
     /** Inline failure line; the dialog stays open while set. */
@@ -36,6 +38,8 @@
     title,
     body,
     confirmLabel,
+    cancelLabel = "cancel",
+    busy = false,
     danger = false,
     error = null,
     detail = null,
@@ -48,11 +52,11 @@
 <div
   class="backdrop"
   role="presentation"
-  onclick={onCancel}
+  onclick={() => !busy && onCancel()}
   onkeydown={(e) => {
     if (e.key === "Escape") {
       e.stopPropagation();
-      onCancel();
+      if (!busy) onCancel();
     } else if (e.key === "Enter" && e.repeat) {
       // A held Enter that opened this dialog (a keyboard-activated trigger)
       // auto-repeats into it: never let the repeat answer for the user.
@@ -80,8 +84,8 @@
       <div class="error">{error}</div>
     {/if}
     <div class="actions">
-      <button class="opt quiet" use:focusOnMount={!enterConfirms} onclick={onCancel}>cancel</button>
-      <button class="opt confirm" class:danger use:focusOnMount={enterConfirms} onclick={onConfirm}
+      <button class="opt quiet" use:focusOnMount={!enterConfirms} disabled={busy} onclick={onCancel}>{cancelLabel}</button>
+      <button class="opt confirm" class:danger disabled={busy} use:focusOnMount={enterConfirms} onclick={onConfirm}
         >{confirmLabel}</button
       >
     </div>
@@ -137,6 +141,7 @@
   }
 
   .title {
+    overflow-wrap: anywhere;
     font-size: var(--text-md);
     font-weight: 600;
     color: var(--fg);
@@ -156,6 +161,7 @@
   }
 
   .actions {
+    flex-wrap: wrap;
     display: flex;
     justify-content: flex-end;
     gap: 8px;
