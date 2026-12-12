@@ -12,7 +12,11 @@
 //! own at least one window (an icon's notifications go to a window, so a
 //! process with none has no icon), and be neither the tree's own root (the
 //! agent or shell), a console host, nor anything under Chimaera's own
-//! folders (its managed agent runtimes, its builds, its install). The legacy
+//! folders (its managed agent runtimes, its builds, its install). Only a
+//! daemon on the interactive window station (`WinSta0`, the signed-in
+//! user's desktop) applies it: one in an SSH session or a service runs on a
+//! window station no one sees, where its children's hidden windows would
+//! otherwise qualify them. The legacy
 //! `TrayNotify\IconStreams` blob of Windows 10 is obfuscated and changes
 //! between releases, so it is not read: there a tray-only program is not
 //! identifiable and ends with the tree. When in doubt a process ends, since
@@ -40,12 +44,24 @@ const MAX_MESSAGE_WINDOWS: usize = 8192;
 /// run whatever script they are handed: the list names an executable, so one
 /// script that once showed an icon would keep every later background job of
 /// that host alive (and COM alone gives such a job a hidden window).
-const NEVER_TRAY: [&str; 5] = [
+/// Browsers likewise run whatever they are handed and are commonly listed: an
+/// agent driving the installed one headless (Playwright's `chrome` channel)
+/// owns hidden windows, and sparing it would keep it and every helper it
+/// started. A browser with a visible window is still spared by that rule.
+const NEVER_TRAY: [&str; 13] = [
     "conhost.exe",
     "openconsole.exe",
     "pythonw.exe",
     "javaw.exe",
     "wscript.exe",
+    "chrome.exe",
+    "chromium.exe",
+    "msedge.exe",
+    "msedgewebview2.exe",
+    "firefox.exe",
+    "brave.exe",
+    "opera.exe",
+    "vivaldi.exe",
 ];
 
 /// What is known of one process when its tree ends.
@@ -61,19 +77,19 @@ pub(super) struct Facts<'a> {
     pub owns_window: bool,
     /// It is the process the tree was started with (the agent or shell).
     pub is_root: bool,
+    /// This process runs on the interactive window station (`WinSta0`).
+    pub interactive: bool,
 }
 
 /// Whether the process is the user's and outlives its tree: a GUI program
 /// with a visible window, or a GUI program Windows lists in the notification
-/// area that owns a window and is not one of Chimaera's own.
+/// area that owns a window and is not one of Chimaera's own, on the
+/// interactive window station.
 pub(super) fn spared(facts: &Facts<'_>, tray: &TrayPrograms, own_dirs: &[PathBuf]) -> bool {
-    if !facts.gui {
-        return false;
-    }
-    if facts.shows_window {
+    if spared_by_window(facts) {
         return true;
     }
-    if facts.is_root || !facts.owns_window || tray.is_empty() {
+    if !facts.gui || !facts.interactive || facts.is_root || !facts.owns_window || tray.is_empty() {
         return false;
     }
     let Some(image) = facts.image.and_then(Path::to_str) else {
@@ -93,6 +109,64 @@ pub(super) fn spared(facts: &Facts<'_>, tray: &TrayPrograms, own_dirs: &[PathBuf
         return false;
     }
     tray.0.contains(&image)
+}
+
+/// The first half of [`spared`]: a GUI program with a visible window, the
+/// stronger evidence that the process is the user's.
+pub(super) fn spared_by_window(facts: &Facts<'_>) -> bool {
+    facts.gui && facts.shows_window
+}
+
+/// Whether the process `pid` created at `created` is the tree's root,
+/// adopted as `root`: its pid, and its creation time when that could be
+/// read. Without the time every process with that pid counts as the root, so
+/// a recycled pid only loses the notification-area rule, never the root
+/// gains it.
+pub(super) fn is_root(root: (u32, Option<u64>), pid: u32, created: u64) -> bool {
+    root.0 == pid && root.1.is_none_or(|at| at == created)
+}
+
+/// Whether a window station named `name` is the interactive one, the only
+/// station whose windows a signed-in user sees.
+fn is_interactive_station(name: &str) -> bool {
+    name.eq_ignore_ascii_case("WinSta0")
+}
+
+/// Whether this process runs on the interactive window station. `false`
+/// when its name can't be read: the notification-area rule then spares
+/// nothing.
+pub(super) fn on_interactive_station() -> bool {
+    use windows_sys::Win32::System::StationsAndDesktops::{
+        GetProcessWindowStation, GetUserObjectInformationW, UOI_NAME,
+    };
+    // SAFETY: plain call; the handle names this process's window station and
+    // is not to be closed.
+    let station = unsafe { GetProcessWindowStation() };
+    if station.is_null() {
+        return false;
+    }
+    let mut name = [0u16; 256];
+    let mut needed = 0u32;
+    // SAFETY: `station` is open for the process's life; `name` is writable
+    // for the byte length passed and `needed` outlives the call. A longer
+    // name fails the call, and is not `WinSta0`.
+    let ok = unsafe {
+        GetUserObjectInformationW(
+            station,
+            UOI_NAME,
+            name.as_mut_ptr().cast(),
+            std::mem::size_of_val(&name) as u32,
+            &mut needed,
+        )
+    };
+    if ok == 0 {
+        return false;
+    }
+    let len = name
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(name.len());
+    is_interactive_station(&String::from_utf16_lossy(&name[..len]))
 }
 
 /// The executables Windows lists as having notification-area icons, as
@@ -311,6 +385,7 @@ mod tests {
             shows_window: false,
             owns_window: true,
             is_root: false,
+            interactive: true,
         }
     }
 
@@ -368,6 +443,61 @@ mod tests {
         let listed = TrayPrograms::from_entries([r"C:\Python312\pythonw.exe"], |_| None);
         let pythonw = Path::new(r"C:\Python312\pythonw.exe");
         assert!(!spared(&facts(pythonw), &listed, &own()));
+    }
+
+    #[test]
+    fn a_listed_browser_with_only_hidden_windows_ends() {
+        let browsers = [
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files (x86)\Microsoft\EdgeWebView\Application\1\msedgewebview2.exe",
+            r"C:\Program Files\Mozilla Firefox\firefox.exe",
+            r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
+            r"C:\Users\me\AppData\Local\Programs\Opera\opera.exe",
+            r"C:\Users\me\AppData\Local\Vivaldi\Application\vivaldi.exe",
+            r"C:\Users\me\AppData\Local\Chromium\Application\CHROMIUM.EXE",
+        ];
+        let listed = TrayPrograms::from_entries(browsers, |_| None);
+        for browser in browsers {
+            let image = Path::new(browser);
+            assert!(!spared(&facts(image), &listed, &own()), "{browser}");
+            // The user's own browser window keeps it, as for any program.
+            let shown = Facts {
+                shows_window: true,
+                ..facts(image)
+            };
+            assert!(spared(&shown, &listed, &own()), "{browser}");
+        }
+    }
+
+    #[test]
+    fn off_the_interactive_station_the_tray_rule_spares_nothing() {
+        let image = Path::new(r"C:\Tools\Tray\TrayApp.exe");
+        let service = Facts {
+            interactive: false,
+            ..facts(image)
+        };
+        assert!(!spared(&service, &tray(), &own()));
+        assert!(spared(&facts(image), &tray(), &own()));
+        assert!(is_interactive_station("WinSta0"));
+        assert!(is_interactive_station("winsta0"));
+        assert!(!is_interactive_station("Service-0x0-3e7$"));
+        assert!(!is_interactive_station(""));
+    }
+
+    #[test]
+    fn the_root_is_known_by_pid_alone_when_its_start_was_unread() {
+        assert!(is_root((7, Some(100)), 7, 100));
+        assert!(!is_root((7, Some(100)), 7, 101), "a recycled pid");
+        assert!(!is_root((7, Some(100)), 8, 100));
+        assert!(is_root((7, None), 7, 123));
+        assert!(!is_root((7, None), 8, 123));
+        let image = Path::new(r"C:\Tools\Tray\TrayApp.exe");
+        let root = Facts {
+            is_root: is_root((7, None), 7, 123),
+            ..facts(image)
+        };
+        assert!(!spared(&root, &tray(), &own()));
     }
 
     #[test]
@@ -446,5 +576,6 @@ mod tests {
         );
         assert!(TrayPrograms::read().0.len() <= MAX_TRAY_ENTRIES);
         let _ = window_owners();
+        let _ = on_interactive_station();
     }
 }

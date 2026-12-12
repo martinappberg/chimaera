@@ -61,23 +61,48 @@ pub(crate) async fn check_all(state: &Arc<AppState>) {
     check_releases(state, true).await;
 }
 
-fn recent(state: &AppState, kind: AgentKind) -> Option<AgentLatest> {
-    let now = crate::update::unix_now();
-    crate::lock(&state.agent_updates)
-        .get(&kind)
-        .filter(|release| {
-            now.checked_sub(release.checked_at)
-                .is_some_and(|age| age < CHECK_INTERVAL.as_secs())
-        })
-        .cloned()
+fn is_recent(release: &AgentLatest, now: u64) -> bool {
+    now.checked_sub(release.checked_at)
+        .is_some_and(|age| age < CHECK_INTERVAL.as_secs())
+}
+
+/// Whether the periodic checker leaves `kind` alone this round: a launch
+/// already checked it successfully within the interval. A failed check
+/// (offline at that launch) is retried.
+fn checked_lately(cached: Option<&AgentLatest>, now: u64) -> bool {
+    cached.is_some_and(|release| release.error.is_none() && is_recent(release, now))
+}
+
+/// Whether a launch asks for `kind`'s release again rather than trust the
+/// `cached` one. A check older than the interval, or none, is asked. So is
+/// a recent one that says an update is available: the update is about to
+/// start, and a release up to six hours old may since have moved, which
+/// the install would only find out about after downloading it (Codex). An
+/// update is rare, so that is one extra request only then. A recent failed
+/// check is not asked again.
+fn launch_rechecks(cached: Option<&AgentLatest>, current: &str, now: u64) -> bool {
+    match cached.filter(|release| is_recent(release, now)) {
+        None => true,
+        Some(release) => {
+            release.error.is_none() && update_available(Some(current), &release.version)
+        }
+    }
 }
 
 /// A launch may already have checked one provider before the startup timer fired.
 async fn check_releases(state: &AppState, force: bool) {
+    let now = crate::update::unix_now();
+    let skip: Vec<AgentKind> = {
+        let cache = crate::lock(&state.agent_updates);
+        AgentKind::ALL
+            .into_iter()
+            .filter(|kind| checked_lately(cache.get(kind), now))
+            .collect()
+    };
     let results = futures::future::join_all(
         AgentKind::ALL
             .into_iter()
-            .filter(|&kind| force || recent(state, kind).is_none())
+            .filter(|kind| force || !skip.contains(kind))
             .map(|kind| async move { (kind, fetch_latest(kind).await) }),
     )
     .await;
@@ -133,15 +158,18 @@ pub(crate) fn after_launch(
     let workspace_id = workspace_id.to_owned();
     let current = current.to_owned();
     tokio::spawn(async move {
-        let release = match recent(&state, kind) {
-            Some(release) => release,
-            None => {
-                let result = fetch_latest(kind).await;
-                let mut cache = crate::lock(&state.agent_updates);
-                let release = checked_result(cache.get(&kind), result, crate::update::unix_now());
-                cache.insert(kind, release.clone());
-                state.changes.notify_waiters();
-                release
+        let cached = crate::lock(&state.agent_updates).get(&kind).cloned();
+        let release = if launch_rechecks(cached.as_ref(), &current, crate::update::unix_now()) {
+            let result = fetch_latest(kind).await;
+            let mut cache = crate::lock(&state.agent_updates);
+            let release = checked_result(cache.get(&kind), result, crate::update::unix_now());
+            cache.insert(kind, release.clone());
+            state.changes.notify_waiters();
+            release
+        } else {
+            match cached {
+                Some(release) => release,
+                None => return,
             }
         };
         if release.error.is_none() && update_available(Some(&current), &release.version) {
@@ -533,6 +561,41 @@ mod tests {
         ] {
             assert_eq!(release_core(version), core, "{version}");
         }
+    }
+
+    /// A launch about to update asks for the release again; one with
+    /// nothing to update, or whose recent check failed, makes no request.
+    /// The periodic round skips only a recent successful check.
+    #[test]
+    fn a_launch_rechecks_before_it_updates_and_a_failed_check_is_retried() {
+        let now = 100_000;
+        let at = |version: &str, age: u64, error: Option<&str>| AgentLatest {
+            version: version.into(),
+            checked_at: now - age,
+            error: error.map(str::to_string),
+        };
+        let stale = CHECK_INTERVAL.as_secs() + 1;
+        assert!(launch_rechecks(None, "1.0.0", now));
+        assert!(launch_rechecks(
+            Some(&at("1.1.0", stale, None)),
+            "1.0.0",
+            now
+        ));
+        assert!(launch_rechecks(Some(&at("1.1.0", 60, None)), "1.0.0", now));
+        assert!(!launch_rechecks(Some(&at("1.0.0", 60, None)), "1.0.0", now));
+        assert!(!launch_rechecks(
+            Some(&at("1.1.0", 60, Some("offline"))),
+            "1.0.0",
+            now
+        ));
+
+        assert!(checked_lately(Some(&at("1.0.0", 60, None)), now));
+        assert!(!checked_lately(
+            Some(&at("1.0.0", 60, Some("offline"))),
+            now
+        ));
+        assert!(!checked_lately(Some(&at("1.0.0", stale, None)), now));
+        assert!(!checked_lately(None, now));
     }
 
     #[test]

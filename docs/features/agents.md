@@ -225,7 +225,8 @@ The list order does not override a saved choice or the CLI's configured default.
   automatic agent updates.
 - **How it works.** `agent_updates::after_launch` shares the release cache with the periodic
   checker and limits launch attempts to one per provider per daemon every six hours.
-  An unsuccessful check or an unknown version cannot trigger an install. Before installing,
+  An unsuccessful check or an unknown version cannot trigger an install. When the cached check
+  says an update is available, the launch asks for the release again first. Before installing,
   `agent_setup::auto_update` checks ownership and version again under the shared install lock.
   The installer (`runtimes/install.rs`, the same Rust code on macOS, Linux and Windows) is held
   to the release the check saw: if the vendor's current release has moved on, the update fails
@@ -409,7 +410,9 @@ The list order does not override a saved choice or the CLI's configured default.
   one. A relaunch for a sign-in is journaled as
   `ModeSwitch {to: chat, sign_in: true}`; the chat reads it as "continued on the new sign-in" and
   drops the old account's limit state ([the chat's limit line](chat-mode.md#composing--sending)). No
-  sign-in runs beside an install or update of the same agent.
+  sign-in runs beside an install or update of the same agent that a person started; an automatic
+  background update stops for a sign-in instead and leaves no result behind. One that fails on
+  its own leaves none either: the agent's last result stays and the next launch tries again.
 - **How it's used.** Signing in is never gated on a state: Settings → Agents always offers **Sign
   in** / **Sign in again**, and every chat offers it in **Chat options → Sign in to {agent}…** and
   as `/login` — signed in or not, mid-turn, idle, or ended (a chat that died on a usage limit or

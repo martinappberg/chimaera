@@ -91,17 +91,23 @@ async fn idle_for_update(state: &Arc<AppState>, rows: &[serde_json::Value]) -> b
         return true;
     }
     // A command may already have returned after starting a watcher. Check
-    // both children and process groups, including reparented jobs.
+    // children, process groups and each shell's session, which also holds
+    // a job its subshell left reparented to init (`(job &)`).
     #[cfg(unix)]
     {
-        // procps-ng 3.3.10 treats everything after the first '=' as a
-        // header in a single -o list, silently printing only the PID.
-        let args = ["-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid="].map(String::from);
-        if let Some(table) = crate::compute::run_capped("/bin/ps", &args).await {
+        // The session column is procps's. macOS's ps has none (its `sess`
+        // is a kernel pointer), and asking for one fails the whole table,
+        // which would hold every update there: off Linux the session rule
+        // is left out and the child and group rules decide alone.
+        #[cfg(target_os = "linux")]
+        const COLUMNS: &[&str] = &["pid=", "ppid=", "pgid=", "sid="];
+        #[cfg(not(target_os = "linux"))]
+        const COLUMNS: &[&str] = &["pid=", "ppid=", "pgid="];
+        if let Some(table) = crate::compute::process_table(COLUMNS).await {
             return tokio::task::spawn_blocking(move || {
-                can_restart_roots(&table, &roots, |pid, parent| {
-                    shells.contains(&parent) && independent_job(pid, parent)
-                })
+                #[cfg(not(target_os = "linux"))]
+                let table = without_sessions(&table);
+                can_restart_roots(&table, &roots, &shells, independent_job)
             })
             .await
             .unwrap_or(false);
@@ -110,10 +116,29 @@ async fn idle_for_update(state: &Arc<AppState>, rows: &[serde_json::Value]) -> b
     false
 }
 
+/// A `pid ppid pgid` table as [`can_restart_roots`] reads one, every row in
+/// session 0: no shell leads it, so the session rule finds nothing. A row
+/// that was malformed stays malformed.
+#[cfg(any(all(unix, not(target_os = "linux")), test))]
+fn without_sessions(table: &str) -> String {
+    table.lines().map(|row| format!("{row} 0\n")).collect()
+}
+
+/// Whether nothing but `roots` runs of the work they started, from a
+/// `pid ppid pgid sid` table. Nothing may share a root's group. `shells` are
+/// the roots that lead their terminal's session (the pty's `setsid`); a
+/// shell's work is its children and every other process in its session,
+/// wherever it was reparented (`(job &)` leaves one under init). Each such
+/// process blocks unless `independent` vets it with its parent from the
+/// table (at most 16 in all), it is nobody's parent or group leader, and a
+/// direct child is a single process in its own group (a pipeline or worker
+/// tree needs the user's decision). A chat agent is a group leader in the
+/// daemon's own session: any child of one blocks.
 #[cfg(any(unix, test))]
 fn can_restart_roots(
     table: &str,
     roots: &std::collections::HashSet<u32>,
+    shells: &std::collections::HashSet<u32>,
     independent: impl Fn(u32, u32) -> bool,
 ) -> bool {
     let mut seen = std::collections::HashSet::new();
@@ -121,8 +146,8 @@ fn can_restart_roots(
     let mut parents_and_groups = std::collections::HashSet::new();
     for line in table.lines() {
         let mut fields = line.split_whitespace().map(str::parse::<u32>);
-        let (Some(Ok(pid)), Some(Ok(parent)), Some(Ok(group))) =
-            (fields.next(), fields.next(), fields.next())
+        let (Some(Ok(pid)), Some(Ok(parent)), Some(Ok(group)), Some(Ok(session))) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
         else {
             return false;
         };
@@ -133,10 +158,10 @@ fn can_restart_roots(
         if group != pid {
             parents_and_groups.insert(group);
         }
-        if roots.contains(&parent) {
-            // Only consider a single process in its own group. A pipeline
-            // or worker tree needs the user's decision. Bound /proc work.
-            if pid != group || jobs.len() >= 16 {
+        let child = roots.contains(&parent);
+        if child || (pid != session && shells.contains(&session)) {
+            // Bound the /proc work.
+            if (child && (!shells.contains(&parent) || pid != group)) || jobs.len() >= 16 {
                 return false;
             }
             jobs.push((pid, parent));
@@ -261,30 +286,137 @@ fn a_linux_job_needs_both_hangup_protection_and_independent_io() {
 
 #[test]
 fn a_prompt_is_not_proof_that_its_jobs_finished() {
+    // 8 and 12 are shells, each leading its terminal's session; 5 is the
+    // daemon's session.
     let roots = std::collections::HashSet::from([8, 12]);
-    let roots_are_alone = |table: &str| can_restart_roots(table, &roots, |_, _| false);
-    let idle = "8 1 8\n12 1 12\n";
+    let shells = roots.clone();
+    let roots_are_alone = |table: &str| can_restart_roots(table, &roots, &shells, |_, _| false);
+    let idle = "8 1 8 8\n12 1 12 12\n";
     assert!(roots_are_alone(idle));
-    for other in ["13 8 13", "14 1 12", "bad row"] {
+    for other in ["13 8 13 8", "14 1 12 12", "bad row"] {
         assert!(!roots_are_alone(&format!("{idle}{other}")));
     }
-    assert!(!roots_are_alone("8 1 8"));
+    assert!(!roots_are_alone("8 1 8 8"));
     assert!(!roots_are_alone("8\n12\n"));
+    // The old three-column shape and a row with a field too many fail too.
+    assert!(!roots_are_alone("8 1 8\n12 1 12\n"));
+    assert!(!roots_are_alone(&format!("{idle}30 1 30 30 7")));
     let allowed = |extra: &str| {
-        can_restart_roots(&format!("{idle}{extra}"), &roots, |pid, parent| {
+        can_restart_roots(&format!("{idle}{extra}"), &roots, &shells, |pid, parent| {
             (pid, parent) == (13, 8)
         })
     };
-    assert!(allowed("13 8 13"));
+    assert!(allowed("13 8 13 8"));
     for jobs in [
-        "13 8 8",
-        "13 12 13",
-        "13 8 13\n14 8 14",
-        "14 13 14\n13 8 13",
-        "13 8 13\n14 1 13",
+        "13 8 8 8",
+        "13 12 13 12",
+        "13 8 13 8\n14 8 14 8",
+        "14 13 14 8\n13 8 13 8",
+        "13 8 13 8\n14 1 13 8",
     ] {
         assert!(!allowed(jobs));
     }
+    // A process in another session is someone else's: a `setsid` job, the
+    // daemon, another login.
+    assert!(allowed("30 1 30 30\n31 30 30 30\n5 1 5 5"));
+    assert!(allowed("13 8 13 8\n30 1 30 30"));
+}
+
+/// Where ps has no session column the child and group rules still hold, and
+/// a reparented job is not seen.
+#[test]
+fn a_table_without_sessions_keeps_the_child_and_group_rules() {
+    let roots = std::collections::HashSet::from([8, 12]);
+    let shells = roots.clone();
+    let check = |table: &str, vetted: &[(u32, u32)]| {
+        can_restart_roots(&without_sessions(table), &roots, &shells, |pid, parent| {
+            vetted.contains(&(pid, parent))
+        })
+    };
+    let idle = "8 1 8\n12 1 12\n";
+    assert!(check(idle, &[]));
+    assert!(!check(&format!("{idle}13 8 13"), &[]));
+    assert!(check(&format!("{idle}13 8 13"), &[(13, 8)]));
+    assert!(!check(&format!("{idle}14 1 12"), &[]));
+    assert!(
+        check(&format!("{idle}20 1 20"), &[]),
+        "reparented: not seen"
+    );
+    assert!(!check(&format!("{idle}bad row"), &[]));
+    assert!(!check("8 1 8 8\n12 1 12 12\n", &[]), "a fourth column");
+}
+
+/// A job a subshell left at a prompt, `(job &)`: the subshell is gone, the
+/// job was reparented to init and is still in the shell's session. It holds
+/// the host exactly when the same test a direct child gets fails.
+#[test]
+fn a_reparented_job_in_a_shells_session_is_vetted_like_a_child() {
+    let roots = std::collections::HashSet::from([8, 12]);
+    let shells = roots.clone();
+    let idle = "8 1 8 8\n12 1 12 12\n";
+    let check = |extra: &str, vetted: &[(u32, u32)]| {
+        can_restart_roots(&format!("{idle}{extra}"), &roots, &shells, |pid, parent| {
+            vetted.contains(&(pid, parent))
+        })
+    };
+    // `(nohup job > out.log 2>&1 &)`: in the dead subshell's group, or its
+    // own; its parent is init or a subreaper, as the table says.
+    for (row, job) in [
+        ("20 1 19 8", (20, 1)),
+        ("20 1 20 8", (20, 1)),
+        ("21 77 21 12", (21, 77)),
+    ] {
+        assert!(check(row, &[job]), "{row}");
+        // `(job > /dev/tty &)` fails the test: busy.
+        assert!(!check(row, &[]), "{row}");
+    }
+    // With a vetted direct child too; each is vetted on its own.
+    assert!(check("13 8 13 8\n20 1 19 8", &[(13, 8), (20, 1)]));
+    assert!(!check("13 8 13 8\n20 1 19 8", &[(13, 8)]));
+    // A vetted process that something else runs under is not alone.
+    assert!(!check("20 1 20 8\n22 20 22 8", &[(20, 1), (22, 20)]));
+    // Another session's process is never asked about.
+    assert!(check("30 1 30 30", &[]));
+    // Sixteen vetted jobs at most, then the check fails closed.
+    let many = |n: u32| {
+        (0..n)
+            .map(|i| format!("{} 1 {} 8\n", 100 + i, 100 + i))
+            .collect::<String>()
+    };
+    let all = |_: u32, _: u32| true;
+    assert!(can_restart_roots(
+        &format!("{idle}{}", many(16)),
+        &roots,
+        &shells,
+        all
+    ));
+    assert!(!can_restart_roots(
+        &format!("{idle}{}", many(17)),
+        &roots,
+        &shells,
+        all
+    ));
+}
+
+/// A chat agent leads its own group in the daemon's session, not a session
+/// of its own: the daemon and that session's other processes never hold
+/// it, and any child of it does, however independent.
+#[test]
+fn a_chat_root_is_held_by_its_children_and_group_only() {
+    let roots = std::collections::HashSet::from([8, 40]);
+    let shells = std::collections::HashSet::from([8]);
+    let check = |extra: &str| {
+        can_restart_roots(
+            &format!("8 1 8 8\n5 1 5 5\n40 5 40 5\n{extra}"),
+            &roots,
+            &shells,
+            |_, _| true,
+        )
+    };
+    assert!(check(""));
+    assert!(check("41 1 41 5"));
+    assert!(!check("41 40 41 5"));
+    assert!(!check("41 1 40 5"));
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]

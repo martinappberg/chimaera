@@ -61,6 +61,14 @@ pub(crate) struct Progress {
     /// What the look after a clean installer exit found; `None` while it
     /// runs, and when the installer failed or was cancelled.
     verified: Option<Verified>,
+    /// A launch's background update that no person has joined: a sign-in
+    /// it meets wins over it ([`yield_to_sign_in`]).
+    #[serde(skip)]
+    automatic: bool,
+    /// It was told to stop for a sign-in: unless it finished anyway, it
+    /// leaves no result, and the agent's previous one stays shown.
+    #[serde(skip)]
+    yielded: bool,
 }
 
 /// The check that decides an install's outcome.
@@ -133,6 +141,95 @@ pub(crate) fn summary(state: &AppState, kind: AgentKind) -> Option<serde_json::V
     state.agent_setup.summary(kind)
 }
 
+/// Whether a person's install or update of `kind` runs, which a sign-in
+/// waits for: the executable may be swapped under the login. A launch's
+/// background update does not count; it gives way ([`yield_to_sign_in`]).
+pub(crate) fn blocks_sign_in(state: &AppState, kind: AgentKind) -> bool {
+    state
+        .agent_setup
+        .get(kind)
+        .is_some_and(|op| op.read(|p| p.phase.running() && !p.automatic))
+}
+
+/// A sign-in of `kind` is registered: a launch's background update, which
+/// nobody asked for, is told to stop. Every install checks that right
+/// before it points the agent at a new build (`install::activate`), so
+/// nothing is swapped from here on unless that one pointer write had
+/// already begun. A background update also checks for a sign-in once it has
+/// registered itself ([`start_locked`]): whichever registers second sees
+/// the other.
+pub(crate) fn yield_to_sign_in(state: &AppState, kind: AgentKind) {
+    let Some(op) = state.agent_setup.get(kind) else {
+        return;
+    };
+    let id = op.update(|p| {
+        let yields = p.phase.running() && p.automatic;
+        if yields {
+            p.yielded = true;
+        }
+        yields.then(|| p.id.clone())
+    });
+    let Some(id) = id else { return };
+    let _ = state
+        .agent_setup
+        .cancel(kind, &id, "Stopping the update for a sign-in…");
+    state.changes.notify_waiters();
+}
+
+/// The operation a person's POST joins (`Operations::joinable`). A running
+/// background update a person joins becomes theirs: a sign-in no longer
+/// stops it, and its result stays shown.
+fn join(state: &AppState, kind: AgentKind, request_id: &str) -> Option<Progress> {
+    let joined = state.agent_setup.joinable(kind, request_id)?;
+    if let Some(op) = state.agent_setup.get(kind) {
+        op.update(|p| {
+            if p.id == joined.id && p.phase.running() && !p.yielded {
+                p.automatic = false;
+            }
+        });
+    }
+    Some(joined)
+}
+
+/// The answer for a request that met `kind`'s install lock
+/// (`runtimes::lock_install`'s `response`). Its 409 says another workspace
+/// holds it; when this daemon's own background update does, that is said
+/// instead.
+pub(crate) fn lock_refused(state: &AppState, kind: AgentKind, response: Response) -> Response {
+    if response.status() == StatusCode::CONFLICT && lock(&state.agent_auto_updates).contains(&kind)
+    {
+        return operation::error(
+            StatusCode::CONFLICT,
+            &format!(
+                "{} is already updating. Try again when it finishes.",
+                kind.product_name()
+            ),
+        );
+    }
+    response
+}
+
+/// Marks `kind`'s install lock as held by this daemon's background update
+/// while it lives ([`lock_refused`]).
+struct BackgroundHold {
+    state: Arc<AppState>,
+    kind: AgentKind,
+}
+impl BackgroundHold {
+    fn new(state: &Arc<AppState>, kind: AgentKind) -> Self {
+        lock(&state.agent_auto_updates).insert(kind);
+        BackgroundHold {
+            state: state.clone(),
+            kind,
+        }
+    }
+}
+impl Drop for BackgroundHold {
+    fn drop(&mut self) {
+        lock(&self.state.agent_auto_updates).remove(&self.kind);
+    }
+}
+
 pub(crate) async fn get(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     let Some(kind) = operation::kind(&id) else {
         return operation::error(StatusCode::NOT_FOUND, "Unknown agent.");
@@ -158,7 +255,7 @@ pub(crate) async fn start(
     }
     // A repeated POST after a lost response observes the same operation. A
     // second window joins active work instead of creating a competing run.
-    if let Some(p) = state.agent_setup.joinable(kind, &body.request_id) {
+    if let Some(p) = join(&state, kind, &body.request_id) {
         return Json(p).into_response();
     }
     if body
@@ -249,10 +346,10 @@ async fn start_job(
     let install_lock = match crate::runtimes::lock_install(&state.managed_root, kind).await {
         Ok(file) => file,
         Err(response) => {
-            if let Some(p) = state.agent_setup.joinable(kind, &body.request_id) {
+            if let Some(p) = join(&state, kind, &body.request_id) {
                 return Json(p).into_response();
             }
-            return *response;
+            return lock_refused(&state, kind, *response);
         }
     };
     Json(start_locked(
@@ -263,6 +360,7 @@ async fn start_job(
         Mode::Manual,
         look,
         install_lock,
+        None,
     ))
     .into_response()
 }
@@ -285,6 +383,7 @@ pub(crate) async fn auto_update(
     let Ok(install_lock) = crate::runtimes::lock_install(&state.managed_root, kind).await else {
         return;
     };
+    let hold = BackgroundHold::new(&state, kind);
     let found = crate::launcher::detect(&state, kind, true).await;
     if !found.managed
         || found.explicit
@@ -311,6 +410,7 @@ pub(crate) async fn auto_update(
         Mode::Automatic,
         look_patiently,
         install_lock,
+        Some(hold),
     );
 }
 
@@ -326,6 +426,8 @@ enum Mode {
     Automatic,
 }
 
+/// `hold`: a background update's mark on the install lock, let go with it.
+#[allow(clippy::too_many_arguments)]
 fn start_locked(
     state: Arc<AppState>,
     kind: AgentKind,
@@ -334,7 +436,9 @@ fn start_locked(
     mode: Mode,
     look: Look,
     install_lock: crate::runtimes::InstallLock,
+    hold: Option<BackgroundHold>,
 ) -> Progress {
+    let automatic = mode == Mode::Automatic;
     let progress = Progress {
         id: body.request_id,
         action: body.action,
@@ -346,7 +450,13 @@ fn start_locked(
         output: String::new(),
         truncated: false,
         verified: None,
+        automatic,
+        yielded: false,
     };
+    // What a background update that gives way to a sign-in puts back. The
+    // install lock is held, so no other install of this agent replaces it
+    // meanwhile.
+    let previous = automatic.then(|| state.agent_setup.get(kind)).flatten();
     // Decided under the lock, after the await above: an exceptionally fast
     // first call can already have finished and released the install lock
     // while this idempotent retry waited.
@@ -354,6 +464,10 @@ fn start_locked(
         Ok(operation) => operation,
         Err(existing) => return existing,
     };
+    // A sign-in that registered before this did, past its own check.
+    if automatic && crate::agent_auth::running(&state, kind) {
+        yield_to_sign_in(&state, kind);
+    }
     tokio::spawn(async move {
         let prune = mode == Mode::Manual;
         if prune {
@@ -379,12 +493,24 @@ fn start_locked(
         let _ =
             tokio::task::spawn_blocking(move || crate::runtimes::regenerate_shims(&update)).await;
         drop(install_lock);
-        operation.update(|p| {
+        drop(hold);
+        // A background update nobody asked for that did not land (it gave
+        // way to a sign-in, the network failed, the release moved) leaves no
+        // result to attend to: the agent's last one stays shown and the next
+        // launch tries again. One a person joined is theirs and stays.
+        let unasked = operation.update(|p| {
             p.phase = phase;
             p.exit_status = code;
             p.message = message;
             p.verified = verified;
+            p.automatic && phase != Phase::Succeeded
         });
+        if unasked {
+            tracing::info!(
+                "the background update of {kind:?} did not finish; its result is not kept"
+            );
+            state.agent_setup.restore(kind, &operation, previous);
+        }
         state.changes.notify_waiters();
     });
     progress
@@ -666,6 +792,7 @@ mod tests {
             Mode::Automatic,
             found,
             install_lock,
+            None,
         );
         assert!(completed(&state).await.phase == Phase::Succeeded);
         assert!(
@@ -685,6 +812,7 @@ mod tests {
             Mode::Manual,
             found,
             install_lock,
+            None,
         );
         assert!(completed(&state).await.phase == Phase::Succeeded);
         assert!(!stale.exists(), "a person's install still cleans up");
@@ -730,6 +858,7 @@ mod tests {
             Mode::Automatic,
             found,
             install_lock,
+            None,
         );
         assert!(blocks_update(&state));
         assert_eq!(probe().await, StatusCode::CONFLICT);
@@ -738,6 +867,180 @@ mod tests {
         assert!(completed(&state).await.phase == Phase::Succeeded);
         assert!(!blocks_update(&state));
         assert_eq!(probe().await, StatusCode::OK);
+    }
+
+    /// An install that runs until it is told to stop, then ends as an
+    /// install does.
+    fn until_stopped() -> Job {
+        Box::new(|out, stop| {
+            Box::pin(async move {
+                out("downloading");
+                stop.cancelled().await;
+                Err(install::STOPPED.to_string())
+            })
+        })
+    }
+    async fn background(state: &Arc<AppState>, id: &str, job: Job) {
+        let install_lock = crate::runtimes::lock_install(&state.managed_root, AgentKind::Codex)
+            .await
+            .unwrap();
+        let hold = BackgroundHold::new(state, AgentKind::Codex);
+        start_locked(
+            state.clone(),
+            AgentKind::Codex,
+            Request {
+                action: Action::Update,
+                ..request(id)
+            },
+            job,
+            Mode::Automatic,
+            found,
+            install_lock,
+            Some(hold),
+        );
+    }
+
+    /// A sign-in wins over an update nobody asked for: the update stops,
+    /// leaves no result of its own (the last one stays shown) and lets go
+    /// of the install lock. A person's install still makes the sign-in wait.
+    #[tokio::test]
+    async fn a_sign_in_stops_a_background_update_and_leaves_the_last_result() {
+        let state = state();
+        let kind = AgentKind::Codex;
+        start_job(
+            state.clone(),
+            kind,
+            request("before"),
+            job(&[], Ok(())),
+            found,
+        )
+        .await;
+        assert!(completed(&state).await.phase == Phase::Succeeded);
+
+        background(&state, "auto", until_stopped()).await;
+        assert_eq!(snapshot(&state, kind).unwrap().id, "auto");
+        assert!(!blocks_sign_in(&state, kind));
+        yield_to_sign_in(&state, kind);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while snapshot(&state, kind).unwrap().id != "before" {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let p = snapshot(&state, kind).unwrap();
+        assert!(p.phase == Phase::Succeeded);
+        assert!(lock(&state.agent_auto_updates).is_empty());
+        drop(
+            crate::runtimes::lock_install(&state.managed_root, kind)
+                .await
+                .unwrap(),
+        );
+
+        // With no earlier result, none is left at all.
+        let state = self::state();
+        background(&state, "auto", until_stopped()).await;
+        yield_to_sign_in(&state, kind);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while snapshot(&state, kind).is_some() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // One that fails on its own leaves none either.
+        background(&state, "auto", job(&[], Err("the download failed"))).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while snapshot(&state, kind).is_some() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(
+            crate::runtimes::lock_install(&state.managed_root, kind)
+                .await
+                .unwrap(),
+        );
+
+        // A person's install: the sign-in waits, and nothing stops it.
+        start_job(
+            state.clone(),
+            kind,
+            request("person"),
+            until_stopped(),
+            found,
+        )
+        .await;
+        assert!(blocks_sign_in(&state, kind));
+        yield_to_sign_in(&state, kind);
+        assert!(snapshot(&state, kind).unwrap().phase == Phase::Running);
+        state.agent_setup.cancel(kind, "person", "Stopping…").ok();
+        assert!(completed(&state).await.phase == Phase::Cancelled);
+    }
+
+    /// A person who joins a running background update (Update in Settings)
+    /// makes it theirs: a sign-in then waits for it like any install.
+    #[tokio::test]
+    async fn a_background_update_a_person_joins_is_theirs() {
+        let state = state();
+        let kind = AgentKind::Codex;
+        background(&state, "auto", until_stopped()).await;
+        assert!(!blocks_sign_in(&state, kind));
+        assert_eq!(join(&state, kind, "person").unwrap().id, "auto");
+        assert!(blocks_sign_in(&state, kind));
+        yield_to_sign_in(&state, kind);
+        assert!(snapshot(&state, kind).unwrap().phase == Phase::Running);
+        state.agent_setup.cancel(kind, "auto", "Stopping…").ok();
+        let p = completed(&state).await;
+        assert!(p.phase == Phase::Cancelled && p.id == "auto");
+    }
+
+    /// While this daemon's own background update holds the install lock (it
+    /// checks the installed copy before it registers), a person's request is
+    /// told so; another daemon's lock still reads as another workspace.
+    #[tokio::test]
+    async fn a_person_meeting_the_background_update_is_told_it_is_updating() {
+        let state = state();
+        let kind = AgentKind::Codex;
+        let message = |response: Response| async move {
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["error"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let held = crate::runtimes::lock_install(&state.managed_root, kind)
+            .await
+            .unwrap();
+        let hold = BackgroundHold::new(&state, kind);
+        let refused = start_job(
+            state.clone(),
+            kind,
+            request("person"),
+            job(&[], Ok(())),
+            found,
+        )
+        .await;
+        assert_eq!(
+            message(refused).await,
+            "Codex is already updating. Try again when it finishes."
+        );
+        drop(hold);
+        let refused = start_job(
+            state.clone(),
+            kind,
+            request("person"),
+            job(&[], Ok(())),
+            found,
+        )
+        .await;
+        assert!(message(refused).await.contains("another workspace"));
+        drop(held);
     }
 
     /// The launch saw a newer release, but by the time the install lock is
@@ -997,6 +1300,8 @@ mod tests {
             output: String::new(),
             truncated: false,
             verified: None,
+            automatic: false,
+            yielded: false,
         };
         let Ok(op) = state.agent_setup.start(AgentKind::Codex, progress) else {
             panic!("nothing else is running for this agent");

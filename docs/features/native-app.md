@@ -420,9 +420,13 @@ design record [windows-wsl-plan.md](../design/windows-wsl-plan.md) is superseded
     `Restricted` or `AllSigned` policy does not refuse it. When a Group Policy allows only signed
     PowerShell scripts (`EnableScripts` 0, or 1 with `ExecutionPolicy` `AllSigned` or
     `Restricted`, under `HKLM` then `HKCU` `SOFTWARE\Policies\Microsoft\Windows\PowerShell`, read
-    with `ReadRegStr` in the 64-bit view: `ChimaeraPolicyRefuses`), no PowerShell runs: the
+    with `ReadRegStr` in the 64-bit view, `ExecutionPolicy` without surrounding whitespace as the
+    daemon reads it: `ChimaeraPolicyRefuses`), no PowerShell runs: the
     daemon is not asked to stop in-band, and upstream's Restart Manager close is what ends it,
-    as upstream ends any program using the exe. Because a daemon's pinned build is a
+    as upstream ends any program using the exe. That close is keyed on `chimaera.exe`, so a
+    daemon running from an exe an earlier install renamed aside (`chimaera.exe.old-<tick>`) is
+    left running there and its old file stays; after an install the app's next start treats it as
+    an outdated daemon (replaced at once when idle, otherwise offered as an update). Because a daemon's pinned build is a
     hard link to `chimaera.exe`, the installer renames the old exe aside
     (`chimaera.exe.old-<tick>`) before writing the new one instead of overwriting it, which would
     hand the pin the new bytes or fail while the image runs. The old exe goes only once the new

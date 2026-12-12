@@ -682,12 +682,35 @@ async fn run_flight(
     Ok(host_state)
 }
 
+/// The newest idle watch per alias. A reconnect to the same outdated daemon
+/// can land on the same port and token, which the older watch would still
+/// take for its own tunnel.
+static IDLE_WATCHES: LazyLock<Mutex<HashMap<String, u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static IDLE_WATCH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Make a new watch `alias`'s only one; returns its id.
+fn begin_idle_watch(watches: &Mutex<HashMap<String, u64>>, alias: &str) -> u64 {
+    let id = IDLE_WATCH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    lock(watches).insert(alias.to_string(), id);
+    id
+}
+
+fn is_newest_idle_watch(watches: &Mutex<HashMap<String, u64>>, alias: &str, id: u64) -> bool {
+    lock(watches).get(alias) == Some(&id)
+}
+
 /// Only a deferred update polls, over its existing tunnel. No SSH login
-/// for the probe. A disconnect, replacement or quit ends the watch.
+/// for the probe. A disconnect, replacement, quit or a newer watch of the
+/// same alias ends the watch.
 fn wait_for_idle(app: AppHandle, alias: String, port: u16, token: String) {
+    let watch = begin_idle_watch(&IDLE_WATCHES, &alias);
     tauri::async_runtime::spawn(async move {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            if !is_newest_idle_watch(&IDLE_WATCHES, &alias, watch) {
+                return;
+            }
             let Some(state) = app.try_state::<Shell>() else {
                 return;
             };
@@ -1113,5 +1136,17 @@ mod tests {
         // Work that is ready at once still loses to an earlier cancel.
         let result = cancellable(&cancel, async { Ok::<u8, String>(1) }).await;
         assert_eq!(result, Err(CANCELLED.to_string()));
+    }
+
+    #[test]
+    fn a_newer_idle_watch_of_the_same_host_ends_the_older_one() {
+        let watches = Mutex::new(HashMap::new());
+        let older = super::begin_idle_watch(&watches, "host");
+        let other = super::begin_idle_watch(&watches, "elsewhere");
+        assert!(super::is_newest_idle_watch(&watches, "host", older));
+        let newer = super::begin_idle_watch(&watches, "host");
+        assert!(!super::is_newest_idle_watch(&watches, "host", older));
+        assert!(super::is_newest_idle_watch(&watches, "host", newer));
+        assert!(super::is_newest_idle_watch(&watches, "elsewhere", other));
     }
 }

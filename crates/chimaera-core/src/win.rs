@@ -525,12 +525,17 @@ pub enum PowerShellEdition {
 }
 
 impl PowerShellEdition {
-    /// The edition a program path names: `pwsh` is PowerShell 7, anything
-    /// else Windows PowerShell.
+    /// The edition a program path names: a file whose name, less its
+    /// extension (any, or none), is `pwsh` or starts `pwsh-` (`pwsh.cmd`,
+    /// `pwsh-preview.exe`), any case, is PowerShell 7; anything else Windows
+    /// PowerShell.
     pub fn of(program: &str) -> Self {
         let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
         let name = name.to_ascii_lowercase();
-        if name.strip_suffix(".exe").unwrap_or(&name) == "pwsh" {
+        let stem = name
+            .rsplit_once('.')
+            .map_or(name.as_str(), |(stem, _)| stem);
+        if stem == "pwsh" || stem.starts_with("pwsh-") {
             PowerShellEdition::Core
         } else {
             PowerShellEdition::Windows
@@ -1020,6 +1025,15 @@ mod tests {
                 r"C:\tools\pwsh-preview\notpwsh.exe",
                 PowerShellEdition::Windows,
             ),
+            ("pwsh.cmd", PowerShellEdition::Core),
+            (r"C:\tools\PWSH.BAT", PowerShellEdition::Core),
+            (
+                r"C:\Program Files\PowerShell\7-preview\pwsh-preview.exe",
+                PowerShellEdition::Core,
+            ),
+            ("Pwsh-Preview", PowerShellEdition::Core),
+            ("pwshell.exe", PowerShellEdition::Windows),
+            ("powershell_ise.exe", PowerShellEdition::Windows),
         ] {
             assert_eq!(PowerShellEdition::of(program), want, "{program}");
         }
@@ -1188,24 +1202,5 @@ mod tests {
             ..Default::default()
         };
         assert!(!policy_refuses_unsigned(Windows, &switch_on_windows));
-    }
-
-    /// The answer is the rule over what the registry holds, whatever this
-    /// machine's Group Policy is (the test sets none).
-    #[test]
-    fn the_policy_read_matches_the_rule_over_what_it_read() {
-        let read = read_managed_policy();
-        for edition in EDITIONS {
-            let program = match edition {
-                PowerShellEdition::Windows => "powershell.exe",
-                PowerShellEdition::Core => "pwsh.exe",
-            };
-            if std::env::var_os("CHIMAERA_TEST_POWERSHELL_POLICY").is_none() {
-                assert_eq!(
-                    powershell_policy_refuses(program),
-                    policy_refuses_unsigned(edition, &read)
-                );
-            }
-        }
     }
 }

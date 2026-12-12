@@ -579,6 +579,10 @@ pub(crate) async fn uninstall_agent(
     for root in &roots {
         match lock_install(root, kind).await {
             Ok(lock) => locks.push(lock),
+            // A background update holds only the managed root's lock.
+            Err(response) if *root == state.managed_root => {
+                return crate::agent_setup::lock_refused(&state, kind, *response)
+            }
             Err(response) => return *response,
         }
     }

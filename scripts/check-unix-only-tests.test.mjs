@@ -72,6 +72,52 @@ test('in a tests folder, a Unix-only module or file needs a reason too', () => {
   assert.equal(checkSource('//! Unix only: SIGHUP.\n#![cfg(unix)]\n', 'crates/x/tests/hangup.rs').length, 0);
 });
 
+test('a Unix-only module nested in a test module needs a reason', () => {
+  const src = `#[cfg(unix)]
+mod production {
+    #[cfg(unix)]
+    mod also_production {}
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    mod sh {
+        #[cfg(unix)]
+        mod deeper {}
+    }
+
+    // unix-only: drives a POSIX sh.
+    #[cfg(unix)]
+    mod explained {}
+
+    #[cfg(unix)]
+    #[test]
+    fn one() {}
+}
+
+#[cfg(unix)]
+mod after_the_tests {}
+`;
+  assert.deepEqual(checkSource(src, 'crates/x/src/a.rs'), [
+    { line: 9, gate: '#[cfg(unix)]' },
+    { line: 11, gate: '#[cfg(unix)]' },
+  ]);
+});
+
+test('a test gate and a Unix gate on the same module need a reason, in either order', () => {
+  assert.deepEqual(checkSource('#[cfg(test)]\n#[cfg(unix)]\nmod tests {}\n', 'crates/x/src/a.rs'), [
+    { line: 2, gate: '#[cfg(unix)]' },
+  ]);
+  assert.deepEqual(checkSource('#[cfg(unix)]\n#[cfg(test)]\nmod tests;\n', 'crates/x/src/a.rs'), [
+    { line: 1, gate: '#[cfg(unix)]' },
+  ]);
+  assert.deepEqual(checkSource('// unix-only: SIGHUP.\n#[cfg(test)]\n#[cfg(unix)]\nmod tests {}\n', 'crates/x/src/a.rs'), []);
+  assert.deepEqual(checkSource('#[cfg(test)]\n#[cfg(unix)] // unix-only: SIGHUP.\nmod tests {}\n', 'crates/x/src/a.rs'), []);
+  // A test gate on something other than the module itself counts for nothing.
+  assert.deepEqual(checkSource('#[cfg(test)]\nfn hook() {}\n#[cfg(unix)]\nmod relay;\n', 'crates/x/src/a.rs'), []);
+});
+
 test('the repository carries a reason on every Unix-only test module', () => {
   const problems = [];
   for (const file of rustFiles(repoRoot)) {

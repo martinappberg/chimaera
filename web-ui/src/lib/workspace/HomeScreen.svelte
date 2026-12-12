@@ -439,7 +439,7 @@
             hostErrors = mapWithout(hostErrors, e.alias);
             // A background update can have replaced the daemon. The event
             // knows its build, but only the shell knows its update decision.
-            if (row.outdated || row.remote_build !== e.build) void refreshHosts();
+            if (row.outdated || (e.build !== undefined && row.remote_build !== e.build)) void refreshHosts();
             // A connect this window didn't run (startup restore, another
             // window) still gets its workspace list, so the row is browsable.
             if (!remoteWs.has(e.alias)) {

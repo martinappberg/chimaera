@@ -56,6 +56,10 @@ pub(crate) struct AppState {
     pub(crate) agent_updates: Mutex<HashMap<agents::AgentKind, agent_updates::AgentLatest>>,
     /// Launches reserve one background attempt per provider per check interval.
     pub(crate) agent_update_attempts: Mutex<HashMap<agents::AgentKind, Instant>>,
+    /// The agents whose install lock this daemon's own background update
+    /// holds (`agent_setup::auto_update`), so a person's request that meets
+    /// the lock is told the true reason.
+    pub(crate) agent_auto_updates: Mutex<std::collections::HashSet<agents::AgentKind>>,
     /// Bumped when the update status changes; drives the `update` ws frame.
     pub(crate) update_epoch: std::sync::atomic::AtomicU64,
     /// Serializes release checks (the periodic one and any "check now"), so
@@ -369,6 +373,7 @@ impl AppState {
             update_check: tokio::sync::Mutex::new(()),
             agent_updates: Mutex::new(HashMap::new()),
             agent_update_attempts: Mutex::new(HashMap::new()),
+            agent_auto_updates: Mutex::new(std::collections::HashSet::new()),
             settings: Mutex::new(settings::SettingsStore::load(
                 config_dir.join("settings.json"),
             )),

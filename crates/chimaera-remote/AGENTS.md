@@ -27,7 +27,7 @@ proxy's compute-node hop lives in the server's `proxy.rs`.
 | File | What it owns |
 |---|---|
 | `hosts.rs` | `HostEntry` + `HostsStore`: saved aliases in `~/.chimaera/hosts.json`. Each mutation is a locked read-modify-write (`hosts.json.lock`, shared by the CLI and the app). `normalize_alias` strips a typed `ssh ` prefix and refuses whitespace or a leading `-`. |
-| `cluster.rs` | Cluster jobs and workspaces from the client: `overview`, `facts`, the cluster folder (`read_config`/`write_config`/`add_workspace`/`list_dir`), startup commands, `start_job`/`stop_job`/`record_end`, setups and agent rules, `ensure_cluster_binary`, and the job-host client (`host_status`/`host_open`/`host_close`). Sections follow its `// ---` headers. |
+| `cluster.rs` | Cluster jobs and workspaces from the client: `overview`, `facts`, the cluster folder (`read_config`/`write_config`/`add_workspace`/`list_dir`), startup commands, `start_job`/`stop_job`/`record_end`, setups and agent rules, `ensure_cluster_binary` + `installed_binary_matches`, and the job-host client (`host_status`/`host_open`/`host_close`). Sections follow its `// ---` headers. |
 | `transport.rs` | The seam every remote call goes through: `TransportKind` (`ControlMaster` / `Relay` / `Direct`) and how it is chosen per alias (`transport_kind`: `CHIMAERA_SSH_TRANSPORT`, then the host's `transport` in `hosts.json`, then the platform default), `exec` (`ExecSpec`), `upload`, `forward`, `node_forward`, `spawn` (`RemoteChild`), `ForwardChild`, `terminal` / `relay_has_terminals` (a login-node terminal on the relay connection), and the relay connection table (`relay_conn`, `dial`, `raise`, `clear_wedged_relay`, `disconnect`). |
 | `relay/frame.rs` | The relay's wire: frame layout and limits, `Hello` and version agreement (`agree`; `PROTOCOL_MAX` 2), the `Open` stream kinds (`exec`, `tcp`, `put`, and from `PTY_VERSION` `pty`), `Close`, `Reset`, `Resize` (protocol 2). |
 | `relay/mux.rs` | The multiplexer both ends run: per-stream credit windows, the control → interactive → bulk writer (a waiting bulk frame goes out after `BULK_AFTER` interactive ones in a row), the stream limit and the receive ceiling, protocol errors that end the connection. Stream ids reach the relay in increasing order or it ends the connection, so the client takes an id and queues its `OPEN` under one lock (`Mux::open`): streams are opened from several threads at once. |
@@ -49,7 +49,7 @@ proxy's compute-node hop lives in the server's `proxy.rs`.
 | `// --- Round-robin login nodes` | `Route` (`Alias`/`Node`/`NodeViaAlias`), the `ROUTES` map, `route_of`. |
 | Connect types | `Phase`, `ConnectOpts`, `ClusterHost`, `LoginDaemon`, `RemoteHome`, `Decision` + `update_decision`, `TunnelPhaseError`, `Tunnel`. |
 | Master health | `cancel_master_forward`, `clear_wedged_master`, `bounded_mux_ssh`, `http_alive`, `http_alive_authed`. |
-| Decision phase | `RemoteOps` (trait) + `SshOps`, `locate`, `resolve_daemon`, `connect`, `raise_transport`, `locate_daemon`. |
+| Decision phase | `RemoteOps` (trait) + `SshOps`, `restart_detached`, `locate`, `resolve_daemon`, `connect`, `raise_transport`, `locate_daemon`. |
 | Probe | The framed-manifest scripts, `Probe`, `ProbeFailure`, `fatal_ssh_failure`, `remote_probe`, `detect_scheduler`, `scheduler_of`, `remote_sessions_count`, `stop_remote`. |
 | Binary | `remote_target`, `dist_dir`, `release_triple`, `parse_release_meta`, `fetch_release_binary`, `resolve_local_binary` + `resolve_binary_for`, `deploy_binary` + `install_staged_script`, `ensure_remote_binary` + `installed_binary_action`, `start_line`, `start_remote`. |
 | Tunnel | `pick_local_port`, `Forward` + `spawn_forward` + `StderrTail`, `spawn_tunnel`, `open_proven_tunnel`, `prove_forward`, `wait_for_port`, `ssh_run`, `SSH_ONESHOT_SECS`. |
@@ -75,8 +75,14 @@ All state is per process. A relaunch relearns it.
 ## Invariants (breaking these is a review failure)
 
 - On an automatic update, recheck the authenticated idle probe after the upload. A busy
-  or unreadable result keeps the running daemon. Development connections can recognize
-  their selected Linux artifact by its running inode's digest despite different build IDs.
+  or unreadable result, or a recount that could not run, keeps the running daemon. An
+  automatic update skips the upload when the installed binary's sha256 already matches
+  (`installed_binary_matches`, shared with `ensure_cluster_binary`); an explicit one always
+  copies. Development connections can recognize their selected Linux artifact by its running
+  inode's digest despite different build IDs.
+- **A restart is not cancellable once begun.** `restart_remote` runs the stop and the start on
+  their own task (`restart_detached`): a dropped connect future must never leave a host whose
+  daemon got SIGTERM with nothing started.
 
 - **Never name a real cluster or site.** No cluster, site or institution names go in code, comments, tests or docs. Use generic examples (`cluster`, `login.example.edu`).
 - **One connection per destination, through `transport.rs`.** A remote command, copy, forward or long-lived command goes through `transport::exec` / `upload` / `forward` / `spawn`, never an ssh command line built at the call site: that is what makes it work over both transports. Every ssh that is run goes through `ssh_opts` (`ControlMaster=auto`, `ControlPersist=10m` for the ControlMaster transport; `StrictHostKeyChecking=accept-new` unless the user's own config is stricter). A new connection can ask the user for a password or 2FA again.

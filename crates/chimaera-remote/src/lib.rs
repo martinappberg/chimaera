@@ -1268,7 +1268,9 @@ trait RemoteOps {
         binary: Option<&Path>,
         progress: &impl Fn(Phase),
     ) -> anyhow::Result<PathBuf>;
-    async fn stop_remote(&self, host: &str, pid: u32) -> anyhow::Result<()>;
+    /// Whether the host's installed binary is already `path`. Anything it
+    /// cannot tell reads as `false`: the caller uploads.
+    async fn installed_binary_matches(&self, host: &str, path: &Path) -> bool;
     async fn deploy_binary(
         &self,
         host: &str,
@@ -1276,6 +1278,15 @@ trait RemoteOps {
         progress: &impl Fn(Phase),
     ) -> anyhow::Result<()>;
     async fn start_remote(&self, host: &str) -> anyhow::Result<Manifest>;
+    /// Stop the daemon `pid` and start a new one, emitting
+    /// [`Phase::Starting`] between the two. Once the stop is under way the
+    /// pair finishes even if the caller drops this future.
+    async fn restart_remote(
+        &self,
+        host: &str,
+        pid: u32,
+        progress: &impl Fn(Phase),
+    ) -> anyhow::Result<Manifest>;
     async fn ensure_remote_binary(
         &self,
         host: &str,
@@ -1329,8 +1340,14 @@ impl RemoteOps for SshOps {
     ) -> anyhow::Result<PathBuf> {
         resolve_local_binary(host, binary, self.home, &progress).await
     }
-    async fn stop_remote(&self, host: &str, pid: u32) -> anyhow::Result<()> {
-        stop_remote(host, pid).await
+    async fn installed_binary_matches(&self, host: &str, path: &Path) -> bool {
+        match cluster::installed_binary_matches(host, self.home, path).await {
+            Ok(matches) => matches,
+            Err(e) => {
+                tracing::debug!("could not compare the binary on {host}: {e:#}");
+                false
+            }
+        }
     }
     async fn deploy_binary(
         &self,
@@ -1343,6 +1360,22 @@ impl RemoteOps for SshOps {
     async fn start_remote(&self, host: &str) -> anyhow::Result<Manifest> {
         start_remote(host, self.home, self.not_cluster).await
     }
+    async fn restart_remote(
+        &self,
+        host: &str,
+        pid: u32,
+        progress: &impl Fn(Phase),
+    ) -> anyhow::Result<Manifest> {
+        let (home, not_cluster) = (self.home, self.not_cluster);
+        let (stop_host, start_host) = (host.to_string(), host.to_string());
+        restart_detached(
+            host,
+            async move { stop_remote(&stop_host, pid).await },
+            async move { start_remote(&start_host, home, not_cluster).await },
+            progress,
+        )
+        .await
+    }
     async fn ensure_remote_binary(
         &self,
         host: &str,
@@ -1351,6 +1384,33 @@ impl RemoteOps for SshOps {
     ) -> anyhow::Result<()> {
         ensure_remote_binary(host, binary, self.home, &progress).await
     }
+}
+
+/// Run `stop`, then `start` only if the stop succeeded, on a task of their
+/// own. A caller that is dropped (a cancelled connect, a background update
+/// the user disconnected) must not end the pair between the SIGTERM and the
+/// start: the host would be left with no daemon. Only waiting for the result
+/// is cancellable; the task runs on either way.
+async fn restart_detached(
+    host: &str,
+    stop: impl std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
+    start: impl std::future::Future<Output = anyhow::Result<Manifest>> + Send + 'static,
+    progress: &impl Fn(Phase),
+) -> anyhow::Result<Manifest> {
+    let (stopped, on_stop) = tokio::sync::oneshot::channel();
+    let pair = tokio::spawn(async move {
+        stop.await?;
+        let _ = stopped.send(());
+        start.await
+    });
+    if on_stop.await.is_ok() {
+        progress(Phase::Starting);
+    }
+    pair.await.unwrap_or_else(|e| {
+        Err(anyhow::anyhow!(
+            "restarting the daemon on {host} failed: {e}"
+        ))
+    })
 }
 
 /// Find `host`'s daemon and leave `host`'s route pointing at the node it runs
@@ -1658,19 +1718,36 @@ async fn resolve_daemon(
                     let bin = ops
                         .resolve_local_binary(host, opts.binary.as_deref(), progress)
                         .await?;
-                    ops.deploy_binary(host, &bin, progress).await?;
+                    // An automatic update that was deferred already installed
+                    // this build; only the running daemon is old. Every later
+                    // idle moment must not copy tens of megabytes to a shared
+                    // login node again. An explicit update always copies.
+                    if opts.update_daemon || !ops.installed_binary_matches(host, &bin).await {
+                        ops.deploy_binary(host, &bin, progress).await?;
+                    } else {
+                        tracing::info!(
+                            "{host} already has this build installed; not copying it again"
+                        );
+                    }
                     // A transfer can take minutes. Work started during it
-                    // must survive an automatic update.
+                    // must survive an automatic update. A recount that could
+                    // not run (a link that dropped during a long copy) is as
+                    // unknown as one the daemon did not answer: keep the
+                    // running daemon and connect to it.
                     if !opts.update_daemon {
-                        let current = ops.remote_sessions_count(host, &m).await?;
+                        let current = match ops.remote_sessions_count(host, &m).await {
+                            Ok(current) => current,
+                            Err(e) => {
+                                tracing::warn!("could not recount the sessions on {host}: {e:#}");
+                                None
+                            }
+                        };
                         if current != Some(0) {
                             tracing::info!("deferring restart on {host}: no longer known idle");
                             return Ok((m, true, current));
                         }
                     }
-                    ops.stop_remote(host, m.pid).await?;
-                    progress(Phase::Starting);
-                    let started = ops.start_remote(host).await?;
+                    let started = ops.restart_remote(host, m.pid, progress).await?;
                     // A stop whose exit went unconfirmed (a link blip during
                     // the wait) leaves the old daemon serving: the new one
                     // refuses to start beside it and the wait hands back the
@@ -5210,6 +5287,11 @@ mod tests {
         scheduler: Scheduler,
         /// `deploy_binary` fails (a full quota, a link drop mid-scp).
         deploy_fails: bool,
+        /// The host's installed binary is the one being deployed; a
+        /// successful `deploy_binary` makes it so.
+        installed: std::cell::Cell<bool>,
+        /// The recount after an upload cannot run (the link dropped).
+        recount_fails: bool,
     }
 
     impl FakeOps {
@@ -5229,6 +5311,8 @@ mod tests {
                 local: vec![CLUSTER_ADDR],
                 scheduler: Scheduler::None,
                 deploy_fails: false,
+                installed: std::cell::Cell::new(false),
+                recount_fails: false,
             }
         }
         fn record(&self, c: Call) {
@@ -5281,7 +5365,12 @@ mod tests {
             _manifest: &Manifest,
         ) -> anyhow::Result<Option<usize>> {
             self.record(Call::RemoteSessionsCount);
-            if self.busy_after_upload && self.calls().contains(&Call::DeployBinary) {
+            let after_upload = self.calls().contains(&Call::DeployBinary);
+            anyhow::ensure!(
+                !(self.recount_fails && after_upload),
+                "ssh session count: connection closed"
+            );
+            if self.busy_after_upload && after_upload {
                 return Ok(Some(1));
             }
             Ok(self.sessions)
@@ -5299,9 +5388,8 @@ mod tests {
             );
             Ok(self.resolved_bin.clone())
         }
-        async fn stop_remote(&self, _host: &str, _pid: u32) -> anyhow::Result<()> {
-            self.record(Call::StopRemote);
-            Ok(())
+        async fn installed_binary_matches(&self, _host: &str, _path: &Path) -> bool {
+            self.installed.get()
         }
         async fn deploy_binary(
             &self,
@@ -5311,11 +5399,22 @@ mod tests {
         ) -> anyhow::Result<()> {
             self.record(Call::DeployBinary);
             anyhow::ensure!(!self.deploy_fails, "scp failed: disk quota exceeded");
+            self.installed.set(true);
             Ok(())
         }
         async fn start_remote(&self, _host: &str) -> anyhow::Result<Manifest> {
             self.record(Call::StartRemote);
             Ok(self.start_manifest.clone())
+        }
+        async fn restart_remote(
+            &self,
+            _host: &str,
+            _pid: u32,
+            progress: &impl Fn(Phase),
+        ) -> anyhow::Result<Manifest> {
+            self.record(Call::StopRemote);
+            progress(Phase::Starting);
+            self.start_remote("host").await
         }
         async fn ensure_remote_binary(
             &self,
@@ -5590,6 +5689,123 @@ mod tests {
         assert!(stale);
         assert_eq!(live, Some(1));
         assert!(!fake.calls().contains(&Call::StopRemote));
+    }
+
+    /// After a deferral the host already holds this build: the next idle
+    /// round copies nothing and still replaces the old daemon.
+    #[tokio::test]
+    async fn a_deferred_update_does_not_upload_the_same_build_again() {
+        let first = FakeOps {
+            alive: true,
+            sessions: Some(0),
+            busy_after_upload: true,
+            probe_manifest: Some(fake_manifest(None, 42)),
+            ..FakeOps::base()
+        };
+        let ((m, stale, _), _) = run_resolve(&first, false).await;
+        assert_eq!((m.pid, stale), (42, true));
+        assert!(first.installed.get(), "the first round installed the build");
+
+        let next = FakeOps {
+            alive: true,
+            sessions: Some(0),
+            probe_manifest: Some(fake_manifest(None, 42)),
+            installed: std::cell::Cell::new(first.installed.get()),
+            ..FakeOps::base()
+        };
+        let ((m, stale, _), phases) = run_resolve(&next, false).await;
+        assert_eq!(m.pid, 999, "the idle host is restarted on the new build");
+        assert!(!stale);
+        assert_eq!(
+            next.calls(),
+            vec![
+                Call::RemoteProbe,
+                Call::RemoteSessionsCount,
+                Call::ResolveLocalBinary,
+                Call::RemoteSessionsCount,
+                Call::StopRemote,
+                Call::StartRemote,
+            ],
+            "no upload"
+        );
+        assert_eq!(phases, vec!["probing", "updating", "starting"]);
+
+        // An explicit update copies regardless.
+        let forced = FakeOps {
+            alive: true,
+            sessions: Some(0),
+            probe_manifest: Some(fake_manifest(None, 42)),
+            installed: std::cell::Cell::new(true),
+            ..FakeOps::base()
+        };
+        run_resolve(&forced, true).await;
+        assert!(forced.calls().contains(&Call::DeployBinary));
+    }
+
+    /// A recount that cannot run after a long upload keeps the running
+    /// daemon and connects to it as outdated, instead of failing the connect.
+    #[tokio::test]
+    async fn a_failed_recount_after_the_upload_defers_the_restart() {
+        let fake = FakeOps {
+            alive: true,
+            sessions: Some(0),
+            recount_fails: true,
+            probe_manifest: Some(fake_manifest(None, 42)),
+            ..FakeOps::base()
+        };
+        let ((m, stale, live), _) = run_resolve(&fake, false).await;
+        assert_eq!(m.pid, 42);
+        assert!(stale);
+        assert_eq!(live, None);
+        assert!(!fake.calls().contains(&Call::StopRemote));
+    }
+
+    /// A caller dropped after the stop began still gets the daemon started:
+    /// the pair runs on its own task.
+    #[tokio::test]
+    async fn a_restart_finishes_when_its_caller_is_dropped() {
+        let (go, wait) = tokio::sync::oneshot::channel::<()>();
+        let (done, started) = tokio::sync::oneshot::channel::<()>();
+        let starting = std::cell::Cell::new(false);
+        let progress = |p: Phase| starting.set(matches!(p, Phase::Starting));
+        let restart = restart_detached(
+            "host",
+            async { anyhow::Ok(()) },
+            async move {
+                wait.await.ok();
+                let _ = done.send(());
+                anyhow::Ok(fake_manifest(None, 7))
+            },
+            &progress,
+        );
+        // Dropped while the start waits: a cancelled connect.
+        let dropped = tokio::time::timeout(Duration::from_millis(200), restart).await;
+        assert!(dropped.is_err(), "the start was still waiting");
+        assert!(starting.get(), "the stop had finished");
+        go.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), started)
+            .await
+            .expect("the start ran after its caller was dropped")
+            .unwrap();
+    }
+
+    /// A stop that fails starts nothing, and says why.
+    #[tokio::test]
+    async fn a_failed_stop_starts_nothing() {
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = ran.clone();
+        let out = restart_detached(
+            "host",
+            async { Err::<(), _>(anyhow::anyhow!("the daemon is still running")) },
+            async move {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                anyhow::Ok(fake_manifest(None, 7))
+            },
+            &|_| panic!("no phase after a failed stop"),
+        )
+        .await;
+        assert!(out.unwrap_err().to_string().contains("still running"));
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[tokio::test]

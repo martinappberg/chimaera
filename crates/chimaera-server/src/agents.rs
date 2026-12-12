@@ -245,7 +245,13 @@ pub(crate) fn ensure_agents_dir(runtime: &std::path::Path) -> anyhow::Result<Pat
     for dir in [runtime, agents.as_path()] {
         // Unix: this is the privacy check (mode 0700, owned by this user).
         #[cfg(unix)]
-        private_dir(dir).map_err(|e| anyhow::anyhow!(not_private_message(dir, &e.to_string())))?;
+        private_dir(dir).map_err(|e| match e {
+            Unusable::NotPrivate(e) => anyhow::anyhow!(not_private_message(dir, &e.to_string())),
+            Unusable::Failed(e) => anyhow::anyhow!(
+                "Chimaera could not make the folder for agent session files, {}: {e}",
+                dir.display()
+            ),
+        })?;
         // Windows: it only makes the folder; `owner_only` makes it private.
         #[cfg(windows)]
         private_dir(dir).with_context(|| {
@@ -302,26 +308,44 @@ pub(crate) mod owner_only;
 /// 0755) instead of refusing it, and following a link of our own to its
 /// target (see [`ensure_agents_dir`]).
 #[cfg(unix)]
-fn private_dir(path: &std::path::Path) -> std::io::Result<()> {
+fn private_dir(path: &std::path::Path) -> Result<(), Unusable> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use Unusable::{Failed, NotPrivate};
 
     let euid = nix::unistd::Uid::effective().as_raw();
     if let Ok(link) = std::fs::symlink_metadata(path) {
         if link.file_type().is_symlink() && link.uid() == euid {
-            let target = chimaera_core::paths::canonicalize(path)?;
+            let target = chimaera_core::paths::canonicalize(path).map_err(Failed)?;
             return private_dir(&target);
         }
     }
     let Err(refused) = chimaera_core::ensure_private_dir(path) else {
         return Ok(());
     };
-    let meta = std::fs::symlink_metadata(path)?;
+    // Nothing there: making it failed (a full disk, a parent that is gone
+    // or not a folder), which says nothing about who can read it.
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return Err(Failed(refused));
+    };
     let ours = meta.is_dir() && !meta.file_type().is_symlink() && meta.uid() == euid;
     if !ours {
-        return Err(refused);
+        return Err(NotPrivate(refused));
     }
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
-    chimaera_core::ensure_private_dir(path)
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(Failed)?;
+    chimaera_core::ensure_private_dir(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::PermissionDenied => NotPrivate(e),
+        _ => Failed(e),
+    })
+}
+
+/// Why [`private_dir`] could not provide a folder.
+#[cfg(unix)]
+enum Unusable {
+    /// It is there but not this user's own private folder: the refusal
+    /// [`not_private_message`] explains.
+    NotPrivate(std::io::Error),
+    /// Any other failure, reported as it is.
+    Failed(std::io::Error),
 }
 
 /// Windows: no mode bits or uid to check; the folder is made where it is
@@ -2454,6 +2478,17 @@ mod tests {
             "{refused}"
         );
         assert!(write_header_file(&rt, "s-1", "k").is_err());
+
+        // A folder that can't be made at all (its parent is a file) is a
+        // plain failure, not a privacy refusal.
+        let blocked = outside.join("file").join("run");
+        let failed = ensure_agents_dir(&blocked).unwrap_err().to_string();
+        assert!(
+            failed.contains(&blocked.display().to_string())
+                && !failed.contains("only by you")
+                && !failed.contains("CHIMAERA_RUNTIME_DIR"),
+            "{failed}"
+        );
     }
 
     /// The scheme-matched theme merges into the SAME settings file the hooks

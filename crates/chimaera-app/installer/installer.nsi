@@ -526,8 +526,13 @@ FunctionEnd
 ; execution policy would refuse an unsigned script file, while it governs no
 ; -EncodedCommand text. A Group Policy that allows only signed scripts (or
 ; none) is respected instead: then no PowerShell runs at all
-; (ChimaeraPolicyRefuses), and Restart Manager's close below is what stops the
-; daemon, as upstream. The fixed
+; (ChimaeraPolicyRefuses), and the close below, keyed on $INSTDIR\chimaera.exe
+; as upstream, is what stops the daemon. A daemon whose image an earlier
+; install renamed aside (chimaera.exe.old-*) does not hold that file, so it is
+; left running: the new exe is written beside it, its old file outlives the
+; install or uninstall, and after an install the app's next start replaces it
+; as an outdated daemon (at once when idle, else when the user updates). The
+; fixed
 ; command below reads the file into a script block and runs it with the
 ; install folder, both handed over in environment variables (paths need no
 ; quoting there). It is the base64 of this text as UTF-16LE (update.rs's test
@@ -539,7 +544,8 @@ FunctionEnd
 ; chimaera_core::win::powershell_policy_refuses does): EnableScripts 0 is
 ; Restricted, 1 is whatever ExecutionPolicy says, anything else sets nothing.
 ; ReadRegStr gives a DWORD as its decimal text (with the error flag set,
-; which nothing here reads). Uses $0.
+; which nothing here reads). ExecutionPolicy is compared without surrounding
+; spaces, tabs or line breaks, as key_policy trims it. Uses $0.
 !macro CHIMAERA_POLICY_OF ROOT
   StrCpy $1 ""
   ReadRegStr $0 ${ROOT} "SOFTWARE\Policies\Microsoft\Windows\PowerShell" "EnableScripts"
@@ -547,6 +553,26 @@ FunctionEnd
     StrCpy $1 "Restricted"
   ${ElseIf} $0 == "1"
     ReadRegStr $1 ${ROOT} "SOFTWARE\Policies\Microsoft\Windows\PowerShell" "ExecutionPolicy"
+    ${Do}
+      StrCpy $0 $1 1
+      ${If} $0 != " "
+      ${AndIf} $0 != "$\t"
+      ${AndIf} $0 != "$\r"
+      ${AndIf} $0 != "$\n"
+        ${ExitDo}
+      ${EndIf}
+      StrCpy $1 $1 "" 1
+    ${Loop}
+    ${Do}
+      StrCpy $0 $1 1 -1
+      ${If} $0 != " "
+      ${AndIf} $0 != "$\t"
+      ${AndIf} $0 != "$\r"
+      ${AndIf} $0 != "$\n"
+        ${ExitDo}
+      ${EndIf}
+      StrCpy $1 $1 -1
+    ${Loop}
   ${EndIf}
   ClearErrors
 !macroend
@@ -708,7 +734,8 @@ Function ${UN}ChimaeraRunning
 FunctionEnd
 
 ; Asks a daemon ChimaeraRunning found to stop; no PowerShell when there is none,
-; nor when a Group Policy refuses unsigned scripts (Restart Manager closes it).
+; nor when a Group Policy refuses unsigned scripts (then the close keyed on the
+; exe ends it, unless it runs from an image renamed aside; see above).
 Function ${UN}ChimaeraStopDaemon
   ${If} $ChimaeraDaemon = 1
     Push $0

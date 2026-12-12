@@ -102,8 +102,11 @@ another minute. Nothing tied a prompt to the ssh that asked for it; only the rel
 timeout ended it. A prompt now carries the pid of its asker and is withdrawn when that process is
 gone (`askpass.rs`, `asker_gone`). The helper gets no reply in that case, not a cancel: a cancel
 makes the unix shim signal `$PPID`, which by then is no longer its ssh. Only Windows was seen
-doing this: its ssh exited while its askpass still ran. The watch is the same on every platform,
-and also covers an ssh the app itself ends while it is asking.
+doing this: its ssh exited while its askpass still ran. The watch also covers an ssh the app
+itself ends while it is asking. On unix an exited ssh stays a zombie until the app reaps it, and
+the app reaps it only after the askpass helper, which holds ssh's stderr, has finished, so a
+zombie must read as gone: Linux reads its state in `/proc` (`asker_running`); on macOS an unreaped
+ssh still reads as running and its prompt waits for the timeout.
 
 ## Field notes: cancelling an SSH prompt asked again (2026-10-05)
 

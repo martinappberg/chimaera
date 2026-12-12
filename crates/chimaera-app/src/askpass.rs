@@ -878,9 +878,36 @@ async fn asker_gone(asker: Option<u32>, poll: Duration) {
     let Some(pid) = asker.filter(|&pid| chimaera_core::proc::pid_alive(pid)) else {
         return std::future::pending().await;
     };
-    while chimaera_core::proc::pid_alive(pid) {
+    while asker_running(pid) {
         tokio::time::sleep(poll).await;
     }
+}
+
+/// Whether the asker still runs. An ssh that has exited stays a zombie until
+/// `chimaera-remote` reaps it, and it reaps only after reading the ssh's
+/// output to its end, which this prompt's helper still holds open: `kill(pid,
+/// 0)` answers true for it. Linux shows the zombie in `/proc`; elsewhere
+/// (macOS) an unreaped ssh reads as running and the timeout ends the prompt.
+fn asker_running(pid: u32) -> bool {
+    // A block: an attribute may not sit on an `if` expression.
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
+        if stat.is_ok_and(|s| stat_is_zombie(&s)) {
+            return false;
+        }
+    }
+    chimaera_core::proc::pid_alive(pid)
+}
+
+/// Whether a `/proc/<pid>/stat` line is a zombie's. The state is the first
+/// field after the command name, which is in parentheses and may itself hold
+/// spaces and `)`, so read after the last `)`.
+#[cfg(any(test, target_os = "linux"))]
+fn stat_is_zombie(stat: &str) -> bool {
+    stat.rsplit_once(')')
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        == Some("Z")
 }
 
 /// `chimaera-app --askpass <prompt>`: the helper ssh execs. Relays the prompt
@@ -1172,6 +1199,35 @@ mod portable_tests {
             .stderr(std::process::Stdio::null())
             .spawn()
             .expect("start a long-lived process")
+    }
+
+    /// The state field follows the last `)`: a command name can hold spaces,
+    /// parentheses and a `Z` of its own.
+    #[test]
+    fn a_zombie_is_read_from_the_state_after_the_command_name() {
+        assert!(stat_is_zombie("4242 (ssh) Z 1 4242 4242 0 -1"));
+        assert!(!stat_is_zombie("4242 (ssh) S 1 4242 4242 0 -1"));
+        assert!(stat_is_zombie("7 (a) Z (b)) Z 1 7"));
+        assert!(!stat_is_zombie("7 (x) Z) R 1 7"));
+        assert!(!stat_is_zombie("7 (ssh"));
+        assert!(!stat_is_zombie(""));
+    }
+
+    /// An ssh that exited but is not reaped yet (its output still open in
+    /// the helper) is gone to the prompt.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_exited_unreaped_asker_is_not_running() {
+        let mut asker = long_lived_process();
+        let pid = asker.id();
+        asker.kill().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while asker_running(pid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(chimaera_core::proc::pid_alive(pid), "not reaped yet");
+        assert!(!asker_running(pid));
+        asker.wait().unwrap();
     }
 
     /// THE bug: the server closed an unanswered sign-in, ssh exited, and the
@@ -1621,6 +1677,47 @@ mod tests {
         let (out, status) = run_shim("failed", 1, "");
         assert_eq!(out, "survived\n");
         assert!(status.success());
+    }
+
+    /// The helper is told who asked: the process that ran the shim (ssh),
+    /// whose exit withdraws the prompt.
+    #[test]
+    fn the_shim_names_the_process_that_ran_it_as_the_asker() {
+        let _exec = lock(&EXEC_LOCK);
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "askpass-shim-asker-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let seen = dir.join("asker");
+        let fake = dir.join("helper");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\nprintf '%s' \"${ASKER_ENV}\" > '{}'\n",
+                seen.display()
+            ),
+        )
+        .unwrap();
+        let shim = dir.join("askpass.sh");
+        std::fs::write(&shim, shim_script(&fake)).unwrap();
+        for f in [&fake, &shim] {
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        // The stand-in for ssh: an sh that runs the shim as its child (the
+        // command after it keeps the sh from exec'ing it in place).
+        let ran = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("'{}' 'a prompt'; true", shim.display()))
+            .spawn()
+            .unwrap();
+        let ssh = ran.id();
+        let out = ran.wait_with_output().unwrap();
+        assert!(out.status.success());
+        let named = std::fs::read_to_string(&seen).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(named, ssh.to_string());
     }
 
     #[test]

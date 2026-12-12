@@ -107,7 +107,45 @@ describe("paths", () => {
 
   it("roots the archive in a name Windows accepts", () => {
     const plan = planBundle("/ws/nul.tar.md", "/ws", []);
-    expect(plan.doc).toBe("nul-document.tar/nul.tar.md");
+    expect(plan.doc).toBe("nul-document.tar/nul-file.tar.md");
+  });
+
+  it("renames device-named entries and the links that name them", () => {
+    const src = "![a](con.png) [b](docs/aux/x.css) [c](/ws/nul/p.png#z) [d](ok.png)";
+    const ts = docTargets(src);
+    const f = (i: number, written: string, real: string): FoundTarget => ({
+      target: ts[i],
+      written,
+      fragment: localTarget(ts[i].href)?.fragment ?? null,
+      real,
+      kind: "file",
+      size: 1,
+    });
+    const plan = planBundle("/ws/nul.md", "/ws", [
+      f(0, "con.png", "/ws/con.png"),
+      f(1, "docs/aux/x.css", "/ws/docs/aux/x.css"),
+      f(2, "/ws/nul/p.png#z", "/ws/nul/p.png"),
+      f(3, "ok.png", "/ws/ok.png"),
+    ]);
+    expect(plan.doc).toBe("nul-document/nul-file.md");
+    expect(plan.files.map((x) => x.entry)).toEqual([
+      "nul-document/con-file.png",
+      "nul-document/docs/aux-file/x.css",
+      "nul-document/nul-file/p.png",
+      "nul-document/ok.png",
+    ]);
+    expect(applyEdits(src, plan.rewrites)).toBe("![a](con-file.png) [b](docs/aux-file/x.css) [c](nul-file/p.png#z) [d](ok.png)");
+  });
+
+  it("never lets two renamed entries share a path", () => {
+    const ts = docTargets("![a](con.png) ![b](con-file.png)");
+    const plan = planBundle("/ws/r.md", "/ws", [
+      { target: ts[0], written: "con.png", fragment: null, real: "/ws/con.png", kind: "file", size: 1 },
+      { target: ts[1], written: "con-file.png", fragment: null, real: "/ws/con-file.png", kind: "file", size: 1 },
+    ]);
+    const entries = plan.files.map((x) => x.entry);
+    expect(new Set(entries).size).toBe(2);
+    expect(entries[0]).toBe("r/con-file.png");
   });
 
   it("names exports Windows accepts", () => {
