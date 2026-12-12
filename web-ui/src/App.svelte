@@ -3064,12 +3064,6 @@
         return;
       }
     }
-    if (paneForTab(layout.root, { surface: "terminal", sessionId: shellId }) === null) {
-      const neighbor = adjacentPane(layout, paneId);
-      layout = neighbor !== null ? focusPane(layout, neighbor) : splitPane(layout, paneId, "row");
-    }
-    layout = openSession(layout, shellId);
-    pool.focusTerminal(shellId);
     // The receiving terminal's own row: an incompatible shell gets nothing
     // typed, and the person one plain message. Said before the wait below:
     // a shell with no integration never reports a prompt, and the message
@@ -3077,6 +3071,21 @@
     const dest = sessionsById.get(shellId) ?? (reuse ? prior : created);
     const windows = isWindowsHost(dest?.cwd ?? chat.cwd);
     const fit = runFit(lang, shellFlavorOf(dest), windows);
+    // A shell this click created is closed before it is ever shown: a
+    // refused run leaves no terminal behind. One the person already had is
+    // shown below, since the message is about it, and is never closed.
+    if (!fit.ok && created !== undefined) {
+      showFlash(fit.message);
+      if (runShells.get(chatId) === created.id) runShells.delete(chatId);
+      void killSession(created.id);
+      return;
+    }
+    if (paneForTab(layout.root, { surface: "terminal", sessionId: shellId }) === null) {
+      const neighbor = adjacentPane(layout, paneId);
+      layout = neighbor !== null ? focusPane(layout, neighbor) : splitPane(layout, paneId, "row");
+    }
+    layout = openSession(layout, shellId);
+    pool.focusTerminal(shellId);
     if (!fit.ok) {
       showFlash(fit.message);
       return;

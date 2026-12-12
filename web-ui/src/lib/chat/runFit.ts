@@ -57,19 +57,15 @@ export type RunFit = { ok: true } | { ok: false; message: string };
 export function runFit(lang: string, shell: ShellFlavor | null, windows = false): RunFit {
   const family = fenceFamily(lang);
   if (family === null) return { ok: false, message: "This block is not shell commands. Nothing was run." };
-  const fits =
-    family === "generic" || family === "posix" || family === shell;
-  if (fits) return { ok: true };
-  const what = `This is ${commandName(lang, family)}`;
+  // Posix and generic fences fit every shell; only these two can be refused.
+  if (family === "generic" || family === "posix" || family === shell) return { ok: true };
+  const what = `This is ${commandName(family)}`;
   if (shell === null) return { ok: false, message: `${what} and the terminal's shell is not known. Nothing was run.` };
   return { ok: false, message: `${what} and the terminal runs ${shellName(shell, windows)}. Nothing was run.` };
 }
 
-function commandName(lang: string, family: FenceFamily): string {
-  if (family === "powershell") return "a PowerShell command";
-  if (family === "cmd") return "a cmd.exe command";
-  const l = lang.toLowerCase();
-  return l === "sbatch" || l === "slurm" ? "a Slurm batch command" : `a ${l} command`;
+function commandName(family: "powershell" | "cmd"): string {
+  return family === "powershell" ? "a PowerShell command" : "a cmd.exe command";
 }
 
 function shellName(shell: ShellFlavor, windows: boolean): string {
@@ -80,7 +76,9 @@ function shellName(shell: ShellFlavor, windows: boolean): string {
       return "cmd.exe";
     case "bash":
       return windows ? "Git Bash" : "bash";
-    default:
+    case "zsh":
+    case "fish":
+    case "sh":
       return shell;
   }
 }

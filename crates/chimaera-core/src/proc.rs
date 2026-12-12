@@ -327,10 +327,11 @@ pub struct ProcessTree {
     pgid: i32,
     #[cfg(windows)]
     job: windows::OwnedHandle,
-    /// The adopted child (the agent or shell) by pid and creation time:
-    /// never spared as the user's notification-area program.
+    /// The adopted child (the agent or shell) by pid and, when it could be
+    /// read, creation time: never spared as the user's notification-area
+    /// program.
     #[cfg(windows)]
-    root: Option<(u32, u64)>,
+    root: (u32, Option<u64>),
 }
 
 impl ProcessTree {
@@ -353,7 +354,7 @@ impl ProcessTree {
             let job = windows::job_for(pid)?;
             Ok(Self {
                 job,
-                root: windows::created_ticks_of(pid).map(|created| (pid, created)),
+                root: (pid, windows::created_ticks_of(pid)),
             })
         }
     }
@@ -522,14 +523,15 @@ impl ProcessTree {
     /// lives in the notification area with no visible window is kept only
     /// where Windows lists it there (Windows 11 22H2 and later; the narrow
     /// rule is in `proc/tray.rs`); elsewhere it ends. A daemon off the
-    /// interactive desktop (an SSH session, a service) sees no windows and
-    /// keeps nothing. A console program that a kept one started (an
+    /// interactive window station (an SSH session, a service) does not apply
+    /// the notification-area rule, so there only a visible window keeps a
+    /// program. A console program that a kept one started (an
     /// editor's language server, its terminal's shell) is kept with it.
     /// Each process is asked and ended through one handle, so a recycled
-    /// pid is never the one ended. When
-    /// nothing is kept and a process could not be opened (another integrity
-    /// level), the whole job is ended instead; when something is kept, such
-    /// a process is let go with it. Unix: the same as
+    /// pid is never the one ended. When a process could not be opened
+    /// (another integrity level) and no program with a visible window is
+    /// kept, the whole job is ended instead, a notification-area program
+    /// included; when one is kept, such a process is let go with it. Unix: the same as
     /// [`ProcessTree::kill`]; a program there opens a window outside the
     /// group (macOS `open`) or not at all.
     pub fn end_except_windowed(&self) {
@@ -858,16 +860,24 @@ mod windows {
         created: u64,
         parent: Option<u32>,
         windowed: bool,
+        /// Kept for a visible window, not only by the notification-area rule.
+        shown: bool,
     }
 
-    pub(super) fn end_except_windowed(job: &OwnedHandle, root: Option<(u32, u64)>) {
+    pub(super) fn end_except_windowed(job: &OwnedHandle, root: (u32, Option<u64>)) {
         use std::collections::{HashMap, HashSet};
         use std::path::PathBuf;
         use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, WAIT_TIMEOUT};
         use windows_sys::Win32::System::Threading::{WaitForSingleObject, PROCESS_SYNCHRONIZE};
         let deadline = std::time::Instant::now() + SWEEP_WAIT;
-        // Read once per ending tree, not per process or round.
-        let tray = super::tray::TrayPrograms::read();
+        // Read once per ending tree, not per process or round. Off the
+        // interactive station the rule spares nothing, so the list is unread.
+        let interactive = super::tray::on_interactive_station();
+        let tray = if interactive {
+            super::tray::TrayPrograms::read()
+        } else {
+            super::tray::TrayPrograms::default()
+        };
         let own_dirs = if tray.is_empty() {
             Vec::new()
         } else {
@@ -913,17 +923,16 @@ mod windows {
                     let image = image_path(process.as_handle());
                     (image.as_deref().is_some_and(image_is_windowed), image)
                 });
-                let windowed = super::tray::spared(
-                    &super::tray::Facts {
-                        image: image.as_deref(),
-                        gui: *gui,
-                        shows_window: shown.contains(&pid),
-                        owns_window: owners.contains(&pid),
-                        is_root: root == Some((pid, created)),
-                    },
-                    &tray,
-                    &own_dirs,
-                );
+                let facts = super::tray::Facts {
+                    image: image.as_deref(),
+                    gui: *gui,
+                    shows_window: shown.contains(&pid),
+                    owns_window: owners.contains(&pid),
+                    is_root: super::tray::is_root(root, pid, created),
+                    interactive,
+                };
+                let windowed = super::tray::spared(&facts, &tray, &own_dirs);
+                let by_window = super::tray::spared_by_window(&facts);
                 let parent = parents.get(&pid).copied();
                 members.insert(
                     pid,
@@ -932,11 +941,14 @@ mod windows {
                         created,
                         parent,
                         windowed,
+                        shown: by_window,
                     },
                 );
             }
-            let keeps_any = members.keys().any(|&pid| kept(pid, &members));
-            if closed_to_us && !keeps_any {
+            // A notification-area program alone is weaker evidence than a
+            // member left running that this process could not even ask.
+            let keeps_shown = members.values().any(|member| member.shown);
+            if closed_to_us && !keeps_shown {
                 // Nothing to spare: the job ends them all, the ones this
                 // process could not open included.
                 terminate_job(job);

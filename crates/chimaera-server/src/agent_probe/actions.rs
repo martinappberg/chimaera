@@ -133,7 +133,7 @@ fn action_command(
 
 /// What the action is told when a Group Policy allows only signed scripts.
 #[cfg(windows)]
-const POLICY_REFUSES: &str = "This computer's PowerShell policy allows only signed scripts,     so this can't run in a terminal here. Run the agent's own command in a terminal instead.";
+const POLICY_REFUSES: &str = "This computer's PowerShell policy allows only signed scripts, so this can't run in a terminal here. Run the agent's own command in a terminal instead.";
 
 /// [`action_command`] with the policy's answer given. `policy_refuses`: a
 /// Group Policy allows Windows PowerShell only signed scripts. [`SCRIPT_PS`]
@@ -382,6 +382,12 @@ mod command_line_tests {
         for refused in [r#"a"b"#, "%PATH%", "a!b", "a\nb", "a\rb", "a\r\n& calc"] {
             assert!(line(&["plugin", refused], true).is_err(), "{refused}");
         }
+    }
+
+    /// The refusal is shown as is: one space between words.
+    #[test]
+    fn the_policy_refusal_has_single_spaces() {
+        assert!(!super::POLICY_REFUSES.contains("  "));
     }
 }
 

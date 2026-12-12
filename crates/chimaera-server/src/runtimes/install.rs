@@ -701,6 +701,8 @@ async fn agy_chat(ctx: &Ctx, scratch: &Scratch, package: &str) -> Result<(), Str
         activation::rename_settled(&from, &to).map_err(|e| e.to_string())
     })
     .await?;
+    // A pointer moves only for an install still wanted, as in `activate`.
+    ctx.stopped()?;
     let (root, automatic) = (ctx.root.clone(), ctx.expected.is_some());
     let target = format!("../agy/{package}/chat/{release}/agy_acp_server.par");
     blocking(move || {

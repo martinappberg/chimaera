@@ -116,7 +116,7 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
 ## Updates status
 
 The app update warns about fresh local shells and attached Slurm jobs. Connected hosts
-[update automatically when idle](remote-connect.md).
+[update automatically when idle](remote-connect.md): a host that is behind is checked every 30 seconds.
 
 - **Updates section** (`UpdatesStatus.svelte`, above the `update.autoCheck` switch) — the one place that
   answers "is there an update?": a line each for the app (native), the daemon serving this window

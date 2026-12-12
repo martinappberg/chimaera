@@ -35,13 +35,15 @@ install or update in progress (a launch's background update included), a sign-in
 agent terminals and uncertain results defer the restart. An older daemon that ignores the probe
 option counts all live sessions.
 
-On Unix the probe checks process parents and groups, including on cluster login nodes
-with older versions of `ps`. An incomplete process list defers the update.
+On Unix the probe checks process parents and groups, and on Linux each shell's session, including on
+cluster login nodes with older versions of `ps`. An incomplete process list defers the update.
 
 On Linux, a single-process background job such as `nohup sleep 300 &` can keep running
-through a restart. It must be a direct child of a ready shell, lead a separate process
-group, ignore hangups and have only regular files or `/dev/null` open, including all
-three standard streams. The daemon checks the process itself, regardless of its command
+through a restart. It must be a direct child of a ready shell that leads a separate
+process group, or a job a subshell left in that shell's session (`(nohup job > out.log 2>&1 &)`),
+ignore hangups and have only regular files or `/dev/null` open, including all
+three standard streams. A job such as `(job > /dev/tty &)` still writes to the terminal
+and defers the update. The daemon checks the process itself, regardless of its command
 name. Pipelines, stopped jobs, agent children and uncertain results still defer the update.
 It also defers if it would need to inspect more than 16 jobs or 32 descriptors per job.
 The fresh shell has no job-control history for a surviving process. An application can
@@ -49,6 +51,11 @@ still depend on other services or the lifetime of a cluster allocation.
 
 While connected, the desktop app checks a deferred update every 30 seconds through the
 tunnel. It waits for saved edits and an idle host, then retries without forcing a restart.
+A retry copies the binary only when the host's installed one differs from it (sha256), so a
+host whose restart keeps being deferred is not sent the same build every 30 seconds. A recount
+after the copy that cannot run (a link that dropped during it) defers like a busy one. Once the
+old daemon is being stopped, the stop and the new start run to the end even if the connect is
+cancelled or the app stops waiting, so the host is never left without a daemon.
 Opening the remote window offers **Keep working** or **Restart and update**. The latter can
 end background commands and watchers. Chats and tabs can return, but shell processes start
 fresh. Older remote UIs retain their own update controls until upgraded.
@@ -348,6 +355,17 @@ registry `Start` value and the `\\.\pipe\` listing: no administrator, and nothin
   stop the connect: an unreachable host reads as "nothing running" and would carry on into a
   fresh ssh (version probe, release download, scp), each asking again.
   The row shows "authentication cancelled"; there is no automatic retry, only the normal Retry.
+- **A prompt ends with the ssh that asked.** On Windows a server that closes a sign-in left
+  unanswered (about two minutes on the hosts tried) ends ssh and the row shows the failure; the
+  prompt used to stay on screen until its own 3 minute timeout, taking a code that went nowhere.
+  The same held for any ssh the app ended on a deadline while it was asking. The helper names the
+  process that asked (its parent on Windows; on unix the shim's parent, passed as
+  `CHIMAERA_ASKPASS_ASKER`) in a `chimaera-askpass-scope-v2` request, and the relay looks once a
+  second whether it still runs: when it is gone the prompt is withdrawn in every window showing it
+  and the helper gets no reply, so it ends no one. An asker that was never seen running, or a
+  request in the older frame, keeps the timeout alone. On unix an ssh that has exited is not
+  reaped while the helper still holds its output: Linux counts such a zombie as gone; on macOS it
+  still reads as running until the app collects it, and the prompt can stay until the timeout.
 - **Liveness is an authenticated HTTP state machine, not a bare TCP connect.** After laptop sleep an
   ssh forward's local listener still accepts while the connection behind it is dead. Initial
   tunnel bring-up, native reuse, and monitoring all require a bearer-authenticated health 200

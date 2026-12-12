@@ -127,6 +127,16 @@ async fn sweep(state: &Arc<AppState>) {
 /// words that finish "This chat stays awake because …". A chat already
 /// asleep, or on its way there, is left as it is: `Ok`.
 pub(crate) async fn sleep(state: &Arc<AppState>, id: &str) -> Result<(), String> {
+    // Asked before `can_sleep`, whose stopping and still-starting checks
+    // come first for the update probe's sake: a sleeping chat being woken is
+    // not idle there, while a Sleep asked of it has nothing left to do.
+    if state
+        .chat
+        .get(id)
+        .is_some_and(|info| info.alive && info.asleep)
+    {
+        return Ok(());
+    }
     if !can_sleep(state, id).await? {
         return Ok(());
     }
@@ -277,9 +287,7 @@ fn parse_process_table(text: &str, root: u32) -> Option<Vec<ProcessRow>> {
 /// in time.
 #[cfg(unix)]
 async fn process_table(root: u32) -> Option<Vec<ProcessRow>> {
-    // As for the remote update probe, older procps needs one -o per column.
-    let args = ["-A", "-o", "pid=", "-o", "ppid=", "-o", "etime="].map(String::from);
-    let text = crate::compute::run_capped("/bin/ps", &args).await?;
+    let text = crate::compute::process_table(&["pid=", "ppid=", "etime="]).await?;
     parse_process_table(&text, root)
 }
 

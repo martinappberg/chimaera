@@ -93,6 +93,21 @@ old to have the toast. Home screen's version mark now says `daemon dev·<ref>` f
 builds instead of posing as an ordinary `v0.0.1` (field confusion: an app reinstall
 attached to a still-running dev daemon and nothing on screen said so).
 
+## Field notes: a sign-in prompt outlived its ssh (2026-12-12)
+
+Seen on Windows Server 2025 against a host with a two-factor prompt, then again on a password
+host: the prompt was left unanswered, the server closed the sign-in after about two minutes, ssh
+exited and the host row showed "Connection closed by …", and the prompt stayed on screen for up to
+another minute. Nothing tied a prompt to the ssh that asked for it; only the relay's 3 minute
+timeout ended it. A prompt now carries the pid of its asker and is withdrawn when that process is
+gone (`askpass.rs`, `asker_gone`). The helper gets no reply in that case, not a cancel: a cancel
+makes the unix shim signal `$PPID`, which by then is no longer its ssh. Only Windows was seen
+doing this: its ssh exited while its askpass still ran. The watch also covers an ssh the app
+itself ends while it is asking. On unix an exited ssh stays a zombie until the app reaps it, and
+the app reaps it only after the askpass helper, which holds ssh's stderr, has finished, so a
+zombie must read as gone: Linux reads its state in `/proc` (`asker_running`); on macOS an unreaped
+ssh still reads as running and its prompt waits for the timeout.
+
 ## Field notes: cancelling an SSH prompt asked again (2026-10-05)
 
 Cancelling the in-app password/Duo prompt brought the prompt straight back, several times.
@@ -367,3 +382,11 @@ Also found: both caps were enforced only after the bytes crossed (a file one byt
 The fix is one rule, in the client: send a file in pieces and send the next only after the daemon answered the last, sizing a piece to about half a second of the link (`web-ui/src/lib/net/chunkedUpload.ts`, daemon half `upload/chunked.rs`). Same link, same file, after: 100 MB at 1 MB/s in 105 s (the single request took 110 s) with 39 of 39 health probes answered, the slowest in 556 ms; at 250 KB/s `ssh host true` took 0.4–0.5 s during the upload. A 3.2 GB file at 20 MB/s rode out a 25 s stall and a dropped connection (master killed, forward gone for 24 s, brought back on the same port) and went on from the daemon's offset: 222 s, SHA-256 equal to the source, daemon RSS at most 30 MB, nothing left beside it. A daemon killed with `-9` mid-upload: the next daemon removed the temp file from its record and the client sent the file again from the start by itself. The real UI did the same in a Chromium pane and in a `WKWebView` (the native app's engine on macOS, where loopback http is a secure context, so WebCrypto and the per-piece checksums are on).
 
 Not done there: a real remote host, and the native app's own reconnect running against a paced upload (its two triggers were measured, not the app). The PowerPoint round trip still sends each save as one request, so a large deck on a slow uplink starves the tunnel the same way; only its false conflict is fixed.
+
+### The Windows app died on "connect": a 1 MiB main stack and futures moved by value (2026-12-12, the CI installer on Windows Server 2025)
+
+Clicking a remote host on the Workspaces page closed every window of the installed release build, every time. Windows logged exception `0xc00000fd` at one fixed offset; started from a shell, the app printed `thread 'main' has overflowed its stack` and had not yet logged the connect command. A build from the morning of the same day connected fine.
+
+Read off the installed `chimaera.exe` (no symbols; a scan for `mov eax, imm32; call __chkstk` and the strings each function references): the header reserved 1 MiB for the main thread; the fault was 55 bytes into `__chkstk`; the function that references every command name, the `generate_handler!` dispatcher, had a 418,744 byte frame; and eleven 825-byte functions had frames of 409 to 458 KB. `clippy::large_futures` on the source gave the other half: every future that could connect (`connect_host`, and each cluster command through `ensure_cluster`) was 24.8 to 25.3 KB, after a cluster-binary check joined the connect that day and `cancellable` held its future twice. So the dispatcher holds one copy of every command's future, the generic spawn path about sixteen and a half copies of one, and the two frames together passed 1 MiB on the one platform whose main thread has that little. A debug build boxes the command future (Tauri does it for compile time), so no debug run or test could show it, and macOS and Linux give the main thread 8 MiB.
+
+Fixed twice over: the connect flight, the cluster-binary copy and the job-workspace update are awaited through `Box::pin` (the largest awaited future in the app went from 25.3 KB to 8.5 KB), `clippy::large_futures` now fails the app's lint at 16 KB, and `build.rs` links the Windows app with an 8 MiB main-thread stack.

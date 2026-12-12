@@ -2390,7 +2390,21 @@ pub async fn ensure_cluster_binary(
     progress: &impl Fn(super::Phase),
 ) -> anyhow::Result<()> {
     let local = super::resolve_local_binary(host, binary, home, progress).await?;
-    let want = super::sha256_file(&local).await?;
+    if installed_binary_matches(host, home, &local).await? {
+        return Ok(());
+    }
+    super::deploy_binary(host, &local, home, progress).await
+}
+
+/// Whether `home`'s installed binary is byte for byte `local` (sha256). No
+/// binary, or no `sha256sum`/`shasum` on the host, reads as `false`; only a
+/// failed exec is an `Err`.
+pub(crate) async fn installed_binary_matches(
+    host: &str,
+    home: RemoteHome,
+    local: &std::path::Path,
+) -> anyhow::Result<bool> {
+    let want = super::sha256_file(local).await?;
     let script = format!(
         "b=\"{}\"\n[ -x \"$b\" ] || exit 0\n\
          if command -v sha256sum >/dev/null 2>&1; then printf '===sum %s\\n' \"$(sha256sum < \"$b\" | cut -c1-64)\"; \
@@ -2401,10 +2415,7 @@ pub async fn ensure_cluster_binary(
     let out = run_script(host, &script, EXEC_SECS).await?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let secs = sections(&stdout);
-    if marker_arg(&secs, "sum").is_some_and(|have| have.eq_ignore_ascii_case(&want)) {
-        return Ok(());
-    }
-    super::deploy_binary(host, &local, home, progress).await
+    Ok(marker_arg(&secs, "sum").is_some_and(|have| have.eq_ignore_ascii_case(&want)))
 }
 
 // --- job-host's API, over the job's forward ---------------------------------------------
@@ -3501,6 +3512,7 @@ mod tests {
         }
     }
 
+    // unix-only: runs the start script under POSIX `sh` with `#!/bin/sh` stand-in tools.
     #[cfg(unix)]
     mod sh {
         use super::*;

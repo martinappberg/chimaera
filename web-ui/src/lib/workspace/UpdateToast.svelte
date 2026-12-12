@@ -88,7 +88,7 @@
   const body = $derived.by(() => {
     switch (notice.kind) {
       case "app":
-        return "Windows and supported chats reopen. Local shells restart and interactive Slurm allocations can end. Idle remotes update on reconnect.";
+        return "Windows and supported chats reopen. Local shells restart and interactive Slurm allocations can end. Connected hosts update automatically when idle.";
       case "daemon-local":
         return "Restart the daemon into this app's build. Layouts and sessions come back; running terminal programs restart.";
       case "daemon-remote":
@@ -121,8 +121,6 @@
         return isRemoteHost() ? null : "update now";
       case "daemon-local":
         return "update daemon";
-      case "daemon-remote":
-        return "Restart and update";
       case "daemon-job":
         if (queued || restarted) return null;
         return newJob ? "continue in a new job" : "update in this job";

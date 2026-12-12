@@ -3766,6 +3766,12 @@ async fn a_sleeping_chat_stays_open_wakes_on_a_message_and_closes() {
         journal_len,
         "no second asleep event"
     );
+    // Also while it is being woken: the update probe counts that chat as
+    // busy, a Sleep still has nothing to do.
+    lock(&state.chat_waking).insert(id.clone());
+    assert_eq!(chat::sleep::sleep(&state, &id).await, Ok(()));
+    assert!(chat::sleep::can_sleep(&state, &id).await.is_err());
+    lock(&state.chat_waking).remove(&id);
 
     // Any sender's message starts the process again.
     state

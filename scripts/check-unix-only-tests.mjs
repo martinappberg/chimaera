@@ -5,16 +5,19 @@
 // whole test module gated to Unix is behaviour Windows CI never checks. Some
 // are right to be (a Unix domain socket, SIGHUP, a POSIX `sh` remote), so the
 // gate stays allowed, but it must carry a reason a reviewer can weigh:
-// `unix-only: <reason>` in a comment on the attribute's line or in the
-// comment lines directly above it. Checked:
+// `unix-only: <reason>` in a comment on one of the item's attribute lines or
+// in the comment lines directly above them. Checked:
 //
 //   #[cfg(all(test, unix))] mod …        anywhere
+//   #[cfg(test)] #[cfg(unix)] mod …      anywhere (either order)
+//   #[cfg(unix)] mod …                   inside an inline `#[cfg(test)] mod … {`
 //   #[cfg(unix)] mod …                   in a file under a `tests` folder
 //   #![cfg(unix)]                        in a file under a `tests` folder
 //                                        (the reason anywhere above it)
 //
-// One Unix-only test inside a shared module is not checked: the module
-// around it already runs on Windows. Zero dependencies.
+// A production `#[cfg(unix)] mod` elsewhere is not a test and is not checked,
+// nor is one Unix-only test inside a shared module: the module around it
+// already runs on Windows. Zero dependencies.
 //
 //   node scripts/check-unix-only-tests.mjs [--root DIR]
 import { readFileSync } from 'node:fs';
@@ -25,6 +28,35 @@ import { blankRust, rustFiles } from './check-spawn-flags.mjs';
 
 const REASON = /unix[- ]only:\s*\S/i;
 const TEST_AND_UNIX = /^#\[cfg\(all\((?:test,\s*unix|unix,\s*test)\)\)\]$/;
+const UNIX = '#[cfg(unix)]';
+const MOD = /^(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+/;
+
+/** A gate that compiles its item for tests only, and not for Unix only:
+ *  `#[cfg(test)]`, or `#[cfg(all(…))]` naming `test` but not `unix`. */
+function testGate(attr) {
+  const m = attr.match(/^#\[cfg\((test|all\([^()]*\))\)\]$/);
+  return Boolean(m) && /\btest\b/.test(m[1]) && !/\bunix\b/.test(m[1]);
+}
+
+/** For each line of blanked `code`, whether it lies inside the body of an
+ *  inline module gated to tests (`#[cfg(test)] mod tests { … }`). */
+function testBodies(code) {
+  const depth = [0];
+  for (const line of code) {
+    let d = depth[depth.length - 1];
+    for (const c of line) d += c === '{' ? 1 : c === '}' ? -1 : 0;
+    depth.push(d);
+  }
+  const inside = new Array(code.length).fill(false);
+  for (let k = 0; k < code.length; k++) {
+    if (!testGate(code[k].trim())) continue;
+    let item = k + 1;
+    while (item < code.length && (code[item].trim() === '' || code[item].trim().startsWith('#['))) item++;
+    if (!MOD.test((code[item] ?? '').trim()) || !code[item].includes('{')) continue;
+    for (let at = item + 1; at < code.length && depth[at] > depth[item]; at++) inside[at] = true;
+  }
+  return inside;
+}
 
 /** Whether `rel` (forward slashes) is a file of a `tests` folder. */
 function inTestsFolder(rel) {
@@ -37,6 +69,7 @@ export function checkSource(src, rel) {
   const code = blankRust(src).split('\n');
   const lines = src.split('\n');
   const tests = inTestsFolder(rel);
+  const inTest = testBodies(code);
   const problems = [];
   for (let k = 0; k < code.length; k++) {
     const attr = code[k].trim();
@@ -44,15 +77,23 @@ export function checkSource(src, rel) {
       if (!lines.slice(0, k + 1).some((line) => REASON.test(line))) problems.push({ line: k + 1, gate: attr });
       continue;
     }
-    if (!(TEST_AND_UNIX.test(attr) || (tests && attr === '#[cfg(unix)]'))) continue;
-    // The gated item: past further attributes and blank or comment lines.
+    if (!attr.startsWith('#[')) continue;
+    // The item's attributes, from this first one: past further attributes
+    // and blank or comment lines to the item itself.
+    const start = k;
     let item = k + 1;
     while (item < code.length && (code[item].trim() === '' || code[item].trim().startsWith('#['))) item++;
-    if (!/^(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+/.test((code[item] ?? '').trim())) continue;
-    // The reason: on the attribute's line, or in the comment lines above it.
-    let found = REASON.test(lines[k]);
-    for (let up = k - 1; !found && up >= 0 && lines[up].trim().startsWith('//'); up--) found = REASON.test(lines[up]);
-    if (!found) problems.push({ line: k + 1, gate: attr });
+    k = item - 1;
+    const group = [];
+    for (let at = start; at < item; at++) if (code[at].trim().startsWith('#[')) group.push(at);
+    const forTests = tests || inTest[start] || group.some((at) => testGate(code[at].trim()));
+    const gate = group.find((at) => TEST_AND_UNIX.test(code[at].trim()) || (forTests && code[at].trim() === UNIX));
+    if (gate === undefined || !MOD.test((code[item] ?? '').trim())) continue;
+    // The reason: on one of the item's attribute lines, or in the comment
+    // lines directly above them.
+    let found = lines.slice(start, item).some((line) => REASON.test(line));
+    for (let up = start - 1; !found && up >= 0 && lines[up].trim().startsWith('//'); up--) found = REASON.test(lines[up]);
+    if (!found) problems.push({ line: gate + 1, gate: code[gate].trim() });
   }
   return problems;
 }

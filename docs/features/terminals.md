@@ -375,7 +375,8 @@ official `@xterm/addon-search`; shared routing is described in
 - **Which shell.** The block's fence language travels with the run and is checked against the
   receiving terminal's `shell_flavor` just before typing, not against the guess the button was
   drawn with: a changed default shell or a busy terminal can put the run in a new terminal with
-  another shell. An incompatible pair types nothing and shows one message naming both
+  another shell. An incompatible pair types nothing and shows one message naming both; a
+  terminal the click started for it is closed before it is shown
   (`chat/runFit.ts`; the rule is on the [chat mode](chat-mode.md) page).
 - **Where it lives.** App's `runCommandFromPane` (the per-chat queue) / `runOnce` /
   `waitForPrompt`, through the pane controller's `runCommandFrom`; the text goes through

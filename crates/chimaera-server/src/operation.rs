@@ -431,6 +431,24 @@ impl<P: Progress> Operations<P> {
         map.insert(kind, op.clone());
         Ok(op)
     }
+    /// Put `previous` back as the agent's operation in place of `current`,
+    /// unless a newer one replaced `current` meanwhile: work that gave way
+    /// leaves no result of its own, and the one before it stays shown.
+    pub(crate) fn restore(
+        &self,
+        kind: AgentKind,
+        current: &Arc<Operation<P>>,
+        previous: Option<Arc<Operation<P>>>,
+    ) {
+        let mut map = lock(&self.0);
+        if !map.get(&kind).is_some_and(|op| Arc::ptr_eq(op, current)) {
+            return;
+        }
+        match previous {
+            Some(previous) => map.insert(kind, previous),
+            None => map.remove(&kind),
+        };
+    }
     /// Ask the operation `id` to stop, with `stopping` as its message. Only
     /// the current generation: an old dialog's cancel never reaches a newer
     /// retry.

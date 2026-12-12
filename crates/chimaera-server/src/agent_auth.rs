@@ -732,9 +732,10 @@ pub(crate) async fn start(
             ),
         },
     };
-    // Never beside an install or update of the same agent: the executable
-    // may be swapped under the login.
-    if crate::agent_setup::summary(&state, kind).is_some_and(|s| s["running"] == true) {
+    // Never beside a person's install or update of the same agent: the
+    // executable may be swapped under the login. A background update stops
+    // for the sign-in instead, once it is registered (`start_operation`).
+    if crate::agent_setup::blocks_sign_in(&state, kind) {
         return operation::error(
             StatusCode::CONFLICT,
             "Finish installing or updating this agent first.",
@@ -825,6 +826,7 @@ async fn start_operation(
         Ok(operation) => operation,
         Err(existing) => return Json(existing).into_response(),
     };
+    crate::agent_setup::yield_to_sign_in(&state, kind);
     tokio::spawn(async move {
         let (phase, message) = run_login(&state, &operation, kind, launch).await;
         finish(&operation, phase, &message);
