@@ -322,7 +322,9 @@ The list order does not override a saved choice or the CLI's configured default.
   `.exe` inside that package folder). The next automatic update rotates the record; a manual
   install leaves it as it is. Cleanup runs around manual installs, after
   sessions close, and after daemon startup restoration. Background updates defer cleanup so
-  its exclusive lock cannot interrupt another launch. Agent launches pin their executable to the
+  its exclusive lock cannot interrupt another launch. While an install or update runs, the
+  daemon answers the app's update probe as busy (`agent_setup::blocks_update`), so a remote host is
+  not restarted for a Chimaera update in the middle of a download. Agent launches pin their executable to the
   protected package so a concurrent update cannot change it between detection and execution.
   Open plain terminals conservatively delay cleanup (they can launch an agent at any time).
   Older daemons on the same shared storage also delay cleanup until closed or upgraded.
