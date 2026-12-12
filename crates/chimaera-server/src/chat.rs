@@ -4040,7 +4040,9 @@ fn resolve_start_settings(
     recovered_effort: Option<String>,
     prefs: &chimaera_agent::journal::AgentPrefs,
     remember_model: bool,
+    mastermind: Option<crate::workspaces::MastermindMode>,
 ) -> chimaera_agent::journal::ConversationSettings {
+    use crate::workspaces::MastermindMode;
     let (remembered_model, remembered_effort) = if remember_model {
         (prefs.model.clone(), prefs.effort.clone())
     } else {
@@ -4052,7 +4054,17 @@ fn resolve_start_settings(
             .flatten()
             .find(|m| chimaera_agent::model::is_real_model(m)),
         effort: recovered_effort.or(own.effort).or(remembered_effort),
-        mode: own.mode.or(prefs.mode.clone()),
+        // Kai's workspace binding gates its coordination tools separately from
+        // the native permission picker. Never inherit another chat's mode or
+        // restore full access. Ask bindings retain the native launch policy.
+        mode: match mastermind {
+            None => own.mode.or(prefs.mode.clone()),
+            Some(MastermindMode::Ask) => None,
+            Some(MastermindMode::Auto) => own
+                .mode
+                .filter(|mode| !chimaera_agent::model::is_no_prompt_mode(mode))
+                .or_else(|| Some("auto".into())),
+        },
         auto_compact: own.auto_compact,
     }
 }
@@ -4175,10 +4187,15 @@ pub(crate) async fn spawn_chat_session(
         recovered_effort,
         &prefs,
         remember_model,
+        recipe.mastermind,
     );
     let model = start.model;
     let initial_effort = start.effort;
-    let initial_mode = recipe.mode_override.clone().or(start.mode);
+    let initial_mode = if recipe.mastermind.is_some() {
+        start.mode
+    } else {
+        recipe.mode_override.clone().or(start.mode)
+    };
     let conversation_auto_compact = start.auto_compact.or(recipe.auto_compact);
     let launch_bypass = recipe.mastermind.is_none()
         && (agy_cli || recipe.kind == AgentKind::Cursor)
@@ -4379,11 +4396,7 @@ pub(crate) async fn spawn_chat_session(
         spec.initial_model = model.clone();
         spec.initial_effort = initial_effort.clone();
     }
-    // The conversation's own / remembered permission mode, for both agents —
-    // except a Mastermind, whose mode is the workspace's ask/auto decision.
-    if recipe.mastermind.is_none() {
-        spec.initial_mode = initial_mode;
-    }
+    spec.initial_mode = initial_mode;
     if recipe.kind == AgentKind::Codex {
         spec.initial_model = model.clone();
         // Codex's rollout survives app-server restarts, but its selected
@@ -6198,6 +6211,32 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[test]
+    fn kai_starts_in_auto_and_restores_only_its_own_safe_mode() {
+        use crate::workspaces::MastermindMode::{Ask, Auto};
+        use chimaera_agent::journal::{AgentPrefs, ConversationSettings};
+        let prefs = AgentPrefs {
+            mode: Some("plan".into()),
+            ..Default::default()
+        };
+        let resolve = |binding, saved: Option<&str>| {
+            let own = ConversationSettings {
+                mode: saved.map(str::to_owned),
+                ..Default::default()
+            };
+            resolve_start_settings(None, own, None, &prefs, true, Some(binding)).mode
+        };
+        assert_eq!(resolve(Auto, None).as_deref(), Some("auto"));
+        for mode in ["acceptEdits", "read-only", "default", "plan"] {
+            assert_eq!(resolve(Auto, Some(mode)).as_deref(), Some(mode));
+        }
+        for mode in ["full-access", "bypassPermissions"] {
+            assert_eq!(resolve(Auto, Some(mode)).as_deref(), Some("auto"));
+        }
+        assert_eq!(resolve(Ask, None), None);
+        assert_eq!(resolve(Ask, Some("auto")), None);
+    }
+
     /// A reopened chat starts from its own last settings; the per-agent prefs
     /// fill only what it does not carry; an explicit model always wins.
     #[test]
@@ -6211,7 +6250,14 @@ mod tests {
         };
         // A new chat (nothing of its own) takes the prefs wholesale.
         assert_eq!(
-            resolve_start_settings(None, ConversationSettings::default(), None, &prefs, true),
+            resolve_start_settings(
+                None,
+                ConversationSettings::default(),
+                None,
+                &prefs,
+                true,
+                None
+            ),
             ConversationSettings {
                 model: Some("opus".into()),
                 effort: Some("xhigh".into()),
@@ -6227,12 +6273,19 @@ mod tests {
             auto_compact: Some(false),
         };
         assert_eq!(
-            resolve_start_settings(None, own.clone(), None, &prefs, true),
+            resolve_start_settings(None, own.clone(), None, &prefs, true, None),
             own
         );
         // Old restart recipes could contain a provider's error placeholder.
         assert_eq!(
-            resolve_start_settings(Some("<synthetic>".into()), own.clone(), None, &prefs, true),
+            resolve_start_settings(
+                Some("<synthetic>".into()),
+                own.clone(),
+                None,
+                &prefs,
+                true,
+                None
+            ),
             own
         );
         assert_eq!(
@@ -6244,7 +6297,8 @@ mod tests {
                 },
                 None,
                 &prefs,
-                true
+                true,
+                None
             )
             .model
             .as_deref(),
@@ -6258,7 +6312,7 @@ mod tests {
             auto_compact: None,
         };
         assert_eq!(
-            resolve_start_settings(None, partial, None, &prefs, true),
+            resolve_start_settings(None, partial, None, &prefs, true, None),
             ConversationSettings {
                 model: Some("opus".into()),
                 effort: Some("medium".into()),
@@ -6273,7 +6327,8 @@ mod tests {
                 ConversationSettings::default(),
                 Some("low".into()),
                 &prefs,
-                true
+                true,
+                None
             ),
             ConversationSettings {
                 model: Some("haiku".into()),
@@ -6294,7 +6349,14 @@ mod tests {
             ts: 0,
         };
         assert_eq!(
-            resolve_start_settings(None, ConversationSettings::default(), None, &prefs, false),
+            resolve_start_settings(
+                None,
+                ConversationSettings::default(),
+                None,
+                &prefs,
+                false,
+                None
+            ),
             ConversationSettings {
                 model: None,
                 effort: None,
@@ -6309,7 +6371,7 @@ mod tests {
             auto_compact: None,
         };
         assert_eq!(
-            resolve_start_settings(None, own.clone(), None, &prefs, false),
+            resolve_start_settings(None, own.clone(), None, &prefs, false, None),
             own
         );
         assert_eq!(
@@ -6318,7 +6380,8 @@ mod tests {
                 own,
                 Some("medium".into()),
                 &prefs,
-                false
+                false,
+                None
             ),
             ConversationSettings {
                 model: Some("explicit/model:latest".into()),
@@ -6333,7 +6396,8 @@ mod tests {
                 ConversationSettings::default(),
                 None,
                 &prefs,
-                false
+                false,
+                None
             ),
             ConversationSettings {
                 model: Some("explicit/model".into()),

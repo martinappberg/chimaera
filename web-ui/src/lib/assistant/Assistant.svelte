@@ -26,6 +26,7 @@
   import SessionGlyph from "../shared/SessionGlyph.svelte";
   import Markdown from "../chat/Markdown.svelte";
   import { acquireChat, releaseChat, type ChatTransport } from "../chat/chatPool";
+  import { insertIntoComposer } from "../chat/composerBus";
   import type { OpenPathFn } from "../chat/paths";
   import type { ChatStore } from "../chat/store.svelte";
   import { Dictation, hostCanDictate } from "../chat/voice.svelte";
@@ -57,7 +58,7 @@
 
   interface Props {
     wsId: string;
-    /** The workspace's binding; null until the first question creates it. */
+    /** The workspace's binding; null until the first explicit action creates it. */
     cfg: { session_id: string; mode: "ask" | "auto"; agent?: string } | null;
     session: Session | null;
     /** Re-read the workspaces (the binding) after a create. */
@@ -81,20 +82,22 @@
    *  over the page: a card under them would lose its own buttons to them. */
   const TOP_EDGE = windowsShell ? TITLE_BAR_HEIGHT : 0;
 
-  /** The remembered pick, else the launcher's default, each only if this
-   *  host has it; else whichever of the two it does have. */
-  function readAgent(): Agent {
-    const have = (a: string | null): a is Agent => (a === "claude" || a === "codex") && agents.includes(a);
+  function readAgent(): string | null {
     try {
-      const v = localStorage.getItem(AGENT_KEY);
-      if (have(v)) return v;
+      return localStorage.getItem(AGENT_KEY);
     } catch {
-      // storage blocked: the launcher's default below
+      return null;
     }
-    const usual = getAgentDefault().agent;
-    return have(usual) ? usual : (agents[0] ?? "claude");
   }
-  let agent = $state<Agent>(untrack(readAgent));
+  let preferred = $state(readAgent());
+  // The card can open before the host has answered the catalog request.
+  const agent = $derived.by((): Agent => {
+    const available = (a: string | null): a is Agent =>
+      (a === "claude" || a === "codex") && (!agents.length || agents.includes(a));
+    if (available(preferred)) return preferred;
+    const usual = getAgentDefault().agent;
+    return available(usual) ? usual : (agents[0] ?? "claude");
+  });
 
   let creating = $state(false);
   let error = $state<string | null>(null);
@@ -335,8 +338,6 @@
         agent,
         mode: "auto",
         theme: resolvedTheme(),
-        // A side chat answers in a breath: the quick model, where one is named.
-        ...(agent === "claude" ? { model: "sonnet" } : {}),
       });
       await refresh();
     } catch (e) {
@@ -511,7 +512,7 @@
   });
   async function voiceSession(): Promise<string> {
     if (chatId === null) {
-      agent = "codex";
+      preferred = "codex";
       await create();
     }
     if (!chatId || shownAgent !== "codex") throw new Error(error ?? "Couldn’t start kai with Codex.");
@@ -675,7 +676,7 @@
 
   function useAgent(next: Agent): void {
     if (next === shownAgent) return;
-    agent = next;
+    preferred = next;
     try {
       localStorage.setItem(AGENT_KEY, next);
     } catch {
@@ -683,6 +684,20 @@
     }
     // A bound assistant is another agent's chat: the next one starts anew.
     if (cfg !== null) void create();
+  }
+
+  async function openModelSettings(): Promise<void> {
+    if (waiting) return;
+    // Model choices come from the live agent. Never replace a bound session
+    // just because its roster row hasn't arrived yet.
+    if (cfg === null) {
+      setAssistantAttached(false);
+      await create();
+    }
+    if (!root?.isConnected || leaving || !chatId) return;
+    if (draft.trim()) insertIntoComposer(chatId, draft, "block");
+    assistantControls.shown = true;
+    setAssistantAttached(true);
   }
 
   /** The few choices, out of sight until asked for. */
@@ -699,11 +714,8 @@
         : []),
       {
         label: "Model and settings",
-        disabled: chatId === null,
-        onSelect: () => {
-          assistantControls.shown = true;
-          setAssistantAttached(true);
-        },
+        disabled: waiting || (cfg !== null && chatId === null),
+        onSelect: openModelSettings,
       },
       // Where kai is switched off, so nobody has to hunt for it.
       { label: "Turn off in Settings…", onSelect: () => openSettingsAt("mastermind.enabled") },

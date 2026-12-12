@@ -1217,7 +1217,6 @@
       agent,
       mode: "auto",
       theme: resolvedTheme(),
-      ...(agent === "claude" ? { model: "sonnet" } : {}),
     });
     try {
       localStorage.setItem(ASSISTANT_AGENT_KEY, agent);

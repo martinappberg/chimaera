@@ -168,7 +168,7 @@
           ? (["claude", "codex"] as const).map((a) => ({
               label: a === "claude" ? "Answer with Claude" : "Answer with Codex",
               checked: session.agent_kind === a,
-              disabled: running,
+                disabled: running || !!call,
               onSelect: () => {
                 if (session.agent_kind === a) return;
                 sendError = null;
@@ -269,11 +269,10 @@
         >
           <ThreadGlyph size={14} />
         </button>
-
-        <button type="button" class="act" title="More" aria-label="More" aria-haspopup="menu" onclick={openMenu}>
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 12h.01M12 12h.01M18 12h.01" /></svg>
-        </button>
       {/if}
+      <button type="button" class="act" title="More" aria-label="More" aria-haspopup="menu" onclick={openMenu}>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 12h.01M12 12h.01M18 12h.01" /></svg>
+      </button>
       <button type="button" class="act" title="Float as a card" aria-label="Float as a card" onclick={() => { if (call) call.compact = false; setAssistantAttached(false); }}>
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4h9a2 2 0 0 1 2 2v9M4 10a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z" /></svg>
       </button>

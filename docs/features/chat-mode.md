@@ -390,8 +390,10 @@ providers' native boundaries are verified. See [integration design](../agent-gui
   gets the model on `thread/start`; with an explicit model, its saved effort is applied only
   after the catalog confirms support. The mode — Auto review, Read only, Auto, Full access,
   Plan — is applied as a settings update before the first turn. ACP launch picks are applied through advertised session configuration
-  after initialization. An explicit launch-time model still wins, and a workspace Mastermind keeps its own
-  ask/auto mode. **A reopened chat is not a new chat:** resuming, rewinding, forking, or a
+  after initialization. An explicit launch-time model still wins. New [kai](assistant.md) chats
+  follow the same model and effort preferences. The usual automatic workspace binding starts the
+  provider in Auto regardless of other chats' permission modes. Reopening restores kai's own mode
+  and excludes full access. An ask binding retains the provider's native launch policy. **A reopened chat is not a new chat:** resuming, rewinding, forking, or a
   resurrection after a daemon restart brings the conversation back with *its own* last model,
   effort and mode (the journal index carries them per native conversation); the prefs only fill in what that chat never carried. This
   mirrors the official TUIs, which persist the same choices in their config.
