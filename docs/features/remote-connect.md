@@ -14,6 +14,12 @@ host management wraps it in `crates/chimaera-app/src/shell/connect.rs` + `askpas
 ReauthOverlay}.svelte`, and the remote-hosts section of `HomeScreen.svelte`. CI exercises both transports against loopback sshd.
 The decision phase uses a fake `RemoteOps` for repeatable failure cases. See also [native-app.md](native-app.md) for the windows/host-management UI.
 
+Opening a connected host reuses its tunnel. The remote daemon serves the UI, and a
+new tunnel port starts with an empty browser cache. The UI build includes gzip copies
+of the startup scripts and styles, including Home, so the first open transfers fewer
+bytes without making the login node compress them. Subsequent opens on the same port
+can reuse the cached files. The entry document is always fetched afresh.
+
 ## Connection settings and repair
 
 **Automatic updates.** When the desktop app relaunches after an update, it reconnects to

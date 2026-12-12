@@ -6,7 +6,7 @@ Orientation for coding agents. This crate is the daemon: every HTTP route, every
 
 | Module | What it owns |
 |---|---|
-| `lib.rs`, `state.rs`, `router.rs`, `assets.rs` | Wiring, `AppState` + `lock()`, the route table, embedded UI files. |
+| `lib.rs`, `state.rs`, `router.rs`, `assets.rs` | Wiring, `AppState` + `lock()`, the route table, embedded UI files. `web-ui/vite.config.ts` precompresses startup JS and CSS. Serve gzip only for accepting clients and keep the original MIME type and cache policy. |
 | `lifecycle.rs`, `session_end.rs`, `job_host.rs`, `ledger.rs` | Daemon `run()` (its SIGHUP disposition read first, unchanged), the cluster lease, a Windows session's end (sign-out, restart, a closed console) taken as a graceful stop, whose last step hangs every terminal up (`hang_up_all_for_exit`), the job's host process, restart snapshot/restore. |
 | `api/`, `exec.rs` | REST by resource; `run_exec`, the shared type-a-command helper. |
 | `persist.rs`, `session_view.rs` | Atomic small-JSON writes; the session-row JSON builders (`pty_row` / `switching_row` / `finish_row`, `shell_flavor` for a terminal row's `shell_flavor`; their tests write `session-rows.json`, [reference](REFERENCE.md#session_viewrs)). |
