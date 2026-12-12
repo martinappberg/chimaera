@@ -6,12 +6,72 @@ use super::{
 };
 use chimaera_agent::codex::{VoiceEvent, VoiceOffer};
 use serde::Deserialize;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::{sleep, timeout};
 
 #[derive(Deserialize)]
 struct Offer {
     sdp: String,
     context: String,
+    #[serde(default)]
+    view: bool,
+}
+
+const MAX_VIEW: usize = 1024 * 1024;
+
+#[derive(Deserialize)]
+pub(crate) struct View {
+    request: u32,
+    pub(crate) context: String,
+    pub(crate) jpeg: Option<String>,
+}
+
+pub(crate) type ViewSender = mpsc::Sender<(bool, oneshot::Sender<View>)>;
+
+// Avoid keeping selections in server state. Ask the initiating window at
+// tool time. No window (including older clients) means the normal digest.
+pub(crate) async fn current_view(state: &AppState, id: &str, pixels: bool) -> Option<View> {
+    let (reply, rx) = oneshot::channel();
+    crate::lock(&state.voice_views)
+        .get(id)?
+        .try_send((pixels, reply))
+        .ok()?;
+    timeout(Duration::from_secs(2), rx).await.ok()?.ok()
+}
+
+struct Registration<'a> {
+    state: &'a AppState,
+    id: &'a str,
+    sender: ViewSender,
+}
+
+impl Drop for Registration<'_> {
+    fn drop(&mut self) {
+        let mut views = crate::lock(&self.state.voice_views);
+        if views
+            .get(self.id)
+            .is_some_and(|v| v.same_channel(&self.sender))
+        {
+            views.remove(self.id);
+        }
+    }
+}
+
+fn parse_view(bytes: &[u8], request: u32) -> Option<View> {
+    use base64::Engine as _;
+    let view: View = serde_json::from_slice(bytes).ok()?;
+    if view.request != request || view.context.len() > 16384 {
+        return None;
+    }
+    if let Some(jpeg) = &view.jpeg {
+        let data = base64::engine::general_purpose::STANDARD
+            .decode(jpeg)
+            .ok()?;
+        if !data.starts_with(&[0xff, 0xd8, 0xff]) || !data.ends_with(&[0xff, 0xd9]) {
+            return None;
+        }
+    }
+    Some(view)
 }
 
 pub(crate) async fn kai_voice_ws(
@@ -19,8 +79,8 @@ pub(crate) async fn kai_voice_ws(
     Path((workspace, id)): Path<(String, String)>,
     State(state): State<Arc<AppState>>,
 ) -> Response {
-    ws.max_message_size(96 * 1024)
-        .max_frame_size(96 * 1024)
+    ws.max_message_size(MAX_VIEW)
+        .max_frame_size(MAX_VIEW)
         .on_upgrade(move |mut socket| async move {
             if chat_authenticate(&mut socket, &state).await.is_none() {
                 return;
@@ -56,6 +116,9 @@ async fn signal(
     else {
         return Ok(());
     };
+    if text.len() > 96 * 1024 {
+        return Err("Invalid voice offer.".into());
+    }
     let offer: Offer = serde_json::from_str(&text).map_err(|_| "Invalid voice offer.")?;
     if !offer.sdp.starts_with("v=0") || offer.sdp.len() > 65536 || offer.context.len() > 16384 {
         return Err("Invalid voice offer.".into());
@@ -91,10 +154,18 @@ async fn signal(
     let mut ping = tokio::time::interval(Duration::from_secs(15));
     ping.tick().await;
     let mut waiting = false;
+    let (sender, mut requests) = mpsc::channel(1);
+    let mut registration = None;
+    let mut serial = 0u32;
+    let mut pending: Option<oneshot::Sender<View>> = None;
     loop {
         tokio::select! {
             event = replies.recv() => match event {
                 Some(VoiceEvent::Answer(sdp)) => {
+                    if offer.view && bound() {
+                        crate::lock(&state.voice_views).insert(id.to_owned(), sender.clone());
+                        registration = Some(Registration { state, id, sender: sender.clone() });
+                    }
                     let frame = frames::voice_answer(&sdp);
                     let send = send_json(socket, &frame);
                     if !matches!(timeout(Duration::from_secs(5), send).await, Ok(Ok(()))) {
@@ -104,9 +175,32 @@ async fn signal(
                 Some(VoiceEvent::Error(reason)) => return Err(reason),
                 None => return Ok(()),
             },
+            Some((pixels, reply)) = requests.recv(), if registration.is_some() => {
+                if !bound() { return Ok(()); }
+                if reply.is_closed() || pending.as_ref().is_some_and(|p| !p.is_closed()) {
+                    continue;
+                }
+                serial = serial.wrapping_add(1);
+                let frame = frames::voice_view(serial, pixels);
+                if !matches!(timeout(Duration::from_secs(2), send_json(socket, &frame)).await, Ok(Ok(()))) {
+                    return Ok(());
+                }
+                pending = Some(reply);
+            },
             frame = socket.recv() => match frame {
                 Some(Ok(Message::Text(text))) if text.len() <= 16384 => {
                     context.send_replace(text.to_string());
+                }
+                // A late answer must not be mistaken for a newer request or
+                // passed through appendText as a spoken turn.
+                Some(Ok(Message::Binary(bytes))) if registration.is_some() => {
+                    if pending.is_some() && bound() {
+                        if let Some(view) = parse_view(&bytes, serial) {
+                            if let Some(reply) = pending.take() {
+                                let _ = reply.send(view);
+                            }
+                        }
+                    }
                 }
                 Some(Ok(Message::Pong(_))) => waiting = false,
                 Some(Ok(Message::Ping(_))) => (),
@@ -139,10 +233,25 @@ fn kai_voice_socket_fixture() {
                 frames::voice_answer("v=0\r\n"),
             ),
             case(
+                "view",
+                "Ask the voice window for the current selection or focused view",
+                frames::voice_view(1, true),
+            ),
+            case(
                 "error",
                 "Voice unavailable",
                 frames::error("Voice is already active."),
             ),
         ],
     );
+}
+
+#[test]
+fn kai_voice_view_is_bounded_and_correlated() {
+    let bytes = br#"{"request":2,"context":"selected in paper.pdf","jpeg":"/9j/2Q=="}"#;
+    assert!(parse_view(bytes, 1).is_none());
+    assert!(parse_view(bytes, 2).is_some());
+    assert!(parse_view(br#"{"request":2,"context":"","jpeg":"invalid"}"#, 2).is_none());
+    let big = serde_json::json!({"request":2,"context":"x".repeat(16385)});
+    assert!(parse_view(big.to_string().as_bytes(), 2).is_none());
 }

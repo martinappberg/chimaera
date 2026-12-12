@@ -211,6 +211,13 @@ app-build` (never the root `cargo`).
   during startup) it opens Home. A repeated launch focuses the most recent on-screen window the same way. Minimized
   windows are never mass-restored.
 
+## Microphone access (macOS)
+
+The workbench requests microphone access when you start [voice with kai](assistant.md#talk-to-kai)
+or use [dictation](chat-mode.md). The macOS prompt names both destinations. Codex handles
+kai conversations and Claude handles dictation. The isolated development app copies the
+same usage description from `crates/chimaera-app/Info.plist` when built.
+
 ## Mailed codes stay out of text fields (macOS)
 
 - **What & when.** macOS offers a code that just arrived in Mail or Messages ("Fill code … From Mail") over whatever text field an app has focused; in Chimaera that was the chat composer, reply boxes and search. The bundle's `Info.plist` sets `NSAutoFillRequiresTextContentTypeForOneTimeCodeOnMac`, so only a field marked `autocomplete="one-time-code"` gets the offer. The two fields that can ask for a texted or mailed code are marked so when their prompt does not name a password: the SSH sign-in prompt (a Duo "Passcode or option" question, whose SMS passcode Messages can relay) and a plugin sign-in's secret question (`shared/codeField.ts::secretAutocomplete`). `autocomplete="off"` on a field does not stop the offer; only this key does.

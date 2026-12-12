@@ -1418,18 +1418,20 @@
         return tab.surface;
     }
   }
+  // Only real roster transitions are recent completions. A new window
+  // cannot infer when an already-idle chat last finished.
+  const finishedAt = new Map<string, number>();
   function agentStateWords(s: Session): string {
     if (!s.alive) return "ended";
-    switch (s.agent_state) {
-      case "running":
-        return "working";
-      case "needs_permission":
-        return "waiting on the user's approval";
-      case "errored":
-        return "errored";
-      default:
-        return "idle";
-    }
+    if (needsAttention(s)) return dotTitle(s);
+    if (s.subagents?.length || backgrounded(s)) return "background work running";
+    if (scheduledWake(s)) return "scheduled";
+    if (s.agent_state === "running" && !s.stalled && s.plan) return `working, ${s.plan.done}/${s.plan.total} steps`;
+    if (s.agent_state !== "finished") return dotTitle(s);
+    const at = finishedAt.get(s.id);
+    const age = at === undefined ? null : Math.floor((Date.now() - at) / 60000);
+    const ago = age === null ? "" : age < 1 ? " just now" : ` ${age}m ago`;
+    return `turn finished${ago}${isUnread(s.id) ? ", unread" : ""}`;
   }
   /** What this window shows right now, for one question to the assistant. */
   function assistantSnapshot(): AssistantSnapshot {
@@ -1437,7 +1439,8 @@
     const focusedTab = pane !== null ? pane.tabs[pane.active] : undefined;
     const focused = focusedTab !== undefined ? describeTab(focusedTab) : null;
     const open: string[] = [];
-    for (const tab of allTabs(layout)) {
+    const tabs = allTabs(layout);
+    for (const tab of tabs) {
       const words = tab === focusedTab ? null : describeTab(tab);
       if (words !== null && words !== focused && !open.includes(words)) open.push(words);
     }
@@ -1456,7 +1459,8 @@
               : `line ${sel.startLine}`
             : null);
         image = sel.crop ?? null;
-        selection = { where: at !== null ? `${path}, ${at}` : path, text: sel.text, image: image !== null };
+        const source = sel.fragment ? `${path}#${sel.fragment}` : path;
+        selection = { where: at !== null ? `${source}, ${at}` : source, text: sel.text, image: image !== null };
       } else {
         const s = sessionsById.get(sel.sessionId);
         // A selection in the assistant's own answer is not news to it.
@@ -1466,7 +1470,9 @@
         }
       }
     }
-    const agents = agentSessions.map((s) => ({
+    const priority = (s: Session) => needsAttention(s) ? 3 : isUnread(s.id) ? 2 : isBusy(s) ? 1 : 0;
+    const agents = [...agentSessions].sort((a, b) => priority(b) - priority(a) ||
+      (finishedAt.get(b.id) ?? 0) - (finishedAt.get(a.id) ?? 0)).map((s) => ({
       id: s.id,
       name: displayNames.get(s.id) ?? s.name,
       state: agentStateWords(s),
@@ -1490,7 +1496,15 @@
         focus = s !== undefined ? { kind: "session", session: s.kind, agentKind: s.agent_kind ?? null } : { kind: "other" };
       } else focus = { kind: "other" };
     }
-    return { ctx: { focused, open, selection, agents }, image, label, focus };
+    const recent = recentsRail.visible.slice(0, 3)
+      .filter(r => r.title && r.lastActive * 1000 > Date.now() - 86400000)
+      .map(r => r.title.slice(0, 80));
+    const overview = [
+      workspace?.name, `${tabs.length} tabs`, `${agents.length} agents`,
+      `${agentSessions.filter(isBusy).length} busy`, `${agentSessions.filter(needsAttention).length} need attention`,
+      `${shellSessions.filter(isBusy).length}/${shellSessions.length} terminals busy`,
+    ].join(" · ");
+    return { ctx: { workspace: overview, recent, focused, open, selection, agents }, image, label, focus };
   }
   $effect(() => {
     setAssistantContextProvider(assistantSnapshot);
@@ -1499,12 +1513,12 @@
   $effect(() => {
     const on = mastermindOn && activeWsId !== null && layoutReady && !detachedWindow;
     setAssistantAvailable(on);
-    chiAvailable.set(on);
+    chiAvailable.set(assistantUi.offerSelection);
   });
   $effect(() => {
     const voice = assistantUi.voice;
     if (!voice) return;
-    if (!assistantUi.available || !assistantUi.open || activeWsId !== voice.workspace ||
+    if (!assistantUi.available || activeWsId !== voice.workspace ||
         (voice.sessionId && voice.sessionId !== mmCfg?.session_id) ||
         (mmSession && (!mmSession.alive || mmSession.agent_state === "errored"))) voice.end();
   });
@@ -3855,7 +3869,18 @@
     // Unread marks fold BEFORE the swap: the transitions ("was running, now
     // finished") need the previous rows. The focused session is exempt —
     // output that ended under the user's eyes was seen.
-    foldUnread(new Map(sessions.map((s) => [s.id, s])), list, focusedSessionId);
+    const previous = new Map(sessions.map((s) => [s.id, s]));
+    foldUnread(previous, list, focusedSessionId);
+    const retained = new Set<string>();
+    for (const s of list) {
+      if (s.agent_state !== "finished" || !s.alive || s.subagents?.length || isBusy(s)) continue;
+      retained.add(s.id);
+      const prev = previous.get(s.id);
+      if (prev && (prev.agent_state === "running" || prev.subagents?.length || backgrounded(prev))) {
+        finishedAt.set(s.id, Date.now());
+      }
+    }
+    for (const id of finishedAt.keys()) if (!retained.has(id)) finishedAt.delete(id);
     sessions = list;
     gotSessions = true;
     // A session now running as chat has no PTY: dispose any warm terminal

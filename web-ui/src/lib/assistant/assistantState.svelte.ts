@@ -104,6 +104,7 @@ class AssistantUi {
   /** Never persisted. Both presentations share this window's audio connection. */
   voice = $state.raw<VoiceCall | null>(null);
   voiceError = $state<string | null>(null);
+  get offerSelection(): boolean { return this.available && !(this.open && this.voice); }
   attached = $state(readFlag(() => localStorage, ATTACHED_KEY));
   /** Null: the card hangs under its corner glyph. */
   place = $state<AssistantPlace | null>(readPlace());
@@ -239,12 +240,14 @@ export function assistantForm(): AssistantForm {
   return !assistantUi.open ? "closed" : assistantUi.attached ? "pane" : "card";
 }
 
-export function setAssistantOpen(open: boolean): void {
+export function setAssistantOpen(open: boolean, hideVoice = false): void {
+  const voice = assistantUi.voice;
+  if (!open && !hideVoice) voice?.end();
+  else voice?.setHidden(!open);
   if (assistantUi.open === open) return;
   assistantUi.open = open;
   if (!open) {
     assistantNear.at = null;
-    assistantUi.voice?.end();
     assistantUi.voiceError = null;
   }
   writeFlag(() => sessionStorage, OPEN_KEY, open);
@@ -274,7 +277,8 @@ export function setAssistantPlace(place: AssistantPlace | null): void {
 export function summonAssistant(): void {
   if (assistantUi.open) {
     // The card closes itself (its own way out); the pane just goes.
-    if (leaver !== null && !assistantUi.attached) leaver();
+    if (assistantUi.voice) setAssistantOpen(false, true);
+    else if (leaver !== null && !assistantUi.attached) leaver();
     else setAssistantOpen(false);
     return;
   }

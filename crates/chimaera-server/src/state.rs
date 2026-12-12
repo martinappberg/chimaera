@@ -72,6 +72,8 @@ pub(crate) struct AppState {
     pub(crate) sessions: Arc<chimaera_pty::SessionManager>,
     /// Owner of all structured chat sessions (Tier B agent drivers).
     pub(crate) chat: Arc<chimaera_agent::ChatManager>,
+    /// Only the window with an accepted voice connection can answer kai.
+    pub(crate) voice_views: Mutex<HashMap<String, crate::ws::kai_voice::ViewSender>>,
     /// The chat manager's hook signals; `chat::spawn_signal_task` (called
     /// from `app()`) takes and consumes this for the daemon's lifetime.
     pub(crate) chat_signals: Mutex<Option<tokio::sync::mpsc::Receiver<chat::ChatSignal>>>,
@@ -377,6 +379,7 @@ impl AppState {
             )),
             sessions: chimaera_pty::SessionManager::new(),
             chat,
+            voice_views: Mutex::new(HashMap::new()),
             chat_signals: Mutex::new(Some(chat_signals_rx)),
             chat_recipes: Mutex::new(HashMap::new()),
             chat_switching: Mutex::new(HashMap::new()),

@@ -12,6 +12,15 @@
     },
     {
       "frame": {
+        "include_view": true,
+        "request": 1,
+        "type": "view"
+      },
+      "name": "view",
+      "note": "Ask the voice window for the current selection or focused view"
+    },
+    {
+      "frame": {
         "message": "Voice is already active.",
         "type": "error"
       },

@@ -88,7 +88,9 @@ describe("kai voice signaling", () => {
   for (const { name, frame } of kaiVoice.cases) {
     for (const [variant, input] of variants(frame)) {
       it(`${name} · ${variant}`, () => {
-        expect(decodeVoiceFrame(input)).toEqual(name === "answer" ? { sdp: frame.sdp } : { error: frame.message });
+        expect(decodeVoiceFrame(input)).toEqual(name === "view"
+          ? { request: frame.request, include_view: frame.include_view }
+          : name === "answer" ? { sdp: frame.sdp } : { error: frame.message });
       });
     }
   }

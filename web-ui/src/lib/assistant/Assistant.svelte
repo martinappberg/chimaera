@@ -127,7 +127,7 @@
   });
 
   type Block = Record<string, unknown>;
-  let draft = $state("");
+  let draft = $state(untrack(() => assistantUi.voice?.draft ?? ""));
   /** Blocks waiting for the chat to exist and connect. */
   let queued = $state<Block[] | null>(null);
   /** The words just asked, shown until the transcript carries them. */
@@ -493,8 +493,11 @@
   $effect(() => {
     const active = call;
     if (!active) return;
-    active.context = () => context().ctx;
-    return () => { active.context = () => assistantSnapshot().ctx; };
+    active.context = context;
+    return () => {
+      active.draft = draft;
+      active.context = assistantSnapshot;
+    };
   });
   $effect(() => {
     if (assistantUi.voiceError) {
@@ -944,9 +947,21 @@
   /** Nothing asked yet (and, where a conversation exists, it has loaded to
    *  say so): the card says what kai is, with two things to ask. */
   const empty = $derived(
-    question === null && error === null && !failed && !needsYou && !creating && !settled &&
+    !call && question === null && error === null && !failed && !needsYou && !creating && !settled &&
       (cfg === null || (chat?.store.liveEpoch ?? 0) > 0),
   );
+  let body = $state<HTMLDivElement | null>(null);
+  const captions = $derived(call !== null && (!!call.question || !!call.answer || question === null));
+  // Follow streaming words unless the reader has scrolled back.
+  $effect.pre(() => {
+    const el = body;
+    if (!captions || !el) return;
+    void call?.question;
+    void call?.answer;
+    if (el.scrollHeight - el.clientHeight - el.scrollTop < 24) {
+      void tick().then(() => { el.scrollTop = el.scrollHeight; });
+    }
+  });
   const hasBody = $derived(call !== null || empty || question !== null || error !== null || failed || needsYou);
 </script>
 
@@ -977,7 +992,8 @@
   onpointerdowncapture={onCardPress}
 >
   {#if orb && call}
-    <div class="voice" class:reverse={pin.h === "right"} class:muted={call.muted} class:talking={call.speaking}>
+    <div class="voice" class:reverse={pin.h === "right"} class:muted={call.muted} class:talking={call.speaking}
+      class:hearing={call.hearing} class:thinking={call.ready && !call.paused && !call.speaking && !call.hearing && (call.thinking || running)}>
       <button type="button" class="bubble" title={call.status + " · Expand kai"}
         aria-label={`Expand kai · ${call.status}`} aria-expanded="false"
         onpointerdown={onDragDown} onpointermove={onDragMove}
@@ -1044,7 +1060,7 @@
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6M10 20H4v-6M20 4l-7 7M4 20l7-7" /></svg>
       </button>
     {/if}
-    <button type="button" class="act" title={`Close${keyHintSuffix("mastermind")}`} aria-label="Close kai" onclick={() => leave(true)}>
+    <button type="button" class="act" title={call ? "Close kai and stop voice" : `Close${keyHintSuffix("mastermind")}`} aria-label="Close kai" onclick={() => leave(true)}>
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" /></svg>
     </button>
   </div>
@@ -1052,11 +1068,11 @@
     <!-- Always there, opened by what it holds: one eased height, the same
          timing as every other change of the card's size. -->
     <div class="reveal" class:open={hasBody}><div class="clip">
-    <div class="body quiet-scrollbar" aria-live="polite">
-      {#if call && !running && !asked && (call.question || call.answer || question === null)}
+    <div class="body quiet-scrollbar" bind:this={body} class:captions aria-live="polite">
+      {#if call && captions}
         {#if call.question}<div class="q">{call.question.trim()}</div>{/if}
         {#if call.answer.trim()}<div class="a">{call.answer.trim()}</div>
-        {:else if !call.question}<div class="quiet">{call.status}</div>{/if}
+        {:else if !call.question || call.thinking}<div class="quiet">{call.status}</div>{/if}
       {:else if empty}
         <KaiEmpty starters={referenced === null} onAsk={(words) => void ask(words, context(), false)} />
       {:else if briefing}
@@ -1226,27 +1242,47 @@
     animation: chi-open 0.2s cubic-bezier(0.2, 0.8, 0.2, 1);
   }
   .chi.orb {
-    width: 44px;
-    border-radius: 24px;
+    /* Never interpolate the card's width through a pill on collapse. */
+    width: 50px;
+    height: 50px;
+    transition: none;
+    border-radius: 50%;
     overflow: visible;
     background: var(--bg);
     border-color: color-mix(in srgb, var(--accent) 36%, var(--edge));
   }
-  .voice { display: flex; align-items: center; height: 42px; }
+  .voice {
+    position: relative;
+    display: flex;
+    align-items: center;
+    height: 100%;
+    border-radius: 50%;
+  }
   .voice.reverse { flex-direction: row-reverse; }
-  .voice.talking { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent); border-radius: 50%; }
+  /* Keep both layers circular even while the speaking shadow fades. */
+  .voice.talking { box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 17%, transparent); }
+  .voice.thinking::before {
+    content: "";
+    position: absolute;
+    inset: -3px;
+    border-radius: inherit;
+    pointer-events: none;
+    border: 1.5px solid color-mix(in srgb, var(--accent) 35%, transparent);
+  }
   .bubble {
     display: grid; place-items: center; border: none; cursor: pointer;
-    width: 42px; height: 42px; flex: none; border-radius: 50%; position: relative;
-    padding: 0 0 9px; touch-action: none; user-select: none;
+    appearance: none;
+    width: 100%; height: 100%; flex: none; border-radius: 50%; position: relative;
+    padding: 0 0 11px; touch-action: none; user-select: none;
+    -webkit-tap-highlight-color: transparent;
     background: radial-gradient(ellipse at top, color-mix(in srgb, var(--accent) 18%, transparent), transparent);
   }
   .bubble:active { cursor: grabbing; }
-  .bubble .glyph { margin: 0; font-size: 23px; }
-  .bubble svg, .pulse { position: absolute; bottom: 5px; color: var(--accent-text); }
+  .bubble .glyph { margin: 0; font-size: 26px; }
+  .bubble svg, .pulse { position: absolute; bottom: 7px; color: var(--accent-text); }
   .bubble svg { width: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linejoin: round; stroke-linecap: round; }
   .muted .glyph, .muted .bubble svg { color: var(--muted); }
-  .muted .bubble svg { width: 14px; bottom: 1px; }
+  .muted .bubble svg { width: 14px; bottom: 2px; }
   .tools {
     display: flex; align-items: center; gap: 2px; padding: 4px;
     margin-inline: 5px;
@@ -1258,9 +1294,16 @@
   .tools::before { content: ""; position: absolute; inset: 0 -7px; z-index: -1; }
   .voice:hover .tools, .voice:has(:focus-visible) .tools { opacity: 1; pointer-events: auto; }
   .dragging .voice .tools { opacity: 0; pointer-events: none; }
-  .bubble:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+  .bubble:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--focus-ring); }
+  @keyframes kai-wait {
+    from { transform: scale(.96); opacity: 0; }
+    25% { opacity: 1; }
+    to { transform: scale(1.17); opacity: 0; }
+  }
   @media (prefers-reduced-motion: no-preference) {
     .voice { transition: box-shadow .2s ease; }
+    .voice.thinking::before { animation: kai-wait 1.85s ease-out infinite; }
+    :global(html.app-hidden) .voice.thinking::before { animation-play-state: paused; }
   }
   /* Where it will attach when let go at the window's right edge. */
   .dock {
@@ -1479,6 +1522,8 @@
     -webkit-box-orient: vertical;
     overflow: hidden;
   }
+  .captions .q { display: block; }
+  .captions .a { white-space: pre-wrap; }
   .a {
     font-size: var(--text-md);
     overflow-wrap: anywhere;

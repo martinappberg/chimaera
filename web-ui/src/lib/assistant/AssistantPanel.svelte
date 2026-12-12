@@ -150,9 +150,6 @@
     if (sendError !== null) spinning = false;
   }
   const call = $derived(assistantUi.voice);
-  $effect(() => {
-    if (running) call?.clearCaptions();
-  });
   function talk(): void {
     if (call || !canTalk() || running) return;
     VoiceCall.begin(session.workspace_id, Promise.resolve(session.id));
@@ -280,7 +277,7 @@
       <button type="button" class="act" title="Float as a card" aria-label="Float as a card" onclick={() => { if (call) call.compact = false; setAssistantAttached(false); }}>
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4h9a2 2 0 0 1 2 2v9M4 10a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z" /></svg>
       </button>
-      <button type="button" class="act" title={`Close${keyHintSuffix("mastermind")}`} aria-label="Close kai" onclick={() => setAssistantOpen(false)}>
+      <button type="button" class="act" title={call ? "Close kai and stop voice" : `Close${keyHintSuffix("mastermind")}`} aria-label="Close kai" onclick={() => setAssistantOpen(false)}>
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" /></svg>
       </button>
     </div>
@@ -290,7 +287,9 @@
       {#key session.id}
         <ChatView {session} voiceExchange={call} onTalk={!call && canTalk() ? talk : undefined} {focused} bare={!assistantControls.shown} visible {onOpenFile} {onOpenPath} />
       {/key}
-      {#if empty && !call}<KaiEmpty fill starters={$activeSelection === null} onAsk={(words) => askAssistant(words)} />{/if}
+      {#if call && empty && !call.lines.length}
+        <div class="listening" role="status">{call.status}</div>
+      {:else if empty && !call}<KaiEmpty fill starters={$activeSelection === null} onAsk={(words) => askAssistant(words)} />{/if}
     </div>
   </div>
 </aside>
@@ -473,6 +472,14 @@
     border-bottom: 1px solid var(--edge);
   }
   /* Ours says it instead of the chat's own "… is ready" line. */
+  .listening {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    pointer-events: none;
+    color: var(--muted);
+  }
   .chat.blank :global(.empty[role="status"]) {
     display: none;
   }

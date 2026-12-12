@@ -110,8 +110,9 @@ leash-drawing in `web-ui/src/App.svelte`; the drag band that arms a link is in
   gets its tier — reads `workspace_status` / `read_timeline` / `list_changed_files`, acts
   `spawn_agent` / `spawn_terminal` / `interrupt_agent`, and its `message_agent` carries direction
   ([dashboard.md](dashboard.md#the-mastermind-panel)) — by who it is, not by a grant, and only
-  while `mastermind.enabled` is on; off (the default, or agent communication off), there is no
-  tier. **Workbench plugins** add tools only where they're active — `knowledge_search` /
+  while `mastermind.enabled` and agent communication are on. During [kai voice](assistant.md#talk-to-kai),
+  `workspace_status` can also request the initiating window’s selection and, with
+  `include_view`, a snapshot of the focused image or PDF. **Workbench plugins** add tools only where they're active — `knowledge_search` /
   `knowledge_get` (mycelium) — each with an instruction paragraph at `initialize`
   ([plugins.md](plugins.md#workbench-plugins)). A plugin-free worker's view (tools,
   instructions, generated settings, codex argv), with agent communication on and off, is pinned

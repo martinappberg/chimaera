@@ -198,6 +198,9 @@ export class RecentsRail {
   trackWorkspace(): void {
     $effect(() => {
       void this.#deps.activeWsId();
+      // The rail also feeds kai. Never carry another workspace's titles
+      // through the first fetch (or a failed fetch) after a switch.
+      this.recents = [];
       this.expanded = false;
       this.refresh();
     });

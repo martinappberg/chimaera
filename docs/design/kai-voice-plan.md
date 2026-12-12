@@ -11,8 +11,10 @@ The waveform beside the input starts Codex voice. The microphone beside it
 keeps its existing single-question behavior. Hide the waveform unless the
 workspace has a compatible signed-in Codex and the window supports audio.
 
-Unless pinned, start with a draggable 44 px χ. The bars respond to the volume of kai's
-reply. Reduced motion keeps the change of shape without the animation.
+Unless pinned, start with a draggable 50 px χ. The same bars follow the user's
+voice and kai's reply. A soft halo marks kai speaking. A thin ring pulses
+while waiting for a reply or while the agent works. The orb stays circular
+through collapse and fade-out. Reduced motion keeps the static shapes.
 Reveal mute and stop on hover or keyboard focus. A tap opens the floating
 chat, where the controls are always available. The outward arrows open the
 full conversation in the side pane. Floating the pane brings the card back.
@@ -24,16 +26,20 @@ the expanded card visible. Keep one audio connection across all three views.
 Use the initiating window's [existing context](../features/assistant.md#what-it-knows-automatic-context).
 Send a bounded text description when voice starts. Refresh it when the user
 speaks again if the view or selection has changed. A filename identifies the
-view. To refer to specific lines, select them. No image regions or desktop
-video go over this path.
+view. Include recent chat outcomes and distinguish waiting from finished.
+When Codex consults `workspace_status`, return the live selection from the
+voice window. A marked image or PDF region takes priority over a requested
+snapshot of the focused preview. Keep desktop capture outside this path.
 
 ## Lifetime
 
 Only the initiating window plays and records audio. Codex handles both
-directions over WebRTC. Show the latest spoken exchange locally while
-voice is active. Keep media, captions and connection details out of chat
-replay. Stop on close, page hide, workspace change or disconnect. Starting
-again always requires another press.
+directions over WebRTC. Keep audio, captions and signaling out of chat
+replay. The card follows the latest spoken exchange and the pane keeps
+recent captions alongside tool activity. Hide with the shortcut or switch
+apps to pause audio and view sharing. Preserve mute on return. Stop on
+explicit close, page unload, workspace change or disconnect. Starting
+again after a stop always requires another press.
 
 An existing Claude conversation stays on Claude. The maintainer tried
 `/voice call` in the terminal and could not start a conversation.

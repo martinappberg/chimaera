@@ -6,7 +6,7 @@
          dictation (/voice in a chat) records from the microphone in the web
          view; macOS terminates an app that touches the mic without this. -->
     <key>NSMicrophoneUsageDescription</key>
-    <string>chimaera listens only while you dictate to an agent (/voice), and sends what you say to Claude's speech-to-text service.</string>
+    <string>When you start voice with kai, chimaera sends microphone audio to Codex. Dictation sends audio to Claude.</string>
     <!-- Without this, macOS offers every code that lands in Mail or
          Messages ("Fill code … From Mail") on whatever text field has
          focus: the chat composer, reply boxes, search. `autocomplete="off"`
