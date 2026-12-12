@@ -1754,6 +1754,26 @@
   // The bare ssh alias, not `scopeAlias`: a job window's composite tunnel
   // key is no host a reconnect could reach.
   const updateNotice = $derived(currentNotice(isRemoteWindow ? hostAlias : null, jobCtx));
+  // A restored host can be connected long before the user visits it.
+  // Only the visible remote window may offer to interrupt work there.
+  let updateFocused = $state(document.hasFocus());
+  $effect(() => {
+    if (!isRemoteWindow) return;
+    const focus = () => (updateFocused = document.hasFocus());
+    window.addEventListener("focus", focus);
+    window.addEventListener("blur", focus);
+    return () => {
+      window.removeEventListener("focus", focus);
+      window.removeEventListener("blur", focus);
+    };
+  });
+  $effect(() => {
+    if (conn.showReconnect || !updateState.buildSkew) updateState.remoteDeferred = false;
+  });
+  const allowUpdatePrompt = $derived(
+    updateNotice?.kind !== "daemon-remote" ||
+      (updateFocused && $pageVisible && conn.healthUp && !conn.showReconnect && !$askpassActive),
+  );
   // The update notice is rare, so its toast loads with the first notice
   // instead of riding the always-loaded entry. A chunk that can't load only
   // costs the toast: Settings still shows the update.
@@ -6965,7 +6985,7 @@
   />
 {/if}
 
-{#if updateNotice !== null && $assetTransition === null && UpdateToastView !== null}
+{#if updateNotice !== null && allowUpdatePrompt && $assetTransition === null && UpdateToastView !== null}
   <UpdateToastView notice={updateNotice} />
 {/if}
 

@@ -63,8 +63,8 @@ pub(crate) struct ClusterLive {
     /// one (srun starts it), yet its windows are keyed by it — so once it
     /// leaves the queue, only this still knows which windows were its.
     slurm_ids: HashMap<String, String>,
-    /// This build's binary is on the cluster (checked once per run).
-    binary_ok: bool,
+    /// Folder browsing and job launch share one staged executable per host.
+    binary: std::sync::Arc<ClusterBinary>,
     /// The background watcher is running.
     watching: bool,
 }
@@ -771,21 +771,50 @@ pub(super) async fn cluster_list_dir(
 ) -> Result<chimaera_core::cluster::DirListing, String> {
     super::require_target(window.app_handle(), window.label(), Some(&alias))?;
     ensure_cluster(&app, &alias).await?;
-    ensure_binary(&app, &alias).await?;
+    ensure_binary(&app, &alias, false).await?;
     cluster::list_dir(&alias, home(), &path).await.map_err(err)
 }
 
-/// Put this build's binary on the cluster (a checksum compare, a copy only
-/// when it differs) once per run — the progress rides the host row like a
-/// connect's.
-async fn ensure_binary(app: &AppHandle, alias: &str) -> Result<(), String> {
-    {
-        let shell = app.state::<Shell>();
-        let clusters = lock(&shell.clusters);
-        if clusters.get(alias).is_some_and(|c| c.binary_ok) {
+#[derive(Default)]
+struct ClusterBinary {
+    ready: tokio::sync::Mutex<bool>,
+}
+
+impl ClusterBinary {
+    /// A picker can request the next directory while the first is still
+    /// copying. Keep the lock through verification and rename: executing
+    /// chimaera.new while another upload writes it fails with ETXTBSY.
+    async fn ensure(
+        &self,
+        recheck: bool,
+        install: impl std::future::Future<Output = Result<(), String>>,
+    ) -> Result<(), String> {
+        let mut ready = self.ready.lock().await;
+        if *ready && !recheck {
             return Ok(());
         }
+        *ready = false;
+        install.await?;
+        *ready = true;
+        Ok(())
     }
+}
+
+pub(super) async fn ensure_binary(
+    app: &AppHandle,
+    alias: &str,
+    recheck: bool,
+) -> Result<(), String> {
+    let shell = app.state::<Shell>();
+    let binary = lock(&shell.clusters)
+        .entry(alias.to_string())
+        .or_default()
+        .binary
+        .clone();
+    binary.ensure(recheck, install_binary(app, alias)).await
+}
+
+async fn install_binary(app: &AppHandle, alias: &str) -> Result<(), String> {
     let entry = {
         let alias = alias.to_string();
         with_hosts(move |hosts| Ok(hosts.get(&alias))).await?
@@ -819,13 +848,7 @@ async fn ensure_binary(app: &AppHandle, alias: &str) -> Result<(), String> {
             json!({ "alias": alias, "phase": "done" }),
         );
     }
-    installed.map_err(err)?;
-    let shell = app.state::<Shell>();
-    lock(&shell.clusters)
-        .entry(alias.to_string())
-        .or_default()
-        .binary_ok = true;
-    Ok(())
+    installed.map_err(err)
 }
 
 /// Submit a job (or hold it in the foreground) and translate the outcome for
@@ -847,7 +870,7 @@ async fn submit_job(
     spec.validate()?;
     let (config, _) = cluster::read_config(alias, home()).await.map_err(err)?;
     let facts = cluster::facts(alias, false).await.map_err(err)?;
-    ensure_binary(app, alias).await?;
+    ensure_binary(app, alias, false).await?;
     let req = JobStart {
         name,
         spec: &spec,
@@ -1681,10 +1704,7 @@ async fn restart_in_job(
     // Asked for, so checked again: another app or a CLI deploy may have
     // replaced the cluster's binary since this run's check. Before anything
     // closes, so a failed install leaves it running as it was.
-    if let Some(c) = lock(&shell.clusters).get_mut(alias) {
-        c.binary_ok = false;
-    }
-    ensure_binary(app, alias).await?;
+    ensure_binary(app, alias, true).await?;
     // Taken as opening while it restarts: a cluster read in between must not
     // tell its window it closed (that latches the page as ended).
     lock(&shell.clusters)
@@ -2209,6 +2229,29 @@ pub(crate) fn sweep_terminals(port: u16, token: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn overlapping_browses_install_once_and_a_failed_update_allows_retry() {
+        let binary = ClusterBinary::default();
+        let copies = std::cell::Cell::new(0);
+        let copy = || async {
+            copies.set(copies.get() + 1);
+            tokio::task::yield_now().await;
+            Ok(())
+        };
+        let (first, second) =
+            tokio::join!(binary.ensure(false, copy()), binary.ensure(false, copy()));
+        first.unwrap();
+        second.unwrap();
+        assert_eq!(copies.get(), 1);
+
+        let failed = binary
+            .ensure(true, async { Err("copy failed".into()) })
+            .await;
+        assert_eq!(failed.unwrap_err(), "copy failed");
+        binary.ensure(false, copy()).await.unwrap();
+        assert_eq!(copies.get(), 2);
+    }
 
     /// The bridge is this exe; on Windows through `cmd.exe /c`, and only for
     /// a path `cmd` keeps whole.

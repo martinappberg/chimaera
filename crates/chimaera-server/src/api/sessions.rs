@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -10,13 +10,118 @@ use serde_json::json;
 use crate::session_view::sessions_json;
 use crate::AppState;
 
-/// GET /api/v1/sessions
-pub(crate) async fn list_sessions(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+#[derive(Deserialize)]
+pub(crate) struct SessionQuery {
+    #[serde(default)]
+    for_update: bool,
+}
+
+/// GET /api/v1/sessions. Only the update probe may omit idle, restorable
+/// chats. Older daemons ignore the flag and count all live sessions.
+pub(crate) async fn list_sessions(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<SessionQuery>,
+) -> Response {
     // Mid-restore the roster is a lie — and this endpoint feeds the remote
     // update decision, where an undercount reads as "safe to replace the
     // daemon" and would kill the very sessions being resurrected.
     state.wait_restored().await;
-    Json(serde_json::Value::Array(sessions_json(&state)))
+    let rows = sessions_json(&state);
+    if query.for_update {
+        if state.plugin_platform.jobs.blocks_update() {
+            return StatusCode::CONFLICT.into_response();
+        }
+        if idle_for_update(&state, &rows).await {
+            return Json(json!([])).into_response();
+        }
+    }
+    Json(rows).into_response()
+}
+
+/// Check the whole host, keeping the full roster for a manual restart
+/// warning if any session is busy. A prompt can still have background jobs.
+async fn idle_for_update(state: &Arc<AppState>, rows: &[serde_json::Value]) -> bool {
+    if !crate::lock(&state.settings).restore_sessions() {
+        return false;
+    }
+    let mut roots = std::collections::HashSet::new();
+    for row in rows {
+        if row["alive"] == false {
+            continue;
+        }
+        let Some(id) = row["id"].as_str() else {
+            return false;
+        };
+        if row["alive"] != true || !row["workspace_id"].is_string() {
+            return false;
+        }
+        if row["ui"] == "chat" {
+            match crate::chat::sleep::can_sleep(state, id).await {
+                Ok(false) if state.chat.is_asleep(id) => continue,
+                Ok(true) => {
+                    let Some(pid) = state.chat.process_group(id) else {
+                        return false;
+                    };
+                    roots.insert(pid);
+                }
+                _ => return false,
+            }
+        } else if row["kind"] == "shell" && row["phase"] == "ready" && row["exec_stage"].is_null() {
+            let Some(pid) = row["pid"].as_u64().and_then(|p| u32::try_from(p).ok()) else {
+                return false;
+            };
+            if state.sessions.foreground_pid(id) != i32::try_from(pid).ok() {
+                return false;
+            }
+            roots.insert(pid);
+        } else {
+            return false;
+        }
+    }
+    if roots.is_empty() {
+        return true;
+    }
+    // A command may already have returned after starting a watcher. Check
+    // both children and process groups, including reparented nohup jobs.
+    #[cfg(unix)]
+    {
+        let args = ["-A".into(), "-o".into(), "pid=,ppid=,pgid=".into()];
+        if let Some(table) = crate::compute::run_capped("/bin/ps", &args).await {
+            return roots_are_alone(&table, &roots);
+        }
+    }
+    false
+}
+
+#[cfg(any(unix, test))]
+fn roots_are_alone(table: &str, roots: &std::collections::HashSet<u32>) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    for line in table.lines() {
+        let mut fields = line.split_whitespace().map(str::parse::<u32>);
+        let (Some(Ok(pid)), Some(Ok(parent)), Some(Ok(group))) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            return false;
+        };
+        if roots.contains(&parent) || (pid != group && roots.contains(&group)) {
+            return false;
+        }
+        if roots.contains(&pid) {
+            seen.insert(pid);
+        }
+    }
+    seen == *roots
+}
+
+#[test]
+fn a_prompt_is_not_proof_that_its_jobs_finished() {
+    let roots = std::collections::HashSet::from([8, 12]);
+    let idle = "8 1 8\n12 1 12\n";
+    assert!(roots_are_alone(idle, &roots));
+    for other in ["13 8 13", "14 1 12", "bad row"] {
+        assert!(!roots_are_alone(&format!("{idle}{other}"), &roots));
+    }
+    assert!(!roots_are_alone("8 1 8", &roots));
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]

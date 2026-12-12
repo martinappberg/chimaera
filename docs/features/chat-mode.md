@@ -68,6 +68,9 @@ Implementation: `claude.rs`, `journal.rs`, `chat.rs::resolve_start_settings`, an
 
 ## Agents and available controls
 
+A chat between turns can still have a watcher, scheduled work or a pending question.
+[Remote updates](remote-connect.md) use the chat sleep checks before restarting its daemon.
+
 Claude Code, Codex, Antigravity (Gemini models), Grok Build and Cursor CLI share the transcript,
 composer, permissions, queue and replay core. Session `capabilities` and `catalog` events
 control the available header/composer actions. ACP model choices come from the authenticated

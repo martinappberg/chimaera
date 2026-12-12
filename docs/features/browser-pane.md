@@ -119,7 +119,8 @@ mode's ticketed `ANY /proxy/{id}[/{*path}]`; agent-opened panes add the MCP `ope
   match first, reserved namespaces (`/api/v1`, `/ws/`, `/raw/`, …) are never rescued,
   the workbench shell is protected (`/` and top-level `Sec-Fetch-Dest: document`
   navigations are never rescued — rescuing one would hand the whole UI to the app), and
-  chimaera's own embedded assets win before an app's `/assets/…` is tried. Two
+  chimaera's own embedded assets win before an app's `/assets/…` is tried. The daemon's
+  gzip selection applies only to those embedded assets and leaves proxied bodies alone. Two
   simultaneous absolute-path apps contend only on the cookie half (WS + redirects); the
   last document navigation owns it — reloading a pane re-claims it.
 - **Header fixups** (headers only, bodies are opaque): in path mode absolute-path

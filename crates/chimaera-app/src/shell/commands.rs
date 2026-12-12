@@ -1,5 +1,5 @@
 //! The IPC command surface the daemon-served UI calls
-//! (`web-ui/src/lib/native.ts` is the other half of this contract — change
+//! (`web-ui/src/lib/net/native.ts` is the other half of this contract — change
 //! command and event names in lockstep). Thin delegators over the connect
 //! flight state machine and the window/tunnel state.
 
@@ -1387,10 +1387,25 @@ pub(super) fn open_notification_settings() {
     crate::notify::open_settings();
 }
 
-/// This app binary's build id, for daemon-skew detection in the UI (the
-/// daemon's own build rides GET /api/v1/health).
+/// A dev tunnel can point at a separately built artifact. Compare its
+/// health against the accepted build so the UI doesn't re-offer the update.
 #[tauri::command]
-pub(super) fn shell_build() -> String {
+pub(super) async fn shell_build(webview: tauri::WebviewWindow) -> String {
+    if chimaera_core::is_dev_build() {
+        let state = webview.state::<Shell>();
+        if let Some(alias) = state.window_scope(webview.label()).and_then(|s| s.alias) {
+            if let Some(build) = state
+                .tunnels
+                .lock()
+                .await
+                .get(&alias)
+                .filter(|t| !t.outdated)
+                .and_then(|t| t.remote_build.clone())
+            {
+                return build;
+            }
+        }
+    }
     chimaera_core::BUILD_ID.to_string()
 }
 
@@ -1879,7 +1894,25 @@ pub(super) async fn begin_update(
     }
     // Consent for the new process to replace the local daemon, written only
     // now that the relaunch is certain.
-    crate::update::write_intent().map_err(|e| format!("{e:#}"))?;
+    let shell = app.state::<Shell>();
+    let connected = {
+        let tunnels = shell.tunnels.lock().await;
+        let unhealthy = lock(&shell.unhealthy_tunnels);
+        let mut aliases: HashSet<_> = tunnels
+            .keys()
+            .filter(|a| !unhealthy.contains(*a))
+            .cloned()
+            .collect();
+        drop(unhealthy);
+        drop(tunnels);
+        for (alias, cluster) in lock(&shell.clusters).iter() {
+            if cluster.info.is_some() {
+                aliases.insert(alias.clone());
+            }
+        }
+        aliases.into_iter().collect()
+    };
+    crate::update::write_intent(connected).map_err(|e| format!("{e:#}"))?;
     #[cfg(windows)]
     return install_from_stopped_daemon(&app, &update, bytes).await;
     #[cfg(not(windows))]

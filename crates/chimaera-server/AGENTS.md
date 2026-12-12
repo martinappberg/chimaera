@@ -6,7 +6,7 @@ Orientation for coding agents. This crate is the daemon: every HTTP route, every
 
 | Module | What it owns |
 |---|---|
-| `lib.rs`, `state.rs`, `router.rs`, `assets.rs` | Wiring, `AppState` + `lock()`, the route table, embedded UI files. |
+| `lib.rs`, `state.rs`, `router.rs`, `assets.rs` | Wiring, `AppState` + `lock()`, the route table, embedded UI files. `web-ui/vite.config.ts` precompresses startup JS and CSS. Serve gzip only for accepting clients and keep the original MIME type and cache policy. |
 | `lifecycle.rs`, `session_end.rs`, `job_host.rs`, `ledger.rs` | Daemon `run()` (its SIGHUP disposition read first, unchanged), the cluster lease, a Windows session's end (sign-out, restart, a closed console) taken as a graceful stop, whose last step hangs every terminal up (`hang_up_all_for_exit`), the job's host process, restart snapshot/restore. |
 | `api/`, `exec.rs` | REST by resource; `run_exec`, the shared type-a-command helper. |
 | `persist.rs`, `session_view.rs` | Atomic small-JSON writes; the session-row JSON builders (`pty_row` / `switching_row` / `finish_row`, `shell_flavor` for a terminal row's `shell_flavor`; their tests write `session-rows.json`, [reference](REFERENCE.md#session_viewrs)). |
@@ -56,6 +56,10 @@ A chat session's truth spans several `AppState` locks; keep them coherent ([→]
 | `state.worktree_setups` | `StartGate` of a chat opened before its worktree exists; view switch, rewind and fork answer 409 until the checkout ends. |
 
 ## Invariants / gotchas
+
+- Only `GET /api/v1/sessions?for_update=true` may report an empty list for idle restorable
+  sessions. Keep the normal roster intact. An unavailable probe or a plugin conflict defers
+  the remote restart. Include command watchers even after the shell has returned to a prompt.
 
 - **Windows is a native host.** Its conventions (spawn through `proc::command`, trees through `proc::spawn_tree`, `wire_path`, `home_dir`, `may_touch`, `cfg(unix)` with a real Windows arm) are in the rule [windows.md](../../.claude/rules/windows.md). Where the job is containment (a plugin job's limits, a prelude capture), `TreePolicy::contain` starts the child suspended and resumes it once adopted and limited ([native app](../../docs/features/native-app.md#windows)).
 - Check `agents::chimaera_mcp_enabled` on launch or respawn before adding Chimaera’s MCP connection and permission rules. The host setting is per provider. **Automatic** also skips the connection when the host has Claude Code’s exclusive `managed-mcp.json`. Claude launch files come from `agents::write_claude_launch_files`.

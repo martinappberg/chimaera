@@ -1050,6 +1050,9 @@ A 0.3 plugin may ship its own HTML/JS page for a drawing area (a `web` node), an
 
 ## Programs and tools (the privileged tier)
 
+Automatic remote updates wait for running and queued jobs, setup work and any live process
+tree kept by a completed job. See [remote connect](remote-connect.md).
+
 - **What & when.** A 0.2 plugin may run programs on your computer (a LaTeX build, a
   formatter) and download the ones it needs. It names each one in its manifest; nothing else
   can run. The host runs them as **jobs** under fixed limits, and downloads a **tool** only
