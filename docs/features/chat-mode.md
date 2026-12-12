@@ -7,6 +7,10 @@ and thinking, tool cards, permission and question prompts, inline artifacts, mod
 controls, and lossless reconnect. Claude/Codex can toggle the same session identity between chat
 and the TUI (see [view switch, rewind, and branch](#view-switch-rewind-and-branch)).
 
+A new chat and an agent terminal share the same [managed agent update](agents.md#managed-runtimes--install--update--theming-shims)
+check. Downloads run in the background. An update leaves the current process running and
+takes effect on the next launch.
+
 **Where it lives (shared):** UI `web-ui/src/lib/chat/` (`ChatView.svelte`, `Composer.svelte`,
 `ChatHeader.svelte`, `Markdown.svelte`, `ToolGroup`/`ToolCallCard`, `PermissionCard`,
 `QuestionCard`, `RewindDialog`, `ForkDialog`, `McpPanel`, `UsagePanel`, `store.svelte.ts`, `chatWs.ts`,

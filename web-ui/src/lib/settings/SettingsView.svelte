@@ -331,16 +331,20 @@
                  its own <h2>, so its generic rows are skipped here. Context
                  (auto-compact) and agent communication's rows follow as
                  ordinary schema rows. -->
+            {@const updates = group.defs.filter((d) => d.id === "agents.autoUpdate")}
             {@const comms = group.defs.filter(isCommsDef)}
             {@const context = group.defs.filter(isContextDef)}
             {@const mcp = group.defs.filter(isMcpDef)}
             {@const browser = group.defs.filter(isBrowserDef)}
             <section data-section={group.category}>
-              {#if q === "" || group.defs.some((d) => !isCommsDef(d) && !isContextDef(d) && !isBrowserDef(d) && !isMcpDef(d))}
+              {#if q === "" || group.defs.some((d) => d.id !== "agents.autoUpdate" && !isCommsDef(d) && !isContextDef(d) && !isBrowserDef(d) && !isMcpDef(d))}
                 <AgentsSettings visible={tabVisible} />
               {:else}
                 <h2 class="cat">{group.category}</h2>
               {/if}
+              {#each updates as def (def.id)}
+                <SettingRow {def} />
+              {/each}
               {#if mcp.length > 0}
                 <h3 class="subcat">Chimaera MCP tools</h3>
                 <p class="subnote">Give agents access to linked terminals, browser panes, and agent messaging. Changes apply when an agent next starts or resumes on this host.</p>

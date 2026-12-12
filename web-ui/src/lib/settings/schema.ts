@@ -109,6 +109,7 @@ export type SettingsMap = {
   "agents.threads.enabled": boolean;
   "agents.threads.reportsWake": boolean;
   "mastermind.enabled": boolean;
+  "agents.autoUpdate": boolean;
   "agents.autoCompact": "agent" | "on" | "off";
   "agents.autoCompactAt": "agent" | "50" | "55" | "60" | "65" | "70" | "75" | "80" | "85" | "90";
   "agents.sleepAfterMinutes": number;
@@ -371,6 +372,17 @@ const DEFS = {
     default: true,
     scope: "daemon",
     note: "Needs “Agents can see and message each other”: with that off, the assistant is off too.",
+  },
+
+  "agents.autoUpdate": {
+    title: "Automatically update managed agents",
+    category: "Agents",
+    description:
+      "When you start a chat or agent terminal, install available updates in the background. New sessions use the updated version. Running sessions keep their current version.",
+    type: "boolean",
+    default: true,
+    scope: "daemon",
+    note: "Requires Check for Updates in Settings → Updates.",
   },
 
   // Claude Code's own switch, set per session through the generated
@@ -1073,7 +1085,7 @@ const DEFS = {
     title: "Check for Updates",
     category: "Updates",
     description:
-      "Let the daemon check GitHub a few times a day for newer chimaera releases and offer them in the UI. Only the public releases feed is read; nothing installs without a click.",
+      "Check for new versions of Chimaera, plugins and agents in the background. Turning this off also pauses automatic updates for managed agents.",
     type: "boolean",
     default: true,
     scope: "daemon",

@@ -195,10 +195,41 @@ pub(crate) fn sq(s: &str) -> String {
 /// every per-agent script uses. `root` is embedded through `sq` (it is the
 /// daemon's own `~/.chimaera/agents`; no user input reaches it, but a home
 /// directory may still carry a quote).
-fn script_prelude(root: &Path) -> String {
+fn script_prelude(root: &Path, expected: Option<&str>) -> String {
     format!(
         r#"set -euo pipefail
 root={root}
+expected={expected}
+# The release may have moved since the background check. Never silently
+# activate a different release (or overwrite an older package in use).
+check_release() {{
+  if [ -n "$expected" ] && [ "$version" != "$expected" ]; then
+    echo "chimaera: release changed since the update check" >&2
+    exit 1
+  fi
+}}
+# Use the same first numeric token as agent_updates::bare_version. Codex
+# already reads the version from the staged executable itself.
+check_candidate() {{
+  if [ -n "$expected" ]; then
+    reported="$("$1" --version | awk '
+      NF && !seen {{
+        seen=1
+        for (i=1; i<=NF; i++) if ($i ~ /^[0-9]/) {{ print $i; break }}
+      }}')"
+    if [ "$reported" != "$expected" ]; then
+      echo "chimaera: downloaded agent did not report the expected version" >&2
+      exit 1
+    fi
+  fi
+}}
+# Retain one previous target per entrypoint for recovery. A fresh install
+# has no previous link. Manual installs keep their existing cleanup policy.
+remember() {{
+  if [ -n "$expected" ] && [ -L "$root/bin/$1" ]; then
+    ln -sfn "$(readlink "$root/bin/$1")" "$root/bin/.$1.previous"
+  fi
+}}
 case "$(uname -s)" in Darwin) os=darwin ;; Linux) os=linux ;; *) echo "chimaera: unsupported OS $(uname -s)" >&2; exit 1 ;; esac
 case "$(uname -m)" in x86_64|amd64) arch=x86_64 ;; arm64|aarch64) arch=aarch64 ;; *) echo "chimaera: unsupported architecture $(uname -m)" >&2; exit 1 ;; esac
 musl=no
@@ -211,11 +242,13 @@ sha512() {{ if command -v sha512sum >/dev/null 2>&1; then sha512sum "$1"; else s
 # link — readers see the old or the new target, never a missing one.
 swap() {{ # swap <agent> <version>
   mkdir -p "$root/bin"
+  remember "$1"
   ln -sfn "../$1/$2/bin/$1" "$root/bin/.$1.new"
   mv -f "$root/bin/.$1.new" "$root/bin/$1"
 }}
 "#,
         root = sq(&root.display().to_string()),
+        expected = sq(expected.unwrap_or_default()),
     )
 }
 
@@ -224,7 +257,15 @@ swap() {{ # swap <agent> <version>
 /// composes this itself — never from the client — and every script ends by
 /// printing the installed version through the swapped symlink.
 pub(crate) fn install_script(kind: AgentKind, managed_root: &Path) -> Option<String> {
-    let prelude = script_prelude(managed_root);
+    update_script(kind, managed_root, None)
+}
+
+pub(crate) fn update_script(
+    kind: AgentKind,
+    managed_root: &Path,
+    expected: Option<&str>,
+) -> Option<String> {
+    let prelude = script_prelude(managed_root, expected);
     let body = match kind {
         AgentKind::Claude => format!(
             r#"base='{base}'
@@ -240,6 +281,7 @@ case "$version" in
   [0-9]*.[0-9]*) ;;
   *) echo "chimaera: unexpected version '$version' from $base/latest" >&2; exit 1 ;;
 esac
+check_release
 manifest="$(curl -fsSL "$base/$version/manifest.json")"
 if [[ "$manifest" =~ \"$platform\"[^}}]*\"checksum\"[[:space:]]*:[[:space:]]*\"([a-f0-9]{{64}})\" ]]; then
   checksum="${{BASH_REMATCH[1]}}"
@@ -258,6 +300,7 @@ chmod +x "$tmp/claude"
 dest="$root/claude/$version/bin"
 mkdir -p "$dest"
 mv -f "$tmp/claude" "$dest/claude"
+check_candidate "$dest/claude"
 swap claude "$version"
 echo "chimaera: installed claude -> $root/bin/claude"
 "$root/bin/claude" --version
@@ -313,6 +356,7 @@ if [ -z "$version" ]; then echo "chimaera: could not read the codex version" >&2
 case "$version" in
   *[!0-9.A-Za-z-]*|'') echo "chimaera: unexpected codex version string" >&2; exit 1 ;;
 esac
+check_release
 # Every activation has its own tree, including a same-version repair. A
 # running session can still open companions relative to its original binary.
 package="$version-$(date +%s)-$$"
@@ -326,6 +370,7 @@ echo "chimaera: installed codex -> $root/bin/codex"
         ),
         AgentKind::Antigravity => format!(
             r#"base='{base}'
+export AGY_CLI_DISABLE_AUTO_UPDATE=true
 echo "chimaera: installing the Antigravity CLI from $base into $root/agy"
 case "$arch" in x86_64) garch=amd64 ;; *) garch=arm64 ;; esac
 platform="${{os}}_${{garch}}"
@@ -343,6 +388,7 @@ fi
 case "$version" in
   *[!0-9.A-Za-z-]*|'') echo "chimaera: unexpected version string in the release manifest" >&2; exit 1 ;;
 esac
+check_release
 tmp="$(mktemp -d "${{TMPDIR:-/tmp}}/chimaera-agy.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 echo "chimaera: fetching agy $version"
@@ -360,6 +406,7 @@ dest="$root/agy/$version/bin"
 mkdir -p "$dest"
 mv -f "$bin" "$dest/agy"
 if [ "$os" = darwin ]; then xattr -d com.apple.quarantine "$dest/agy" 2>/dev/null || true; fi
+check_candidate "$dest/agy"
 # Google distributes chat as a separate runtime. Keep its companion harness
 # beside the server and activate it only after the entire package is present.
 if [ "$musl" = yes ]; then
@@ -378,6 +425,7 @@ else
   acp_release="$acp_version-$(date +%s)-$$"
   mkdir -p "$root/agy/$version/chat" "$root/bin"
   mv "$tmp/chat" "$root/agy/$version/chat/$acp_release"
+  remember agy-acp
   ln -sfn "../agy/$version/chat/$acp_release/agy_acp_server.par" "$root/bin/.agy-acp.new"
   mv -f "$root/bin/.agy-acp.new" "$root/bin/agy-acp"
 fi
@@ -402,6 +450,7 @@ case "$version" in
   *) echo "chimaera: invalid Cursor CLI release version" >&2; exit 1 ;;
 esac
 case "$arch" in x86_64) carch=x64 ;; *) carch=arm64 ;; esac
+check_release
 url="https://downloads.cursor.com/lab/$version/$os/$carch/agent-cli-package.tar.gz"
 tmp="$(mktemp -d "${{TMPDIR:-/tmp}}/chimaera-cursor.XXXXXX")"
 # Extract beside the destination so activation is one rename(2), as codex.
@@ -419,6 +468,7 @@ ln -sfn ../cursor-agent "$stage/bin/cursor"
 # the package's node and native modules by path.
 package="$version-$(date +%s)-$$"
 mv "$stage" "$root/cursor/$package"
+check_candidate "$root/cursor/$package/bin/cursor"
 swap cursor "$package"
 echo "chimaera: installed the Cursor CLI -> $root/bin/cursor"
 echo "chimaera: (the official installer would also link agent and cursor-agent into your home; chimaera skips that on purpose)"
@@ -435,6 +485,7 @@ case "$version" in
   [0-9]*.[0-9]*) ;;
   *) echo "chimaera: invalid Grok release version" >&2; exit 1 ;;
 esac
+check_release
 if [ "$musl" = yes ]; then echo "chimaera: Grok requires glibc on Linux" >&2; exit 1; fi
 case "$os" in darwin) grok_os=macos ;; *) grok_os=linux ;; esac
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/chimaera-grok.XXXXXX")"
@@ -446,6 +497,7 @@ chmod +x "$tmp/grok"
 dest="$root/grok/$version/bin"
 mkdir -p "$dest"
 mv -f "$tmp/grok" "$dest/grok"
+check_candidate "$dest/grok"
 swap grok "$version"
 "$root/bin/grok" --version
 "#
@@ -906,7 +958,9 @@ pub(crate) async fn uninstall_agent(
                 continue;
             }
             remove_if_exists(&bin.join(kind.as_str()))?;
+            remove_if_exists(&bin.join(format!(".{}.previous", kind.as_str())))?;
             if kind == AgentKind::Antigravity {
+                remove_if_exists(&bin.join(".agy-acp.previous"))?;
                 remove_if_exists(&bin.join("agy-acp"))?;
             }
             remove_dir_if_exists(&root.join(kind.as_str()))?;
@@ -1543,6 +1597,32 @@ mod tests {
         assert!(install_script(AgentKind::Gemini, &root).is_none());
     }
 
+    #[test]
+    fn automatic_updates_verify_the_candidate_before_activation() {
+        let dir = test_dir("update-candidate");
+        let candidate = dir.join("claude");
+        let script = format!(
+            "{}check_candidate \"$root/claude\"",
+            script_prelude(&dir, Some("2.1.201"))
+        );
+        for (version, code, accepted) in [
+            ("2.1.201 (Claude Code)", 0, true),
+            ("2.1.200 (Claude Code)", 0, false),
+            ("2.1.201 (Claude Code)", 1, false),
+            ("", 0, false),
+        ] {
+            write_exec(
+                &candidate,
+                &format!("#!/bin/sh\necho '{version}'\nexit {code}\n"),
+            );
+            let out = std::process::Command::new("/bin/bash")
+                .args(["-c", &script])
+                .output()
+                .unwrap();
+            assert_eq!(out.status.success(), accepted, "{version} exit {code}");
+        }
+    }
+
     /// The curated codex script, run for real against a stubbed release.
     /// The field failure it guards: extracting only `bin/codex` left codex
     /// unable to spawn its `bin/codex-code-mode-host` sibling, so code mode
@@ -1710,11 +1790,31 @@ esac
         );
 
         pack("9.9.10");
-        install("upgrade");
+        let automatic = |expected: &str| {
+            let script = update_script(AgentKind::Codex, &root, Some(expected)).unwrap();
+            std::process::Command::new("/bin/bash")
+                .args(["-c", &script])
+                .env("PATH", &path)
+                .output()
+                .unwrap()
+        };
+        assert!(!automatic("9.9.11").status.success(), "release moved");
+        assert_eq!(activated(), repaired);
+        assert!(automatic("9.9.10").status.success());
         assert_complete(&activated(), "upgrade");
         assert_activated("9.9.10", "upgrade");
         assert_complete(&first, "upgrade keeps the original tree");
         assert_complete(&repaired, "upgrade keeps the repaired tree");
+
+        let upgraded = activated();
+        crate::runtime_retention::prune_locked(&root, AgentKind::Codex).unwrap();
+        assert_complete(&repaired, "previous survives cleanup");
+        assert!(!root.join("codex").join(&first).exists());
+        pack("9.9.11");
+        assert!(automatic("9.9.11").status.success());
+        crate::runtime_retention::prune_locked(&root, AgentKind::Codex).unwrap();
+        assert_complete(&upgraded, "one backup rotates at the next update");
+        assert!(!root.join("codex").join(&repaired).exists());
 
         std::fs::remove_dir_all(&dir).ok();
     }

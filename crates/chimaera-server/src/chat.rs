@@ -3841,7 +3841,7 @@ pub(crate) async fn spawn_fresh_chat_at(
     // driver's version notice reflects the binary it actually spawns.
     let detection = crate::launcher::detect(state, spec.kind, false).await;
     let agent_version = detection.version.clone();
-    let bin = match detection.path {
+    let bin = match detection.path.clone() {
         Ok(path) => path,
         Err(msg) => return Err(ChatSpawnFailure::AgentUnavailable(msg)),
     };
@@ -3967,6 +3967,7 @@ pub(crate) async fn spawn_fresh_chat_at(
     crate::lock(&state.session_workspaces).insert(id.clone(), workspace.id.clone());
     match spawn_chat_session(state, id.clone(), recipe, None).await {
         Ok(info) => {
+            crate::agent_updates::after_launch(state, spec.kind, &workspace.id, &detection);
             crate::agents::spawn_agent_watch(state.clone(), id.clone(), spec.started_by);
             state.changes.notify_waiters();
             // The spawn judged the record (`shares_conversations`): answer

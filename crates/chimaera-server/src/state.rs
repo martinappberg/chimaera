@@ -50,6 +50,8 @@ pub(crate) struct AppState {
     /// filled by its slow checker and Settings' inline `?check=true`, read by
     /// the GET /agents row builder. Bounded: one entry per known agent.
     pub(crate) agent_updates: Mutex<HashMap<agents::AgentKind, agent_updates::AgentLatest>>,
+    /// Launches reserve one background attempt per provider per check interval.
+    pub(crate) agent_update_attempts: Mutex<HashMap<agents::AgentKind, Instant>>,
     /// Bumped when the update status changes; drives the `update` ws frame.
     pub(crate) update_epoch: std::sync::atomic::AtomicU64,
     /// Serializes release checks (the periodic one and any "check now"), so
@@ -368,6 +370,7 @@ impl AppState {
             update_epoch: std::sync::atomic::AtomicU64::new(0),
             update_check: tokio::sync::Mutex::new(()),
             agent_updates: Mutex::new(HashMap::new()),
+            agent_update_attempts: Mutex::new(HashMap::new()),
             settings: Mutex::new(settings::SettingsStore::load(
                 config_dir.join("settings.json"),
             )),

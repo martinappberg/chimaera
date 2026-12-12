@@ -31,7 +31,9 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
   frame re-read the file, and a PUT installs at once; the daemon's own readers use the cache
   and never touch the disk. A change bumps a content generation that `/ws/events` diffs against. Daemon-consumed keys include
   `git.path`, `agents.*.path`, `agents.communication.*`, `agents.openItems.enabled`, `agents.threads.enabled`, `agents.threads.reportsWake`, `mastermind.enabled`, `notifications.*`,
-  `daemon.scrollbackLines`, `daemon.restoreSessions`, `agents.autoCompact` (Agent default, the
+  `daemon.scrollbackLines`, `daemon.restoreSessions`, `agents.autoUpdate` (on by default for
+  [managed agent launches](agents.md#managed-runtimes--install--update--theming-shims) when
+  `update.autoCheck` is on), `agents.autoCompact` (Agent default, the
   default, writes nothing, leaving the user's own Claude Code settings in charge; On / Off write
   `autoCompactEnabled` into each new Claude session's generated `--settings` file; a conversation's own
   pick wins over it), `agents.autoCompactAt` (Agent default writes nothing; 50–90% in 5s goes
@@ -127,12 +129,16 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
   card under the row (the same card a chat shows; [agents.md › Sign in](agents.md#sign-in)) — the
   card follows the login and the row refreshes when the CLI confirms it. Antigravity's chat setup
   installs Google's companion. Advanced holds custom executable paths, Reinstall and Uninstall.
-  Installation progress follows a retained daemon result from the terminal's actual exit status, with bounded polling only while
-  Settings is visible. Re-checking and saving another row preserve unfinished path edits.
+  The daemon retains the installer result and checks the executable after a clean exit.
+  Settings polls for progress only while visible. Re-checking and saving another row preserve unfinished path edits.
   The agent menu's **agent settings →** opens this panel; it is where every agent is set up and
   managed. Cursor's custom executable is `agents.cursor.path`; a dated Cursor
   build reads as its date and is "Up to date" only when the installed build is the latest one.
   See [agents.md](agents.md).
+- **Automatically update managed agents** is on by default. A new chat or agent terminal
+  starts immediately. If an update is available, the daemon installs it for later sessions.
+  Turn this off to keep update notifications and install updates manually. Turning off
+  **Check for Updates** also stops background release checks.
 - **Chimaera MCP tools** has an **Automatic** or **Off** choice per provider on the
   connected workspace host. **Off** starts that provider without Chimaera’s tools.
   The provider’s own MCP configuration still applies. Changes take effect when the

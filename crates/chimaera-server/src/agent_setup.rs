@@ -200,6 +200,76 @@ async fn start_script(
             return *response;
         }
     };
+    Json(start_locked(
+        state,
+        kind,
+        cwd,
+        body,
+        Installer::Manual(script),
+        look,
+        install_lock,
+    ))
+    .into_response()
+}
+
+/// The release probe can outlive a removal, path change or another daemon's
+/// update. Re-resolve under the shared install lock before writing anything.
+pub(crate) async fn auto_update(
+    state: Arc<AppState>,
+    kind: AgentKind,
+    workspace_id: String,
+    latest: &str,
+) {
+    let Ok(install_lock) = crate::runtimes::lock_install(&state.managed_root, kind).await else {
+        return;
+    };
+    let found = crate::launcher::detect(&state, kind, true).await;
+    if !found.managed
+        || found.explicit
+        || found.unchecked.is_some()
+        || !crate::agent_updates::update_available(found.version.as_deref(), latest)
+        || !lock(&state.settings).auto_update_agents()
+        || crate::agent_auth::running(&state, kind)
+    {
+        return;
+    }
+    // Automatic installers run outside the project, even for a chat whose
+    // worktree is still being created.
+    let cwd = state.managed_root.clone();
+    let Some(script) = crate::runtimes::update_script(kind, &state.managed_root, Some(latest))
+    else {
+        return;
+    };
+    let body = Request {
+        workspace_id,
+        action: Action::Update,
+        request_id: crate::agents::fresh_session_id(),
+    };
+    start_locked(
+        state,
+        kind,
+        cwd,
+        body,
+        Installer::Automatic(script),
+        look_patiently,
+        install_lock,
+    );
+}
+
+enum Installer {
+    Manual(String),
+    Automatic(String),
+}
+
+fn start_locked(
+    state: Arc<AppState>,
+    kind: AgentKind,
+    cwd: PathBuf,
+    body: Request,
+    installer: Installer,
+    look: Look,
+    install_lock: crate::runtimes::InstallLock,
+) -> Progress {
     let progress = Progress {
         id: body.request_id,
         action: body.action,
@@ -217,12 +287,21 @@ async fn start_script(
     // while this idempotent retry waited.
     let operation = match state.agent_setup.start(kind, progress.clone()) {
         Ok(operation) => operation,
-        Err(existing) => return Json(existing).into_response(),
+        Err(existing) => return existing,
     };
     tokio::spawn(async move {
-        crate::runtimes::prune_install_versions(state.managed_root.clone(), kind).await;
+        // Pruning takes the exclusive usage lock. A concurrent launch would
+        // fail its try_lock_shared, so leave background installs to the
+        // normal cleanup at session teardown and daemon startup.
+        let (script, prune) = match installer {
+            Installer::Manual(script) => (script, true),
+            Installer::Automatic(script) => (script, false),
+        };
+        if prune {
+            crate::runtimes::prune_install_versions(state.managed_root.clone(), kind).await;
+        }
         let (mut phase, code, mut message) = run(&state, &operation, cwd, script).await;
-        if phase == Phase::Succeeded {
+        if prune && phase == Phase::Succeeded {
             crate::runtimes::prune_install_versions(state.managed_root.clone(), kind).await;
         }
         // Keep the shared lock through detection; there must be no false
@@ -249,7 +328,7 @@ async fn start_script(
         });
         state.changes.notify_waiters();
     });
-    Json(progress).into_response()
+    progress
 }
 
 pub(crate) async fn cancel(
@@ -462,6 +541,42 @@ mod tests {
         .await
         .unwrap()
     }
+    #[tokio::test]
+    async fn automatic_updates_leave_exclusive_cleanup_to_session_teardown() {
+        let state = state();
+        let root = &state.managed_root;
+        let kind = AgentKind::Codex;
+        for version in ["1.0.0", "2.0.0"] {
+            let bin = root.join("codex").join(version).join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::write(bin.join("codex"), "fixture").unwrap();
+        }
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::os::unix::fs::symlink("../codex/2.0.0/bin/codex", root.join("bin/codex")).unwrap();
+        let install_lock = crate::runtimes::lock_install(root, kind).await.unwrap();
+        start_locked(
+            state.clone(),
+            kind,
+            root.clone(),
+            Request {
+                action: Action::Update,
+                ..request("auto")
+            },
+            Installer::Automatic("exit 0".into()),
+            found,
+            install_lock,
+        );
+        assert_eq!(completed(&state).await.phase, Phase::Succeeded);
+        let stale = root.join("codex/1.0.0");
+        assert!(
+            stale.exists(),
+            "neither pre- nor post-install pruning should run"
+        );
+        let _lock = crate::runtimes::lock_install(root, kind).await.unwrap();
+        crate::runtime_retention::prune_locked(root, kind).unwrap();
+        assert!(!stale.exists());
+    }
+
     #[tokio::test]
     async fn output_and_failed_exit_survive_without_a_session() {
         let state = state();

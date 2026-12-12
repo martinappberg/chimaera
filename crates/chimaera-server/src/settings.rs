@@ -277,6 +277,16 @@ impl SettingsStore {
             .unwrap_or(true)
     }
 
+    // Turning off all background release checks also stops launch-time downloads.
+    pub(crate) fn auto_update_agents(&self) -> bool {
+        self.update_auto_check()
+            && self
+                .map
+                .get("agents.autoUpdate")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true)
+    }
+
     /// Daemon-consumed key: an explicit path to the `git` binary. `None` (unset
     /// or blank) means "resolve git from the login shell, then PATH". Set on HPC
     /// login nodes whose stock `/usr/bin/git` is too old for the git service.

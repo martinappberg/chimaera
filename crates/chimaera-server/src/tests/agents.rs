@@ -479,6 +479,75 @@ async fn create_agent_without_claude_is_409_with_hint() {
 }
 
 #[tokio::test]
+async fn managed_launch_respects_both_switches_and_coalesces_chat_and_terminal() {
+    use agents::AgentKind::Claude;
+    let state = test_state();
+    let ws = make_workspace(&state, "managed-launch").await;
+    let root = &state.managed_root;
+    let package = root.join("claude/2.1.200/bin");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::create_dir_all(root.join("bin")).unwrap();
+    std::fs::copy(write_fake_claude("auto-update"), package.join("claude")).unwrap();
+    let bin = root.join("bin/claude");
+    std::os::unix::fs::symlink("../claude/2.1.200/bin/claude", &bin).unwrap();
+    preset_agent(&state, Claude, Ok(bin), Some("2.1.200 (Claude Code)"));
+    // A failed probe can retain an ostensibly newer version for display.
+    // It must never authorize an automatic installation.
+    lock(&state.agent_updates).insert(
+        Claude,
+        agent_updates::AgentLatest {
+            version: "2.1.201".into(),
+            checked_at: update::unix_now(),
+            error: Some("offline".into()),
+        },
+    );
+    let mut detection = lock(&state.agent_bins)[&Claude].clone();
+    for key in ["update.autoCheck", "agents.autoUpdate"] {
+        lock(&state.settings)
+            .put([(key.to_owned(), false.into())].into_iter().collect())
+            .unwrap();
+        agent_updates::after_launch(&state, Claude, &ws, &detection);
+        assert!(lock(&state.agent_update_attempts).is_empty());
+    }
+    lock(&state.settings).put(Default::default()).unwrap();
+    detection.explicit = true;
+    agent_updates::after_launch(&state, Claude, &ws, &detection);
+    detection.explicit = false;
+    detection.managed = false;
+    agent_updates::after_launch(&state, Claude, &ws, &detection);
+    assert!(lock(&state.agent_update_attempts).is_empty());
+
+    for ui in ["chat", "term"] {
+        lock(&state.agent_update_attempts).clear();
+        let (status, session) = request(
+            &state,
+            Method::POST,
+            "/api/v1/sessions",
+            Some(serde_json::json!({"workspace_id": ws, "kind": "agent", "ui": ui})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{session}");
+        let reserved = lock(&state.agent_update_attempts)[&Claude];
+        let managed = lock(&state.agent_bins)[&Claude].clone();
+        agent_updates::after_launch(&state, Claude, &ws, &managed);
+        assert_eq!(lock(&state.agent_update_attempts)[&Claude], reserved);
+        let id = session["id"].as_str().unwrap();
+        request(
+            &state,
+            Method::DELETE,
+            &format!("/api/v1/sessions/{id}"),
+            None,
+        )
+        .await;
+    }
+    assert!(state.agent_setup.get(Claude).is_none());
+    assert_eq!(
+        lock(&state.agent_updates)[&Claude].error.as_deref(),
+        Some("offline")
+    );
+}
+
+#[tokio::test]
 async fn create_agent_spawns_command_with_generated_settings() {
     let state = test_state_with_port(45678);
     // A stand-in "claude" that stays up, exercising the whole spawn path

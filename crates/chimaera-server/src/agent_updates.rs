@@ -48,7 +48,7 @@ pub(crate) async fn run_checker(state: Arc<AppState>) {
     tokio::time::sleep(INITIAL_DELAY).await;
     loop {
         if crate::lock(&state.settings).update_auto_check() {
-            check_all(&state).await;
+            check_releases(&state, false).await;
         }
         tokio::time::sleep(CHECK_INTERVAL).await;
     }
@@ -58,9 +58,26 @@ pub(crate) async fn run_checker(state: Arc<AppState>) {
 /// A failed probe keeps the previous entry (stale beats absent); any change
 /// wakes `/ws/events` subscribers so open surfaces can refetch.
 pub(crate) async fn check_all(state: &Arc<AppState>) {
+    check_releases(state, true).await;
+}
+
+fn recent(state: &AppState, kind: AgentKind) -> Option<AgentLatest> {
+    let now = crate::update::unix_now();
+    crate::lock(&state.agent_updates)
+        .get(&kind)
+        .filter(|release| {
+            now.checked_sub(release.checked_at)
+                .is_some_and(|age| age < CHECK_INTERVAL.as_secs())
+        })
+        .cloned()
+}
+
+/// A launch may already have checked one provider before the startup timer fired.
+async fn check_releases(state: &AppState, force: bool) {
     let results = futures::future::join_all(
         AgentKind::ALL
             .into_iter()
+            .filter(|&kind| force || recent(state, kind).is_none())
             .map(|kind| async move { (kind, fetch_latest(kind).await) }),
     )
     .await;
@@ -77,6 +94,60 @@ pub(crate) async fn check_all(state: &Arc<AppState>) {
     if changed {
         state.changes.notify_waiters();
     }
+}
+
+/// Only successful launches enter here, after the process has leased its
+/// package. Never put a release request or installer on the launch path.
+pub(crate) fn after_launch(
+    state: &Arc<AppState>,
+    kind: AgentKind,
+    workspace_id: &str,
+    detection: &crate::launcher::AgentDetection,
+) {
+    if !detection.managed
+        || detection.explicit
+        || !AgentKind::ALL.contains(&kind)
+        || !crate::lock(&state.settings).auto_update_agents()
+    {
+        return;
+    }
+    let Some(current) = detection.version.as_deref().and_then(bare_version) else {
+        return;
+    };
+    if chimaera_core::parse_version(release_core(current)).is_none() {
+        return;
+    }
+    // Reserve synchronously so a burst of chats, even offline or over
+    // quota, cannot queue a download or a failed check per session.
+    {
+        let mut attempts = crate::lock(&state.agent_update_attempts);
+        if attempts
+            .get(&kind)
+            .is_some_and(|last| last.elapsed() < CHECK_INTERVAL)
+        {
+            return;
+        }
+        attempts.insert(kind, std::time::Instant::now());
+    }
+    let state = state.clone();
+    let workspace_id = workspace_id.to_owned();
+    let current = current.to_owned();
+    tokio::spawn(async move {
+        let release = match recent(&state, kind) {
+            Some(release) => release,
+            None => {
+                let result = fetch_latest(kind).await;
+                let mut cache = crate::lock(&state.agent_updates);
+                let release = checked_result(cache.get(&kind), result, crate::update::unix_now());
+                cache.insert(kind, release.clone());
+                state.changes.notify_waiters();
+                release
+            }
+        };
+        if release.error.is_none() && update_available(Some(&current), &release.version) {
+            crate::agent_setup::auto_update(state, kind, workspace_id, &release.version).await;
+        }
+    });
 }
 
 // Keep a known release after a failed re-check, but never represent that
@@ -166,7 +237,7 @@ async fn fetch_latest(kind: AgentKind) -> anyhow::Result<String> {
                 &[],
             )
             .await?;
-            parse_claude_latest(&body)
+            parse_plain_version(&body)
         }
         AgentKind::Codex => {
             let body = curl(
@@ -188,10 +259,11 @@ async fn fetch_latest(kind: AgentKind) -> anyhow::Result<String> {
             .await?;
             parse_agy_manifest(&body)
         }
-        // The official registry carries the same release as the standalone CLI.
+        // Compare against the standalone installer's stable channel, even
+        // when the npm dist-tag advances independently.
         AgentKind::Grok => {
-            let body = curl("https://registry.npmjs.org/@xai-official/grok/latest", &[]).await?;
-            parse_npm_latest(&body)
+            let body = curl("https://x.ai/cli/stable", &[]).await?;
+            parse_plain_version(&body)
         }
         // Cursor publishes no version endpoint; its official installer pins
         // the current release inside its download URL.
@@ -347,9 +419,8 @@ fn checked_version(version: &str) -> anyhow::Result<String> {
     Ok(version.to_string())
 }
 
-/// `downloads.claude.ai/claude-code-releases/latest` — the version, as
-/// plain text (the same URL the install script reads).
-fn parse_claude_latest(body: &[u8]) -> anyhow::Result<String> {
+/// Claude's latest and Grok's stable channels return a plain version.
+fn parse_plain_version(body: &[u8]) -> anyhow::Result<String> {
     checked_version(std::str::from_utf8(body).context("non-utf8 version body")?)
 }
 
@@ -479,9 +550,9 @@ mod tests {
 
     #[test]
     fn parses_the_official_payload_shapes() {
-        assert_eq!(parse_claude_latest(b"2.1.207\n").unwrap(), "2.1.207");
-        assert!(parse_claude_latest(b"<html>proxy login</html>").is_err());
-        assert!(parse_claude_latest(b"../../etc/passwd").is_err());
+        assert_eq!(parse_plain_version(b"2.1.207\n").unwrap(), "2.1.207");
+        assert!(parse_plain_version(b"<html>proxy login</html>").is_err());
+        assert!(parse_plain_version(b"../../etc/passwd").is_err());
 
         let codex = br#"{"tag_name": "rust-v0.146.0", "html_url": "x"}"#;
         assert_eq!(parse_codex_release(codex).unwrap(), "0.146.0");

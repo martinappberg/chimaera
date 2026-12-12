@@ -205,7 +205,20 @@ which the free plans still have. Once available, the host's account-specific cat
   dialog with a short progress or result message. Host, paths, exit code, and installer output
   are available under Details. Installers
   run without a terminal or a session tab; opening or closing the dialog never starts an agent.
-- **How it's used.** Choose Install, Update, or Advanced → Reinstall, then start the operation
+- **Automatic updates.** After a new chat or agent terminal starts, the daemon checks for a
+  newer release of that managed agent in the background. The session starts on the installed
+  version. Sessions opened after the update use the new one. Opening a plain shell or
+  reconnecting does not start an update. Personal installations and explicit executable
+  overrides are left alone. To opt out, turn off **Automatically update managed agents**
+  in Settings → Agents. Turning off **Check for Updates** in Settings → Updates also stops
+  automatic agent updates.
+- **How it works.** `agent_updates::after_launch` shares the release cache with the periodic
+  checker and limits launch attempts to one per provider per daemon every six hours.
+  An unsuccessful check or an unknown version cannot trigger an install. Before installing,
+  `agent_setup::auto_update` checks ownership and version again under the shared install lock.
+  The installer checks the downloaded executable's version before activation. Settings → Agents
+  shows progress and results through the same setup operation as a manual update.
+- **Manual controls.** Choose Install, Update, or Advanced → Reinstall, then start the operation
   in the dialog. Keep working closes the dialog; View progress/result in Agents settings returns
   to it. Reopening from a stale launcher refreshes the catalog and recovers a completed background
   result rather than starting another install. The window remembers a pending operation across
@@ -254,9 +267,13 @@ which the free plans still have. Once available, the host's account-specific cat
   serializes installation, updates, and removal across workspace daemons. If preparing an
   install fails because storage is full or the user's quota is reached, the error names the
   affected installation folder and asks the user to free space or check the host's quota.
-  Updates automatically remove superseded packages, keeping the activated version and
-  packages leased by running agents. Cleanup runs before/after installation, after sessions
-  close, and after daemon startup restoration. Agent launches pin their executable to the
+  Cleanup keeps the active version and packages leased by running agents. An automatic update
+  also keeps the preceding managed package for recovery. Its link in the managed bin directory
+  is `.claude.previous` for Claude Code, `.codex.previous` for Codex, and so on. To use that
+  version, set the agent's executable path to the retained binary in Settings → Agents.
+  The next automatic update rotates the link. Cleanup runs around manual installs, after
+  sessions close, and after daemon startup restoration. Background updates defer cleanup so
+  its exclusive lock cannot interrupt another launch. Agent launches pin their executable to the
   protected package so a concurrent update cannot change it between detection and execution.
   Open plain terminals conservatively delay cleanup (they can launch an agent at any time).
   Older daemons on the same shared storage also delay cleanup until closed or upgraded.
@@ -287,6 +304,11 @@ which the free plans still have. Once available, the host's account-specific cat
   background probe run it with `AGY_CLI_DISABLE_AUTO_UPDATE=true` (`runtimes::AGY_NO_SELF_UPDATE`).
   Your own agy keeps its updater outside probes. An activation it already rewrote keeps every agy
   package until the next managed install or update restores the link (PROTOCOL.md Pass 61).
+
+- **Check the update flow.** Start a chat while a managed update downloads. Open an agent
+  terminal before it finishes. Both should keep their original binaries. After installation,
+  open another session and verify that it runs the new version. Repeat with automatic updates
+  disabled and verify that no installer starts.
 
 ## Sign in
 
@@ -1031,6 +1053,15 @@ _Captured 2026-07-16 (from the maintainer, in-session)._
 - **Core bet — do not change: never guess `update_available`.** The signal is honest or absent —
   an unparseable version (either side) must never claim an update. Everything else in this area is
   an addition, open to change if improved.
+
+### Automatic updates for managed agents
+_Captured 2026-12-11 from the maintainer in this session._
+
+- **Why.** “Like when I open claude code it auto updates right” and, on whether to cover
+  both launch paths, “terminal or chat ? i guess chat would be the same”.
+- **Agreed behavior (addition).** The maintainer agreed to default-on background updates for
+  managed agents when launching either a chat or an agent terminal. Keep running sessions on
+  their version, leave personal installs alone, and retain the previous package for recovery.
 
 ### Agent-first documents (the dialect, `check_document`, the issues chip) — _Intent pending_
 

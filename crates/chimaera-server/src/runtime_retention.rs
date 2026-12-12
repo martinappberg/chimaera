@@ -222,6 +222,18 @@ pub(crate) fn prune_locked(root: &Path, kind: AgentKind) -> anyhow::Result<()> {
     if kind == AgentKind::Antigravity && root.join("bin/agy-acp").exists() {
         keep.push(active_version(root, kind, "agy-acp")?);
     }
+    // A previous target survives ordinary pruning after an automatic update.
+    // Keep its entire package, including any standalone agy chat companions.
+    let mut protected = keep.clone();
+    for bin in [kind.as_str(), "agy-acp"] {
+        if bin == "agy-acp" && kind != AgentKind::Antigravity {
+            continue;
+        }
+        let previous = format!(".{bin}.previous");
+        if root.join("bin").join(&previous).exists() {
+            protected.push(active_version(root, kind, &previous)?);
+        }
+    }
     for entry in bounded_entries(&tree)? {
         let name = entry.file_name();
         let Some(version) = name.to_str().filter(|name| valid_version(name)) else {
@@ -229,7 +241,7 @@ pub(crate) fn prune_locked(root: &Path, kind: AgentKind) -> anyhow::Result<()> {
         };
         // Never follow a version-directory symlink or delete an unfamiliar
         // directory. Staging trees are owned exclusively by the installer.
-        if keep.iter().any(|current| current == version)
+        if protected.iter().any(|current| current == version)
             || !entry.file_type()?.is_dir()
             || !entry.path().join("bin").join(kind.as_str()).is_file()
         {
