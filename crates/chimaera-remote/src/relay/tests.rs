@@ -1431,10 +1431,11 @@ async fn a_terminal_moves_more_than_a_window_each_way() {
         .await
         .unwrap();
     screen.shows("n=40000").await;
-    // Out: more than a window printed at once arrives whole. BSD `wc` pads
-    // its count with spaces.
+    // Out: more than a window printed at once arrives whole. macOS PTYs
+    // can expand LF to CR CR LF under load. Disable output processing and
+    // write the exact CR LF payload so the test measures the relay alone.
     child
-        .write(b"stty echo; yes | head -n 150000 | tr -d '\\n' | wc -c | tr -d ' ' | sed 's/^/c=/'; yes y | head -n 120000; echo e$((9))nd\n")
+        .write(b"stty echo; yes | head -n 150000 | tr -d '\\n' | wc -c | tr -d ' ' | sed 's/^/c=/'; stty -opost; awk 'BEGIN { for (i=0; i<120000; i++) printf \"y\\r\\n\" }'; stty opost; echo e$((9))nd\n")
         .await
         .unwrap();
     screen.shows("e9nd").await;
@@ -1444,7 +1445,9 @@ async fn a_terminal_moves_more_than_a_window_each_way() {
         "{}",
         &shown[..shown.len().min(400)]
     );
-    assert!(shown.matches("y\r\n").count() >= 120_000);
+    let payload = "y\r\n".repeat(120_000);
+    assert!(payload.len() > WINDOW as usize);
+    assert!(shown.contains(&payload), "the relay changed the payload");
 }
 
 #[cfg(unix)]

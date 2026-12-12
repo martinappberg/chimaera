@@ -156,6 +156,21 @@ describe("update awareness", () => {
     expect(store.currentNotice(null)).toEqual({ kind: "app", version: "0.43.0", url: null });
   });
 
+  it("Keep working defers only this remote connection and never snoozes a release", async () => {
+    mocks.native = true;
+    const store = await load();
+    store.updateState.buildSkew = true;
+    store.updateState.appVersion = "0.43.0";
+    expect(store.currentNotice("scg")?.kind).toBe("daemon-remote");
+    store.updateState.remoteDeferred = true;
+    expect(store.currentNotice("scg")).toBeNull();
+    expect(store.currentNotice(null)?.kind).toBe("app");
+    expect(store.currentOffer("scg", true)?.kind).toBe("daemon-remote");
+    store.snoozeUpdate();
+    store.updateState.remoteDeferred = false;
+    expect(store.currentNotice("scg")?.kind).toBe("daemon-remote");
+  });
+
   it("a job window's stale daemon is offered a new job, never its tunnel key as a host", async () => {
     mocks.native = true;
     const store = await load();

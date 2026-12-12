@@ -1273,6 +1273,7 @@ async fn a_job_that_may_keep_something_leaves_it_running_only_after_a_clean_exit
     assert!(running(pid), "a clean exit leaves what it kept");
     let jobs = &state.plugin_platform.jobs;
     assert_eq!(jobs.kept_count(PID), 1);
+    assert!(jobs.blocks_update());
     // Switched off in a workspace: what it kept stays (a connection the
     // user opened outlives a view).
     crate::plugins::jobs::cancel_where(&state, PID, Some(&ws));

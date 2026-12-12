@@ -125,7 +125,7 @@
         version,
         verdict: `${a.available} available`,
         tone: "new",
-        sub: "updates the app, then its local daemon — windows, tabs and sessions come back",
+        sub: "Windows and supported chats reopen. Local shells restart and interactive Slurm allocations can end. Idle remotes update on reconnect.",
         // The shell installs app updates only from a window on this machine.
         action: isRemoteHost() ? undefined : { label: "update now", run: beginUpdate },
         link: notes?.version === a.available ? { label: "release notes", url: notes.url } : undefined,

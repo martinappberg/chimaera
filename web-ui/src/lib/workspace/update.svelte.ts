@@ -90,6 +90,8 @@ export const updateState = $state({
   app: null as AppUpdateStatus | null,
   /** This window's daemon build differs from the app build (native). */
   buildSkew: false,
+  /** Keep working lasts for this connection, independent of release snoozes. */
+  remoteDeferred: false,
   /** The ssh scope this window reaches its daemon through (null = local);
    *  set once by App, read by the Settings panel's update actions. */
   scope: null as string | null,
@@ -282,9 +284,14 @@ export function currentOffer(
 ): UpdateOffer | null {
   // Touch the dismissal marker so runes re-derive after snooze/skip.
   void updateState.dismissedAt;
+  const native = isNativeShell();
+  // A remote cannot install the desktop app. Its own update gets the
+  // decision here, even if the app release was snoozed on this origin.
+  if (native && hostAlias !== null && job === null && updateState.buildSkew) {
+    return !asked && updateState.remoteDeferred ? null : { kind: "daemon-remote", alias: hostAlias };
+  }
   if (!asked && Date.now() < snoozedUntil()) return null;
 
-  const native = isNativeShell();
   if (native && updateState.appVersion !== null) {
     if (!asked && updateState.appVersion === skipped()) return null;
     // Release notes only when the daemon's release IS this version.

@@ -1,4 +1,6 @@
 /target
+# setup-zig populates this before the Linux daemon's build ID is computed.
+/.zig-cache/
 node_modules/
 web-ui/dist/
 # The daemon tests' plugin layout (scripts/build-plugins.sh: the fixture and
