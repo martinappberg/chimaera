@@ -61,6 +61,7 @@ A chat session's truth spans several `AppState` locks; keep them coherent ([→]
   sessions. Keep the normal roster intact. An unavailable probe or a conflict (409: a plugin job, an agent
   install or update, a sign-in in progress) defers the remote restart. Include command watchers even after the shell has returned to a prompt.
   Use a separate `ps -o` for each column in both Unix process checks. On older procps a comma after `=` can silently turn the remaining fields into a header.
+  Only Linux shell children can qualify for the independent job exception. Check group membership, descendants, ignored hangups and open descriptors. Unknowns and agent children still block.
 
 - **Windows is a native host.** Its conventions (spawn through `proc::command`, trees through `proc::spawn_tree`, `wire_path`, `home_dir`, `may_touch`, `cfg(unix)` with a real Windows arm) are in the rule [windows.md](../../.claude/rules/windows.md). Where the job is containment (a plugin job's limits, a prelude capture), `TreePolicy::contain` starts the child suspended and resumes it once adopted and limited ([native app](../../docs/features/native-app.md#windows)).
 - Check `agents::chimaera_mcp_enabled` on launch or respawn before adding Chimaera’s MCP connection and permission rules. The host setting is per provider. **Automatic** also skips the connection when the host has Claude Code’s exclusive `managed-mcp.json`. Claude launch files come from `agents::write_claude_launch_files`.

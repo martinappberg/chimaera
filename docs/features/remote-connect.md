@@ -29,7 +29,7 @@ future jobs without restarting running jobs.
 
 For a different daemon build, the app checks for work before deployment and again before
 stopping the daemon. An integrated shell at a prompt can restart if it owns the foreground
-and has no detected jobs. Restorable chats can restart between turns if the sleep checks
+and has no jobs that depend on it. Restorable chats can restart between turns if the sleep checks
 pass and no child processes are detected. Active or scheduled work, plugin jobs, an agent
 install or update in progress (a launch's background update included), a sign-in in progress,
 agent terminals and uncertain results defer the restart. An older daemon that ignores the probe
@@ -37,6 +37,15 @@ option counts all live sessions.
 
 On Unix the probe checks process parents and groups, including on cluster login nodes
 with older versions of `ps`. An incomplete process list defers the update.
+
+On Linux, a single-process background job such as `nohup sleep 300 &` can keep running
+through a restart. It must be a direct child of a ready shell, lead a separate process
+group, ignore hangups and have only regular files or `/dev/null` open, including all
+three standard streams. The daemon checks the process itself, regardless of its command
+name. Pipelines, stopped jobs, agent children and uncertain results still defer the update.
+It also defers if it would need to inspect more than 16 jobs or 32 descriptors per job.
+The fresh shell has no job-control history for a surviving process. An application can
+still depend on other services or the lifetime of a cluster allocation.
 
 While connected, the desktop app checks a deferred update every 30 seconds through the
 tunnel. It waits for saved edits and an idle host, then retries without forcing a restart.

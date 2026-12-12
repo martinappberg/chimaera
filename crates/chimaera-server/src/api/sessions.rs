@@ -50,6 +50,8 @@ async fn idle_for_update(state: &Arc<AppState>, rows: &[serde_json::Value]) -> b
         return false;
     }
     let mut roots = std::collections::HashSet::new();
+    #[cfg(unix)]
+    let mut shells = std::collections::HashSet::new();
     for row in rows {
         if row["alive"] == false {
             continue;
@@ -78,6 +80,8 @@ async fn idle_for_update(state: &Arc<AppState>, rows: &[serde_json::Value]) -> b
             if state.sessions.foreground_pid(id) != i32::try_from(pid).ok() {
                 return false;
             }
+            #[cfg(unix)]
+            shells.insert(pid);
             roots.insert(pid);
         } else {
             return false;
@@ -87,22 +91,34 @@ async fn idle_for_update(state: &Arc<AppState>, rows: &[serde_json::Value]) -> b
         return true;
     }
     // A command may already have returned after starting a watcher. Check
-    // both children and process groups, including reparented nohup jobs.
+    // both children and process groups, including reparented jobs.
     #[cfg(unix)]
     {
         // procps-ng 3.3.10 treats everything after the first '=' as a
         // header in a single -o list, silently printing only the PID.
         let args = ["-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid="].map(String::from);
         if let Some(table) = crate::compute::run_capped("/bin/ps", &args).await {
-            return roots_are_alone(&table, &roots);
+            return tokio::task::spawn_blocking(move || {
+                can_restart_roots(&table, &roots, |pid, parent| {
+                    shells.contains(&parent) && independent_job(pid, parent)
+                })
+            })
+            .await
+            .unwrap_or(false);
         }
     }
     false
 }
 
 #[cfg(any(unix, test))]
-fn roots_are_alone(table: &str, roots: &std::collections::HashSet<u32>) -> bool {
+fn can_restart_roots(
+    table: &str,
+    roots: &std::collections::HashSet<u32>,
+    independent: impl Fn(u32, u32) -> bool,
+) -> bool {
     let mut seen = std::collections::HashSet::new();
+    let mut jobs = Vec::new();
+    let mut parents_and_groups = std::collections::HashSet::new();
     for line in table.lines() {
         let mut fields = line.split_whitespace().map(str::parse::<u32>);
         let (Some(Ok(pid)), Some(Ok(parent)), Some(Ok(group))) =
@@ -110,26 +126,151 @@ fn roots_are_alone(table: &str, roots: &std::collections::HashSet<u32>) -> bool 
         else {
             return false;
         };
-        if roots.contains(&parent) || (pid != group && roots.contains(&group)) {
+        if fields.next().is_some() || (pid != group && roots.contains(&group)) {
             return false;
+        }
+        parents_and_groups.insert(parent);
+        if group != pid {
+            parents_and_groups.insert(group);
+        }
+        if roots.contains(&parent) {
+            // Only consider a single process in its own group. A pipeline
+            // or worker tree needs the user's decision. Bound /proc work.
+            if pid != group || jobs.len() >= 16 {
+                return false;
+            }
+            jobs.push((pid, parent));
         }
         if roots.contains(&pid) {
             seen.insert(pid);
         }
     }
     seen == *roots
+        && jobs
+            .into_iter()
+            .all(|(pid, parent)| !parents_and_groups.contains(&pid) && independent(pid, parent))
+}
+
+// The shell has already returned to its prompt. GNU nohup typically execs
+// the job, so its name says nothing about whether it still needs the PTY.
+#[cfg(target_os = "linux")]
+fn independent_job(pid: u32, parent: u32) -> bool {
+    use std::fs;
+    use std::path::Path;
+
+    fn probe(pid: u32, parent: u32) -> Option<bool> {
+        let dir = std::path::PathBuf::from(format!("/proc/{pid}"));
+        let status = fs::read_to_string(dir.join("status")).ok()?;
+        let field = |name: &str| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix(name))
+                .map(str::trim)
+        };
+        // SIGHUP is bit zero of SigIgn. A stopped job may need interactive
+        // input later, even when its standard streams currently look safe.
+        if field("PPid:")?.parse::<u32>().ok()? != parent
+            || u64::from_str_radix(field("SigIgn:")?, 16).ok()? & 1 == 0
+            || !matches!(field("State:")?.bytes().next()?, b'R' | b'S')
+        {
+            return Some(false);
+        }
+        let mut stdio = [false; 3];
+        for (i, fd) in fs::read_dir(dir.join("fd")).ok()?.enumerate() {
+            if i >= 32 {
+                return None;
+            }
+            let fd = fd.ok()?;
+            let n = fd.file_name().to_str()?.parse::<usize>().ok()?;
+            // Check every descriptor, including saved copies of a terminal.
+            // Pipes and sockets can depend on the shell or another process.
+            if fs::read_link(fd.path()).ok()? != Path::new("/dev/null")
+                && !fs::metadata(fd.path()).ok()?.is_file()
+            {
+                return Some(false);
+            }
+            if let Some(open) = stdio.get_mut(n) {
+                *open = true;
+            }
+        }
+        Some(stdio == [true; 3])
+    }
+
+    probe(pid, parent).unwrap_or(false)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn independent_job(_pid: u32, _parent: u32) -> bool {
+    false
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn a_linux_job_needs_both_hangup_protection_and_independent_io() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let parent = std::process::id();
+    for (script, output, expected) in [
+        ("trap '' HUP; exec sleep 15", Stdio::null(), true),
+        ("trap '' HUP; exec sleep 15", Stdio::piped(), false),
+        ("trap - HUP; exec sleep 15", Stdio::null(), false),
+    ] {
+        let mut child = chimaera_core::proc::command("/bin/sh")
+            .args(["-c", script])
+            .stdin(Stdio::null())
+            .stdout(output)
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let comm = format!("/proc/{pid}/comm");
+        let ready = loop {
+            if std::fs::read_to_string(&comm).is_ok_and(|s| s.trim() == "sleep") {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let actual = independent_job(pid, parent);
+        let wrong_parent = independent_job(pid, 0);
+        let _ = child.kill();
+        child.wait().unwrap();
+        assert!(ready);
+        assert!(!wrong_parent);
+        assert_eq!(actual, expected, "{script}");
+    }
 }
 
 #[test]
 fn a_prompt_is_not_proof_that_its_jobs_finished() {
     let roots = std::collections::HashSet::from([8, 12]);
+    let roots_are_alone = |table: &str| can_restart_roots(table, &roots, |_, _| false);
     let idle = "8 1 8\n12 1 12\n";
-    assert!(roots_are_alone(idle, &roots));
+    assert!(roots_are_alone(idle));
     for other in ["13 8 13", "14 1 12", "bad row"] {
-        assert!(!roots_are_alone(&format!("{idle}{other}"), &roots));
+        assert!(!roots_are_alone(&format!("{idle}{other}")));
     }
-    assert!(!roots_are_alone("8 1 8", &roots));
-    assert!(!roots_are_alone("8\n12\n", &roots));
+    assert!(!roots_are_alone("8 1 8"));
+    assert!(!roots_are_alone("8\n12\n"));
+    let allowed = |extra: &str| {
+        can_restart_roots(&format!("{idle}{extra}"), &roots, |pid, parent| {
+            (pid, parent) == (13, 8)
+        })
+    };
+    assert!(allowed("13 8 13"));
+    for jobs in [
+        "13 8 8",
+        "13 12 13",
+        "13 8 13\n14 8 14",
+        "14 13 14\n13 8 13",
+        "13 8 13\n14 1 13",
+    ] {
+        assert!(!allowed(jobs));
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
