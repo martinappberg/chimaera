@@ -22,6 +22,10 @@ A plugin can ship its own HTML and JavaScript page for a drawing area that an ex
 
 ## A plugin's own page
 
+While a native plugin page is visible, `WebNode` can provide its snapshot on demand
+for [kai](assistant.md#talk-to-kai) to answer a question about the focused view.
+Sandboxed frames embedded in a panel are excluded.
+
 - **What & when.** A plugin draws a drawing area with a JavaScript library, inside its own `ui/1` screen. The page fills its slot with no head or frame of the host's: its tab or screen names it, and its `label` is its accessible name. The screen's other nodes stay core's.
 - **How it's used.**
   1. A 0.3 plugin declares `[web] pages`, `libraries` and `network`, and returns its bundle from `web_bundle()`.

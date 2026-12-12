@@ -145,7 +145,8 @@
       const inCard = root !== null && root.contains(document.activeElement);
       // Its own answer is never its subject.
       const own = root !== null && root.contains(document.getSelection()?.anchorNode ?? null);
-      if (own) return;
+      // Drawing a region need not move the DOM caret out of the card.
+      if (own && (sel === null || sel.kind === "chat")) return;
       if (sel !== null) {
         handed = false;
         unreferenced = false;
@@ -162,19 +163,23 @@
    *  selection ending does not drop it. */
   let handed = false;
   /** What the window shows now (the app's layout is reactive state). */
-  const now = $derived(assistantSnapshot());
+  const now = $derived.by(() => {
+    // The provider reads this store imperatively for socket requests.
+    void $activeSelection;
+    return assistantSnapshot();
+  });
   /** A question's context: the window as it is, with the held selection. */
   function context(): AssistantSnapshot {
     const fresh = assistantSnapshot();
     if (unreferenced) return { ctx: { ...fresh.ctx, selection: null }, image: null, label: fresh.label };
-    if (fresh.ctx.selection !== null || snap.ctx.selection === null) return fresh;
+    if (fresh.ctx.selection !== null || snap.ctx.selection === null || snap.region) return fresh;
     return { ctx: { ...fresh.ctx, selection: snap.ctx.selection }, image: snap.image, label: snap.label };
   }
   /** The user took the reference out of the field: it stays out until
    *  something else is selected. */
   let unreferenced = $state(false);
   /** What the next question is about, shown as a tag in the field. */
-  const referenced = $derived(unreferenced ? null : (snap.ctx.selection ?? now.ctx.selection));
+  const referenced = $derived(unreferenced ? null : (snap.region ? now.ctx.selection : snap.ctx.selection ?? now.ctx.selection));
   const refLabel = $derived.by(() => {
     if (referenced === null) return "";
     const text = referenced.text.replace(/\s+/g, " ").trim();
@@ -182,7 +187,7 @@
     return text.length > 44 ? `${text.slice(0, 43)}…` : text;
   });
   /** With no selection, the view the question will be read against. */
-  const seeing = $derived(now.label.replace(/ · selection$/, ""));
+  const seeing = $derived(unreferenced && now.ctx.selection ? "" : now.label.replace(/ · selection$/, ""));
   function unreference(): void {
     unreferenced = true;
     handed = false;
@@ -491,13 +496,12 @@
   const canTalk = voiceAvailable(() => wsId, () => agents.includes("codex") && (cfg === null || shownAgent === "codex"));
   const call = $derived(assistantUi.voice);
   $effect(() => {
+    assistantUi.cardContext = context;
+    return () => { assistantUi.cardContext = undefined; };
+  });
+  $effect(() => {
     const active = call;
-    if (!active) return;
-    active.context = context;
-    return () => {
-      active.draft = draft;
-      active.context = assistantSnapshot;
-    };
+    if (active) return () => { active.draft = draft; };
   });
   $effect(() => {
     if (assistantUi.voiceError) {

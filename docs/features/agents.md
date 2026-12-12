@@ -47,6 +47,10 @@ If the CLI is older or its version is unknown, the list starts with GPT-6.2 Sol.
 The first live catalog replaces the entire list with the models available to the account.
 The list order does not override a saved choice or the CLI's configured default.
 
+For visual questions, [kai](assistant.md#talk-to-kai) can ask for a still of the focused
+preview through `workspace_status(include_view=true)` while open. To share a selection
+with an ordinary agent, use [Reference in agent](files-and-previews.md).
+
 ## Launching an agent
 
 - **What & when.** Start a coding agent in the focused pane, as a TUI or a chat session.

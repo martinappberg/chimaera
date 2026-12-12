@@ -151,7 +151,7 @@ export class VoiceCall extends VoiceCaptions {
   get thinking(): boolean { return !this.paused && this.activity.phase === "waiting"; }
   sessionId = $state<string | null>(null);
   compact = $state(true);
-  context = assistantSnapshot;
+  private pauseVersion = 0;
 
   private ended = false;
   private peer?: RTCPeerConnection;
@@ -250,7 +250,7 @@ export class VoiceCall extends VoiceCaptions {
         const current = get(activeSelection);
         if (!fresh && current === selection) return;
         selection = current;
-        const next = voiceContext(this.context().ctx);
+        const next = voiceContext(currentView().ctx);
         if (next === last) return;
         if (this.socket?.readyState !== WebSocket.OPEN) return this.end("Voice connection lost.");
         this.socket.send(next);
@@ -261,7 +261,7 @@ export class VoiceCall extends VoiceCaptions {
       const ws = this.socket = kaiSocket(this.workspace, id);
       ws.onopen = () => {
         if (this.ended) return;
-        last = this.paused ? "" : voiceContext(this.context().ctx);
+        last = this.paused ? "" : voiceContext(currentView().ctx);
         ws.send(JSON.stringify({ type: "auth", token: getToken() ?? "" }));
         ws.send(JSON.stringify({ sdp: peer.localDescription?.sdp, context: INTRO + last, view: true }));
       };
@@ -272,7 +272,8 @@ export class VoiceCall extends VoiceCaptions {
         if (!frame) return this.end("Invalid Codex voice response.");
         if ("error" in frame) return this.end(frame.error);
         if ("request" in frame) {
-          void replyView(ws, frame, this.context, () => this.paused || this.muted || this.ended || !assistantUi.open);
+          const version = this.pauseVersion;
+          void replyView(ws, frame, () => version !== this.pauseVersion || this.paused || this.muted || this.ended || !assistantUi.open);
           return;
         }
         void peer.setRemoteDescription({ type: "answer", sdp: frame.sdp })
@@ -285,6 +286,7 @@ export class VoiceCall extends VoiceCaptions {
   }
 
   private releaseMic(): void {
+    this.pauseVersion++;
     this.inputMeter?.disconnect();
     this.inputMeter = undefined;
     for (const track of this.mic?.getTracks() ?? []) {
@@ -372,12 +374,21 @@ function kaiSocket(workspace: string, id: string) {
   return new WebSocket(`${scheme}://${location.host}/ws/kai-voice/${encodeURIComponent(workspace)}/${encodeURIComponent(id)}`);
 }
 
-async function replyView(ws: WebSocket, frame: ViewRequest, snapshot: typeof assistantSnapshot, blocked: () => boolean) {
+function currentView() {
+  return assistantUi.cardContext?.() ?? assistantSnapshot();
+}
+
+async function replyView(ws: WebSocket, frame: ViewRequest, blocked: () => boolean) {
   const unavailable = { context: "Window unavailable.", jpeg: null };
-  const view = blocked() ? unavailable : await voiceView(snapshot(), frame.include_view);
+  const selection = get(activeSelection);
+  const before = blocked() ? null : currentView();
+  const view = before ? await voiceView(before, frame.include_view) : unavailable;
   if (ws.readyState !== WebSocket.OPEN) return;
-  const reply = { request: frame.request, ...(blocked() ? unavailable : view) };
-  ws.send(new TextEncoder().encode(JSON.stringify(reply)));
+  // A slow render can cross a tab switch or a user removing a reference.
+  const after = blocked() ? null : currentView();
+  const valid = before && after && before.ctx.focused === after.ctx.focused &&
+    selection === get(activeSelection) && before.ctx.selection?.where === after.ctx.selection?.where;
+  ws.send(new TextEncoder().encode(JSON.stringify({ request: frame.request, ...(valid ? view : unavailable) })));
 }
 
 /** No mic, WebRTC or voice capability check for typed Kai. Only the
@@ -403,7 +414,7 @@ export function textViews(workspace: string, id: string) {
       if (ws !== socket) return;
       let frame;
       try { frame = decodeVoiceFrame(JSON.parse(data)); } catch { return; }
-      if (frame && "request" in frame) void replyView(ws, frame, assistantSnapshot, blocked);
+      if (frame && "request" in frame) void replyView(ws, frame, blocked);
     };
     ws.onclose = () => {
       if (socket !== ws) return;

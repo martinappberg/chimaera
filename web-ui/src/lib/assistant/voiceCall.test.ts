@@ -108,6 +108,7 @@ describe("kai voice lifetime", () => {
     setAssistantOpen(false);
     assistantUi.available = false;
     assistantUi.voiceError = null;
+    assistantUi.cardContext = undefined;
     vi.unstubAllGlobals();
   });
 
@@ -150,11 +151,22 @@ describe("kai voice lifetime", () => {
     socket.onopen?.();
     expect(socket.send).toHaveBeenLastCalledWith(JSON.stringify("view"));
     const request = { data: JSON.stringify({ type: "view", request: 4, include_view: true }) };
+    let focusedFile = "secret.png";
+    assistantUi.cardContext = () => ({
+      ctx: { focused: focusedFile, selection: null, open: [], agents: [] }, label: focusedFile, image: null,
+    });
+    socket.onmessage?.(request);
+    focusedFile = "report.md";
+    await Promise.resolve();
+    const latest = () => JSON.parse(new TextDecoder().decode(socket.send.mock.calls.at(-1)![0]));
+    expect(latest()).toEqual({ request: 4, context: "Window unavailable.", jpeg: null });
+    socket.onmessage?.(request);
+    await Promise.resolve();
+    expect(latest().context).toContain("report.md");
     socket.onmessage?.(request);
     focused = false;
     await Promise.resolve();
-    const reply = JSON.parse(new TextDecoder().decode(socket.send.mock.calls.at(-1)![0]));
-    expect(reply).toEqual({ request: 4, context: "Window unavailable.", jpeg: null });
+    expect(latest()).toEqual({ request: 4, context: "Window unavailable.", jpeg: null });
     window.dispatchEvent(new Event("blur"));
     expect(socket.close).toHaveBeenCalledOnce();
     focused = true;

@@ -1,6 +1,5 @@
 import type { AssistantSnapshot } from "./assistantState.svelte";
 import { composeContext, type AssistantContext } from "./context";
-
 import { captureVisual, focusedVisual } from "../shared/visualView";
 
 function surface(width: number, height: number) {
@@ -45,13 +44,13 @@ export function viewText(ctx: AssistantContext, attached = false): string {
 export async function voiceView(snapshot: AssistantSnapshot, include: boolean) {
   let jpeg: string | null = null;
   const target = focusedVisual();
-  const marked = !!target?.mark && !!snapshot.ctx.selection;
+  const marked = !!target?.mark && !!snapshot.region && !!snapshot.ctx.selection;
   let overview = false;
   try {
     // Prefer native crop resolution for a selection. A view request includes
     // the surroundings, with the marked region outlined in the same still.
     let canvas = target && (include || (marked && !snapshot.image)) &&
-      (!snapshot.image || marked) ? await captureVisual(target) : null;
+      (!snapshot.image || marked) ? await captureVisual(marked ? target : { ...target, mark: null }) : null;
     if (canvas && focusedVisual()?.node !== target?.node) canvas = null;
     overview = !!canvas;
     if (!canvas && snapshot.image) canvas = await crop(snapshot.image);
@@ -72,7 +71,6 @@ export async function voiceView(snapshot: AssistantSnapshot, include: boolean) {
   if (!jpeg && (snapshot.image || include || marked)) context += "\nPreview unavailable.";
   return { context, jpeg };
 }
-
 
 export function withVisualLabel(ctx: AssistantContext, label: string | undefined): AssistantContext {
   if (!label || !ctx.focused) return ctx;

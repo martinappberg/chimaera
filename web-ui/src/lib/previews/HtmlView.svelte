@@ -493,6 +493,7 @@
     // Without the scroll offsets the box can't be placed in the document:
     // the text and pixels still go.
     if (under !== null) sel.fragment = pageFragment(p, under.scrollX, under.scrollY);
+    sel.preview = stageEl;
     if (crop !== null) sel.crop = crop;
     publish(sel, "area");
     pickReady = true;

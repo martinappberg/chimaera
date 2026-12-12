@@ -1365,6 +1365,7 @@
       fragment: `page=${p.page}&${xywhFragment(p)}`,
       label,
     };
+    sel.preview = scroller;
     if (crop !== null) sel.crop = crop;
     publish(sel, "area");
     chipLabel = label;

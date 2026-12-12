@@ -33,6 +33,8 @@ export interface AssistantSnapshot {
   ctx: AssistantContext;
   /** The selected region's pixels (an image or PDF region), if any. */
   image: Blob | null;
+  /** A live region is valid only while the originating preview is focused. */
+  region?: boolean;
   /** A few words for the card's faint line ("paper.pdf · selection"). */
   label: string;
   /** The focused view's kind, for the mark beside that line. */
@@ -104,6 +106,8 @@ class AssistantUi {
   /** Never persisted. Both presentations share this window's audio connection. */
   voice = $state.raw<VoiceCall | null>(null);
   voiceError = $state<string | null>(null);
+  /** The floating card can hold a quote or explicitly remove a selection. */
+  cardContext?: () => AssistantSnapshot;
   get offerSelection(): boolean { return this.available && !(this.open && this.voice); }
   attached = $state(readFlag(() => localStorage, ATTACHED_KEY));
   /** Null: the card hangs under its corner glyph. */

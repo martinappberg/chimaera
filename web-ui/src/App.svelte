@@ -1451,9 +1451,8 @@
     }
     const root = workspace?.root;
     const active = get(activeSelection);
-    // Kept-alive previews can retain their boxes after a tab switch.
-    const sel = active?.kind === "file" && (active.crop || active.capture) &&
-      focusedTab?.surface === "file" && active.path !== focusedTab.path ? null : active;
+    const sel = active?.kind === "file" && active.preview !== undefined &&
+      !active.preview?.closest(".pane.focused .layer.active") ? null : active;
     let selection: AssistantSnapshot["ctx"]["selection"] = null;
     let image: Blob | null = null;
     if (sel !== null) {
@@ -1512,7 +1511,7 @@
       `${agentSessions.filter(isBusy).length} busy`, `${agentSessions.filter(needsAttention).length} need attention`,
       `${shellSessions.filter(isBusy).length}/${shellSessions.length} terminals busy`,
     ].join(" · ");
-    return { ctx: { workspace: overview, recent, focused, open, selection, agents }, image, label, focus };
+    return { ctx: { workspace: overview, recent, focused, open, selection, agents }, image, label, focus, region: sel?.kind === "file" && !!sel.preview };
   }
   $effect(() => {
     setAssistantContextProvider(assistantSnapshot);

@@ -298,6 +298,7 @@
       fragment: xywhFragment(p),
       label: `region ${p.w}×${p.h}`,
     };
+    sel.preview = viewport;
     if (crop !== null) sel.crop = crop;
     published = sel;
     setSelection(selOwner, sel);

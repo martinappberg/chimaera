@@ -1536,6 +1536,7 @@
       pick = p;
     }
     const sel = areaReference(path, current + 1, itemsOf(current), p);
+    sel.preview = boxEl;
     sel.capture = visualReference(boxEl, true);
     published = sel;
     pickLabel = sel.label ?? "area";
