@@ -3594,16 +3594,27 @@ async fn a_sleeping_chat_stays_open_wakes_on_a_message_and_closes() {
         lock(&state.agents).get_mut(&id).expect("record").state = to;
     };
     set_state(crate::agent_state::AgentState::NeedsPermission);
+    let probe = "/api/v1/sessions?for_update=true";
+    let (status, blocked) = request(&state, Method::GET, probe, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(blocked[0]["id"], id);
     assert_eq!(
         chat::sleep::sleep(&state, &id).await,
         Err("it is waiting for an answer".to_string())
     );
     set_state(crate::agent_state::AgentState::Running);
+    let (_, blocked) = request(&state, Method::GET, probe, None).await;
+    assert_eq!(blocked[0]["id"], id);
     assert_eq!(
         chat::sleep::sleep(&state, &id).await,
         Err("it is working".to_string())
     );
     set_state(crate::agent_state::AgentState::Finished);
+    #[cfg(unix)]
+    {
+        let (_, idle) = request(&state, Method::GET, probe, None).await;
+        assert_eq!(idle, serde_json::json!([]));
+    }
     assert!(state.chat.get(&id).is_some_and(|c| c.has_process()));
 
     let sleep_path = format!("/api/v1/sessions/{id}/sleep");
@@ -3613,6 +3624,8 @@ async fn a_sleeping_chat_stays_open_wakes_on_a_message_and_closes() {
     settle("the sleep", Box::new(move || s.chat.is_asleep(&i))).await;
     let info = state.chat.get(&id).expect("still a chat");
     assert!(info.alive && info.asleep);
+    let (_, idle) = request(&state, Method::GET, probe, None).await;
+    assert_eq!(idle, serde_json::json!([]));
     assert!(lock(&state.agents).contains_key(&id), "its identity stays");
     assert!(lock(&state.chat_recipes).contains_key(&id));
     // Nothing runs from the agent's package while it sleeps: the spawn's

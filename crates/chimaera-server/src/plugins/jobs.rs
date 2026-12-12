@@ -420,6 +420,14 @@ fn kept_alive<'a>(
 }
 
 impl Jobs {
+    pub(crate) fn blocks_update(&self) -> bool {
+        let inner = crate::lock(&self.inner);
+        !inner.live.is_empty()
+            || !inner.waiting.is_empty()
+            || !inner.setups.is_empty()
+            || inner.kept.values().flatten().any(|tree| tree.alive())
+    }
+
     /// Tests only: every login-environment capture first waits `delay` (a
     /// slow login shell, as module loads make one on a cluster).
     #[cfg(all(test, unix))]

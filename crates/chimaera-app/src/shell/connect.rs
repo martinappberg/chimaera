@@ -671,7 +671,98 @@ async fn run_flight(
         return Err(CANCELLED.to_string());
     }
     reopen_windows(app, alias, port, &token);
+    if !update_daemon && host_state.outdated && host_state.live_sessions != Some(0) {
+        wait_for_idle(app.clone(), alias.to_string(), port, token);
+    }
     Ok(host_state)
+}
+
+/// Only a deferred update polls, over its existing tunnel. No SSH login
+/// for the probe. A disconnect, replacement or quit ends the watch.
+fn wait_for_idle(app: AppHandle, alias: String, port: u16, token: String) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            let Some(state) = app.try_state::<Shell>() else {
+                return;
+            };
+            let current = || async {
+                !state.quitting.load(std::sync::atomic::Ordering::Relaxed)
+                    && state.tunnels.lock().await.get(&alias).is_some_and(|t| {
+                        t.outdated && t.local_port == port && t.manifest.token == token
+                    })
+            };
+            if !current().await {
+                return;
+            }
+            if lock(&state.unhealthy_tunnels).contains(&alias)
+                || super::unsaved::windows_with_unsaved(&app) > 0
+                || !crate::daemon::remote_idle(port, &token).await
+            {
+                continue;
+            }
+            let Ok((tx, cancel)) = claim_connect_flight(&state.connecting, &FLIGHT_CANCELS, &alias)
+            else {
+                continue;
+            };
+            let refresh = async {
+                if !current().await {
+                    return Ok(false);
+                }
+                let entry = host_entry(&alias).await;
+                // Never force. Connect checks for work again before upload
+                // and before stop. Keep the old forward until the new one
+                // works so a failed download still leaves a usable window.
+                let fresh = run_connect(&app, &alias, &entry, None, false)
+                    .await
+                    .map_err(|e| format!("{e:#}"))?;
+                let retry = fresh.outdated && fresh.live_sessions != Some(0);
+                if fresh.outdated
+                    && fresh.manifest.pid
+                        == state
+                            .tunnels
+                            .lock()
+                            .await
+                            .get(&alias)
+                            .map_or(0, |t| t.manifest.pid)
+                {
+                    fresh.close().await;
+                } else {
+                    authorize_scope_origin(&app, Some(&alias), fresh.local_port)
+                        .map_err(|e| e.to_string())?;
+                    let old = {
+                        let mut tunnels = state.tunnels.lock().await;
+                        if is_cancelled(&cancel) {
+                            return Err(CANCELLED.to_string());
+                        }
+                        tunnels.insert(alias.clone(), fresh)
+                    };
+                    if let Some(old) = old {
+                        old.close().await;
+                    }
+                }
+                Ok(retry)
+            };
+            let result = cancellable(&cancel, refresh).await;
+            finish_flight(
+                &state.connecting,
+                &FLIGHT_CANCELS,
+                &alias,
+                &tx,
+                &cancel,
+                &result,
+            );
+            if let Err(e) = &result {
+                tracing::warn!("idle update of {alias} deferred: {e}");
+            }
+            if !is_cancelled(&cancel) {
+                publish_connected_state(&app, &state, &alias).await;
+            }
+            if !matches!(result, Ok(true)) {
+                return;
+            }
+        }
+    });
 }
 
 /// Open every persisted window record for `alias` without a live window
@@ -810,6 +901,13 @@ async fn landed_on_cluster(
             node: None,
         },
     );
+    // Refresh the executable for future jobs without touching any running
+    // allocation. A failed refresh stays retryable by the picker/job start.
+    if entry.cluster_setup_complete && found.scheduler == chimaera_core::slurm::Scheduler::Slurm {
+        if let Err(error) = super::cluster::ensure_binary(app, alias, true).await {
+            tracing::warn!("could not refresh the cluster binary on {alias}: {error}");
+        }
+    }
     state_for(&entry, "cluster", None).with_cluster(&entry, Some(&info))
 }
 

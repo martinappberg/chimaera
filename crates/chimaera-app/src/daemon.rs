@@ -228,10 +228,19 @@ fn health_ok(port: u16, token: &str) -> bool {
 /// token, no ssh). `None` = could not determine; callers treat that as
 /// busy, never as zero.
 pub(crate) async fn live_session_count(port: u16, token: &str) -> Option<usize> {
+    session_count(port, token, "").await
+}
+
+/// Ask through the existing tunnel. Older servers return the full roster.
+pub(crate) async fn remote_idle(port: u16, token: &str) -> bool {
+    session_count(port, token, "?for_update=true").await == Some(0)
+}
+
+async fn session_count(port: u16, token: &str, query: &'static str) -> Option<usize> {
     let token = token.to_string();
     tokio::task::spawn_blocking(move || {
         let mut response = crate::http::agent()
-            .get(&format!("http://127.0.0.1:{port}/api/v1/sessions"))
+            .get(&format!("http://127.0.0.1:{port}/api/v1/sessions{query}"))
             .header("Authorization", &format!("Bearer {token}"))
             .config()
             .timeout_global(Some(Duration::from_secs(5)))

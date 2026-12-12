@@ -800,7 +800,11 @@ impl ClusterBinary {
     }
 }
 
-async fn ensure_binary(app: &AppHandle, alias: &str, recheck: bool) -> Result<(), String> {
+pub(super) async fn ensure_binary(
+    app: &AppHandle,
+    alias: &str,
+    recheck: bool,
+) -> Result<(), String> {
     let shell = app.state::<Shell>();
     let binary = lock(&shell.clusters)
         .entry(alias.to_string())

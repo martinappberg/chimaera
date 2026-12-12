@@ -1226,7 +1226,11 @@ pub(crate) fn daemon_window_open(app: &AppHandle, label: &str) -> bool {
 /// set or the home window, and start the monitors. Re-entrant: an
 /// already-managed Shell keeps its state (monitors are NOT spawned twice);
 /// only the daemon handle is refreshed and the windows re-attempted.
-pub(crate) fn finish_startup(handle: &tauri::AppHandle, local: LocalDaemon) -> tauri::Result<()> {
+pub(crate) fn finish_startup(
+    handle: &tauri::AppHandle,
+    local: LocalDaemon,
+    reconnect: Vec<String>,
+) -> tauri::Result<()> {
     let (port, token) = (local.port, local.token.clone());
     let fresh = handle.try_state::<Shell>().is_none();
     if fresh {
@@ -1271,7 +1275,7 @@ pub(crate) fn finish_startup(handle: &tauri::AppHandle, local: LocalDaemon) -> t
     // Reopen last session's windows. Restore itself registers a home surface
     // before launching any remote ssh that may need askpass, and also covers
     // the empty/failed local restore case so the app never comes up invisible.
-    restore::restore_windows(handle, port, &token)?;
+    restore::restore_windows(handle, port, &token, reconnect)?;
     if fresh {
         restore::spawn_health_monitor(handle.clone());
         crate::update::spawn_update_watch(handle.clone());
@@ -1707,7 +1711,8 @@ pub fn run() {
             // (old) embedded UI. The daemon's handoff keeps port + token and
             // its ledger resurrects the sessions, so the windows restored
             // below land on the new daemon with everything where it was.
-            if crate::update::consume_intent() && local.outdated {
+            let intent = crate::update::consume_intent();
+            if intent.is_some() && local.outdated {
                 tracing::info!("update intent: replacing the outdated local daemon");
                 match tauri::async_runtime::block_on(crate::daemon::update_local_daemon()) {
                     Ok(fresh) => local = fresh,
@@ -1731,7 +1736,7 @@ pub fn run() {
                 let (port, token) = (local.port, local.token.clone());
                 std::thread::spawn(move || cluster::sweep_terminals(port, token));
             }
-            finish_startup(&handle, local)?;
+            finish_startup(&handle, local, intent.unwrap_or_default())?;
             Ok(())
         })
         .build(tauri::generate_context!())
