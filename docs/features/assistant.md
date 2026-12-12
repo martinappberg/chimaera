@@ -14,10 +14,10 @@
 - **Continue in a new session.** The thread mark sits over the corner of kai's answer (shown on hover, never a row of its own); attached, it is in the pane's header. It opens the card a thread starts from (`chat/NewThreadPopover.svelte`): an optional first message, the agent, model and worktree, and Context, on by default. Start session asks kai for a short brief for an agent that has not seen the conversation (`context.ts` `SPIN_OFF_ASK`); when it is written, a new agent with those options opens and is started on it at once (`App.svelte` `spinOffChi`), the first message after the brief. With Context off no brief is written: the session starts on the first message alone. Only where it cannot be sent (a terminal agent) does the text wait in the session's input. kai shows one line while it writes ("Writing a brief for a new session…") and nothing of the hand-off afterwards: the card is back on the exchange before it.
 - **Drag it out.** Dragging the header puts the card anywhere in the window; the place is kept across restarts as a distance from the nearer edge on each axis. Dropping it back near the χ, or double-clicking the header, sends it home.
 - **Never invasive.** It never opens by itself and never takes the keyboard unasked. **Escape** or × closes it and gives the keyboard back to whatever had it. A floating card does not reopen after a reload; an attached pane does. A detached single-pane window has no kai.
-- **Few controls, the rest behind a menu.** The header has three buttons: a "…" menu, attach, close. The menu holds the choices that are rarely made: answer with Claude or with Codex (switching starts a new conversation). There is no setup step and no mode to pick.
+- **Few controls, the rest behind a menu.** The card header offers pin, the “…” menu, attach and close. In voice mode, audio controls replace the menu. The menu holds the choices that are rarely made: answer with Claude or with Codex (switching starts a new conversation). There is no setup step and no mode to pick.
 - **The card shows the latest exchange only**: the question (three lines at most, in the user's bubble on the right, as in any chat here) and the answer, rendered by `chat/Markdown.svelte`. The whole conversation is in the attached pane (below).
 - **The field** grows with what is typed up to about seven lines, then scrolls. Enter sends, Shift+Enter is a new line. A selection the question is about rides in the field as a small tag (its first words; × or Backspace in an empty field takes it out). With no selection, the same spot names the focused view in muted text with its kind's mark (the file's type icon, a folder, the agent's or the terminal's glyph; `AssistantSnapshot.focus`), so what kai is looking at is always said in one place. The passage stays marked where it was selected while kai holds it (the field or the attached composer taking the keyboard ends the page's own selection; `::highlight(chi-reference)`, text selections only), until it is asked about, taken out, or something else is selected. Views that can be referenced in an agent only by a one-click `@` (a notebook cell, a Marp slide; `shared/ReferenceButton.svelte`) carry a χ beside it that hands that spot to kai the same way (`reference.ts` `chiNow`). Views with no "reference in agent" at all (Word documents, logs, the plain-text view, Mermaid) have no χ either: kai knows only that the file is open. While the card is open it follows the selection: marking something else replaces the tag, and dropping the selection elsewhere drops it.
-- **First use.** The first question creates the session (`PUT …/mastermind {agent, mode: "auto", theme}`, Claude on the `sonnet` alias) and is sent once the chat connects; nothing runs before that.
+- **First use.** The first question or an explicit voice conversation creates the session (`PUT …/mastermind {agent, mode: "auto", theme}`, Claude on the `sonnet` alias) and waits for the chat to connect. Opening kai can probe Codex voice availability without starting a conversation or opening the microphone.
 
 ## What it knows: automatic context
 
@@ -48,8 +48,16 @@
 
 ## Voice
 
-- **In.** The card's mic uses the composer's dictation (`chat/voice.svelte.ts` `Dictation`, where the host can dictate): press, speak, press again to ask.
-- **Out.** A question asked by voice is answered aloud with the device's speech synthesis (`speechSynthesis`), at most 700 characters, markup stripped; any key or press stops it. A typed question is never read aloud. Neither Claude Code nor Codex offers a voice for a signed-in CLI account today, so the device voice is the only one.
+- **One question at a time.** Press the card's mic, speak, then press again to ask. The card captures the workspace context on the first press. It uses the [chat composer's dictation](chat-mode.md) with the host's Claude.ai login, even when Codex answers.
+- **Spoken replies.** The device reads the answer aloud with `speechSynthesis`. The card strips markup and limits speech to 700 characters. Any key or press stops playback. Typed questions get silent replies.
+
+### Talk to kai
+
+- Select the **waveform** beside **Ask kai**. It starts Codex voice on the workspace's kai thread. On first use it creates kai with Codex. If kai already uses Claude, first choose **Answer with Codex** in the menu. Switching agents starts a new conversation. The waveform beside the attached pane’s composer also floats kai into voice mode.
+- Drag the small χ to move it. The bars move with the incoming audio. Hover or focus to mute or stop. Click the χ to expand the card and read the latest exchange. The outward arrows open the full side pane. Float the pane to return to the card. Moving focus away from the unpinned card shrinks it to χ. Pinning keeps the card open, including when voice starts. Typing, switching panes and expanding keep the audio connected. Closing kai, hiding the page, changing workspace or losing the connection releases the microphone. Reconnecting never activates it.
+- Codex receives the microphone audio directly over WebRTC. The window supplies a bounded text description of its focus, selection, open views and workspace agents at connection and updates it when speech resumes. It sends no desktop video or image regions. The card and side pane display the latest live captions from Codex. The signaling socket does not add audio or captions to the chat journal.
+- The waveform needs microphone and WebRTC support in the window. The daemon checks the workspace's installed Codex, ChatGPT sign-in and compatible voices through `GET /api/v1/workspaces/{id}/kai-voice`. A failed check hides the option. Successful discovery cannot guarantee network access to a voice session.
+- [Design](../design/kai-voice-plan.md) · [UI](../../web-ui/src/lib/assistant/voiceCall.svelte.ts) · [signaling](../../crates/chimaera-server/src/ws/kai_voice.rs) on `/ws/kai-voice/{workspace}/{id}` · [Codex driver](../../crates/chimaera-agent/src/codex/voice.rs).
 
 ## The switch
 
@@ -72,7 +80,10 @@
 ## Acceptance checks
 
 - `npm --prefix web-ui run test` (`assistant/context.test.ts`, `net/wireFixtures.test.ts` for `assistant_show`, `settings/gates.test.ts`); `cargo test -p chimaera-server mastermind` (default on, the switched-off retirement).
+- Voice checks include `cargo test -p chimaera-agent --lib kai_voice`, `cargo test -p chimaera-server --lib kai_voice` and the web UI's signaling fixture. In the app, ask about two files in sequence. Expand, pin and unpin between them. Check mute and stop, then check that the waveform disappears with an unavailable provider.
 - Live, with **verify-app**: the χ sits in the rail footer; ⌘J (Ctrl+Shift+J) opens the card above it with the keyboard in it and Escape gives it back; a question about the focused file is answered from the context block; "show me where X is defined" opens the file at the line; a transcript selection → reply box → ⌘Enter (Ctrl+Enter) asks kai and leaves the composer empty; the card drags, keeps its place over a reload, and a double-click on its header sends it home; attach gives the right-hand side pane with the context blocks folded, float gives the card back; light and dark.
+
+**Verified live (2026-12-11)** in isolated Chromium with Codex 0.177.3 and generated microphone input. The orb, card and full pane shared a single connection. Dragging, mute, unmute, drafting in the pane, returning to the orb, stopping and starting again from the pane worked. Also checked unavailable capability, denied access and late microphone permission after stopping. On macOS, pinning held the card open through focus changes. With the pin off, both a click outside and moving keyboard focus outside restored the orb. The Windows target passed `just win-check`. In Chromium with Windows title-bar styles, the controls stayed clear of the reserved window buttons at pane widths from 300 to 380 px. A physical microphone, native Windows audio and remote workspaces remain unverified.
 
 **Verified live (2026-12-08, isolated daemon, real Claude Code, billed):** all of the above on a two-file workspace: first question answered in about eight seconds including the session's start; `show` opened `src/align.py` at line 6; the side question named the passage's chat and answered across `notes.md` and `src/align.py`; the side pane docked beside the panes at 1400 px and lay over them at 800 px. Not exercised live: the mic and the spoken reply (no microphone in the preview), Codex as the assistant, an image region, a side question while attached.
 
@@ -88,4 +99,14 @@ In the maintainer's words (2026-12-08):
 - **Its name and its place.** "Its name should be kai and then the symbol kai (math symbol)." "It should have its natural place somewhere where it is not in the way and doesnt look weird … not taking up too much space but that you can drag it out if needed"; "not in every tab bar corner"; "it needs to have a REALLy well thought out none invasive place to live." "If you attach it I am not sure it should become a tab but … rather it can live as a pane only."
 - **One switch.** "This one should be allowed to message or steer any agent (if you dont want the feature opt out, you cannot customize it like that I feel)." "Keep it lean."
 - **Voice.** Voice in and voice out are wanted, with the provider's own voice where it has one; a bundled local voice model was rejected.
-- **Pending:** whether a spoken back-and-forth session is wanted beyond one spoken question and answer; where it sits against the paid plan.
+- **Pending:** whether a spoken back-and-forth session is wanted beyond one spoken question and answer; where it sits against the paid plan. _The conversation question was answered below. Plan placement remains open._
+
+### Voice conversations
+
+_Captured 2026-12-11 from the maintainer. An addition to kai._
+
+- **Purpose.** “just have kai as a little blob … to talk to it about the things on screen while you work”
+- **Provider.** “only if you have codex installed and this capability it would show in kai” and “no dictation then text to speech thing”
+- **Interaction.** “should have a conversation icon where the text input is” and “only if you expand it should it look different (and voice mode can still be on)”
+- **Pinning.** “If you pin, it doesnt automatically become the small orb, but if not pinned, not focusing turns it into the orb.”
+- **Restraint.** “immaculate UI / UX should not be invasive” and “just have the wave form etc ?”

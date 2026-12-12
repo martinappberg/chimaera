@@ -1501,6 +1501,14 @@
     setAssistantAvailable(on);
     chiAvailable.set(on);
   });
+  $effect(() => {
+    const voice = assistantUi.voice;
+    if (!voice) return;
+    if (!assistantUi.available || !assistantUi.open || activeWsId !== voice.workspace ||
+        (voice.sessionId && voice.sessionId !== mmCfg?.session_id) ||
+        (mmSession && (!mmSession.alive || mmSession.agent_state === "errored"))) voice.end();
+  });
+  $effect(() => () => assistantUi.voice?.end());
 
   /** The assistant's `show` tool: open a file (at a line) or bring a session
    *  forward, in the window that is on this workspace and visible. */

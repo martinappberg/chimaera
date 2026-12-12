@@ -1134,6 +1134,60 @@ async fn claude_state(
 
 // ---------------------------------------------------------------- codex
 
+/// Account voice settings require a signed-in provider. The static list of
+/// voices alone is available even before login.
+async fn codex_voice(state: &Arc<AppState>, id: &str) -> Result<bool, String> {
+    let root = workspace_root(state, id).ok_or("unknown workspace")?;
+    let key = format!("kai-voice:{id}");
+    if let Some(answer) = state.probes.get(&key) {
+        return Ok(answer == true);
+    }
+    let generation = state.probes.generation.load(Ordering::Relaxed);
+    let (bin, _, _usage) = probe_bin(state, AgentKind::Codex).await?;
+    let _permit = gate(state).await;
+    let launch = probe_env::Launch::prepare(state, Some(id), &root).await;
+    let mut rpc = CodexRpc::launch(&launch, &bin, &root).await?;
+    let available = async {
+        let account = rpc
+            .request("account/read", json!({"refreshToken": false}))
+            .await?;
+        if account["account"]["type"] != "chatgpt" {
+            return Ok::<_, String>(false);
+        }
+        let list = rpc.request("thread/realtime/listVoices", json!({})).await?;
+        let settings = rpc.request("account/voiceSettings/read", json!({})).await?;
+        Ok(supports_voice(&list, &settings))
+    }
+    .await;
+    rpc.close().await;
+    let available = available.unwrap_or(false);
+    Ok(state.probes.put(&key, json!(available), generation) && available)
+}
+
+fn supports_voice(list: &Value, settings: &Value) -> bool {
+    let Some(names) = list["voices"]["v3"].as_array() else {
+        return false;
+    };
+    settings["voices"].as_array().is_some_and(|options| {
+        options.iter().any(|o| {
+            o["voice"].as_str().is_some_and(|s| !s.is_empty()) && names.contains(&o["voice"])
+        })
+    })
+}
+
+pub(crate) async fn kai_voice(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> axum::Json<Value> {
+    let available = crate::workspaces::mastermind_enabled(&state)
+        && crate::comms::enabled(&state)
+        && matches!(
+            tokio::time::timeout(Duration::from_secs(15), codex_voice(&state, &id)).await,
+            Ok(Ok(true))
+        );
+    axum::Json(json!({"available":available}))
+}
+
 /// The raw `skills/list` + `hooks/list` answers for one workspace's cwd.
 async fn codex_raw(
     state: &Arc<AppState>,
@@ -2330,6 +2384,23 @@ mod tests {
             .as_std()
             .get_envs()
             .all(|(k, v)| k != "CHIMAERA_PRELUDE" || v.is_none()));
+    }
+
+    #[test]
+    fn kai_voice_requires_a_v3_voice_on_this_account() {
+        let list = json!({"voices":{"v3":["marin"]}});
+        let account = json!({"voices":[{"voice":"marin"}]});
+        assert!(supports_voice(&list, &account));
+        assert!(!supports_voice(
+            &json!({"voices":{"v2":["marin"]}}),
+            &account
+        ));
+        assert!(!supports_voice(&list, &json!({"voices":[]})));
+        assert!(!supports_voice(
+            &list,
+            &json!({"voices":[{"voice":"unknown"}]})
+        ));
+        assert!(!supports_voice(&list, &Value::Null));
     }
 
     /// codex 0.164's `plugin/installed`, trimmed to what is read: only an

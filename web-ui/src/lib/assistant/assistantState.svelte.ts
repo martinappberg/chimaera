@@ -12,6 +12,7 @@
  * provider the app registers.
  */
 
+import type { VoiceCall } from "./voiceCall.svelte";
 import type { AssistantContext } from "./context";
 import { takeHandedRange } from "../shared/reference";
 
@@ -100,6 +101,9 @@ class AssistantUi {
   /** A floating card never reopens by itself on reload; an attached pane is
    *  part of the window's layout and does. */
   open = $state(readFlag(() => localStorage, ATTACHED_KEY) && readFlag(() => sessionStorage, OPEN_KEY));
+  /** Never persisted. Both presentations share this window's audio connection. */
+  voice = $state.raw<VoiceCall | null>(null);
+  voiceError = $state<string | null>(null);
   attached = $state(readFlag(() => localStorage, ATTACHED_KEY));
   /** Null: the card hangs under its corner glyph. */
   place = $state<AssistantPlace | null>(readPlace());
@@ -238,7 +242,11 @@ export function assistantForm(): AssistantForm {
 export function setAssistantOpen(open: boolean): void {
   if (assistantUi.open === open) return;
   assistantUi.open = open;
-  if (!open) assistantNear.at = null;
+  if (!open) {
+    assistantNear.at = null;
+    assistantUi.voice?.end();
+    assistantUi.voiceError = null;
+  }
   writeFlag(() => sessionStorage, OPEN_KEY, open);
 }
 

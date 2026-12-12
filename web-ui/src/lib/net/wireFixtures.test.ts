@@ -22,6 +22,8 @@ import {
 import { parseUpdateStatus } from "../workspace/update.svelte";
 import { EventsSocket, type EventsSocketHandlers } from "./events";
 import { decodeBrowserLinks, decodeBrowserRequest, type BrowserHello } from "./browserWire";
+import { decodeVoiceFrame } from "../assistant/voiceCall.svelte";
+import kaiVoice from "./fixtures/wire/kai-voice.json";
 import chatEvents from "./fixtures/wire/chat-events.json";
 import chatSocket from "./fixtures/wire/chat-socket.json";
 import { parseJobQuestion } from "../plugins/ui/signin";
@@ -59,6 +61,7 @@ interface Fixture {
   cases: { name: string; note: string; frame: Record<string, unknown> }[];
 }
 const families: Record<string, Fixture> = {
+  kaiVoice,
   chatEvents,
   chatSocket,
   eventsBus,
@@ -80,6 +83,16 @@ const variants = (frame: Record<string, unknown>) => [
   ["as sent", frame] as const,
   ["with an unknown field", withUnknownField(frame)] as const,
 ];
+
+describe("kai voice signaling", () => {
+  for (const { name, frame } of kaiVoice.cases) {
+    for (const [variant, input] of variants(frame)) {
+      it(`${name} · ${variant}`, () => {
+        expect(decodeVoiceFrame(input)).toEqual(name === "answer" ? { sdp: frame.sdp } : { error: frame.message });
+      });
+    }
+  }
+});
 
 class FakeWebSocket {
   static OPEN = 1;

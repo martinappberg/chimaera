@@ -70,6 +70,9 @@
   import { termReference } from "../workspace/agentLinks";
 
   interface Props {
+    /** Optional workspace assistant voice action, separate from dictation. */
+    onTalk?: () => void;
+    voiceActive?: boolean;
     /** Registers this composer for workbench insert flows (references,
      *  provenance tags) when set. */
     sessionId: string | null;
@@ -153,6 +156,8 @@
     onSlash,
     onDraftState,
     onQuoteTags,
+    onTalk,
+    voiceActive = false,
     voiceTerms = [],
     imageInput = true,
     onNativeEdit,
@@ -630,7 +635,8 @@
   // the user's own in full, settled words slightly dimmed, forming words
   // dimmer. Stopping just drops the mirror; Esc restores the draft as it was.
   const dictation = new Dictation();
-  const voiceOn = $derived(getSetting("chat.voice") && !disabled && hostCanDictate());
+  const voiceOn = $derived(!voiceActive && getSetting("chat.voice") && !disabled && hostCanDictate());
+  const talkShown = $derived(onTalk !== undefined && !disabled && !dictation.active && !threadShown);
   /** The draft around a dictation in progress, split where it started. */
   let dictating = $state<{ original: string; before: string; after: string } | null>(null);
   let ghost = $state<HTMLDivElement | null>(null);
@@ -1396,7 +1402,7 @@
       aria-autocomplete="list"
       aria-activedescendant={popover !== null && (popover !== "term" || termMatches.length > 0) && (popover !== "agent" || agentRows.length > 0) ? `${uid}-opt-${selected}` : undefined}
       class:voice={voiceOn}
-      class:thread={threadShown && spoken === null}
+      class:thread={(threadShown && spoken === null) || talkShown}
       class:dictating={spoken !== null}
       class:mod-decorated={hasNativeDecorations && spoken === null}
       readonly={spoken !== null}
@@ -1445,6 +1451,14 @@
         onclick={toggleThread}
       >
         <ThreadGlyph size={13} />
+      </button>
+    {/if}
+    {#if talkShown}
+      <button type="button" class="mic talk" class:beside-mic={voiceOn} title="Talk to kai" aria-label="Talk to kai"
+        disabled={running} onmousedown={(e) => e.preventDefault()} onclick={onTalk}>
+        <svg width="15" height="15" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="2.35">
+          <path d="M3 10v4M7.5 6v12M12 3v18M16.5 8v8M21 10v4" />
+        </svg>
       </button>
     {/if}
     {#if voiceOn}
@@ -1866,6 +1880,12 @@
     color: var(--fg);
     background: var(--row-hover);
   }
+  .mic.talk {
+    border-radius: 50%;
+    color: var(--accent-text);
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+  }
+  .mic.talk.beside-mic { right: 67px; }
   .mic.live {
     color: var(--err);
     background: color-mix(in srgb, var(--err) 12%, transparent);

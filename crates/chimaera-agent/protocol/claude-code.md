@@ -64,6 +64,10 @@ The official extension's embedded SDK builds argv from `--output-format stream-j
 - `--resume` keeps the resumed session id; the id comes from `system/init`, which is where the driver takes it (Pass 33, claude 2.1.283). Older CLIs forked a new id on resume.
 - MCP server instructions and tools (Pass 68, claude 2.1.332, Sonnet chats): a server's `initialize` instructions reach the model as an `mcp_instructions_delta` attachment (`addedBlocks: ["## <server>\n<text>"]`), cut at 4096 characters of the block's text with `… [truncated]`. MCP tools are deferred: the model sees their names, and loads a tool's description with `ToolSearch select:mcp__<server>__<tool>,…` only for the tools it has already decided to use (in every probed chat the select named exactly the tools then called). So the instructions are what an agent reads before it picks a tool; a description is read once the tool is picked.
 
+### Voice call context
+
+Pass 89, claude 2.1.341, embedded descriptions only. The binary describes `voice_call_talk_line_v1` as support for a host-supplied record of speech alongside a session. That record starts no turn and grants no approval. The binary also contains terminal messages for `/voice call` and `/voice hangup`. Neither finding establishes an audio transport for a stream-json client or availability on a given account.
+
 ## Control protocol
 
 - `control_response` must nest `request_id` inside `response`. A top-level id is ignored and the CLI hangs (original probe).

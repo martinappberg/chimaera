@@ -201,6 +201,9 @@
   import { SvelteSet } from "svelte/reactivity";
 
   interface Props {
+    /** Optional workspace assistant voice action, separate from dictation. */
+    onTalk?: () => void;
+    voiceExchange?: { question: string; answer: string } | null;
     session: Session;
     focused: boolean;
     /** Whether this retained view is the pane's visible tab. Distinct from
@@ -254,6 +257,8 @@
   let {
     session,
     focused,
+    onTalk,
+    voiceExchange = null,
     bare = false,
     visible = true,
     terminals = [],
@@ -4347,6 +4352,16 @@
       </div>
     {/if}
 
+    <!-- Private live captions stay outside the journal and the history pager. -->
+    {#if voiceExchange}
+      {#if voiceExchange.question}
+        <div class="msg user"><div class="bubble">{voiceExchange.question.trim()}</div></div>
+      {/if}
+      {#if voiceExchange.answer}
+        <div class="msg agent">{voiceExchange.answer.trim()}</div>
+      {/if}
+    {/if}
+
     <!-- Pending sends are part of the scrollable reading surface, but remain
          OUT of `blocks` until the agent reads them: a waiting send must not
          splice the agent's current response. Keeping the stack at the
@@ -4712,6 +4727,8 @@
     <SameFileNotice sessionId={session.id} {visible} />
   {/snippet}
   <Composer
+    {onTalk}
+    voiceActive={voiceExchange !== null}
     bind:this={composerApi}
     onNativeEdit={agentKind === "claude" && mods.attached ? (request) => socket.nativeUi.request(request) : undefined}
     sessionId={session.id}

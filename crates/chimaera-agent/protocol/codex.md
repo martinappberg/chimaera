@@ -340,6 +340,15 @@ Recorded at codex 0.162.1 (Pass 47).
 - `remoteControl/status/changed {status: disabled|connecting|connected|errored, serverName (hostname), installationId, environmentId}` arrives right after `initialize`. Remote Control is a property of the app-server process: a per-session stdio app-server reports `disabled`, and the client protocol has no enable RPC (the 0.153.0 `ClientRequest` union has no `remoteControl/*`; `RemoteControlEnableParams {ephemeral?}` exists only for the daemon's own control socket). The switch is `codex remote-control start` / `codex app-server daemon enable-remote-control` + `codex remote-control pair` (Pass 30, codex 0.153.0).
 - Mapping: status relay only. The first non-`disabled` status starts journaling `RemoteControl` events; unknown words become a Notice; repeats dedupe; teardown journals Off. `SetRemoteControl` answers with a Notice naming the commands above. Full Codex Remote Control would mean attaching to the shared daemon (`codex app-server proxy` / `--listen unix://`), a lifecycle change not taken (Pass 30).
 
+## Realtime voice
+
+Pass 89, codex 0.177.3. The kai adapter uses the existing thread for voice. The default schema includes realtime notifications. Only the experimental schema includes the client requests.
+
+- **Schema.** `thread/realtime/start` takes a `threadId` and `outputModality` (`audio` or `text`). The optional transport accepts `websocket`, `webrtc` with an SDP offer, or `existingCall` with a call id. The answer notification is `thread/realtime/sdp`. The client can end the call with `thread/realtime/stop`.
+- **Schema.** Under `thread/realtime/`, the client can send `appendAudio`, `appendText` (role and text) and `appendSpeech` (text to speak). Notifications include `outputAudio/delta`, `transcript/delta`, `transcript/done`, `started`, `error` and `closed`. The schema alone does not establish when appended text elicits a reply.
+- **Live.** After initialization with `experimentalApi: true`, `thread/realtime/listVoices` with empty parameters returned voice lists for v1, v2 and v3 before a thread was open. For kai, also require a ChatGPT account from `account/read` and a voice shared by the v3 list and `account/voiceSettings/read` (`voices[].voice`).
+- **Live.** A successful start RPC can precede a `thread/realtime/error`. Omitting the version returned `invalid_quicksilver_alpha_header` after acceptance. Explicit `version: "v3"` with WebRTC and audio output produced an SDP answer. The `oai-events` data channel delivered `input_transcript.added` and `output_transcript.added` fragments in `item.text`. The adapter sends window context with `appendText` at user level. In a two-question probe Codex named the updated file on the second turn.
+
 ## Stop and teardown
 
 - `codex app-server` exits 0 in 0.04 s on stdin EOF and on SIGTERM alike, and no descendants survive (Pass 32, codex 0.156.1).

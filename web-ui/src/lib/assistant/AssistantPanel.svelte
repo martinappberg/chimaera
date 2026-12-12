@@ -9,6 +9,8 @@
    * panel's, with its state (`dashboard/mastermindPanelState.svelte.ts`).
    */
   import { openSettingsAt } from "../settings/jump";
+  import VoiceTools from "./VoiceTools.svelte";
+  import { VoiceCall, voiceAvailable } from "./voiceCall.svelte";
   import KaiEmpty from "./KaiEmpty.svelte";
   import ChatView from "../chat/ChatView.svelte";
   import type { OpenPathFn } from "../chat/paths";
@@ -147,6 +149,17 @@
       : "Not connected, so it was not sent. Try again.";
     if (sendError !== null) spinning = false;
   }
+  const call = $derived(assistantUi.voice);
+  $effect(() => {
+    if (running) call?.clearCaptions();
+  });
+  function talk(): void {
+    if (call || !canTalk() || running) return;
+    VoiceCall.begin(session.workspace_id, Promise.resolve(session.id));
+    setAssistantAttached(false);
+  }
+  const canTalk = voiceAvailable(() => session.workspace_id, () => agents.includes("codex") && session.agent_kind === "codex");
+
   function openMenu(e: MouseEvent): void {
     const box = (e.currentTarget as HTMLElement).getBoundingClientRect();
     contextMenu.openAtPoint(
@@ -242,37 +255,42 @@
       <span class="glyph" aria-hidden="true">χ</span>
       <span class="name">kai</span>
       <span class="grow"></span>
-      <button
-        type="button"
-        class="act"
-        bind:this={onward}
-        data-thread-host="chi-pane"
-        title="Continue in a new session"
-        aria-label="Continue in a new session"
-        aria-haspopup="dialog"
-        aria-expanded={handing}
-        disabled={running || exchange === null}
-        onclick={() => (handing = !handing)}
-      >
-        <ThreadGlyph size={14} />
-      </button>
+      {#if call}
+        <VoiceTools active={call} />
+      {:else}
+        <button
+          type="button"
+          class="act"
+          bind:this={onward}
+          data-thread-host="chi-pane"
+          title="Continue in a new session"
+          aria-label="Continue in a new session"
+          aria-haspopup="dialog"
+          aria-expanded={handing}
+          disabled={running || exchange === null}
+          onclick={() => (handing = !handing)}
+        >
+          <ThreadGlyph size={14} />
+        </button>
 
-      <button type="button" class="act" title="More" aria-label="More" aria-haspopup="menu" onclick={openMenu}>
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 12h.01M12 12h.01M18 12h.01" /></svg>
-      </button>
-      <button type="button" class="act" title="Float as a card" aria-label="Float as a card" onclick={() => setAssistantAttached(false)}>
+        <button type="button" class="act" title="More" aria-label="More" aria-haspopup="menu" onclick={openMenu}>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 12h.01M12 12h.01M18 12h.01" /></svg>
+        </button>
+      {/if}
+      <button type="button" class="act" title="Float as a card" aria-label="Float as a card" onclick={() => { if (call) call.compact = false; setAssistantAttached(false); }}>
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4h9a2 2 0 0 1 2 2v9M4 10a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z" /></svg>
       </button>
       <button type="button" class="act" title={`Close${keyHintSuffix("mastermind")}`} aria-label="Close kai" onclick={() => setAssistantOpen(false)}>
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" /></svg>
       </button>
     </div>
+    {#if assistantUi.voiceError}<div class="err" role="alert">{assistantUi.voiceError}</div>{/if}
     {#if sendError !== null}<div class="err" role="alert">{sendError}</div>{/if}
     <div class="chat" class:blank={empty}>
       {#key session.id}
-        <ChatView {session} {focused} bare={!assistantControls.shown} visible {onOpenFile} {onOpenPath} />
+        <ChatView {session} voiceExchange={call} onTalk={!call && canTalk() ? talk : undefined} {focused} bare={!assistantControls.shown} visible {onOpenFile} {onOpenPath} />
       {/key}
-      {#if empty}<KaiEmpty fill starters={$activeSelection === null} onAsk={(words) => askAssistant(words)} />{/if}
+      {#if empty && !call}<KaiEmpty fill starters={$activeSelection === null} onAsk={(words) => askAssistant(words)} />{/if}
     </div>
   </div>
 </aside>

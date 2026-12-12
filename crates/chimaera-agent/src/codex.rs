@@ -1752,9 +1752,13 @@ pub fn rate_limit_usage(result: &Value) -> (Vec<crate::model::UsageWindow>, bool
     (limits.usage_windows(), limits.refused())
 }
 
+mod voice;
+pub use voice::{VoiceEvent, VoiceOffer};
+
 /// Protocol → normalized-model translator for the app-server stream. Pure
 /// state machine (no I/O), mirroring claude's `Mapper`.
 struct CodexMapper {
+    voice: Option<voice::Call>,
     thread_id: String,
     catalog: CodexCatalog,
     /// The thread's working directory, the one `skills/list` re-lists.
@@ -2056,6 +2060,7 @@ impl CodexMapper {
         Self {
             thread_id,
             catalog,
+            voice: None,
             cwd: std::path::PathBuf::new(),
             skills_listing: false,
             skills_relist: false,
@@ -2481,6 +2486,10 @@ impl CodexMapper {
     fn on_frame(&mut self, frame: &Value) -> DriverStep {
         let mut step = DriverStep::default();
         let method = frame["method"].as_str().unwrap_or_default();
+
+        if self.voice_frame(frame, method, &mut step) {
+            return step;
+        }
 
         // Server→client REQUEST (id + method): questions, approvals, the
         // clock; anything else is refused (`on_server_request`).
@@ -7173,9 +7182,16 @@ impl CodexMapper {
     /// — codex itself refuses an id that names nothing.
     fn on_query(&mut self, query: DriverQuery) -> DriverStep {
         let mut step = DriverStep::default();
-        let DriverQuery::SubagentTranscript { agent_id, .. } = &query;
-        if !valid_agent_id(agent_id) {
-            query.refuse("no such subagent in this conversation");
+        let (agent_id, live, reply) = match query {
+            DriverQuery::Voice(offer) => return self.start_voice(offer),
+            DriverQuery::SubagentTranscript {
+                agent_id,
+                live,
+                reply,
+            } => (agent_id, live, reply),
+        };
+        if !valid_agent_id(&agent_id) {
+            let _ = reply.send(Err("no such subagent in this conversation".into()));
             return step;
         }
         // A read whose waiter gave up (the manager's timeout) has nobody to
@@ -7190,14 +7206,9 @@ impl CodexMapper {
             .filter(|p| matches!(p, PendingRpc::SubagentTranscript { .. }))
             .count();
         if in_flight >= QUERY_QUEUE {
-            query.refuse("the agent is busy with other reads");
+            let _ = reply.send(Err("the agent is busy with other reads".into()));
             return step;
         }
-        let DriverQuery::SubagentTranscript {
-            agent_id,
-            live,
-            reply,
-        } = query;
         let id = self.rpc_id();
         // `includeTurns` is deprecated for paginated threads in favour of
         // thread/turns/list + thread/items/list, but 0.158.0 still answers
@@ -7314,6 +7325,7 @@ impl Mapper for CodexMapper {
     }
     fn tick(&mut self) -> DriverStep {
         let mut step = self.expire_questions(std::time::Instant::now());
+        self.voice_tick(&mut step);
         let watchdog = self.interrupt_watchdog();
         step.events.extend(watchdog.events);
         step.outbound.extend(watchdog.outbound);
@@ -8035,6 +8047,63 @@ mod tests {
             None,
             3,
         )
+    }
+
+    #[test]
+    fn kai_voice_belongs_to_one_window_and_never_replays() {
+        use tokio::sync::{mpsc, watch};
+        let mut m = mapper();
+        let (context, rx) = watch::channel(String::new());
+        let (events, mut replies) = mpsc::channel(2);
+        let offer = |events| {
+            DriverQuery::Voice(VoiceOffer {
+                sdp: "test".into(),
+                events,
+                context: rx.clone(),
+            })
+        };
+        let start = m.on_query(offer(events));
+        assert_eq!(start.outbound[0]["method"], "thread/realtime/start");
+        assert_eq!(start.outbound[0]["params"]["version"], "v3");
+        assert_eq!(start.outbound[0]["params"]["transport"]["type"], "webrtc");
+        assert!(start.events.is_empty());
+        let (other, mut refused) = mpsc::channel(2);
+        assert!(m.on_query(offer(other)).outbound.is_empty());
+        assert!(matches!(refused.try_recv(), Ok(VoiceEvent::Error(_))));
+        let sdp =
+            |id| json!({"method":"thread/realtime/sdp","params":{"threadId":id,"sdp":"answer"}});
+        m.on_frame(&sdp("other"));
+        assert!(replies.try_recv().is_err());
+        assert!(m.on_frame(&sdp("thr-1")).events.is_empty());
+        assert!(matches!(replies.try_recv(),Ok(VoiceEvent::Answer(text)) if text=="answer"));
+        context.send_replace("old".into());
+        context.send_replace("new".into());
+        let step = m.tick();
+        assert_eq!(step.outbound[0]["params"]["text"], "new");
+        assert_eq!(step.outbound[0]["params"]["role"], "user");
+        context.send_replace("latest".into());
+        assert!(m.tick().outbound.is_empty());
+        m.on_frame(&json!({"id":step.outbound[0]["id"],"result":{}}));
+        assert_eq!(m.tick().outbound[0]["params"]["text"], "latest");
+        drop(replies);
+        assert_eq!(m.tick().outbound[0]["method"], "thread/realtime/stop");
+        assert!(m.tick().outbound.is_empty());
+    }
+
+    #[test]
+    fn kai_voice_refusal_is_private() {
+        let mut m = mapper();
+        let (events, mut rx) = tokio::sync::mpsc::channel(2);
+        let step = m.on_query(DriverQuery::Voice(VoiceOffer {
+            sdp: "offer".into(),
+            context: tokio::sync::watch::channel(String::new()).1,
+            events,
+        }));
+        let response =
+            m.on_frame(&json!({"id":step.outbound[0]["id"],"error":{"message":"unsupported"}}));
+        assert!(response.events.is_empty());
+        assert!(matches!(rx.try_recv(), Ok(VoiceEvent::Error(_))));
+        assert!(m.voice.is_none());
     }
 
     fn mapper_with_skill(name: &str, path: &str) -> CodexMapper {

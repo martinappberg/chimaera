@@ -246,6 +246,7 @@ providers' native boundaries are verified. See [integration design](../agent-gui
   the line, and the line stays until the agent's next request says the limit is over. Not
   recorded, so not relied on: what each CLI's refused turn itself says (see the usage sections of
   the [protocol notes](../../crates/chimaera-agent/PROTOCOL.md)).
+- [Talk to kai](assistant.md#talk-to-kai) uses the existing Codex thread for a live voice conversation. Only the raw microphone selection is shared with dictation.
 - **Voice dictation — the mic button.** Every chat composer has a mic beside
   send (on by default; shown only where the daemon's host can dictate — `GET /api/v1/voice`,
   asked once per window and again after a login failure). Click it and speak: the words fill the

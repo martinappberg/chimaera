@@ -32,6 +32,9 @@
   import { ApiError } from "../net/api";
   import { resolvedTheme } from "../settings/store.svelte";
   import { openSettingsAt } from "../settings/jump";
+  import VoiceWave from "./VoiceWave.svelte";
+  import VoiceTools from "./VoiceTools.svelte";
+  import { VoiceCall, voiceAvailable } from "./voiceCall.svelte";
   import KaiEmpty from "./KaiEmpty.svelte";
   import { keyHint, keyHintSuffix } from "../shared/keybindings";
   import { TITLE_BAR_HEIGHT, windowsShell } from "../layout/windowChrome";
@@ -365,6 +368,7 @@
         // the words still go; the context line says a region was selected
       }
     }
+    call?.clearCaptions();
     speakNext = spoken;
     asked = text;
     handed = false;
@@ -404,6 +408,7 @@
       const a = takeAssistantAsk();
       if (a !== null) {
         stay();
+        if (call) call.compact = false;
         snap = a.snapshot;
         grabMark();
         unreferenced = false;
@@ -482,6 +487,38 @@
     });
   });
 
+  // Keep an existing Claude conversation intact. Only the waveform starts audio.
+  const canTalk = voiceAvailable(() => wsId, () => agents.includes("codex") && (cfg === null || shownAgent === "codex"));
+  const call = $derived(assistantUi.voice);
+  $effect(() => {
+    const active = call;
+    if (!active) return;
+    active.context = () => context().ctx;
+    return () => { active.context = () => assistantSnapshot().ctx; };
+  });
+  $effect(() => {
+    if (assistantUi.voiceError) {
+      error = assistantUi.voiceError;
+      assistantUi.voiceError = null;
+    }
+  });
+  async function voiceSession(): Promise<string> {
+    if (chatId === null) {
+      agent = "codex";
+      await create();
+    }
+    if (!chatId || shownAgent !== "codex") throw new Error(error ?? "Couldn’t start kai with Codex.");
+    return chatId;
+  }
+  function startCall(): void {
+    if (call || !canTalk() || waiting || running || needsYou || dictation.active) return;
+    hush();
+    speakNext = false;
+    error = null;
+    VoiceCall.begin(wsId, voiceSession());
+    if (!pinned && opener?.isConnected) opener.focus({ preventScroll: true });
+  }
+
   // --- voice in ---------------------------------------------------------------
 
   const dictation = new Dictation();
@@ -533,8 +570,11 @@
   /** Pinned, it floats until closed; unpinned (how it starts), it goes back
    *  into the χ as soon as the user presses anywhere else. */
   let pinned = $state(readPinned());
+  const orb = $derived(!pinned && !!call?.compact);
   function togglePin(): void {
     pinned = !pinned;
+    // Unpinning keeps the card open until the next press or focus outside.
+    if (call) call.compact = false;
     try {
       localStorage.setItem(PIN_KEY, pinned ? "1" : "0");
     } catch {
@@ -578,7 +618,7 @@
     return () => setAssistantLeaver(null);
   });
   $effect(() => {
-    if (pinned) return;
+    if (pinned || call) return;
     const onPress = (e: PointerEvent) => {
       const t = e.target;
       if (root === null || !(t instanceof Element) || root.contains(t)) return;
@@ -690,10 +730,12 @@
   /** Held against the window's right edge: letting go attaches it there. */
   const DOCK_EDGE = 28;
   let docking = $state(false);
+  let movedOrb = false;
 
   function onDragDown(e: PointerEvent): void {
     if (e.button !== 0 || root === null) return;
     const box = root.getBoundingClientRect();
+    movedOrb = false;
     drag = { dx: e.clientX - box.left, dy: e.clientY - box.top, x0: e.clientX, y0: e.clientY, moved: false };
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
   }
@@ -701,12 +743,13 @@
     if (drag === null || root === null) return;
     if (!drag.moved && Math.hypot(e.clientX - drag.x0, e.clientY - drag.y0) < DRAG_SLOP) return;
     drag.moved = true;
+    movedOrb = true;
     const box = root.getBoundingClientRect();
     dragAt = {
       left: Math.min(Math.max(4, e.clientX - drag.dx), window.innerWidth - box.width - 4),
       top: Math.min(Math.max(TOP_EDGE + 4, e.clientY - drag.dy), window.innerHeight - box.height - 4),
     };
-    docking = chatId !== null && e.clientX >= window.innerWidth - DOCK_EDGE;
+    docking = !orb && chatId !== null && e.clientX >= window.innerWidth - DOCK_EDGE;
   }
   function onDragUp(): void {
     const d = drag;
@@ -865,8 +908,15 @@
     }
   }
 
-  /** Left alone (the keyboard is elsewhere and nothing is arriving), the
-   *  exchange settles back to a few lines; coming back opens it again. */
+  function disengage(): void {
+    engaged = false;
+    if (call && !pinned) call.compact = true;
+  }
+  function expandVoice(): void {
+    if (!call) return;
+    call.compact = false;
+    void tick().then(() => field?.focus({ preventScroll: true }));
+  }
   /** The user is with the card: their last press was on it, or the keyboard
    *  is in it. (Not focus alone: a press on one of its buttons does not
    *  take focus in every engine, and must not read as leaving.) */
@@ -875,7 +925,7 @@
     const onPress = (e: PointerEvent) => {
       const t = e.target;
       if (root === null || !(t instanceof Element) || !root.contains(t)) {
-        engaged = false;
+        disengage();
         return;
       }
       // Picking it up by its header moves it; it is not coming back to it.
@@ -885,20 +935,26 @@
     document.addEventListener("pointerdown", onPress, true);
     return () => document.removeEventListener("pointerdown", onPress, true);
   });
-  const settled = $derived(pinned && !engaged && !handing && !running && !waiting && !resizing);
+  $effect(() => {
+    if (!call || pinned || orb) return;
+    window.addEventListener("blur", disengage);
+    return () => window.removeEventListener("blur", disengage);
+  });
+  const settled = $derived(!call && pinned && !engaged && !handing && !running && !waiting && !resizing);
   /** Nothing asked yet (and, where a conversation exists, it has loaded to
    *  say so): the card says what kai is, with two things to ask. */
   const empty = $derived(
     question === null && error === null && !failed && !needsYou && !creating && !settled &&
       (cfg === null || (chat?.store.liveEpoch ?? 0) > 0),
   );
-  const hasBody = $derived(empty || question !== null || error !== null || failed || needsYou);
+  const hasBody = $derived(call !== null || empty || question !== null || error !== null || failed || needsYou);
 </script>
 
 {#if docking}<div class="dock" aria-hidden="true"></div>{/if}
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
   class="chi"
+  class:orb
   class:docking
   class:leaving
   class:dragging={dragAt !== null}
@@ -911,7 +967,7 @@
   onfocusout={(e) => {
     const to = e.relatedTarget;
     // The keyboard went to something else on the page (not just away).
-    if (to instanceof Node && root !== null && !root.contains(to)) engaged = false;
+    if (to instanceof Node && root !== null && !root.contains(to)) disengage();
   }}
   bind:this={root}
   style="{where};transform-origin:{origin};--chi-w:{dims.w}px;--chi-h:{dims.h}px;translate:{dragAt !== null ? '0 0' : `${shift.x}px ${shift.y}px`}"
@@ -920,6 +976,25 @@
   tabindex="-1"
   onpointerdowncapture={onCardPress}
 >
+  {#if orb && call}
+    <div class="voice" class:reverse={pin.h === "right"} class:muted={call.muted} class:talking={call.speaking}>
+      <button type="button" class="bubble" title={call.status + " · Expand kai"}
+        aria-label={`Expand kai · ${call.status}`} aria-expanded="false"
+        onpointerdown={onDragDown} onpointermove={onDragMove}
+        onpointerup={onDragUp}
+        onpointercancel={onDragUp}
+        onclick={(e) => { if (e.detail === 0 || !movedOrb) expandVoice(); }}>
+        <span class="glyph" aria-hidden="true">χ</span>
+        {#if call.muted}
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m3 3 10 10M6 4a2 2 0 0 1 4 0v3M3 7a5 5 0 0 0 7 4M8 12v2" /></svg>
+        {:else}
+          <span class="pulse" aria-hidden="true"><VoiceWave active={call} /></span>
+        {/if}
+      </button>
+      <!-- These controls reach beyond the dialog's box over native panes. -->
+      <div class="tools" data-overlay><VoiceTools active={call} compact /></div>
+    </div>
+  {:else}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
     class="head"
@@ -935,29 +1010,34 @@
   >
     <span class="glyph" class:busy={running || waiting} aria-hidden="true">χ</span>
     <span class="title"
-      ><span class="name">kai</span>{#if keyHint("mastermind") !== ""}<span class="chord" aria-hidden="true">{keyHint("mastermind")}</span
+      ><span class="name">kai</span>{#if !call && keyHint("mastermind") !== ""}<span class="chord" aria-hidden="true">{keyHint("mastermind")}</span
         >{/if}</span
     >
     <span class="grow"></span>
+    {#if call}
+      <VoiceTools active={call} />
+    {/if}
     <button
       type="button"
       class="act"
       class:on={pinned}
-      title={pinned ? "Unpin: it goes back to the χ when you click elsewhere" : "Pin: keep it floating"}
+      title={pinned ? "Unpin" : "Pin"}
       aria-label="Keep kai floating"
       aria-pressed={pinned}
       onclick={togglePin}
     >
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4h6l-1 6 3 3H7l3-3zM12 13v7" /></svg>
     </button>
-    <button type="button" class="act" title="More" aria-label="More" aria-haspopup="menu" onclick={openMenu}>
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 12h.01M12 12h.01M18 12h.01" /></svg>
-    </button>
+    {#if !call}
+      <button type="button" class="act" title="More" aria-label="More" aria-haspopup="menu" onclick={openMenu}>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 12h.01M12 12h.01M18 12h.01" /></svg>
+      </button>
+    {/if}
     {#if chatId !== null}
       <button
         type="button"
         class="act"
-        title="Dock: the whole conversation, beside your panes"
+        title="Expand"
         aria-label="Dock kai as a side pane"
         onclick={() => setAssistantAttached(true)}
       >
@@ -973,7 +1053,11 @@
          timing as every other change of the card's size. -->
     <div class="reveal" class:open={hasBody}><div class="clip">
     <div class="body quiet-scrollbar" aria-live="polite">
-      {#if empty}
+      {#if call && !running && !asked && (call.question || call.answer || question === null)}
+        {#if call.question}<div class="q">{call.question.trim()}</div>{/if}
+        {#if call.answer.trim()}<div class="a">{call.answer.trim()}</div>
+        {:else if !call.question}<div class="quiet">{call.status}</div>{/if}
+      {:else if empty}
         <KaiEmpty starters={referenced === null} onAsk={(words) => void ask(words, context(), false)} />
       {:else if briefing}
         <div class="quiet">Writing a brief for a new session…</div>
@@ -992,7 +1076,7 @@
       {/if}
       {#if error !== null}<div class="err">{error}</div>{/if}
     </div>
-    {#if answer !== "" && !briefing && !running && !waiting}
+    {#if !call && answer !== "" && !briefing && !running && !waiting}
       <!-- The way out sits on the answer it continues from: over its
            corner, never a row of its own. -->
       <button
@@ -1062,7 +1146,7 @@
         ></textarea>
       </div>
     {/if}
-    {#if hostCanDictate()}
+    {#if !call && hostCanDictate()}
       <button
         type="button"
         class="act mic"
@@ -1075,6 +1159,15 @@
         <svg viewBox="0 0 24 24" aria-hidden="true"
           ><path d="M9 5a3 3 0 0 1 6 0v6a3 3 0 0 1-6 0zM5 11a7 7 0 0 0 14 0M12 18v3" /></svg
         >
+      </button>
+    {/if}
+    {#if !call && !dictation.active && canTalk()}
+      <button type="button" class="act converse" disabled={waiting || running || needsYou}
+        title="Talk to kai" aria-label="Talk to kai"
+        onclick={() => startCall()}>
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M3 10v4M7.5 6v12M12 3v18M16.5 8v8M21 10v4" />
+        </svg>
       </button>
     {/if}
   </div>
@@ -1094,7 +1187,7 @@
       onpointercancel={onSizeUp}
     ></div>
   {/each}
-
+  {/if}
 </div>
 <!-- Outside the card: the card clips, and its translate would re-anchor a fixed child. -->
 {#if handing && onward !== null}
@@ -1131,6 +1224,43 @@
     overflow: hidden;
     outline: none;
     animation: chi-open 0.2s cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+  .chi.orb {
+    width: 44px;
+    border-radius: 24px;
+    overflow: visible;
+    background: var(--bg);
+    border-color: color-mix(in srgb, var(--accent) 36%, var(--edge));
+  }
+  .voice { display: flex; align-items: center; height: 42px; }
+  .voice.reverse { flex-direction: row-reverse; }
+  .voice.talking { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent); border-radius: 50%; }
+  .bubble {
+    display: grid; place-items: center; border: none; cursor: pointer;
+    width: 42px; height: 42px; flex: none; border-radius: 50%; position: relative;
+    padding: 0 0 9px; touch-action: none; user-select: none;
+    background: radial-gradient(ellipse at top, color-mix(in srgb, var(--accent) 18%, transparent), transparent);
+  }
+  .bubble:active { cursor: grabbing; }
+  .bubble .glyph { margin: 0; font-size: 23px; }
+  .bubble svg, .pulse { position: absolute; bottom: 5px; color: var(--accent-text); }
+  .bubble svg { width: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linejoin: round; stroke-linecap: round; }
+  .muted .glyph, .muted .bubble svg { color: var(--muted); }
+  .muted .bubble svg { width: 14px; bottom: 1px; }
+  .tools {
+    display: flex; align-items: center; gap: 2px; padding: 4px;
+    margin-inline: 5px;
+    position: relative;
+    border-radius: 22px; background: var(--bg); border: 1px solid var(--edge);
+    box-shadow: var(--overlay-shadow); opacity: 0; pointer-events: none;
+    transition: opacity .15s ease;
+  }
+  .tools::before { content: ""; position: absolute; inset: 0 -7px; z-index: -1; }
+  .voice:hover .tools, .voice:has(:focus-visible) .tools { opacity: 1; pointer-events: auto; }
+  .dragging .voice .tools { opacity: 0; pointer-events: none; }
+  .bubble:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+  @media (prefers-reduced-motion: no-preference) {
+    .voice { transition: box-shadow .2s ease; }
   }
   /* Where it will attach when let go at the window's right edge. */
   .dock {
@@ -1282,6 +1412,13 @@
     stroke-linecap: round;
     stroke-linejoin: round;
   }
+  .act.converse {
+    border-radius: 50%;
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+    color: var(--accent-text);
+  }
+  .act.converse:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 22%, transparent); }
+  .converse svg { stroke-width: 2.35; }
   .mic.on,
   .act.on {
     color: var(--accent-text);
