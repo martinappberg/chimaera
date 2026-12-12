@@ -74,6 +74,9 @@ startup commands, the lease) in `crates/chimaera-server/src/{compute,lifecycle,e
   old for that it is an `ssh -t` that signs in itself —
   [remote connect](remote-connect.md#one-connection-per-host-the-two-transports), [design](../design/ssh-relay-plan.md#login-node-terminals)), ⋯ (startup commands, rules for agents, refresh partitions, connection settings) and **Start a job**. The app's own binary install on the
   cluster shows on the Home row while it runs and ends with a `done` progress event.
+  Opening a folder and typing a path can request two listings during the first install.
+  Both listings and any job start on that alias wait for the same verified copy. A failed
+  install can be retried, and an explicit update checks the installed file again.
 - **Workspaces.** Added with a folder picker (`chimaera browse --dir`: folders only, git
   and already-added marks) — the only browsing outside a workspace window. It types like
   the workspace folder picker: the box filters this folder (names that start with what
