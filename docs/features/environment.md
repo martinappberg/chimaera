@@ -111,7 +111,10 @@ has no shell to source it in.
   would have without a prelude (the profiles' variables included: no capture runs them), the
   warning is logged once when the policy is first found, nothing is retried on a timer, and
   Settings → Environment shows "This computer's PowerShell policy allows only signed scripts,
-  so the environment setup was not run." (`GET /environment`'s `not_run`). The rule, both
+  so the environment setup was not run." (`GET /environment`'s `not_run`). An extension action
+  (an agent's own plugin command run in a terminal) is wrapped in Chimaera's script on Windows,
+  so under such a policy it is refused with the same reason and nothing starts
+  (`agent_probe/actions.rs`). The rule, both
   editions: the machine's key wins over the user's (`HKLM`, then `HKCU`); in each,
   `EnableScripts` 0 is `Restricted`, 1 defers to `ExecutionPolicy`, and without `EnableScripts`
   the key sets nothing; Windows PowerShell reads `SOFTWARE\Policies\Microsoft\Windows\PowerShell`,
