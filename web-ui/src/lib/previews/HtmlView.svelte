@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { visualView } from "../shared/visualView";
   /**
    * HTML file view with a preview | split | edit toggle. Preview is the
    * sandboxed iframe the daemon serves under CSP
@@ -633,6 +634,7 @@
              positioned status element elsewhere over it as an overlay. -->
         <div
           class="native-slot"
+          use:visualView={shown.pane && mode === "preview" && !viewLoading && !viewCrashed ? { label: "HTML preview", snapshot: () => control.snapshot() } : null}
           use:paneView={{
             url: nativeUrl,
             // A move (the tab dragged to another pane) takes the live page

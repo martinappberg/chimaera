@@ -25,6 +25,7 @@
 </script>
 
 <script lang="ts">
+  import { visualView } from "../shared/visualView";
   import { tabNavigation } from "../shared/tabNavigation";
   /**
    * Markdown with Obsidian-style modes: live | reading | source.
@@ -1629,6 +1630,7 @@
       <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
       <div
         class="md-scroll"
+        use:visualView={{ label: "document" }}
         class:hidden={!render}
         role="region"
         aria-label={fileLabel}

@@ -1,26 +1,7 @@
 import type { AssistantSnapshot } from "./assistantState.svelte";
 import { composeContext, type AssistantContext } from "./context";
 
-// Only existing image and PDF preview pixels. Never capture another window,
-// an inactive pane, a browser frame or the user's desktop.
-function preview(): HTMLCanvasElement | null {
-  const layer = document.querySelector(".pane.focused .layer.active");
-  const image = layer?.querySelector<HTMLImageElement>(".viewport > img[alt]");
-  const viewport = image?.parentElement ?? layer?.querySelector(".pdf-scroll");
-  if (!viewport) return null;
-  const box = viewport.getBoundingClientRect();
-  if (!box.width || !box.height || !viewport.getClientRects().length) return null;
-  const { canvas, ctx, scale } = surface(box.width, box.height);
-  const sources = image ? [image] : viewport.querySelectorAll<HTMLCanvasElement>("canvas.pdf-canvas");
-  let drawn = false;
-  for (const source of sources) {
-    const r = source.getBoundingClientRect();
-    if (!r.width || !r.height || r.bottom <= box.top || r.top >= box.bottom || r.right <= box.left || r.left >= box.right) continue;
-    ctx.drawImage(source, (r.left - box.left) * scale, (r.top - box.top) * scale, r.width * scale, r.height * scale);
-    drawn = true;
-  }
-  return drawn ? canvas : null;
-}
+import { captureVisual, focusedVisual } from "../shared/visualView";
 
 function surface(width: number, height: number) {
   const scale = Math.min(1, 1440 / Math.max(width, height));
@@ -63,8 +44,17 @@ export function viewText(ctx: AssistantContext, attached = false): string {
 
 export async function voiceView(snapshot: AssistantSnapshot, include: boolean) {
   let jpeg: string | null = null;
+  const target = focusedVisual();
+  const marked = !!target?.mark && !!snapshot.ctx.selection;
+  let overview = false;
   try {
-    const canvas = snapshot.image ? await crop(snapshot.image) : include && snapshot.focus?.kind === "file" ? preview() : null;
+    // Prefer native crop resolution for a selection. A view request includes
+    // the surroundings, with the marked region outlined in the same still.
+    let canvas = target && (include || (marked && !snapshot.image)) &&
+      (!snapshot.image || marked) ? await captureVisual(target) : null;
+    if (canvas && focusedVisual()?.node !== target?.node) canvas = null;
+    overview = !!canvas;
+    if (!canvas && snapshot.image) canvas = await crop(snapshot.image);
     if (canvas) {
       for (const quality of [0.85, 0.55]) {
         const url = canvas.toDataURL("image/jpeg", quality);
@@ -77,8 +67,14 @@ export async function voiceView(snapshot: AssistantSnapshot, include: boolean) {
   } catch {
     // A tainted or unloaded preview still has a name and locator.
   }
-  let context = viewText(snapshot.ctx, !!jpeg);
-  if (jpeg && !snapshot.image) context += "\nAttached: visible preview.";
-  if (!jpeg && (snapshot.image || include)) context += "\nPreview unavailable.";
+  let context = viewText(withVisualLabel(snapshot.ctx, target?.info.label), !!jpeg);
+  if (jpeg && overview) context += marked ? "\nVisible preview, selection outlined in green." : "\nVisible preview attached.";
+  if (!jpeg && (snapshot.image || include || marked)) context += "\nPreview unavailable.";
   return { context, jpeg };
+}
+
+
+export function withVisualLabel(ctx: AssistantContext, label: string | undefined): AssistantContext {
+  if (!label || !ctx.focused) return ctx;
+  return { ...ctx, focused: `${ctx.focused} (${label.slice(0, 100)})` };
 }

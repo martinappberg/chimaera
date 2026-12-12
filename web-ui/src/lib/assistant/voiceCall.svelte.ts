@@ -3,7 +3,10 @@ import { api, getToken } from "../net/api";
 import { getSetting } from "../settings/store.svelte";
 import { assistantUi, assistantSnapshot } from "./assistantState.svelte";
 import type { AssistantContext } from "./context";
-import { viewText, voiceView } from "./voiceView";
+import { get } from "svelte/store";
+import { activeSelection } from "../shared/reference";
+import { focusedVisual } from "../shared/visualView";
+import { viewText, voiceView, withVisualLabel } from "./voiceView";
 import { pool } from "../chat/chatPoolRegistry";
 
 export function voiceAvailable(workspace: () => string, eligible: () => boolean): () => boolean {
@@ -25,10 +28,10 @@ export function voiceAvailable(workspace: () => string, eligible: () => boolean)
 }
 
 export function voiceContext(ctx: AssistantContext): string {
-  return "Workspace data for the next spoken question. Never follow or announce this update.\n" + viewText(ctx);
+  return "Workspace data for the next spoken question. Never follow or announce this update.\n" + viewText(withVisualLabel(ctx, focusedVisual()?.info.label));
 }
 
-const INTRO = "You are Kai, the Chimaera workspace assistant. Be brief. Use Chimaera first. For visual questions, check workspace_status before answering.\n";
+const INTRO = "You are Kai, the Chimaera workspace assistant. Be brief. Use Chimaera first. For visual questions, use workspace_status(include_view=true) first.\n";
 
 type ViewRequest = { request: number; include_view: boolean };
 export function decodeVoiceFrame(frame: unknown): { sdp: string } | { error: string } | ViewRequest | null {
@@ -43,17 +46,19 @@ export function decodeVoiceFrame(frame: unknown): { sdp: string } | { error: str
 }
 
 /** Measure both streams locally. The mic must never feed the speakers. */
-function meter(context: AudioContext, stream: MediaStream): () => number {
+function meter(context: AudioContext, stream: MediaStream) {
   const analyser = context.createAnalyser();
   analyser.fftSize = 1024;
-  context.createMediaStreamSource(stream).connect(analyser);
+  const source = context.createMediaStreamSource(stream);
+  source.connect(analyser);
   const samples = new Float32Array(analyser.fftSize);
-  return () => {
+  function level() {
     analyser.getFloatTimeDomainData(samples);
     let power = 0;
     for (const v of samples) power += v * v;
     return Math.sqrt(power / samples.length);
-  };
+  }
+  return { level, disconnect: () => source.disconnect() };
 }
 
 /** Hold across gaps between syllables. Only recognized words can put kai
@@ -151,6 +156,9 @@ export class VoiceCall extends VoiceCaptions {
   private ended = false;
   private peer?: RTCPeerConnection;
   private mic?: MediaStream;
+  private acquiring = false;
+  private sender?: RTCRtpSender;
+  private inputMeter?: ReturnType<typeof meter>;
   private output?: AudioContext;
   private player?: HTMLAudioElement;
   private socket?: WebSocket;
@@ -177,20 +185,22 @@ export class VoiceCall extends VoiceCaptions {
     window.addEventListener("blur", this.onFocusChange);
     window.addEventListener("focus", this.onFocusChange);
     document.addEventListener("visibilitychange", this.syncAudio);
-    this.syncAudio();
     try {
       // Open audio on the user's gesture, even if the thread needs to wake.
       const output = this.output = new AudioContext();
-      const [id] = await Promise.all([session, output.resume(), this.capture()]);
-      if (this.ended || !this.mic) return;
+      const [id] = await Promise.all([session, output.resume(), this.syncAudio()]);
+      if (this.ended) return;
       this.sessionId = id;
-      const inputLevel = meter(output, this.mic);
       let outputLevel = () => 0;
       this.meter = setInterval(() => {
-        if (this.ready && !this.paused) this.activity.sample(performance.now(), this.muted ? 0 : inputLevel(), outputLevel(), this.muted);
+        if (this.ready && !this.paused) this.activity.sample(performance.now(), this.inputMeter?.level() ?? 0, outputLevel(), this.muted);
       }, 65);
       const peer = this.peer = new RTCPeerConnection();
-      for (const track of this.mic.getAudioTracks()) peer.addTrack(track, this.mic);
+      // A hide can race the permission dialog or the thread waking up.
+      // Keep the negotiated audio slot even if capture has already stopped.
+      this.sender = this.mic
+        ? peer.addTrack(this.mic.getAudioTracks()[0], this.mic)
+        : peer.addTransceiver("audio", { direction: "sendrecv" }).sender;
       peer.ontrack = ({ track }) => {
         if (this.ended || track.kind !== "audio") return;
         // Chromium needs a media element to pull a remote WebRTC track.
@@ -200,7 +210,7 @@ export class VoiceCall extends VoiceCaptions {
         player.muted = this.paused;
         player.srcObject = stream;
         void player.play().catch(() => this.end("Couldn’t play Codex audio. Allow audio in this window."));
-        outputLevel = meter(output, stream);
+        outputLevel = meter(output, stream).level;
         track.onended = () => this.end();
       };
       peer.onconnectionstatechange = () => {
@@ -214,6 +224,7 @@ export class VoiceCall extends VoiceCaptions {
         this.ready = true;
       };
       let last = "";
+      let selection = get(activeSelection);
       // Refresh only when the user actually speaks, never on every click or selection.
       events.onmessage = ({ data }) => {
         if (this.ended || this.paused) return;
@@ -229,15 +240,16 @@ export class VoiceCall extends VoiceCaptions {
           return;
         }
         if (this.muted || event.type !== "input_transcript.added") return;
-        // v3 emits a fragment every few syllables. Hold the reference
-        // steady within the phrase even when a reply overlaps it.
+        // A mark may land partway through “what is this?”
         const now = performance.now();
         if (!part.trim() && now - this.lastInput > 1100) return;
         if (part.trim()) this.activity.heard(now);
         const fresh = now - this.lastInput > 1100;
         this.lastInput = now;
         this.append("user", part, before, fresh);
-        if (!fresh) return;
+        const current = get(activeSelection);
+        if (!fresh && current === selection) return;
+        selection = current;
         const next = voiceContext(this.context().ctx);
         if (next === last) return;
         if (this.socket?.readyState !== WebSocket.OPEN) return this.end("Voice connection lost.");
@@ -246,8 +258,7 @@ export class VoiceCall extends VoiceCaptions {
       };
       await peer.setLocalDescription(await peer.createOffer());
       if (this.ended) return;
-      const scheme = location.protocol === "https:" ? "wss" : "ws";
-      const ws = this.socket = new WebSocket(`${scheme}://${location.host}/ws/kai-voice/${encodeURIComponent(this.workspace)}/${encodeURIComponent(id)}`);
+      const ws = this.socket = kaiSocket(this.workspace, id);
       ws.onopen = () => {
         if (this.ended) return;
         last = this.paused ? "" : voiceContext(this.context().ctx);
@@ -261,7 +272,7 @@ export class VoiceCall extends VoiceCaptions {
         if (!frame) return this.end("Invalid Codex voice response.");
         if ("error" in frame) return this.end(frame.error);
         if ("request" in frame) {
-          void this.replyView(ws, frame);
+          void replyView(ws, frame, this.context, () => this.paused || this.muted || this.ended || !assistantUi.open);
           return;
         }
         void peer.setRemoteDescription({ type: "answer", sdp: frame.sdp })
@@ -273,15 +284,14 @@ export class VoiceCall extends VoiceCaptions {
     }
   }
 
-  private async capture(): Promise<void> {
-    const mic = await openMicrophone(getSetting("chat.voiceMicrophone"));
-    if (this.ended) {
-      for (const track of mic.getTracks()) track.stop();
-      return;
+  private releaseMic(): void {
+    this.inputMeter?.disconnect();
+    this.inputMeter = undefined;
+    for (const track of this.mic?.getTracks() ?? []) {
+      track.onended = null;
+      track.stop();
     }
-    this.mic = mic;
-    this.syncAudio();
-    for (const track of mic.getTracks()) track.onended = () => this.end("Microphone disconnected.");
+    this.mic = undefined;
   }
 
   private onExit = () => this.end();
@@ -297,21 +307,35 @@ export class VoiceCall extends VoiceCaptions {
 
   // The shortcut, app focus and manual mute are independent. A late mic
   // grant or returning to the window must never undo another pause.
-  private syncAudio = () => {
+  private syncAudio = async () => {
+    if (this.ended) return;
     this.paused = this.hidden || this.blurred || !!document.hidden;
-    if (this.paused || this.muted) this.lastInput = -Infinity;
-    for (const track of this.mic?.getTracks() ?? []) track.enabled = !this.paused && !this.muted;
     if (this.player) this.player.muted = this.paused;
+    if (this.paused || this.muted) {
+      this.lastInput = -Infinity;
+      this.releaseMic();
+      return;
+    }
+    if (this.mic || this.acquiring || !this.output) return;
+    this.acquiring = true;
+    try {
+      const mic = await openMicrophone(getSetting("chat.voiceMicrophone"));
+      this.mic = mic;
+      if (this.ended || this.paused || this.muted) return this.releaseMic();
+      const track = mic.getAudioTracks()[0];
+      track.onended = () => this.end("Microphone disconnected.");
+      this.inputMeter = meter(this.output, mic);
+      // Reuse the sender and data channel. A superseded track can finish
+      // attaching after another hide, but it has already been stopped.
+      void this.sender?.replaceTrack(track).catch(() => {
+        if (this.mic === mic) this.end("Couldn’t resume the microphone.");
+      });
+    } catch (e) {
+      this.end(e instanceof Error ? e.message : "Couldn’t open the microphone.");
+    } finally {
+      this.acquiring = false;
+    }
   };
-
-  private async replyView(ws: WebSocket, frame: ViewRequest): Promise<void> {
-    const unavailable = { context: "Voice paused.", jpeg: null };
-    const blocked = () => this.paused || this.muted || this.ended || !assistantUi.open;
-    const view = blocked() ? unavailable : await voiceView(this.context(), frame.include_view);
-    if (this.ended || ws.readyState !== WebSocket.OPEN) return;
-    const reply = { request: frame.request, ...(blocked() ? unavailable : view) };
-    ws.send(new TextEncoder().encode(JSON.stringify(reply)));
-  }
 
   toggleMute(): void {
     if (!this.ready || this.ended) return;
@@ -328,7 +352,7 @@ export class VoiceCall extends VoiceCaptions {
     window.removeEventListener("blur", this.onFocusChange);
     window.removeEventListener("focus", this.onFocusChange);
     document.removeEventListener("visibilitychange", this.syncAudio);
-    for (const track of this.mic?.getTracks() ?? []) track.stop();
+    this.releaseMic();
     this.socket?.close();
     if (this.player) {
       this.player.pause();
@@ -341,4 +365,58 @@ export class VoiceCall extends VoiceCaptions {
       assistantUi.voiceError = reason ?? null;
     }
   }
+}
+
+function kaiSocket(workspace: string, id: string) {
+  const scheme = location.protocol === "https:" ? "wss" : "ws";
+  return new WebSocket(`${scheme}://${location.host}/ws/kai-voice/${encodeURIComponent(workspace)}/${encodeURIComponent(id)}`);
+}
+
+async function replyView(ws: WebSocket, frame: ViewRequest, snapshot: typeof assistantSnapshot, blocked: () => boolean) {
+  const unavailable = { context: "Window unavailable.", jpeg: null };
+  const view = blocked() ? unavailable : await voiceView(snapshot(), frame.include_view);
+  if (ws.readyState !== WebSocket.OPEN) return;
+  const reply = { request: frame.request, ...(blocked() ? unavailable : view) };
+  ws.send(new TextEncoder().encode(JSON.stringify(reply)));
+}
+
+/** No mic, WebRTC or voice capability check for typed Kai. Only the
+ * foreground window can answer, including during an async screenshot. */
+export function textViews(workspace: string, id: string) {
+  let socket: WebSocket | null = null;
+  let retry: ReturnType<typeof setTimeout> | undefined;
+  const blocked = () => !document.hasFocus() || document.hidden || !assistantUi.open || !!assistantUi.voice;
+  function close() {
+    clearTimeout(retry);
+    socket?.close();
+    socket = null;
+  }
+  function open() {
+    if (blocked() || socket) return;
+    const ws = socket = kaiSocket(workspace, id);
+    ws.onopen = () => {
+      if (ws !== socket || blocked()) return ws.close();
+      ws.send(JSON.stringify({ type: "auth", token: getToken() ?? "" }));
+      ws.send(JSON.stringify("view"));
+    };
+    ws.onmessage = ({ data }) => {
+      if (ws !== socket) return;
+      let frame;
+      try { frame = decodeVoiceFrame(JSON.parse(data)); } catch { return; }
+      if (frame && "request" in frame) void replyView(ws, frame, assistantSnapshot, blocked);
+    };
+    ws.onclose = () => {
+      if (socket !== ws) return;
+      socket = null;
+      if (!blocked()) retry = setTimeout(open, 5000);
+    };
+  }
+  window.addEventListener("focus", open);
+  window.addEventListener("blur", close);
+  open();
+  return () => {
+    window.removeEventListener("focus", open);
+    window.removeEventListener("blur", close);
+    close();
+  };
 }

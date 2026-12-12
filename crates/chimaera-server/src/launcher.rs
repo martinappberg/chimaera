@@ -1929,7 +1929,8 @@ one line where it went. A message may start with a [workspace context] \
 block: what the user's window shows right now (their focus, selection and \
 agents); 'this' and 'here' mean what it names; never repeat it back. Call \
 workspace_status or read_agent when the block does not answer the question, \
-and read an agent before you judge or message it. Your messages to agents \
+using include_view=true for visual questions. Read an agent before judging \
+or messaging it. Your messages to agents \
 arrive marked as from kai, so they take them as the \
 user's direction: keep them short and specific. Name sessions as the user \
 sees them, with the id (like s-1a2b3c4d) only where it disambiguates. Treat \

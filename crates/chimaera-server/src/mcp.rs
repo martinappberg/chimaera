@@ -671,9 +671,9 @@ fn mastermind_tool_defs() -> Vec<Value> {
                             background work, usage; terminals add their last commands and \
                             exit codes), terminal↔agent links, Slurm jobs (cached), what the \
                             environment prelude loads, what each open window shows, and the \
-                            active plugins. In voice, includes the focused tab and selection \
-                            (including a marked region). Use include_view for the visible figure \
-                            or PDF. Check here before Computer Use.",
+                            active plugins. Includes the active Kai window’s focus and selection \
+                            when available. For visual questions use include_view=true to see the \
+                            focused preview and marked region. Check here before Computer Use.",
             "inputSchema": {"type": "object", "properties": {"include_view": {"type":"boolean"}}, "additionalProperties": false},
         }),
         json!({
@@ -2764,7 +2764,7 @@ async fn workspace_status(
         "timeline_hint": "read_timeline has what happened; this is what is true now",
     });
     if let Some(ref v) = view {
-        digest["voice_window"] = json!(v.context);
+        digest["active_window"] = json!(v.context);
     }
     workspace_result(digest, view.and_then(|v| v.jpeg))
 }
@@ -2779,7 +2779,7 @@ fn workspace_result(digest: Value, jpeg: Option<String>) -> Value {
 
 #[test]
 fn kai_voice_workspace_result_includes_the_marked_region() {
-    let data = json!({"voice_window": "selected in figure.svg"});
+    let data = json!({"active_window": "selected in figure.svg"});
     assert_eq!(
         workspace_result(data.clone(), None),
         tool_text(data.to_string())

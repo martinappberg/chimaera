@@ -146,6 +146,7 @@
     setChiHandler,
     setReferenceHandler,
     type CommitSelection,
+    type SelectionSource,
     setSelection,
     workspaceRelative,
   } from "./lib/shared/reference";
@@ -1412,6 +1413,10 @@
         if (tab.surface === "changes") return `changes of ${name} (${s.id})`;
         return `${s.kind === "agent" ? "agent" : "terminal"} ${name} (${s.id})`;
       }
+      case "plugin":
+        return `extension ${tab.plugin} · ${tab.view}`;
+      case "plugins":
+        return "Extensions";
       case "browser":
         return "a browser pane";
       default:
@@ -1445,7 +1450,10 @@
       if (words !== null && words !== focused && !open.includes(words)) open.push(words);
     }
     const root = workspace?.root;
-    const sel = get(activeSelection);
+    const active = get(activeSelection);
+    // Kept-alive previews can retain their boxes after a tab switch.
+    const sel = active?.kind === "file" && (active.crop || active.capture) &&
+      focusedTab?.surface === "file" && active.path !== focusedTab.path ? null : active;
     let selection: AssistantSnapshot["ctx"]["selection"] = null;
     let image: Blob | null = null;
     if (sel !== null) {
@@ -1523,6 +1531,21 @@
         (mmSession && (!mmSession.alive || mmSession.agent_state === "errored"))) voice.end();
   });
   $effect(() => () => assistantUi.voice?.end());
+  const viewSession = $derived(mmSession?.alive && mmSession.ui === "chat" ? mmSession.id : null);
+  $effect(() => {
+    if (!assistantUi.available || !assistantUi.open || assistantUi.voice || !$pageVisible ||
+        !activeWsId || !viewSession) return;
+    const workspace = activeWsId, id = viewSession;
+    let closed = false;
+    let stop: (() => void) | undefined;
+    void import("./lib/assistant/voiceCall.svelte").then(({ textViews }) => {
+      if (!closed) stop = textViews(workspace, id);
+    });
+    return () => {
+      closed = true;
+      stop?.();
+    };
+  });
 
   /** The assistant's `show` tool: open a file (at a line) or bring a session
    *  forward, in the window that is on this workspace and visible. */
@@ -2256,6 +2279,16 @@
     const sel = get(activeSelection);
     const target = to ?? refTargetSession;
     if (sel === null || target === null) return;
+    if (sel.kind === "file" && !sel.crop && sel.capture) {
+      void sel.capture().catch(() => null).then(crop => {
+        if (sessionsById.has(target.id)) insertReference(crop ? { ...sel, crop } : sel, target, to !== undefined);
+      });
+      return;
+    }
+    insertReference(sel, target, to !== undefined);
+  }
+
+  function insertReference(sel: SelectionSource, target: Session, kai: boolean): void {
     const targetId = target.id;
     if (sel.kind === "chat") {
       // Quoted into the reply of the chat it was selected in, as a quote tag
@@ -2266,7 +2299,7 @@
       // there while the tag is in a draft, kai's included.
       const quoted = quoteTag(sel.text);
       const tag = quoted !== null ? { ...quoted, from: sel.sessionId } : null;
-      if (to !== undefined && tag !== null) insertReplyTags(targetId, [tag]);
+      if (kai && tag !== null) insertReplyTags(targetId, [tag]);
       else if (targetId === sel.sessionId && tag !== null) insertReplyTags(targetId, [tag], { view: sel.view });
       return;
     }
@@ -2274,7 +2307,7 @@
     // A reference never lands out of sight: surface the target agent first,
     // splitting beside the selection's own pane when it is not open anywhere.
     // (chi is never a pane tab: it is shown where it lives.)
-    if (to === undefined && sessionPaneId(layout, targetId) === null) {
+    if (!kai && sessionPaneId(layout, targetId) === null) {
       const beside =
         (sel.kind === "terminal" ? sessionPaneId(layout, sel.sessionId) : null) ??
         layout.focusedPaneId;

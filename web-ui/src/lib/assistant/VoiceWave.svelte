@@ -37,13 +37,14 @@
     }
     .hearing i:nth-child(even), .talking i:nth-child(even) { transition-delay: 30ms; }
     .hearing i:first-child, .hearing i:last-child { transition-delay: 50ms; }
-    .thinking i:nth-child(odd) { animation: beat .85s ease-in-out infinite alternate; }
-    .thinking i:nth-child(3) { animation-delay: -.28s; }
-    .thinking i:last-child { animation-delay: -.56s; }
+    .thinking i:nth-child(odd) { animation: breathe 1.2s ease-in-out infinite alternate; }
+    .thinking i:nth-child(3) { animation-delay: -.4s; }
+    .thinking i:last-child { animation-delay: -.8s; }
     .connecting i { animation: beat .55s ease-in-out infinite alternate; }
     .connecting i:nth-child(even) { animation-delay: -.32s; }
     .connecting i:last-child { animation-delay: -.16s; }
   }
   :global(html.app-hidden) .wave i { animation-play-state: paused; }
+  @keyframes breathe { to { opacity: .6; } }
   @keyframes beat { to { transform: scaleY(.4); opacity: .45; } }
 </style>

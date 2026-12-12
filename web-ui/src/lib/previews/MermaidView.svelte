@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { visualView } from "../shared/visualView";
   /**
    * A `.mmd` / `.mermaid` file drawn as its diagram, through the shared,
    * sandboxed renderer (`shared/mermaid.ts`: strict security level, sanitized
@@ -187,7 +188,7 @@
     {@render switcher?.()}
   </div>
 
-  <div class="stage" class:fit={sized === null} bind:this={stageEl}>
+  <div class="stage" use:visualView={{ label: "diagram" }} class:fit={sized === null} bind:this={stageEl}>
     {#if tooBig}
       <div class="mm-msg">
         <span>this diagram is too large to draw here</span>

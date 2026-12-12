@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { visualReference, visualView } from "../shared/visualView";
   /**
    * A PowerPoint deck (.pptx) drawn in the browser by pptx-renderer, in the
    * slides chrome the Marp viewer uses: one slide on the stage, a thumbnail
@@ -1483,7 +1484,10 @@
   }
 
   function slidePick(): FileSelection | null {
-    return deck === null ? null : slideReference(path, current + 1, itemsOf(current));
+    return deck === null ? null : {
+      ...slideReference(path, current + 1, itemsOf(current)),
+      capture: visualReference(boxEl, false),
+    };
   }
 
   function slidePoint(e: PointerEvent): Point | null {
@@ -1532,6 +1536,7 @@
       pick = p;
     }
     const sel = areaReference(path, current + 1, itemsOf(current), p);
+    sel.capture = visualReference(boxEl, true);
     published = sel;
     pickLabel = sel.label ?? "area";
     setSelection(selOwner, sel);
@@ -2192,6 +2197,7 @@
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div
         class="slide-box"
+        use:visualView={{ label: `slide ${current + 1} of ${count}` }}
         bind:this={boxEl}
         style:width="{w * scale}px"
         style:height="{h * scale}px"
@@ -2258,6 +2264,7 @@
             <div
               class="pick-mark"
               class:drawing={!pickReady}
+              data-visual-mark={pickReady ? "" : undefined}
               aria-hidden="true"
               style:left="{pick.x * ptScale}px"
               style:top="{pick.y * ptScale}px"

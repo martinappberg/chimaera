@@ -55,6 +55,8 @@ One line each; the full ownership per file is in the
 
 ## Invariants / gotchas
 
+- A full `PluginScreen` registers with `shared/visualView.ts` for Kai's on-demand focused preview. Embedded viewers can register their own pixels. `WebNode` delegates to the native view's snapshot while shown. Compact chips and embedded browser frames are excluded.
+
 - **Show only what an agent reports and advertises:** never default an unknown
   agent to Codex or offer actions it did not list ([agent reports](REFERENCE.md#agent-reports)).
 - **Connections is second; Plugins is the default.** Its polls read an in-memory

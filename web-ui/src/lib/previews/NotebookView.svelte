@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { visualView } from "../shared/visualView";
   /**
    * A Jupyter notebook, read-only: code cells highlighted with their
    * execution counts, markdown cells rendered (math included), and outputs —
@@ -467,6 +468,7 @@
   <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
   <div
     class="nb-scroll"
+    use:visualView={{ label: "notebook" }}
     bind:this={scrollEl}
     onclick={onClick}
     tabindex="0"

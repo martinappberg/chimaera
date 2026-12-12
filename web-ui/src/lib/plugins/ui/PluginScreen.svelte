@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { visualView } from "../../shared/visualView";
   /**
    * One plugin view in the Chimaera format (`ui/1`), wherever it is drawn:
    * its own tab, a dashboard panel, a claimed file's view, a status chip or
@@ -276,7 +277,7 @@
   });
 </script>
 
-<div class="screen" class:compact class:fill={fills} bind:this={host} aria-busy={busy}>
+<div class="screen" use:visualView={compact ? null : { label: `${plugin} · ${view}` }} class:compact class:fill={fills} bind:this={host} aria-busy={busy}>
   {#if task !== null}
     <div class="task" role="status" aria-live="polite">
       <div class="task-head">

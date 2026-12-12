@@ -1511,13 +1511,13 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   - **Video/audio:** the bar's **@ 0:12** button sends the playhead; **mark range** twice marks a
     range, which the button (and the chord) then sends.
   - **Notebook cell / slide:** hover it; its **@** button sends it, with its source or text. A
-    PowerPoint slide sends its title as the context and the rest of its text.
+    PowerPoint slide sends its title, text and a still of the visible slide.
   - **Part of a PowerPoint slide:** the bar's **select area** tool (or Shift-drag) draws a box; a
     plain click (or Shift-click) picks the shape under the pointer, its own box. The box goes in
     points from the slide's top-left — the deck's PDF export has the same page in points, and
     python-pptx's EMU are 12700 per point — with the names of the shapes under it (as
     PowerPoint's selection pane and `shape.name` call them) and their text, a table as
-    `a | b / c | d`. No crop yet: the slide is laid-out HTML, not pixels.
+    `a | b / c | d`. The existing reference action also attaches a crop of the rendered area when available.
 - **What the agent gets.** One line, `@<path>#<locator> (<context>) "<quote>"`, each part after the
   path optional:
 
@@ -1532,8 +1532,8 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   | spreadsheet | `@book.xlsx#sheet=Q1%20Summary&range=D6:E7 "score\tnote\n2.5\tsecond…"` |
   | media | `@talk.wav#t=3.5`, `@talk.wav#t=2,6.25` |
   | notebook cell / slide | `@analysis.ipynb#cell=2 "import pandas…"`, `@deck.md#slide=2 "Results…"` |
-  | PowerPoint slide | `@deck.pptx#slide=2 (Results) "Effect held across cohorts · Figure 2…"` |
-  | PowerPoint area / shape | `@deck.pptx#slide=3&xywh=43,115,433,109 (Gene table) "gene \| log2FC / TP53 \| 2.1"` |
+  | PowerPoint slide | `@deck.pptx#slide=2 (Results) "Effect held across cohorts · Figure 2…"` + slide image |
+  | PowerPoint area / shape | `@deck.pptx#slide=3&xywh=43,115,433,109 (Gene table) "gene \| log2FC / TP53 \| 2.1"` + crop |
 
   The pixels: a **chat** target gets the crop as an image attachment (the pasted-screenshot
   pipeline and its caps), delivered in one insert with the locator so both land in the same
@@ -1839,7 +1839,7 @@ _Captured 2026-11-04 (the maintainer, in the session that built it); questionnai
   opt-in first-party extension; editing in the viewer and opening the same file in PowerPoint
   are their own follow-up.
 - **Pending.** How settled the rest is (the box in points, shape names as context, a click
-  picking a shape, no crop for now), and whether anything is frozen, has not been asked yet —
+  picking a shape), and whether anything is frozen, has not been asked yet —
   capture via **capture-feature-intent** when available.
 
 ### Editing a deck, and the same deck in PowerPoint — why it exists

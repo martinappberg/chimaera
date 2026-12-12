@@ -794,6 +794,11 @@ login node up to three agents are asked side by side
 
 ## Plugin screens, files and settings (the 0.2 platform)
 
+When you ask [kai](assistant.md) about a focused extension view, it can request a still
+of the visible content. An embedded viewer can supply its own marked image. This uses
+Chimaera's existing view and leaves document-specific inspection to the extension's tools.
+Compact controls, form fields in rendered panels and sandboxed frames are excluded.
+
 - **What & when.** A plugin built for plugin API 0.2 can add to the app itself, not only to
   agents: screens drawn in Chimaera's own format (a tab, a dashboard panel, a file's view, a
   status chip, a section of its Extensions card), the kinds of files it opens (a `.tex` file

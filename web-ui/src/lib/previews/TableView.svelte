@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { visualView } from "../shared/visualView";
   /**
    * The paged table grid shared by delimited text (CSV/TSV and the
    * bioinformatics presets in `files.ts`) and spreadsheets (`XlsxView`).
@@ -916,6 +917,7 @@
   {:else}
     <div
       class="scroll"
+      use:visualView={{ label: "table" }}
       bind:this={scroller}
       onscroll={onScroll}
       onpointerup={endSelect}

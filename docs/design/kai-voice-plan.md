@@ -27,9 +27,10 @@ Use the initiating window's [existing context](../features/assistant.md#what-it-
 Send a bounded text description when voice starts. Refresh it when the user
 speaks again if the view or selection has changed. A filename identifies the
 view. Include recent chat outcomes and distinguish waiting from finished.
-When Codex consults `workspace_status`, return the live selection from the
-voice window. A marked image or PDF region takes priority over a requested
-snapshot of the focused preview. Keep desktop capture outside this path.
+For typed and spoken Kai, `workspace_status` gets the live selection from
+the active window. Supply an existing image crop directly. When the tool
+asks for the surrounding view, show the mark on the focused preview. Use
+only registered content and keep desktop capture outside this path.
 
 ## Lifetime
 
@@ -37,7 +38,9 @@ Only the initiating window plays and records audio. Codex handles both
 directions over WebRTC. Keep audio, captions and signaling out of chat
 replay. The card follows the latest spoken exchange and the pane keeps
 recent captions alongside tool activity. Hide with the shortcut or switch
-apps to pause audio and view sharing. Preserve mute on return. Stop on
+apps to release the microphone and pause playback and view sharing.
+Reacquire the microphone on the existing connection only when Kai is
+visible, focused and unmuted. Stop on
 explicit close, page unload, workspace change or disconnect. Starting
 again after a stop always requires another press.
 

@@ -3,6 +3,7 @@
 </script>
 
 <script lang="ts">
+  import { visualView } from "../../shared/visualView";
   /**
    * The `web` node (docs/design/rich-views-plan.md, Part 2): a page of the
    * plugin's own bundle, for a drawing area a JavaScript library draws (a
@@ -262,6 +263,7 @@
     {:else if live && native}
       <div
         class="slot"
+        use:visualView={loaded && vis.shown ? { label, snapshot: () => control.snapshot() } : null}
         use:paneView={{
           url: nativeUrl,
           shown: vis.shown,

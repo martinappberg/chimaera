@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { assistantUi, setAssistantOpen, summonAssistant } from "./assistantState.svelte";
-import { decodeVoiceFrame, voiceContext, VoiceActivity, VoiceCall, VoiceCaptions } from "./voiceCall.svelte";
+import { decodeVoiceFrame, textViews, voiceContext, VoiceActivity, VoiceCall, VoiceCaptions } from "./voiceCall.svelte";
 
 describe("kai voice", () => {
   it("keeps the view and selection bounded and points to the workspace tool for pixels", () => {
@@ -117,46 +117,123 @@ describe("kai voice lifetime", () => {
     vi.stubGlobal("document", new EventTarget());
     vi.stubGlobal("navigator", { mediaDevices: { getUserMedia } });
     vi.stubGlobal("AudioContext", class {
+      createAnalyser = () => ({});
+      createMediaStreamSource = () => ({ connect: vi.fn(), disconnect: vi.fn() });
       resume = vi.fn();
       close = close;
     });
     return close;
   }
 
-  it("keeps a single connection through blur and shortcut hides without overriding mute", async () => {
-    const track = { enabled: true, stop: vi.fn() };
-    prepare(async () => ({ getTracks: () => [track] }) as unknown as MediaStream);
+  it("only registers a view-only window while focused, without starting voice", async () => {
+    const mic = vi.fn();
+    prepare(mic);
+    vi.stubGlobal("location", { protocol: "https:", host: "test" });
+    let focused = true;
+    Object.assign(document, { hasFocus: () => focused, hidden: false });
+    class Socket {
+      static OPEN = 1;
+      readyState = 1;
+      send = vi.fn();
+      close = vi.fn();
+      onopen?: () => void;
+      onmessage?: (event: { data: string }) => void;
+      constructor(readonly url: string) { sockets.push(this); }
+    }
+    const sockets: Socket[] = [];
+    vi.stubGlobal("WebSocket", Socket);
+    assistantUi.available = true;
+    setAssistantOpen(true);
+    const stop = textViews("paper", "kai");
+    const socket = sockets[0];
+    expect(socket.url).toBe("wss://test/ws/kai-voice/paper/kai");
+    socket.onopen?.();
+    expect(socket.send).toHaveBeenLastCalledWith(JSON.stringify("view"));
+    const request = { data: JSON.stringify({ type: "view", request: 4, include_view: true }) };
+    socket.onmessage?.(request);
+    focused = false;
+    await Promise.resolve();
+    const reply = JSON.parse(new TextDecoder().decode(socket.send.mock.calls.at(-1)![0]));
+    expect(reply).toEqual({ request: 4, context: "Window unavailable.", jpeg: null });
+    window.dispatchEvent(new Event("blur"));
+    expect(socket.close).toHaveBeenCalledOnce();
+    focused = true;
+    window.dispatchEvent(new Event("focus"));
+    expect(sockets).toHaveLength(2);
+    stop();
+    expect(sockets[1].close).toHaveBeenCalledOnce();
+    window.dispatchEvent(new Event("focus"));
+    expect(sockets).toHaveLength(2);
+    expect(mic).not.toHaveBeenCalled();
+  });
+
+  function microphone() {
+    const track = { stop: vi.fn() };
+    const tracks = () => [track];
+    return { track, stream: { getTracks: tracks, getAudioTracks: tracks } as unknown as MediaStream };
+  }
+
+  it("releases capture on hide, retains the session and respects blur and manual mute", async () => {
+    const devices = Array.from({ length: 4 }, microphone);
+    let index = 0;
+    const getMedia = vi.fn(async () => devices[index++].stream);
+    prepare(getMedia);
     assistantUi.available = true;
     setAssistantOpen(true);
     VoiceCall.begin("workspace", new Promise(() => {}));
     const voice = assistantUi.voice!;
-    window.dispatchEvent(new Event("blur"));
-    await vi.waitFor(() => expect(track.enabled).toBe(false));
-    expect(voice.status).toBe("Paused");
-    expect(assistantUi.offerSelection).toBe(false);
+    await vi.waitFor(() => expect(devices[0].track).toHaveProperty("onended"));
     summonAssistant();
-    window.dispatchEvent(new Event("focus"));
-    expect(track.enabled).toBe(false);
+    expect(devices[0].track.stop).toHaveBeenCalledOnce();
+    expect(voice.status).toBe("Paused");
     expect(assistantUi.offerSelection).toBe(true);
+    window.dispatchEvent(new Event("blur"));
+    window.dispatchEvent(new Event("focus"));
+    expect(getMedia).toHaveBeenCalledTimes(1);
     summonAssistant();
     expect(assistantUi.voice).toBe(voice);
-    expect(track.enabled).toBe(true);
+    expect(assistantUi.offerSelection).toBe(false);
+    await vi.waitFor(() => expect(devices[1].track).toHaveProperty("onended"));
     voice.ready = true;
     voice.toggleMute();
+    expect(devices[1].track.stop).toHaveBeenCalledOnce();
     summonAssistant();
     summonAssistant();
-    expect(track.enabled).toBe(false);
     expect(voice.status).toBe("Muted");
+    expect(getMedia).toHaveBeenCalledTimes(2);
     voice.toggleMute();
+    await vi.waitFor(() => expect(devices[2].track).toHaveProperty("onended"));
     Object.assign(document, { hidden: true });
     document.dispatchEvent(new Event("visibilitychange"));
-    expect(track.enabled).toBe(false);
+    expect(devices[2].track.stop).toHaveBeenCalledOnce();
+    window.dispatchEvent(new Event("blur"));
     Object.assign(document, { hidden: false });
     document.dispatchEvent(new Event("visibilitychange"));
-    expect(track.enabled).toBe(true);
+    expect(getMedia).toHaveBeenCalledTimes(3);
+    window.dispatchEvent(new Event("focus"));
+    await vi.waitFor(() => expect(devices[3].track).toHaveProperty("onended"));
     setAssistantOpen(false);
-    expect(track.stop).toHaveBeenCalledOnce();
+    expect(devices[3].track.stop).toHaveBeenCalledOnce();
     expect(assistantUi.voice).toBeNull();
+  });
+
+  it("stops permission grants that arrive while hidden and acquires once on return", async () => {
+    const { promise, resolve } = Promise.withResolvers<MediaStream>();
+    const late = microphone(), current = microphone();
+    const getMedia = vi.fn(async () => current.stream).mockReturnValueOnce(promise);
+    prepare(getMedia);
+    assistantUi.available = true;
+    setAssistantOpen(true);
+    VoiceCall.begin("workspace", new Promise(() => {}));
+    summonAssistant();
+    resolve(late.stream);
+    await vi.waitFor(() => expect(late.track.stop).toHaveBeenCalledOnce());
+    expect(getMedia).toHaveBeenCalledTimes(1);
+    summonAssistant();
+    window.dispatchEvent(new Event("focus"));
+    await vi.waitFor(() => expect(current.track).toHaveProperty("onended"));
+    expect(getMedia).toHaveBeenCalledTimes(2);
+    expect(current.track.stop).not.toHaveBeenCalled();
   });
 
   it("releases a late permission grant if the user stopped or left", async () => {
@@ -181,8 +258,8 @@ describe("kai voice lifetime", () => {
   });
 
   it("stops a live stream when the thread fails to start", async () => {
-    const stop = vi.fn();
-    const close = prepare(async () => ({ getTracks: () => [{ stop }] }) as unknown as MediaStream);
+    const { track: { stop }, stream } = microphone();
+    const close = prepare(async () => stream);
     const { promise, reject } = Promise.withResolvers<string>();
     VoiceCall.begin("workspace", promise);
     await Promise.resolve();

@@ -1267,7 +1267,7 @@
     inset: -3px;
     border-radius: inherit;
     pointer-events: none;
-    border: 1.5px solid color-mix(in srgb, var(--accent) 35%, transparent);
+    border: 1px solid color-mix(in srgb, var(--accent) 24%, transparent);
   }
   .bubble {
     display: grid; place-items: center; border: none; cursor: pointer;
@@ -1296,13 +1296,12 @@
   .dragging .voice .tools { opacity: 0; pointer-events: none; }
   .bubble:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--focus-ring); }
   @keyframes kai-wait {
-    from { transform: scale(.96); opacity: 0; }
-    25% { opacity: 1; }
-    to { transform: scale(1.17); opacity: 0; }
+    0%, 100% { transform: scale(1); opacity: 0; }
+    50% { transform: scale(1.07); opacity: 1; }
   }
   @media (prefers-reduced-motion: no-preference) {
     .voice { transition: box-shadow .2s ease; }
-    .voice.thinking::before { animation: kai-wait 1.85s ease-out infinite; }
+    .voice.thinking::before { animation: kai-wait 2.4s ease-in-out infinite; }
     :global(html.app-hidden) .voice.thinking::before { animation-play-state: paused; }
   }
   /* Where it will attach when let go at the window's right edge. */
@@ -1396,7 +1395,7 @@
     margin-right: 5px;
   }
   .glyph.busy {
-    animation: chi-think 1.3s ease-in-out infinite;
+    animation: chi-think 2.4s ease-in-out infinite;
   }
   .name {
     font-family: var(--name-font);
@@ -1706,7 +1705,7 @@
   }
   @keyframes chi-think {
     50% {
-      opacity: 0.35;
+      opacity: 0.68;
     }
   }
   :global(html.app-hidden) .glyph.busy {

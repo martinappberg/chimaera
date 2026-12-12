@@ -1,5 +1,5 @@
-//! A private signaling socket for one window. The socket owns the receiver
-//! that keeps the driver's call alive, including during WebRTC negotiation.
+//! Kai's private window socket. A text window only answers view requests.
+//! A voice window also owns the receiver that keeps WebRTC alive.
 use super::{
     chat_authenticate, frames, send_json, AppState, Arc, Duration, Message, Path, Response, State,
     WebSocket, WebSocketUpgrade,
@@ -8,6 +8,19 @@ use chimaera_agent::codex::{VoiceEvent, VoiceOffer};
 use serde::Deserialize;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{sleep, timeout};
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Handshake {
+    Voice(Offer),
+    ViewOnly(ViewOnly),
+}
+
+#[derive(Deserialize)]
+enum ViewOnly {
+    #[serde(rename = "view")]
+    View,
+}
 
 #[derive(Deserialize)]
 struct Offer {
@@ -32,7 +45,7 @@ pub(crate) type ViewSender = mpsc::Sender<(bool, oneshot::Sender<View>)>;
 // tool time. No window (including older clients) means the normal digest.
 pub(crate) async fn current_view(state: &AppState, id: &str, pixels: bool) -> Option<View> {
     let (reply, rx) = oneshot::channel();
-    crate::lock(&state.voice_views)
+    crate::lock(&state.kai_views)
         .get(id)?
         .try_send((pixels, reply))
         .ok()?;
@@ -47,7 +60,7 @@ struct Registration<'a> {
 
 impl Drop for Registration<'_> {
     fn drop(&mut self) {
-        let mut views = crate::lock(&self.state.voice_views);
+        let mut views = crate::lock(&self.state.kai_views);
         if views
             .get(self.id)
             .is_some_and(|v| v.same_channel(&self.sender))
@@ -101,17 +114,6 @@ async fn signal(
     workspace: &str,
     id: &str,
 ) -> Result<(), String> {
-    let bound = || {
-        crate::comms::enabled(state)
-            && crate::workspaces::workspace_mastermind_mode(state, workspace, id).is_some()
-            && state
-                .chat
-                .get(id)
-                .is_some_and(|info| info.alive && info.agent == "codex")
-    };
-    if !bound() {
-        return Err("Choose Codex to use voice.".into());
-    }
     let Ok(Some(Ok(Message::Text(text)))) = timeout(Duration::from_secs(5), socket.recv()).await
     else {
         return Ok(());
@@ -119,52 +121,75 @@ async fn signal(
     if text.len() > 96 * 1024 {
         return Err("Invalid voice offer.".into());
     }
-    let offer: Offer = serde_json::from_str(&text).map_err(|_| "Invalid voice offer.")?;
-    if !offer.sdp.starts_with("v=0") || offer.sdp.len() > 65536 || offer.context.len() > 16384 {
-        return Err("Invalid voice offer.".into());
-    }
-    if state.chat.is_asleep(id) {
-        state.chat.wake(id);
-        timeout(Duration::from_secs(12), async {
-            while state.chat.is_asleep(id) {
-                sleep(Duration::from_millis(100)).await;
-            }
-        })
-        .await
-        .map_err(|_| "kai is waking up. Try again in a moment.")?;
-    }
+    let handshake: Handshake = serde_json::from_str(&text).map_err(|_| "Invalid kai handshake.")?;
+    let voice = matches!(handshake, Handshake::Voice(_));
+    let bound = || {
+        crate::comms::enabled(state)
+            && crate::workspaces::workspace_mastermind_mode(state, workspace, id).is_some()
+            && state
+                .chat
+                .get(id)
+                .is_some_and(|info| info.alive && (!voice || info.agent == "codex"))
+    };
     if !bound() {
-        return Ok(());
+        return Err("Kai is unavailable for this window.".into());
     }
-    state.chat.touch(id);
-    let (events, mut replies) = tokio::sync::mpsc::channel(2);
+    let (events, mut replies) = mpsc::channel(2);
     let (context, receiver) = tokio::sync::watch::channel(String::new());
-    context.send_replace(offer.context);
-    state
-        .chat
-        .start_voice(
-            id,
-            VoiceOffer {
-                sdp: offer.sdp,
-                context: receiver,
-                events,
-            },
-        )
-        .map_err(|e| e.to_string())?;
+    let mut wants_view = false;
+    if let Handshake::Voice(offer) = handshake {
+        wants_view = offer.view;
+        if !offer.sdp.starts_with("v=0") || offer.sdp.len() > 65536 || offer.context.len() > 16384 {
+            return Err("Invalid voice offer.".into());
+        }
+        if state.chat.is_asleep(id) {
+            state.chat.wake(id);
+            timeout(Duration::from_secs(12), async {
+                while state.chat.is_asleep(id) {
+                    sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .map_err(|_| "kai is waking up. Try again in a moment.")?;
+        }
+        if !bound() {
+            return Ok(());
+        }
+        state.chat.touch(id);
+        context.send_replace(offer.context);
+        state
+            .chat
+            .start_voice(
+                id,
+                VoiceOffer {
+                    sdp: offer.sdp,
+                    context: receiver,
+                    events,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+    }
     let mut ping = tokio::time::interval(Duration::from_secs(15));
     ping.tick().await;
     let mut waiting = false;
     let (sender, mut requests) = mpsc::channel(1);
-    let mut registration = None;
+    let register = || {
+        crate::lock(&state.kai_views).insert(id.to_owned(), sender.clone());
+        Registration {
+            state,
+            id,
+            sender: sender.clone(),
+        }
+    };
+    let mut registration = (!voice).then(register);
     let mut serial = 0u32;
     let mut pending: Option<oneshot::Sender<View>> = None;
     loop {
         tokio::select! {
-            event = replies.recv() => match event {
+            event = replies.recv(), if voice => match event {
                 Some(VoiceEvent::Answer(sdp)) => {
-                    if offer.view && bound() {
-                        crate::lock(&state.voice_views).insert(id.to_owned(), sender.clone());
-                        registration = Some(Registration { state, id, sender: sender.clone() });
+                    if wants_view && bound() {
+                        registration = Some(register());
                     }
                     let frame = frames::voice_answer(&sdp);
                     let send = send_json(socket, &frame);
@@ -188,7 +213,7 @@ async fn signal(
                 pending = Some(reply);
             },
             frame = socket.recv() => match frame {
-                Some(Ok(Message::Text(text))) if text.len() <= 16384 => {
+                Some(Ok(Message::Text(text))) if voice && text.len() <= 16384 => {
                     context.send_replace(text.to_string());
                 }
                 // A late answer must not be mistaken for a newer request or
@@ -208,7 +233,7 @@ async fn signal(
             },
             _ = ping.tick() => {
                 if waiting || !bound() { return Ok(()); }
-                state.chat.touch(id);
+                if voice { state.chat.touch(id); }
                 waiting = true;
                 let send = socket.send(Message::Ping(Default::default()));
                 if !matches!(timeout(Duration::from_secs(3), send).await, Ok(Ok(()))) {
@@ -217,6 +242,19 @@ async fn signal(
             }
         }
     }
+}
+
+#[test]
+fn kai_voice_text_window_requires_explicit_view_handshake() {
+    assert!(matches!(
+        serde_json::from_str::<Handshake>(r#""view""#),
+        Ok(Handshake::ViewOnly(_))
+    ));
+    assert!(matches!(
+        serde_json::from_str::<Handshake>(r#"{"sdp":"v=0","context":"kai","view":true}"#),
+        Ok(Handshake::Voice(Offer { view: true, .. }))
+    ));
+    assert!(serde_json::from_str::<Handshake>(r#"{"view":true}"#).is_err());
 }
 
 #[test]
