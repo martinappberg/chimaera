@@ -122,6 +122,13 @@ pub(crate) struct Request {
 fn snapshot(state: &AppState, kind: AgentKind) -> Option<Progress> {
     state.agent_setup.snapshot(kind)
 }
+/// Whether an install or update is running, a person's or a launch's
+/// background one. It runs inside the daemon, under no session, so the
+/// update probe asks here: replacing the daemon now would throw the
+/// download away and the update would never land.
+pub(crate) fn blocks_update(state: &AppState) -> bool {
+    state.agent_setup.any_running()
+}
 pub(crate) fn summary(state: &AppState, kind: AgentKind) -> Option<serde_json::Value> {
     state.agent_setup.summary(kind)
 }
@@ -682,6 +689,55 @@ mod tests {
         assert!(completed(&state).await.phase == Phase::Succeeded);
         assert!(!stale.exists(), "a person's install still cleans up");
         assert!(root.join("codex/2.0.0").exists());
+    }
+
+    /// A running install, a background update included, is work no session
+    /// shows: the update probe answers 409 until it ends, so an idle host is
+    /// not replaced mid-download.
+    #[tokio::test]
+    async fn a_running_install_holds_the_update_probe() {
+        use axum::extract::{Query, State};
+        use axum::http::StatusCode;
+        let state = state();
+        let probe = || async {
+            let uri = "/api/v1/sessions?for_update=true".parse().unwrap();
+            let query = Query::try_from_uri(&uri).unwrap();
+            crate::api::list_sessions(State(state.clone()), query)
+                .await
+                .status()
+        };
+        assert_eq!(probe().await, StatusCode::OK);
+
+        let release = Arc::new(tokio::sync::Notify::new());
+        let held = release.clone();
+        let waiting: Job = Box::new(move |_out, _stop| {
+            Box::pin(async move {
+                held.notified().await;
+                Ok(())
+            })
+        });
+        let install_lock = crate::runtimes::lock_install(&state.managed_root, AgentKind::Codex)
+            .await
+            .unwrap();
+        start_locked(
+            state.clone(),
+            AgentKind::Codex,
+            Request {
+                action: Action::Update,
+                ..request("held")
+            },
+            waiting,
+            Mode::Automatic,
+            found,
+            install_lock,
+        );
+        assert!(blocks_update(&state));
+        assert_eq!(probe().await, StatusCode::CONFLICT);
+
+        release.notify_one();
+        assert!(completed(&state).await.phase == Phase::Succeeded);
+        assert!(!blocks_update(&state));
+        assert_eq!(probe().await, StatusCode::OK);
     }
 
     /// The launch saw a newer release, but by the time the install lock is

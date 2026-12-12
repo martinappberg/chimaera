@@ -399,6 +399,11 @@ impl<P: Progress> Operations<P> {
     pub(crate) fn snapshot(&self, kind: AgentKind) -> Option<P> {
         self.get(kind).map(|op| op.snapshot())
     }
+    /// Whether any agent's operation is still running: the daemon is doing
+    /// work no session shows, which the update probe must not call idle.
+    pub(crate) fn any_running(&self) -> bool {
+        lock(&self.0).values().any(|op| op.read(|p| p.running()))
+    }
     /// The catalog row's summary of this agent's operation.
     pub(crate) fn summary(&self, kind: AgentKind) -> Option<serde_json::Value> {
         self.get(kind).map(|op| {

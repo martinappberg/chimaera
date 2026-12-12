@@ -28,7 +28,12 @@ pub(crate) async fn list_sessions(
     state.wait_restored().await;
     let rows = sessions_json(&state);
     if query.for_update {
-        if state.plugin_platform.jobs.blocks_update() {
+        // Work the roster does not show: a plugin job, an agent install or
+        // update (a launch's background one included), a sign-in.
+        if state.plugin_platform.jobs.blocks_update()
+            || crate::agent_setup::blocks_update(&state)
+            || crate::agent_auth::blocks_update(&state)
+        {
             return StatusCode::CONFLICT.into_response();
         }
         if idle_for_update(&state, &rows).await {

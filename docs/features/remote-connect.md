@@ -30,8 +30,9 @@ future jobs without restarting running jobs.
 For a different daemon build, the app checks for work before deployment and again before
 stopping the daemon. An integrated shell at a prompt can restart if it owns the foreground
 and has no detected jobs. Restorable chats can restart between turns if the sleep checks
-pass and no child processes are detected. Active or scheduled work, plugin jobs, agent
-terminals and uncertain results defer the restart. An older daemon that ignores the probe
+pass and no child processes are detected. Active or scheduled work, plugin jobs, an agent
+install or update in progress (a launch's background update included), a sign-in in progress,
+agent terminals and uncertain results defer the restart. An older daemon that ignores the probe
 option counts all live sessions.
 
 While connected, the desktop app checks a deferred update every 30 seconds through the

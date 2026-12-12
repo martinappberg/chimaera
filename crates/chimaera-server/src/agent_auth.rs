@@ -424,6 +424,12 @@ pub(crate) fn running(state: &AppState, kind: AgentKind) -> bool {
     snapshot(state, kind).is_some_and(|p| p.running())
 }
 
+/// Whether any sign-in is running: a person is mid-way through it in a
+/// browser, and replacing the daemon would end it (the update probe).
+pub(crate) fn blocks_update(state: &AppState) -> bool {
+    state.agent_auth.operations.any_running()
+}
+
 /// A chat failed to start: re-ask this agent's status so the launcher row
 /// and Settings card say "not signed in" when that is why. Bounded by the
 /// probe timeout; the catalog refreshes on the change bus.
