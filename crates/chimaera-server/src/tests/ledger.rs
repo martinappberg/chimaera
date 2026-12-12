@@ -771,10 +771,10 @@ async fn ledger_stop_waits_for_a_stuck_restore_only_within_the_stop_budget() {
     ledger::final_flush(&state).await;
     let waited = started.elapsed();
     assert!(waited >= ledger::FLUSH_RESTORE_WAIT, "{waited:?}");
-    assert!(
-        waited < ledger::FLUSH_RESTORE_WAIT + std::time::Duration::from_secs(2),
-        "{waited:?}"
-    );
+    // Inside the callers' stop budget, the point of the cap. Not a tight
+    // bound on the wait: the write after it took 2.5 s on a loaded Windows
+    // CI runner.
+    assert!(waited < std::time::Duration::from_secs(9), "{waited:?}");
     let kept = ledger::LedgerStore::new(data.join("sessions.json")).load_boot();
     assert_eq!(
         kept.sessions, old.sessions,
