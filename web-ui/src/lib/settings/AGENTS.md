@@ -61,7 +61,8 @@ section (`requestSettingsSection`) — or at one setting's row, given its id.
 
 **Agents holds schema rows too.** The Agents category renders the bespoke
 `AgentsSettings` panel (its `agents.<id>.path` rows are presented there, not
-generically), then **Chimaera MCP tools** with one `agents.<id>.mcp` row per provider
+generically), then the `agents.autoUpdate` switch (on by default, gated by `update.autoCheck`
+on the daemon) and **Chimaera MCP tools** with one `agents.<id>.mcp` row per provider
 (Automatic or Off). Claude’s catalog `enterprise_mcp` flag shows when Automatic
 skips its Chimaera MCP connection on this host. The startup recovery card’s
 **Open MCP settings** jumps directly to the affected provider’s row.

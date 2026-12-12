@@ -22,6 +22,11 @@
 //! (`install`'s `single_binary_package` and `stamped`) and removes an old
 //! one only once no program is running from it and no file in it is open
 //! ([`remove_unused_tree`]).
+//!
+//! An automatic update keeps the target it replaced as `bin/.<name>.previous`
+//! ([`remember_previous`]), a pointer of the same form. Retention keeps that
+//! package whole; it is still removed only through [`remove_unused_tree`],
+//! once a later update has rotated the record past it.
 
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -118,6 +123,39 @@ pub(crate) fn point(root: &Path, name: &str, target: &str) -> io::Result<()> {
     let bin = root.join("bin");
     std::fs::create_dir_all(&bin)?;
     confined::Dir::open(&bin)?.point(name, format!(".{name}.new"), target)
+}
+
+/// The record of what `bin/<name>` named before an automatic update moved
+/// it: `bin/.<name>.previous`, a pointer of the same form (a link on Unix, a
+/// pointer file on Windows). One per entrypoint; the next automatic update
+/// replaces it.
+pub(crate) fn previous_name(name: &str) -> String {
+    format!(".{name}.previous")
+}
+
+/// Before an automatic update points `bin/<name>` at `next`, keep what it
+/// names now as [`previous_name`] (blocking), written the way [`point`]
+/// writes, so the package a person may want back stays known and
+/// `runtime_retention` keeps it. Nothing to keep when there is no pointer (a
+/// first install), when it is not one this host wrote (an agent's own
+/// updater wrote over it), or when it already names `next`: the record from
+/// an earlier update then stays as it is.
+pub(crate) fn remember_previous(root: &Path, name: &str, next: &str) -> io::Result<()> {
+    let link = root.join("bin").join(name);
+    match is_pointer(&link) {
+        Ok(true) => {}
+        Ok(false) => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    }
+    let current = read_target(&link)?;
+    let Some(current) = current.to_str() else {
+        return Ok(());
+    };
+    if current == next {
+        return Ok(());
+    }
+    point(root, &previous_name(name), current)
 }
 
 /// The executable `<managed_bin>/<name>` runs, if it is there and runnable

@@ -90,6 +90,7 @@ pub(crate) async fn spawn_session(
     // Every session gets a pre-picked id: it rides in the spawn env as
     // CHIMAERA_SESSION (shells too — typed agents need their session
     // context) and, for claude, in the hook URL.
+    let restoring = spec.id.is_some();
     let id = spec.id.unwrap_or_else(crate::agents::fresh_session_id);
     let cwd = spec.cwd.unwrap_or_else(|| workspace.root.clone());
     let usage;
@@ -219,7 +220,7 @@ pub(crate) async fn spawn_session(
         } => {
             let agent_kind = *agent_kind;
             let detection = crate::launcher::detect(state, agent_kind, false).await;
-            let bin = match detection.path {
+            let bin = match detection.path.clone() {
                 Ok(path) => path,
                 Err(msg) => return Err(SpawnFailure::AgentUnavailable(msg)),
             };
@@ -384,7 +385,7 @@ pub(crate) async fn spawn_session(
             record.first_prompt = spec.title_hint.clone();
             record.spawn_cwd = Some(opts.cwd.clone());
             crate::lock(&state.agents).insert(id.clone(), record);
-            spawned_agent = Some(agent_kind);
+            spawned_agent = Some((agent_kind, detection));
         }
     }
 
@@ -399,7 +400,10 @@ pub(crate) async fn spawn_session(
                 crate::lock(&state.session_shells).insert(info.id.clone(), program.clone());
             }
             let mut polled = None;
-            if spawned_agent.is_some() {
+            if let Some((kind, detection)) = spawned_agent {
+                if !restoring {
+                    crate::agent_updates::after_launch(state, kind, &workspace.id, &detection);
+                }
                 crate::agents::spawn_agent_watch(
                     state.clone(),
                     info.id.clone(),

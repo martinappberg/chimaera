@@ -7,6 +7,9 @@
 //! install is `runtimes::install`, the daemon's own code on every platform
 //! (no installer process, so `exit_status` is always null); this module owns
 //! the job around it, the words and the shared install lock.
+//! A launch's background update (`auto_update`) is the same operation,
+//! held to the release its check saw (`install::Ctx::expected`), and prunes
+//! nothing itself (`Mode::Automatic`).
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use futures::future::BoxFuture;
@@ -187,15 +190,17 @@ pub(crate) async fn start(
         );
     }
     let root = state.managed_root.clone();
-    let job: Job = Box::new(move |out, stop| Box::pin(install_job(root, kind, out, stop)));
+    let job: Job = Box::new(move |out, stop| Box::pin(install_job(root, kind, None, out, stop)));
     start_job(state, kind, body, job, look_patiently).await
 }
 
 /// The real install: the pinned sources, this host's platform, the managed
-/// root.
+/// root. `expected`: the release an automatic update must install exactly
+/// (`install::Ctx::expected`); `None` for a person's install.
 async fn install_job(
     root: std::path::PathBuf,
     kind: AgentKind,
+    expected: Option<String>,
     out: install::Out,
     stop: CancellationToken,
 ) -> Result<(), String> {
@@ -207,6 +212,7 @@ async fn install_job(
         stop,
         scratch: None,
         artifact_max: install::ARTIFACT_MAX,
+        expected,
     };
     install::install(kind, &ctx).await
 }
@@ -242,6 +248,86 @@ async fn start_job(
             return *response;
         }
     };
+    Json(start_locked(
+        state,
+        kind,
+        body,
+        job,
+        Mode::Manual,
+        look,
+        install_lock,
+    ))
+    .into_response()
+}
+
+/// An automatic update of a managed agent, after a launch saw `latest`
+/// (`agent_updates::after_launch`). The release probe can outlive a
+/// removal, a path change or another daemon's update, so detection is asked
+/// again under the shared install lock before anything is written. The
+/// install then holds to exactly `latest`: a release that moved since, or a
+/// build that does not report it, activates nothing (`install::Ctx::expected`).
+pub(crate) async fn auto_update(
+    state: Arc<AppState>,
+    kind: AgentKind,
+    workspace_id: String,
+    latest: &str,
+) {
+    if !install::supported(kind) {
+        return;
+    }
+    let Ok(install_lock) = crate::runtimes::lock_install(&state.managed_root, kind).await else {
+        return;
+    };
+    let found = crate::launcher::detect(&state, kind, true).await;
+    if !found.managed
+        || found.explicit
+        || found.unchecked.is_some()
+        || !crate::agent_updates::update_available(found.version.as_deref(), latest)
+        || !lock(&state.settings).auto_update_agents()
+        || crate::agent_auth::running(&state, kind)
+    {
+        return;
+    }
+    let body = Request {
+        workspace_id: Some(workspace_id),
+        action: Action::Update,
+        request_id: crate::agents::fresh_session_id(),
+    };
+    let (root, expected) = (state.managed_root.clone(), latest.to_string());
+    let job: Job =
+        Box::new(move |out, stop| Box::pin(install_job(root, kind, Some(expected), out, stop)));
+    start_locked(
+        state,
+        kind,
+        body,
+        job,
+        Mode::Automatic,
+        look_patiently,
+        install_lock,
+    );
+}
+
+/// Who asked for an install.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// A person, from Settings or the launcher: cleanup runs before and
+    /// after it.
+    Manual,
+    /// A launch's background update. Pruning takes the exclusive usage lock,
+    /// and a launch meanwhile would fail its `try_lock_shared`, so this
+    /// install prunes nothing: session teardown and daemon start do.
+    Automatic,
+}
+
+fn start_locked(
+    state: Arc<AppState>,
+    kind: AgentKind,
+    body: Request,
+    job: Job,
+    mode: Mode,
+    look: Look,
+    install_lock: crate::runtimes::InstallLock,
+) -> Progress {
     let progress = Progress {
         id: body.request_id,
         action: body.action,
@@ -259,12 +345,15 @@ async fn start_job(
     // while this idempotent retry waited.
     let operation = match state.agent_setup.start(kind, progress.clone()) {
         Ok(operation) => operation,
-        Err(existing) => return Json(existing).into_response(),
+        Err(existing) => return existing,
     };
     tokio::spawn(async move {
-        crate::runtimes::prune_install_versions(state.managed_root.clone(), kind).await;
+        let prune = mode == Mode::Manual;
+        if prune {
+            crate::runtimes::prune_install_versions(state.managed_root.clone(), kind).await;
+        }
         let (mut phase, code, mut message) = run(&operation, job).await;
-        if phase == Phase::Succeeded {
+        if prune && phase == Phase::Succeeded {
             crate::runtimes::prune_install_versions(state.managed_root.clone(), kind).await;
         }
         // Keep the shared lock through detection; there must be no false
@@ -291,7 +380,7 @@ async fn start_job(
         });
         state.changes.notify_waiters();
     });
-    Json(progress).into_response()
+    progress
 }
 
 pub(crate) async fn cancel(
@@ -534,6 +623,76 @@ mod tests {
         .await
         .unwrap()
     }
+    /// A package folder retention recognizes, and `bin/codex` pointing at
+    /// `active` (a link on Unix, a pointer file on Windows).
+    fn packages(root: &std::path::Path, versions: &[&str], active: &str) {
+        let entry =
+            std::path::Path::new("bin").join(crate::runtimes::activation::exe_name("codex"));
+        for version in versions {
+            let exe = root.join("codex").join(version).join(&entry);
+            std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            std::fs::write(&exe, "fixture").unwrap();
+        }
+        let target = crate::runtimes::activation::target(AgentKind::Codex, active, &entry);
+        crate::runtimes::activation::point(root, "codex", &target).unwrap();
+    }
+
+    /// Pruning takes the exclusive usage lock, which a launch meanwhile would
+    /// fail to share: an automatic install leaves it to session teardown and
+    /// daemon start, a person's install cleans up as before.
+    #[tokio::test]
+    async fn automatic_updates_leave_exclusive_cleanup_to_session_teardown() {
+        let state = state();
+        let root = &state.managed_root;
+        let kind = AgentKind::Codex;
+        packages(root, &["1.0.0", "2.0.0"], "2.0.0");
+        let stale = root.join("codex/1.0.0");
+        let install_lock = crate::runtimes::lock_install(root, kind).await.unwrap();
+        start_locked(
+            state.clone(),
+            kind,
+            Request {
+                action: Action::Update,
+                ..request("auto")
+            },
+            job(&[], Ok(())),
+            Mode::Automatic,
+            found,
+            install_lock,
+        );
+        assert!(completed(&state).await.phase == Phase::Succeeded);
+        assert!(
+            stale.exists(),
+            "neither pre- nor post-install pruning should run"
+        );
+
+        let install_lock = crate::runtimes::lock_install(root, kind).await.unwrap();
+        start_locked(
+            state.clone(),
+            kind,
+            Request {
+                action: Action::Update,
+                ..request("manual")
+            },
+            job(&[], Ok(())),
+            Mode::Manual,
+            found,
+            install_lock,
+        );
+        assert!(completed(&state).await.phase == Phase::Succeeded);
+        assert!(!stale.exists(), "a person's install still cleans up");
+        assert!(root.join("codex/2.0.0").exists());
+    }
+
+    /// The launch saw a newer release, but by the time the install lock is
+    /// held nothing managed is there to update: no operation starts.
+    #[tokio::test]
+    async fn an_automatic_update_without_a_managed_install_starts_nothing() {
+        let state = state();
+        auto_update(state.clone(), AgentKind::Codex, "test".into(), "9.9.9").await;
+        assert!(snapshot(&state, AgentKind::Codex).is_none());
+    }
+
     #[tokio::test]
     async fn output_and_failed_exit_survive_without_a_session() {
         let state = state();

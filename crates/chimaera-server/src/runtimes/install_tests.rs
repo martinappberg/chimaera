@@ -371,7 +371,26 @@ impl Bed {
             stop: self.stop.clone(),
             scratch: Some(self.dir.join("scratch")),
             artifact_max: self.artifact_max,
+            expected: None,
         }
+    }
+
+    /// An automatic update's install: held to `expected`.
+    async fn update_to(&self, kind: AgentKind, expected: &str) -> Result<(), String> {
+        let ctx = Ctx {
+            expected: Some(expected.to_string()),
+            ..self.ctx()
+        };
+        tokio::time::timeout(Duration::from_secs(120), install(kind, &ctx))
+            .await
+            .expect("the install ends")
+    }
+
+    /// What `bin/<name>`'s previous record names, if there is one.
+    fn previous(&self, name: &str) -> Option<String> {
+        activation::read_target(&self.root.join("bin").join(activation::previous_name(name)))
+            .ok()
+            .map(|target| target.to_string_lossy().replace('\\', "/"))
     }
 
     async fn install(&self, kind: AgentKind) -> Result<(), String> {
@@ -988,6 +1007,166 @@ async fn a_build_that_cannot_say_its_version_fails_the_install() {
     assert!(err.contains("--version` failed"), "{err}");
     assert!(bed.said().contains("cannot start"), "{}", bed.said());
     bed.assert_nothing_staged(AgentKind::Claude);
+}
+
+// --- automatic updates ----------------------------------------------------------------
+
+/// An automatic update installs the release its check saw or nothing: a
+/// vendor release that moved meanwhile, or a build that reports another
+/// version (or none), leaves the pointer, the packages in use and the
+/// previous record as they were.
+#[tokio::test]
+async fn an_automatic_update_activates_only_the_checked_release() {
+    let bed = Bed::new("auto-refused").await;
+    bed.serve_claude("1.0.0", &program("1.0.0"), None);
+    bed.install(AgentKind::Claude).await.unwrap();
+    let installed = format!("../claude/1.0.0/bin/{}", exe("claude"));
+
+    // The release moved on after the check: nothing is fetched or changed.
+    bed.serve_claude("1.2.0", &program("1.2.0"), None);
+    let err = bed.update_to(AgentKind::Claude, "1.1.0").await.unwrap_err();
+    assert!(err.contains(RELEASE_CHANGED), "{err}");
+    assert!(!bed.server.asked(&bed.claude_binary_path("1.2.0")));
+    assert_eq!(bed.target("claude"), installed);
+    assert_eq!(bed.previous("claude"), None);
+    assert_eq!(bed.packages(AgentKind::Claude), ["1.0.0"]);
+    bed.assert_nothing_staged(AgentKind::Claude);
+
+    // The download says it is another version, or cannot say: not activated.
+    for (served, says) in [("1.1.0", "1.1.1"), ("1.3.0", "broken")] {
+        bed.serve_claude(served, &program(says), None);
+        let err = bed.update_to(AgentKind::Claude, served).await.unwrap_err();
+        assert!(err.contains("did not report the expected version"), "{err}");
+        assert_eq!(bed.target("claude"), installed);
+        assert_eq!(bed.previous("claude"), None);
+        bed.assert_nothing_staged(AgentKind::Claude);
+    }
+
+    // Codex reads its version from the staged build itself.
+    bed.serve_codex(&bed.codex_package("2.0.0"), None);
+    let err = bed.update_to(AgentKind::Codex, "2.1.0").await.unwrap_err();
+    assert!(err.contains(RELEASE_CHANGED), "{err}");
+    bed.assert_not_installed(AgentKind::Codex);
+
+    // Grok's stable channel moved.
+    bed.server.put("/grok/stable", text("0.9.4\n"));
+    let err = bed.update_to(AgentKind::Grok, "0.9.3").await.unwrap_err();
+    assert!(err.contains(RELEASE_CHANGED), "{err}");
+    bed.assert_not_installed(AgentKind::Grok);
+}
+
+/// An automatic update keeps what the pointer named before as its previous
+/// record, and retention keeps that package whole; a person's install
+/// writes no record, and the next automatic update rotates it, so one
+/// previous package is kept at most.
+#[tokio::test]
+async fn an_automatic_update_keeps_the_previous_package() {
+    let bed = Bed::new("auto-previous").await;
+    let target = |version: &str| format!("../claude/{version}/bin/{}", exe("claude"));
+    bed.serve_claude("1.0.0", &program("1.0.0"), None);
+    bed.install(AgentKind::Claude).await.unwrap();
+    assert_eq!(bed.previous("claude"), None, "a first install has none");
+
+    bed.serve_claude("1.1.0", &program("1.1.0"), None);
+    bed.update_to(AgentKind::Claude, "1.1.0").await.unwrap();
+    assert_eq!(bed.target("claude"), target("1.1.0"));
+    assert_eq!(bed.previous("claude"), Some(target("1.0.0")));
+    // The record is a pointer of the pointer's own form, and resolves.
+    let back = activation::resolve(&bed.root.join("bin"), &activation::previous_name("claude"));
+    assert!(back.is_some());
+    prune_locked(&bed.root, AgentKind::Claude).unwrap();
+    assert_eq!(bed.packages(AgentKind::Claude), ["1.0.0", "1.1.0"]);
+    bed.assert_nothing_staged(AgentKind::Claude);
+
+    // A person's update leaves the record as it was.
+    bed.serve_claude("1.2.0", &program("1.2.0"), None);
+    bed.install(AgentKind::Claude).await.unwrap();
+    assert_eq!(bed.previous("claude"), Some(target("1.0.0")));
+    prune_locked(&bed.root, AgentKind::Claude).unwrap();
+    assert_eq!(bed.packages(AgentKind::Claude), ["1.0.0", "1.2.0"]);
+
+    // The next automatic update rotates it.
+    bed.serve_claude("1.3.0", &program("1.3.0"), None);
+    bed.update_to(AgentKind::Claude, "1.3.0").await.unwrap();
+    assert_eq!(bed.previous("claude"), Some(target("1.2.0")));
+    prune_locked(&bed.root, AgentKind::Claude).unwrap();
+    assert_eq!(bed.packages(AgentKind::Claude), ["1.2.0", "1.3.0"]);
+}
+
+/// A session of the old package keeps running through an automatic update
+/// (its own folder: never written, kept as the previous package), and a
+/// later launch resolves the new one. Codex: a folder per install on every
+/// platform.
+#[tokio::test]
+async fn an_automatic_update_leaves_a_running_session_its_package() {
+    let bed = Bed::new("auto-running").await;
+    bed.serve_codex(&bed.codex_package("1.0.0"), None);
+    bed.install(AgentKind::Codex).await.unwrap();
+    let old = bed.target("codex");
+    let before = bed.resolve("codex").unwrap();
+    let mut running = Running::start(&before, &bed.dir);
+    bed.serve_codex(&bed.codex_package("1.1.0"), None);
+    bed.update_to(AgentKind::Codex, "1.1.0").await.unwrap();
+    assert!(running.alive());
+    assert!(bed.target("codex").starts_with("../codex/1.1.0-"));
+    assert_eq!(bed.previous("codex"), Some(old.clone()));
+    if cfg!(windows) {
+        // A launch starts the package's own executable: the new one now.
+        assert_ne!(bed.resolve("codex").unwrap(), before);
+    }
+    prune_locked(&bed.root, AgentKind::Codex).unwrap();
+    assert_eq!(bed.packages(AgentKind::Codex).len(), 2);
+    assert!(running.alive());
+    running.stop();
+    bed.assert_nothing_staged(AgentKind::Codex);
+}
+
+/// Antigravity remembers each entrypoint it moves: `agy`, and where the
+/// separate chat runtime is installed, `agy-acp`.
+#[tokio::test]
+async fn an_automatic_agy_update_remembers_each_entrypoint() {
+    let bed = Bed::new("auto-agy").await;
+    bed.serve_agy("1.5.20", &program("1.5.20"), None);
+    bed.install(AgentKind::Antigravity).await.unwrap();
+    let chat = bed.root.join("bin/agy-acp").exists();
+    let acp = chat.then(|| bed.target("agy-acp"));
+    bed.serve_agy("1.5.21", &program("1.5.21"), None);
+    bed.update_to(AgentKind::Antigravity, "1.5.21")
+        .await
+        .unwrap();
+    assert_eq!(
+        bed.previous("agy"),
+        Some(format!("../agy/1.5.20/bin/{}", exe("agy")))
+    );
+    assert_eq!(bed.previous("agy-acp"), acp);
+    prune_locked(&bed.root, AgentKind::Antigravity).unwrap();
+    assert_eq!(bed.packages(AgentKind::Antigravity), ["1.5.20", "1.5.21"]);
+    if chat {
+        assert!(bed.target("agy-acp").starts_with("../agy/1.5.21/chat/"));
+        let kept = bed.root.join("bin").join(bed.previous("agy-acp").unwrap());
+        assert!(kept.is_file(), "the previous chat runtime stays whole");
+    }
+}
+
+/// Cursor's candidate is its package's launcher (on Windows the `.cmd`,
+/// run as the bundled node).
+#[tokio::test]
+async fn an_automatic_cursor_update_checks_its_launcher() {
+    let bed = Bed::new("auto-cursor").await;
+    let (first, next) = ("2026.10.22-27dcf5f", "2026.10.29-1a2b3c4");
+    bed.serve_cursor(first, bed.cursor_package(first, &[]));
+    bed.install(AgentKind::Cursor).await.unwrap();
+    let old = bed.target("cursor");
+    bed.serve_cursor(next, bed.cursor_package("2026.10.29-0000000", &[]));
+    let err = bed.update_to(AgentKind::Cursor, next).await.unwrap_err();
+    assert!(err.contains("did not report the expected version"), "{err}");
+    assert_eq!(bed.target("cursor"), old);
+    bed.serve_cursor(next, bed.cursor_package(next, &[]));
+    bed.update_to(AgentKind::Cursor, next).await.unwrap();
+    assert!(bed
+        .target("cursor")
+        .starts_with(&format!("../cursor/{next}-")));
+    assert_eq!(bed.previous("cursor"), Some(old));
 }
 
 #[tokio::test]
@@ -1754,6 +1933,7 @@ fn only_https_is_fetched_from_the_pins() {
         stop: CancellationToken::new(),
         scratch: None,
         artifact_max: ARTIFACT_MAX,
+        expected: None,
     };
     let strict = ctx(false);
     assert!(checked_url(&strict, "https://example.test/a").is_ok());
