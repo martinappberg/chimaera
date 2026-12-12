@@ -111,6 +111,7 @@
   } from "./lib/workspace/agentLinks";
   import { typeIntoDetachedSession } from "./lib/terminal/ws";
   import { deliverRun, terminalInput } from "./lib/chat/runCommand";
+  import { runFit } from "./lib/chat/runFit";
   import { shellFlavorOf, type ShellFlavor } from "./lib/shared/shell";
   import { reconnectingSockets } from "./lib/net/reconnect";
   import { followToBottom, insertIntoComposer } from "./lib/chat/composerBus";
@@ -2996,18 +2997,27 @@
     }
     layout = openSession(layout, shellId);
     pool.focusTerminal(shellId);
+    // The receiving terminal's own row: an incompatible shell gets nothing
+    // typed, and the person one plain message. Said before the wait below:
+    // a shell with no integration never reports a prompt, and the message
+    // would come a quarter of a minute after the click.
+    const dest = sessionsById.get(shellId) ?? (reuse ? prior : created);
+    const windows = isWindowsHost(dest?.cwd ?? chat.cwd);
+    const fit = runFit(lang, shellFlavorOf(dest), windows);
+    if (!fit.ok) {
+      showFlash(fit.message);
+      return;
+    }
     // A new shell gets the text once it reaches its prompt (OSC 133), so its
     // rc files never read it and it is not echoed twice; a shell without the
     // integration gets it after the wait, as typed-ahead input.
     if (!reuse) await waitForPrompt(shellId, RUN_PROMPT_WAIT_MS);
-    // The receiving terminal's own row, as it stands now: an incompatible
-    // shell gets nothing typed, and the person one plain message.
-    const dest = sessionsById.get(shellId) ?? (reuse ? prior : created);
+    // Checked again on the row as it stands now, immediately before typing.
     deliverRun({
       lang,
       input,
-      shell: shellFlavorOf(dest),
-      windows: isWindowsHost(dest?.cwd ?? chat.cwd),
+      shell: shellFlavorOf(sessionsById.get(shellId) ?? dest),
+      windows,
       reuse,
       // No pooled socket yet (the tab is still mounting): the one-shot
       // socket sends once the server is ready.
