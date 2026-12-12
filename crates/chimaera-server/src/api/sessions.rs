@@ -214,10 +214,23 @@ fn a_linux_job_needs_both_hangup_protection_and_independent_io() {
     for (script, output, expected) in [
         ("trap '' HUP; exec sleep 15", Stdio::null(), true),
         ("trap '' HUP; exec sleep 15", Stdio::piped(), false),
+        (
+            "trap '' HUP; exec sleep 15 3>&1 >/dev/null",
+            Stdio::piped(),
+            false,
+        ),
         ("trap - HUP; exec sleep 15", Stdio::null(), false),
     ] {
-        let mut child = chimaera_core::proc::command("/bin/sh")
-            .args(["-c", script])
+        // The test runner can pass extra pipes through exec. Give the fixture
+        // exactly the descriptors the case specifies, as a fresh PTY would.
+        let setup = r#"for path in /proc/$$/fd/*; do
+            fd=${path##*/}
+            if (( fd > 2 )); then exec {fd}>&-; fi
+        done
+        "#;
+        let mut child = chimaera_core::proc::command("/bin/bash")
+            .arg("-c")
+            .arg(format!("{setup}{script}"))
             .stdin(Stdio::null())
             .stdout(output)
             .stderr(Stdio::null())
@@ -225,9 +238,10 @@ fn a_linux_job_needs_both_hangup_protection_and_independent_io() {
             .unwrap();
         let pid = child.id();
         let deadline = Instant::now() + Duration::from_secs(5);
-        let comm = format!("/proc/{pid}/comm");
+        // Wait for sleep to finish loading and close transient descriptors.
+        let stat = format!("/proc/{pid}/stat");
         let ready = loop {
-            if std::fs::read_to_string(&comm).is_ok_and(|s| s.trim() == "sleep") {
+            if std::fs::read_to_string(&stat).is_ok_and(|s| s.contains(" (sleep) S ")) {
                 break true;
             }
             if Instant::now() >= deadline {
