@@ -256,35 +256,31 @@ fn parse_etime(text: &str) -> Option<u64> {
 }
 
 #[cfg(any(unix, test))]
-fn parse_process_table(text: &str) -> Vec<ProcessRow> {
-    text.lines()
-        .filter_map(|line| {
+fn parse_process_table(text: &str, root: u32) -> Option<Vec<ProcessRow>> {
+    // Missing columns can hide a running child. Only trust a complete
+    // snapshot that includes the agent we are about to put to sleep.
+    let rows = text
+        .lines()
+        .map(|line| {
             let mut fields = line.split_whitespace();
             let pid = fields.next()?.parse().ok()?;
             let ppid = fields.next()?.parse().ok()?;
             let age = parse_etime(fields.next()?)?;
             Some((pid, ppid, age))
         })
-        .collect()
+        .collect::<Option<Vec<_>>>()?;
+    rows.iter().any(|row| row.0 == root).then_some(rows)
 }
 
 /// The rows [`started_since`] walks from `root`: every process's pid,
 /// parent and age (`ps`). `None` when it cannot be read or did not answer
 /// in time.
 #[cfg(unix)]
-async fn process_table(_root: u32) -> Option<Vec<ProcessRow>> {
-    let mut ps = tokio::process::Command::from(chimaera_core::proc::command("ps"));
-    ps.args(["-A", "-o", "pid=,ppid=,etime="])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true);
-    let out = tokio::time::timeout(Duration::from_secs(5), ps.output())
-        .await
-        .ok()?
-        .ok()?;
-    out.status
-        .success()
-        .then(|| parse_process_table(&String::from_utf8_lossy(&out.stdout)))
+async fn process_table(root: u32) -> Option<Vec<ProcessRow>> {
+    // As for the remote update probe, older procps needs one -o per column.
+    let args = ["-A", "-o", "pid=", "-o", "ppid=", "-o", "etime="].map(String::from);
+    let text = crate::compute::run_capped("/bin/ps", &args).await?;
+    parse_process_table(&text, root)
 }
 
 /// The rows [`started_since`] walks from `root`: chat `id`'s agent's
@@ -594,12 +590,29 @@ mod tests {
     }
 
     #[test]
+    fn a_partial_process_table_cannot_prove_the_chat_is_idle() {
+        for table in ["", "10\n11\n", "10 1 02:00\n11\n", "11 10 00:05\n"] {
+            assert!(parse_process_table(table, 10).is_none());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn process_snapshot_includes_its_caller() {
+        let pid = std::process::id();
+        assert!(process_table(pid).await.is_some());
+    }
+
+    #[test]
     fn only_a_descendant_started_after_the_first_tool_call_counts() {
         let now = 1_000_000;
         // 10 is the agent; 11 its MCP server (100 s old); 12 a shell a tool
         // started 20 s ago with its child 13; 99 someone else's process.
-        let table =
-            parse_process_table("10 1 02:00\n11 10 01:40\n12 10 00:20\n13 12 00:20\n99 1 00:01\n");
+        let table = parse_process_table(
+            "10 1 02:00\n11 10 01:40\n12 10 00:20\n13 12 00:20\n99 1 00:01\n",
+            10,
+        )
+        .unwrap();
         assert!(started_since(&table, 10, now, now - 60_000));
         // Nothing of the agent's is younger than 10 s.
         assert!(!started_since(&table, 10, now, now - 10_000));

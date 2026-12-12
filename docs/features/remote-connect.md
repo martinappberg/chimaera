@@ -35,6 +35,9 @@ install or update in progress (a launch's background update included), a sign-in
 agent terminals and uncertain results defer the restart. An older daemon that ignores the probe
 option counts all live sessions.
 
+On Unix the probe checks process parents and groups, including on cluster login nodes
+with older versions of `ps`. An incomplete process list defers the update.
+
 While connected, the desktop app checks a deferred update every 30 seconds through the
 tunnel. It waits for saved edits and an idle host, then retries without forcing a restart.
 Opening the remote window offers **Keep working** or **Restart and update**. The latter can

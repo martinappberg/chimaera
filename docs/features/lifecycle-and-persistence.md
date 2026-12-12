@@ -147,7 +147,8 @@ detected or the daemon cannot establish that the shell is at a prompt.
   permission or question card, background work, a scheduled wakeup or job, a goal that is not
   paused, the Remote Control bridge, a view switch, a worktree still being checked out. Codex and
   Antigravity report no background work, so for them a command that was started and has not
-  finished keeps the chat awake while its process still runs. A program a command left running
+  finished keeps the chat awake while its process still runs. On Unix an incomplete process
+  snapshot also keeps the chat awake until a later check. A program a command left running
   after it returned (a detached server or job) is not seen: when the chat sleeps, the stop ends
   it with the rest of the agent's process tree, so keep such a program in a terminal instead.
 - **What a woken chat keeps.** The conversation, its model, effort, mode, auto-compact pick,

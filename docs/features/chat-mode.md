@@ -74,6 +74,8 @@ Implementation: `claude.rs`, `journal.rs`, `chat.rs::resolve_start_settings`, an
 
 A chat between turns can still have a watcher, scheduled work or a pending question.
 [Remote updates](remote-connect.md) use the chat sleep checks before restarting its daemon.
+When an unfinished command needs a Unix process check, a missing agent or an incomplete
+process list keeps the chat awake.
 
 Claude Code, Codex, Antigravity (Gemini models), Grok Build and Cursor CLI share the transcript,
 composer, permissions, queue and replay core. Session `capabilities` and `catalog` events

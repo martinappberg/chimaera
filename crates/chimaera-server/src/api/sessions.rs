@@ -90,7 +90,9 @@ async fn idle_for_update(state: &Arc<AppState>, rows: &[serde_json::Value]) -> b
     // both children and process groups, including reparented nohup jobs.
     #[cfg(unix)]
     {
-        let args = ["-A".into(), "-o".into(), "pid=,ppid=,pgid=".into()];
+        // procps-ng 3.3.10 treats everything after the first '=' as a
+        // header in a single -o list, silently printing only the PID.
+        let args = ["-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid="].map(String::from);
         if let Some(table) = crate::compute::run_capped("/bin/ps", &args).await {
             return roots_are_alone(&table, &roots);
         }
@@ -127,6 +129,7 @@ fn a_prompt_is_not_proof_that_its_jobs_finished() {
         assert!(!roots_are_alone(&format!("{idle}{other}"), &roots));
     }
     assert!(!roots_are_alone("8 1 8", &roots));
+    assert!(!roots_are_alone("8\n12\n", &roots));
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
