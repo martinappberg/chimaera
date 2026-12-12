@@ -1039,10 +1039,8 @@ pub(crate) fn navigate_home_hub(
             }
         }
     }
-    // A remote detail page is host-scoped, so navigating the only Home
-    // fallback there while another ssh owns authentication would unload its
-    // modal and make later prompts unreachable. Keep the fallback in place
-    // and let the user finish that authentication before changing hosts.
+    // Don't unload a real prompt for another connection. An install or
+    // tunnel check in progress might ask later, but has nothing to answer yet.
     if let Some(target_alias) = alias.as_deref() {
         let askpass = app.state::<crate::askpass::Askpass>();
         let pending_other = askpass
@@ -1050,17 +1048,7 @@ pub(crate) fn navigate_home_hub(
             .into_iter()
             .find(|prompt| prompt.alias() != Some(target_alias))
             .map(|prompt| prompt.alias().map(str::to_string));
-        let mut connecting_other: Vec<String> = lock(&shell.connecting)
-            .keys()
-            .filter(|candidate| candidate.as_str() != target_alias)
-            .cloned()
-            .collect();
-        connecting_other.sort();
-        if let Some(owner) = pending_other
-            .as_ref()
-            .and_then(Clone::clone)
-            .or_else(|| connecting_other.into_iter().next())
-        {
+        if let Some(Some(owner)) = &pending_other {
             return Err(anyhow::anyhow!(
                 "finish authentication for {owner} before opening {target_alias}"
             )
@@ -1071,6 +1059,24 @@ pub(crate) fn navigate_home_hub(
                 "finish the pending SSH authentication before opening {target_alias}"
             )
             .into());
+        }
+        let keep_home = needs_ssh_fallback(
+            &previous_scope,
+            target_alias,
+            lock(&shell.connecting).keys().map(String::as_str),
+        );
+        if keep_home {
+            // Leave local Home available for later prompts. The destination
+            // gets only its own host's scope, just like Cmd/Ctrl-click.
+            drop(home_navigation);
+            if let Some(label) = commands::find_by_scope(&shell.windows, &alias, &ws, None) {
+                if let Some(existing) = app.get_webview_window(&label) {
+                    existing.unminimize()?;
+                    existing.show()?;
+                    return existing.set_focus();
+                }
+            }
+            return open_ui_window(app, port, token, &WindowRecord::new(alias, ws));
         }
     }
     let previous_port = lock(&shell.allowed_daemon_ports)
@@ -1134,6 +1140,14 @@ pub(crate) fn navigate_home_hub(
     crate::tray::rebuild(app);
     crate::menu::sync_settings_enabled(app);
     Ok(())
+}
+
+fn needs_ssh_fallback<'a>(
+    scope: &WindowScope,
+    target: &str,
+    mut connecting: impl Iterator<Item = &'a str>,
+) -> bool {
+    scope.home_hub && caller_is_local(scope) && connecting.any(|alias| alias != target)
 }
 
 fn legacy_host_detail_label(
@@ -2037,6 +2051,21 @@ mod origin_tests {
             None
         );
         assert_eq!(legacy_host_detail_label(&windows, "Missing", "home"), None);
+    }
+
+    #[test]
+    fn only_another_connection_needs_the_local_launcher_to_stay_available() {
+        let home = WindowScope::new(None, None, "home".into());
+        let keep = |scope: &WindowScope, hosts: &[&str]| {
+            super::needs_ssh_fallback(scope, "a", hosts.iter().copied())
+        };
+        assert!(!keep(&home, &[]));
+        assert!(!keep(&home, &["a"]));
+        assert!(keep(&home, &["a", "b"]));
+        let detail = WindowScope::new(Some("a".into()), None, "detail".into());
+        assert!(!keep(&detail, &["b"]));
+        assert!(!detail.allows_askpass(Some("b")));
+        assert!(home.allows_askpass(Some("b")));
     }
 
     #[test]

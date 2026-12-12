@@ -320,8 +320,12 @@ registry `Start` value and the `\\.\pipe\` listing: no administrator, and nothin
   that boundary on targeted events, pending-list reads, and answers using the immutable host scope
   it registered when the window opened — a daemon-served page cannot widen it client-side. Startup
   registers a home fallback before launching restored remote connects when only local workspace
-  windows were persisted, so an early password or 2FA prompt always has an eligible surface. A
-  local Home that enters a workspace while an SSH flight or prompt is active first creates a
+  windows were persisted, so an early password or 2FA prompt always has an eligible surface.
+  When another host is still connecting or updating, opening a connected remote or its workspace
+  leaves local Home in place for later prompts. Chimaera focuses or creates a separate window
+  scoped to the requested host. If an SSH prompt for another host is already waiting, Home asks
+  the user to finish it first.
+  A local Home that enters a local workspace while an SSH flight or prompt is active first creates a
   successor Home; only after that succeeds does the promoted workbench lose cross-host fallback
   access and hand any visible pending prompt to the successor. If the successor cannot be created,
   promotion is rolled back so authentication is never stranded. Local workspace windows therefore

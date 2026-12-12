@@ -192,8 +192,10 @@ app-build` (never the root `cargo`).
   a worker opens Home (WebView2 cannot create it inside a synchronous window event).
   **Home is the New Window launcher**: File/tray
   New Window creates a Home window when no unused launcher exists, otherwise it raises that singleton
-  launcher. Browsing a connected host navigates the launcher to its detail page and Back re-homes it
-  onto the local daemon. Selecting a local or remote workspace consumes the launcher and promotes that
+  launcher. Browsing a connected host normally navigates the launcher to its detail page and Back
+  returns to local Home. If another host is connecting or updating, Chimaera keeps local Home
+  available for SSH prompts and opens or focuses the requested remote in a separate window.
+  Selecting a workspace in the launcher consumes it and promotes that
   window into an ordinary restorable workbench; the next New Window therefore creates a fresh Home
   without replacing any open workspace. The explicit new-window action (or Cmd/Ctrl-click) can still
   open another workbench directly. Restore retires duplicate unused Home records left by older builds.

@@ -38,6 +38,7 @@ One line each; the full ownership per file is in the
 | `command_manifest.rs` | The daemon command vocabulary for build-time permissions and runtime grants; `COMMAND_AUTHORITY` classes every command. |
 | `shell.rs` | App-global `Shell` state, the Tauri `Builder` (`run`), window lifecycle, the quit teardown (also on SIGTERM/SIGHUP on Unix, `quit_on_signal`: a Linux logout; a second signal exits at once), and the host boundary (`daemon_api` / `daemon_workspaces`: the blocking JSON request to a daemon on loopback or through its tunnel, which commands share): web-view-scoped grants, per-window delivery, the caller checks. |
 | `shell/commands.rs` | The IPC command surface: thin delegators, each own-host or local-only command checks its caller first. |
+| `shell.rs::navigate_home_hub` | While another host connects, local Home stays available for SSH prompts. The requested remote opens in a host-scoped window. |
 | `shell/commands.rs::open_external` | The ONLY route from a rendered link to the user's browser; **http/https only**. |
 | `shell/commands.rs::copy_file_to_clipboard` / `reveal_in_file_manager` · `dropped_paths` | A path handed to the OS, and where a dropped file lives (macOS: the drag pasteboard; Windows: `shell/webview_drop.rs`). **Local windows only.** |
 | `shell/webview_drop.rs` | Windows: the paths of the dropped `File`s a page posts through WebView2. |

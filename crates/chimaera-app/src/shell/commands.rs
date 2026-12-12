@@ -38,7 +38,7 @@ struct LocalDaemonMoved {
 
 /// The label of an open window showing `(alias, ws)`, if any, excluding
 /// `exclude` — used to raise an already-open workspace instead of duplicating.
-fn find_by_scope(
+pub(super) fn find_by_scope(
     windows: &Mutex<HashMap<String, WindowScope>>,
     alias: &Option<String>,
     ws: &Option<String>,
