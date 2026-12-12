@@ -13,12 +13,31 @@ tracing.workspace = true
 rand.workspace = true
 dirs.workspace = true
 hostname.workspace = true
+dunce.workspace = true
 
-# Unix-only: uid/passwd lookups and the signal-0 liveness probe. The Windows
-# build of the app workspace never touches processes by pid directly (the WSL
-# shell probes liveness inside the distro), so core must compile without nix.
+# Unix: uid/passwd lookups, process-group signals and the signal-0 liveness
+# probe (`proc`). Windows does the same through job objects (`windows-sys`).
 [target.'cfg(unix)'.dependencies]
 nix = { workspace = true, features = ["user"] }
+
+[target.'cfg(windows)'.dependencies]
+# `Win32_UI_WindowsAndMessaging`: which processes own a visible top-level
+# window (`proc`'s `end_except_windowed`). `Win32_UI_Shell` and
+# `Win32_System_Com`: the known folders that the notification-area list's
+# paths name (`SHGetKnownFolderPath`, `CoTaskMemFree`; `proc/tray.rs`).
+# `Win32_System_StationsAndDesktops`: whether the daemon runs on the
+# interactive window station, where alone that list applies.
+windows-sys = { workspace = true, features = [
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+    "Win32_System_Com",
+    "Win32_System_StationsAndDesktops",
+] }
+
+# Tests only: `win`'s quoting checked against Windows' own split
+# (`CommandLineToArgvW`).
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_UI_Shell"] }
 
 [features]
 # `test_support` (temp paths that remove themselves when a test ends) for the

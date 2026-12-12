@@ -2,7 +2,7 @@
   import { RecentSessions } from "./lib/workspace/recentSessions";
   import type AgentSetupDialog from "./lib/workspace/AgentSetupDialog.svelte";
   import { agentSetup } from "./lib/workspace/agentSetup";
-  import { agentCatalog } from "./lib/workspace/launcher";
+  import { agentCatalog, watchCatalogOnFocus } from "./lib/workspace/launcher";
   import { LauncherState } from "./lib/workspace/launcherState.svelte";
   import { RecentsRail } from "./lib/workspace/recents.svelte";
   import {
@@ -76,6 +76,7 @@
   // never in the always-loaded entry bundle.
   import type AssistantSurface from "./lib/assistant/Assistant.svelte";
   import type AssistantSidePanel from "./lib/assistant/AssistantPanel.svelte";
+  import { mastermindPanel, panelOverlays } from "./lib/dashboard/mastermindPanelState.svelte";
   import {
     assistantUi,
     setAssistantAvailable,
@@ -109,7 +110,9 @@
     type LinkCtrl,
   } from "./lib/workspace/agentLinks";
   import { typeIntoDetachedSession } from "./lib/terminal/ws";
-  import { terminalInput } from "./lib/chat/runCommand";
+  import { deliverRun, terminalInput } from "./lib/chat/runCommand";
+  import { runFit } from "./lib/chat/runFit";
+  import { shellFlavorOf, type ShellFlavor } from "./lib/shared/shell";
   import { reconnectingSockets } from "./lib/net/reconnect";
   import { followToBottom, insertIntoComposer } from "./lib/chat/composerBus";
   import { getAgentDefault } from "./lib/workspace/launcher";
@@ -237,7 +240,8 @@
   import { setChatLinkContext } from "./lib/chat/linkContext";
   import type { UrlTarget } from "./lib/terminal/urlLinks";
   import { setUrlPaneOpener, urlMenuEntries } from "./lib/shared/urlOpen";
-  import { basename, fileTabTitles, fsProbe, viewKindFor } from "./lib/previews/files";
+  import { fileTabTitles, fsProbe, viewKindFor } from "./lib/previews/files";
+  import { basename, isWindowsHost, relativeTo } from "./lib/shared/paths";
   import {
     CLOSE_SAVE_DEADLINE_MS,
     dirtyFiles,
@@ -334,9 +338,11 @@
     chordDigit,
     fontChord,
     isMac,
-    isReloadWindowKey,
+    isTerminalKeyTarget,
     matchChord,
+    menuChord,
     REFERENCE_CHORD,
+    windowKey as windowKeyCommand,
   } from "./lib/shared/keys";
   import {
     isCapturing,
@@ -349,6 +355,7 @@
     closeThisWindow,
     droppedPaths,
     isNativeShell,
+    nativeMenuAction,
     onMissionControl,
     onFocusSession,
     referencesLocalDrops,
@@ -461,6 +468,8 @@
   import FileTree from "./lib/workspace/FileTree.svelte";
   import SplitTree from "./lib/layout/SplitNode.svelte";
   import Pane from "./lib/layout/Pane.svelte";
+  import type WindowTitleBar from "./lib/layout/WindowTitleBar.svelte";
+  import { titleBarPanes, titleBarRole, windowsShell } from "./lib/layout/windowChrome";
 
   /** macOS workbench windows put the native controls over the webview instead
    *  of spending a separate row on the repeated window title. */
@@ -537,6 +546,18 @@
       (err: unknown) => console.error("job window notices failed to load", err),
     );
   }
+  /** The Windows title bar's controls and app menu — their own chunk,
+   *  loaded only in the Windows app (the row's room is reserved by CSS from
+   *  the first paint, so the late mount moves nothing). */
+  let TitleBarView = $state<typeof WindowTitleBar | null>(null);
+  if (windowsShell) {
+    import("./lib/layout/WindowTitleBar.svelte").then(
+      (m) => {
+        TitleBarView = m.default;
+      },
+      (err: unknown) => console.error("title bar failed to load", err),
+    );
+  }
   /** A cluster workspace window's cluster page (its own chunk), shown over
    *  the workspace in place of the folder picker: this window's chimaera
    *  knows only its one workspace; the cluster page knows them all. */
@@ -573,6 +594,12 @@
     },
   });
   $effect(() => { launcher.adoptCatalog($agentCatalog); });
+  // The rail's new-agent row shows whether its agent is installed: re-read
+  // the catalog when the window regains focus (an install in another
+  // terminal), while a workspace — and so the rail — is on screen.
+  $effect(() => {
+    if (activeWsId !== null) return watchCatalogOnFocus();
+  });
   // --- the rail's Recents section (ended agent conversations) ---
   /** Recents rows, their fit, expand, archive and reopen
    *  (workspace/recents.svelte.ts). Its fit observer is declared here; the
@@ -1139,7 +1166,7 @@
               ? $gitStatus
               : ($gitRepoStatuses.get(repo.path) ?? null);
           if (status !== null && status.repo) {
-            const name = repo.path.split("/").filter(Boolean).pop() ?? repo.path;
+            const name = basename(repo.path) || repo.path;
             return { status, label: repo.kind === "root" ? null : name, path: repo.path };
           }
         }
@@ -1332,6 +1359,31 @@
   const chiPane = $derived(
     assistantUi.attached && mmSession !== null && mmSession.ui === "chat" ? mmSession : null,
   );
+  /** kai docked as the side pane: the window's right edge, its header beside
+   *  the Windows window buttons. The floating card holds no corner. */
+  const chiDocked = $derived(
+    mastermindOn &&
+      assistantUi.open &&
+      chiPane !== null &&
+      AssistantPanelView !== null &&
+      layoutReady &&
+      activeWsId !== null &&
+      !detachedWindow,
+  );
+  /** kai beside the panes, not over them: a narrow window overlays it, and
+   *  the panes then still reach the window's right edge. */
+  const chiBeside = $derived(
+    chiDocked && !panelOverlays(bodyWidth, mastermindPanel.dragWidth ?? mastermindPanel.width),
+  );
+  /** The Windows title bar row: the top panes whose tab strips are in it
+   *  (none while the focus strip is the row). kai docked beside the panes
+   *  holds the corner under the window buttons: its header is in the row and
+   *  leaves their room; overlaid, it starts below the row and the corner
+   *  stays a pane's. */
+  const titleBarSet = $derived.by(() => {
+    if (!windowsShell || !layoutReady || activeWsId === null || layout.focusMode) return null;
+    return titleBarPanes(zoomedPane ?? layout.root, chiBeside);
+  });
   const chiAttention = $derived(
     mmSession !== null && mmSession.alive && (needsAttention(mmSession) || isUnread(mmSession.id)),
   );
@@ -1702,6 +1754,26 @@
   // The bare ssh alias, not `scopeAlias`: a job window's composite tunnel
   // key is no host a reconnect could reach.
   const updateNotice = $derived(currentNotice(isRemoteWindow ? hostAlias : null, jobCtx));
+  // A restored host can be connected long before the user visits it.
+  // Only the visible remote window may offer to interrupt work there.
+  let updateFocused = $state(document.hasFocus());
+  $effect(() => {
+    if (!isRemoteWindow) return;
+    const focus = () => (updateFocused = document.hasFocus());
+    window.addEventListener("focus", focus);
+    window.addEventListener("blur", focus);
+    return () => {
+      window.removeEventListener("focus", focus);
+      window.removeEventListener("blur", focus);
+    };
+  });
+  $effect(() => {
+    if (conn.showReconnect || !updateState.buildSkew) updateState.remoteDeferred = false;
+  });
+  const allowUpdatePrompt = $derived(
+    updateNotice?.kind !== "daemon-remote" ||
+      (updateFocused && $pageVisible && conn.healthUp && !conn.showReconnect && !$askpassActive),
+  );
   // The update notice is rare, so its toast loads with the first notice
   // instead of riding the always-loaded entry. A chunk that can't load only
   // costs the toast: Settings still shows the update.
@@ -1985,31 +2057,7 @@
       );
       // Build-skew + app-update signals for the update toast.
       unlistenAppUpdate = conn.listenAppUpdate();
-      unlistenMenu = asyncDisposer(
-        onMenu((action) => {
-          // Workbench commands wait while a modal asks something.
-          if (modalOpen() && action !== "check-updates") return;
-          switch (action) {
-            case "close-view":
-              if (homeSettingsOpen) homeSettingsOpen = false;
-              else if (activeWsId === null) closeThisWindow();
-              else if (layoutReady) closeView(layout.focusedPaneId);
-              break;
-            case "new-terminal":
-              newShell();
-              break;
-            case "new-agent":
-              launcher.newAgentPrimary();
-              break;
-            case "settings":
-              openSettingsSurface();
-              break;
-            case "check-updates":
-              void checkForUpdates(true);
-              break;
-          }
-        }),
-      );
+      unlistenMenu = asyncDisposer(onMenu(runMenuAction));
       // The local daemon was replaced (self-update): re-home or reload.
       unlistenDaemonMoved = conn.listenLocalDaemonUpdated();
       // This remote window's tunnel dropped or came back.
@@ -2274,11 +2322,17 @@
     if (s === undefined || !s.alive) return;
     const root = workspace?.root;
     const rel = root !== undefined ? workspaceRelative(path, root) : path;
-    const text =
-      s.kind === "agent"
-        ? composeAgentPathReference(kind === "dir" ? `${rel}/` : rel)
-        : composeShellPathReference(path, s.cwd_current ?? s.cwd);
-    typeIntoSession(sessionId, text, image);
+    const text = s.kind === "agent" ? composeAgentPathReference(kind === "dir" ? `${rel}/` : rel) : shellPathText(s, path);
+    if (text !== null) typeIntoSession(sessionId, text, image);
+  }
+
+  /** `path` quoted for the shell terminal `s` runs, or null (said in the
+   *  flash) when that shell cannot take it safely. */
+  function shellPathText(s: Session, path: string): string | null {
+    const r = composeShellPathReference(path, s.cwd_current ?? s.cwd, shellFlavorOf(s));
+    if (r.ok) return r.text;
+    showFlash(r.reason);
+    return null;
   }
 
   /** Panes a drag of the agent `tab` is referenced in (`agentRefPanes`):
@@ -2327,8 +2381,8 @@
     const text =
       s.kind === "agent"
         ? composeAgentPathReference(root !== undefined ? workspaceRelative(absPath, root) : absPath)
-        : composeShellPathReference(absPath, s.cwd_current ?? s.cwd);
-    typeIntoSession(sessionId, text, image);
+        : shellPathText(s, absPath);
+    if (text !== null) typeIntoSession(sessionId, text, image);
   }
 
   /** The live session shown by `paneId`, if any — the OS-drop target gate
@@ -2424,7 +2478,8 @@
     if (s === null) return;
     // Asked now, while the drag that just ended is still the system's last:
     // on this computer's own daemon the files are referenced where they are.
-    void dropFilesOnSession(s.id, picked, referencesLocalDrops() ? droppedPaths() : null);
+    const files = picked.flatMap(({ file }) => (file === null ? [] : [file]));
+    void dropFilesOnSession(s.id, picked, referencesLocalDrops() ? droppedPaths(files) : null);
   }
 
   /** Upload each dropped file INTO `dir` (a file-manager folder target), then
@@ -2907,8 +2962,8 @@
    *  type ahead of the first command. */
   const runQueues = new Map<string, Promise<void>>();
 
-  function runCommandFromPane(paneId: string, chatId: string, command: string): void {
-    const next = (runQueues.get(chatId) ?? Promise.resolve()).then(() => runOnce(paneId, chatId, command));
+  function runCommandFromPane(paneId: string, chatId: string, command: string, lang: string): void {
+    const next = (runQueues.get(chatId) ?? Promise.resolve()).then(() => runOnce(paneId, chatId, command, lang));
     const settled = next.catch(() => {});
     runQueues.set(chatId, settled);
     void settled.then(() => {
@@ -2922,9 +2977,11 @@
    * and sits at its prompt; else a new shell in the chat's folder (its live
    * cwd), on the chat's own host. It opens beside the chat (the adjacent
    * pane, or a split), never over it, so the block and its output read side
-   * by side.
+   * by side. The block's fence language (`lang`) is checked against the shell
+   * of the terminal that receives it, read just before typing: the guess the
+   * button was drawn with can be wrong (`runFit.ts`).
    */
-  async function runOnce(paneId: string, chatId: string, command: string): Promise<void> {
+  async function runOnce(paneId: string, chatId: string, command: string, lang: string): Promise<void> {
     const input = terminalInput(command);
     const chat = sessionsById.get(chatId);
     if (input === "" || chat === undefined) return;
@@ -2936,6 +2993,7 @@
     const reuse =
       prior !== undefined && prior.alive && prior.phase === "ready" && (prior.exec_stage ?? null) === null;
     let shellId: string;
+    let created: Session | undefined;
     if (reuse) {
       shellId = prior.id;
     } else {
@@ -2946,11 +3004,28 @@
         recentlyCreated.add(s.id);
         if (needsAppend(sessions, s)) sessions.push(s);
         shellId = s.id;
+        created = s;
         runShells.set(chatId, shellId);
       } catch (e) {
         createError = e instanceof ApiError ? e.message : "failed to start terminal";
         return;
       }
+    }
+    // The receiving terminal's own row: an incompatible shell gets nothing
+    // typed, and the person one plain message. Said before the wait below:
+    // a shell with no integration never reports a prompt, and the message
+    // would come a quarter of a minute after the click.
+    const dest = sessionsById.get(shellId) ?? (reuse ? prior : created);
+    const windows = isWindowsHost(dest?.cwd ?? chat.cwd);
+    const fit = runFit(lang, shellFlavorOf(dest), windows);
+    // A shell this click created is closed before it is ever shown: a
+    // refused run leaves no terminal behind. One the person already had is
+    // shown below, since the message is about it, and is never closed.
+    if (!fit.ok && created !== undefined) {
+      showFlash(fit.message);
+      if (runShells.get(chatId) === created.id) runShells.delete(chatId);
+      void killSession(created.id);
+      return;
     }
     if (paneForTab(layout.root, { surface: "terminal", sessionId: shellId }) === null) {
       const neighbor = adjacentPane(layout, paneId);
@@ -2958,20 +3033,52 @@
     }
     layout = openSession(layout, shellId);
     pool.focusTerminal(shellId);
+    if (!fit.ok) {
+      showFlash(fit.message);
+      return;
+    }
     // A new shell gets the text once it reaches its prompt (OSC 133), so its
     // rc files never read it and it is not echoed twice; a shell without the
     // integration gets it after the wait, as typed-ahead input.
     if (!reuse) await waitForPrompt(shellId, RUN_PROMPT_WAIT_MS);
-    // A reused prompt may hold something half-typed: Ctrl-U clears the line
-    // first (bash, zsh and fish, emacs and vi insert modes alike), so the
-    // command never runs glued to it.
-    const text = reuse ? `\x15${input}` : input;
-    // No pooled socket yet (the tab is still mounting): the one-shot socket
-    // sends once the server is ready.
-    if (!pool.sendText(shellId, text)) typeIntoDetachedSession(shellId, text);
+    // Checked again on the row as it stands now, immediately before typing.
+    deliverRun({
+      lang,
+      input,
+      shell: shellFlavorOf(sessionsById.get(shellId) ?? dest),
+      windows,
+      reuse,
+      // No pooled socket yet (the tab is still mounting): the one-shot
+      // socket sends once the server is ready.
+      send: (text) => {
+        if (!pool.sendText(shellId, text)) typeIntoDetachedSession(shellId, text);
+      },
+      refuse: showFlash,
+    });
   }
 
   const RUN_PROMPT_WAIT_MS = 15_000;
+
+  /**
+   * The shell a Run from `chatId` types into, as `runOnce` picks it: the
+   * shell the chat last ran in while it lives, else what a new terminal in
+   * the chat's workspace starts, read off the newest live terminal there
+   * (both start from `terminal.shell`). Null when no terminal says. Only a
+   * guess, for which fences get a Run button: `runOnce` checks the terminal
+   * that actually receives the text.
+   */
+  function runShellFor(chatId: string): ShellFlavor | null {
+    const priorId = runShells.get(chatId);
+    const prior = priorId !== undefined ? sessionsById.get(priorId) : undefined;
+    if (prior !== undefined && prior.alive) return shellFlavorOf(prior);
+    const ws = sessionsById.get(chatId)?.workspace_id;
+    let newest: Session | undefined;
+    for (const s of sessions) {
+      if (s.kind !== "shell" || !s.alive || s.workspace_id !== ws || shellFlavorOf(s) === null) continue;
+      if (newest === undefined || s.created_at > newest.created_at) newest = s;
+    }
+    return newest !== undefined ? shellFlavorOf(newest) : null;
+  }
 
   /** Resolves when `id` reports its prompt, has died, or `ms` passed. A
    *  one-shot wait for one click, not a standing poll. A row missing from
@@ -3109,21 +3216,48 @@
    * platform (tmux Ctrl+B, EOF Ctrl+D, zsh/vim Ctrl+O all reach the PTY
    * untouched). Only the reference chord, Mod+1–9, and the font chords are
    * spec-pinned. Cmd+W/Cmd+T never reach a browser page (the native app
-   * menu carries them instead).
+   * menu carries them instead; on Windows the page runs them, `menuChord`).
    */
+  /** A native menu item, clicked or (Windows) pressed as its chord. */
+  function runMenuAction(action: string): void {
+    // Workbench commands wait while a modal asks something.
+    if (modalOpen() && action !== "check-updates") return;
+    switch (action) {
+      case "close-view":
+        if (homeSettingsOpen) homeSettingsOpen = false;
+        else if (activeWsId === null) closeThisWindow();
+        else if (layoutReady) closeView(layout.focusedPaneId);
+        break;
+      case "new-terminal":
+        newShell();
+        break;
+      case "new-agent":
+        launcher.newAgentPrimary();
+        break;
+      case "settings":
+        openSettingsSurface();
+        break;
+      case "check-updates":
+        void checkForUpdates(true);
+        break;
+    }
+  }
+
   function onKeydown(e: KeyboardEvent): void {
     // A settings row is recording a chord — the press is the recorder's.
     if (isCapturing()) return;
-    // Reload Window's F5 (native Windows/Linux). The menu accelerator carries
-    // it, but WebView2 reloads on F5 itself (wry leaves its browser
-    // accelerator keys on) and can see the key first: claiming it here lands
-    // both paths in the safety gate — ahead of the modal stand-down, which
-    // would otherwise hand F5 to WebView2's ungated reload. A browser tab
-    // keeps its own F5.
-    if (isNativeShell() && isReloadWindowKey(e)) {
+    // Reload Window's F5 (the native app on Windows and Linux) and Toggle
+    // Full Screen's F11 (Windows): no native accelerator carries either, so
+    // the page runs them, modal or not, as a menu would; the reload goes
+    // through the unsaved-work gate. A focused terminal keeps both keys for
+    // its program (`windowKey`), and the app menu keeps both items. A
+    // browser tab keeps its own F5.
+    const windowCommand = isNativeShell() ? windowKeyCommand(e, isTerminalKeyTarget(e.target)) : null;
+    if (windowCommand !== null) {
       e.preventDefault();
       e.stopPropagation();
-      requestWindowReload();
+      if (windowCommand === "reload-window") requestWindowReload();
+      else void nativeMenuAction("fullscreen");
       return;
     }
     // A shown modal owns the keyboard: workbench chords stand down behind it
@@ -3198,6 +3332,18 @@
         closePicker();
       }
       return;
+    }
+    // The menu's accelerators on Windows, where WebView2 keeps them from the
+    // menu. A page action on the same chord wins (it is the user's binding);
+    // a focused terminal keeps Ctrl+W/Ctrl+T (menuChord).
+    if (hit === null && windowsShell) {
+      const target = e.target;
+      const menu = menuChord(e, target instanceof HTMLElement && target.classList.contains("xterm-helper-textarea"));
+      if (menu !== null) {
+        intercept();
+        runMenuAction(menu);
+        return;
+      }
     }
     if (homeSettingsOpen && e.key === "Escape" && !escapeBelongsElsewhere(e.target)) {
       intercept();
@@ -3941,10 +4087,11 @@
     if (openRequest === null || !layoutReady || workspace === null) return;
     const path = openRequest;
     openRequest = null;
-    const root = workspace.root.replace(/\/+$/, "");
     // Inside this workspace only (the shell copies peeks into the folder it
-    // opened this window on); a `..` segment can't climb back out.
-    if (!path.startsWith(`${root}/`) || path.split("/").includes("..")) return;
+    // opened this window on); a `..` segment (either separator, for a Windows
+    // daemon) can't climb back out.
+    const rel = relativeTo(path, workspace.root);
+    if (rel === null || rel === "." || rel.split(/[\\/]/).includes("..")) return;
     void fsProbe(path).then((found) => {
       if (found === "ok") untrack(() => openFilePath(path));
     });
@@ -4725,6 +4872,9 @@
   // --- layout controller (invoked by the pane tree) -------------------------
 
   const ctrl: LayoutCtrl = {
+    titleBarRole(paneId) {
+      return titleBarRole(titleBarSet, paneId);
+    },
     paneTargets() {
       return panesOf(layout.root).map((p) => ({ id: p.id, number: p.number! })).sort((a, b) => a.number - b.number);
     },
@@ -4811,8 +4961,11 @@
     openSubagentFrom(paneId, sessionId, agentId, title, newSplit) {
       openSubagentFromPane(paneId, sessionId, agentId, title, newSplit);
     },
-    runCommandFrom(paneId, sessionId, command) {
-      void runCommandFromPane(paneId, sessionId, command);
+    runCommandFrom(paneId, sessionId, command, lang) {
+      void runCommandFromPane(paneId, sessionId, command, lang);
+    },
+    runShellFor(sessionId) {
+      return runShellFor(sessionId);
     },
     revealPathInTree(path) {
       revealInTree(path);
@@ -5233,8 +5386,8 @@
   {/key}
 {/if}
 
-<div class="shell" class:native-titlebar-overlay={nativeTitlebarOverlay}>
-  {#if nativeTitlebarOverlay && (activeWsId === null || !layout.focusMode)}
+<div class="shell" class:native-titlebar-overlay={nativeTitlebarOverlay} class:windows-title-bar={windowsShell}>
+  {#if (nativeTitlebarOverlay && (activeWsId === null || !layout.focusMode)) || (windowsShell && activeWsId === null)}
     <!-- Overlay chrome keeps the native traffic lights but needs an explicit
          drag target. It is control-height over the rail/home's reserved blank
          corner. Focus mode uses the context strip's own full-height drag
@@ -5242,10 +5395,13 @@
          windows never render either target. -->
     <div
       class="native-drag-region"
-      style:right={activeWsId !== null
-        ? `calc(100% - ${railWidth}px)`
-        : "48px"}
+      style:right={windowsShell
+        ? undefined
+        : activeWsId !== null
+          ? `calc(100% - ${railWidth}px)`
+          : "48px"}
       data-tauri-drag-region
+      data-title-drag
       aria-hidden="true"
     ></div>
   {/if}
@@ -5344,7 +5500,7 @@
       </div>
     {/if}
   {:else}
-  <div class="body" bind:clientWidth={bodyWidth}>
+  <div class="body" class:title-row={titleBarSet !== null} bind:clientWidth={bodyWidth}>
     <!-- In focus mode the rail is collapsed and inert until the strip peeks
          it: then it is drawn over the stage, out of flow, so showing it moves
          nothing. `data-overlay` + the `inert` flip tell a native pane view
@@ -5365,7 +5521,7 @@
       onfocusout={onRailFocusOut}
       bind:this={railEl}
     >
-      <div class="workspace">
+      <div class="workspace" data-title-drag={windowsShell ? "" : undefined}>
         <button
           class="ws-btn"
           class:placeholder={workspace === null && activeWsId === null}
@@ -5393,6 +5549,11 @@
           >
             {needsYou}
           </span>
+        {/if}
+        {#if windowsShell}
+          <!-- The header's free space is the window's caption: a long
+               workspace name ellipsizes before it is gone. -->
+          <span class="title-gap" aria-hidden="true"></span>
         {/if}
         <button
           class="rail-collapse"
@@ -6463,7 +6624,7 @@
         {/if}
       {/if}
     </main>
-    {#if mastermindOn && assistantUi.open && chiPane !== null && AssistantPanelView !== null && layoutReady && activeWsId !== null && !detachedWindow}
+    {#if chiDocked && chiPane !== null && AssistantPanelView !== null}
       <AssistantPanelView
         session={chiPane}
         hostWidth={bodyWidth}
@@ -6481,7 +6642,11 @@
          says where you are. Hidden whenever the rail is visible. -->
     <!-- Deep native drag regions include the strip's padding and flex gaps;
          Tauri excludes interactive descendants, so its buttons still work. -->
-    <footer class="strip" data-tauri-drag-region={nativeTitlebarOverlay ? "deep" : undefined}>
+    <footer
+      class="strip"
+      data-tauri-drag-region={nativeTitlebarOverlay ? "deep" : undefined}
+      data-title-drag={windowsShell ? "" : undefined}
+    >
       {#if !detachedWindow}
         <!-- Sidebar reveal is the MAIN window's affordance. A detached solo
              window offers no rail at all — it is just its pane; the way back
@@ -6582,7 +6747,7 @@
           {/each}
         </div>
       {/if}
-      {#if nativeTitlebarOverlay}
+      {#if nativeTitlebarOverlay || windowsShell}
         <!-- Native focus mode promotes this strip to the titlebar. Keep a
              generous, control-height empty target so dragging never competes
              with the workspace/session buttons. -->
@@ -6623,6 +6788,17 @@
       {/if}
     </footer>
   {/if}
+  {/if}
+  {#if TitleBarView !== null}
+    <!-- Windows: the page draws the title bar (lib/layout/windowChrome.ts).
+         The window's first row reserves the mark's and the buttons' room
+         and makes its free space the drag area. Last in the shell: WebView2
+         resolves overlapping drag and no-drag regions in document order, not
+         by z-order, so the controls must come after the row they sit on. -->
+    <TitleBarView
+      onPageAction={runMenuAction}
+      terminalFocused={() => document.activeElement?.classList.contains("xterm-helper-textarea") === true}
+    />
   {/if}
 </div>
 
@@ -6818,7 +6994,7 @@
   />
 {/if}
 
-{#if updateNotice !== null && $assetTransition === null && UpdateToastView !== null}
+{#if updateNotice !== null && allowUpdatePrompt && $assetTransition === null && UpdateToastView !== null}
   <UpdateToastView notice={updateNotice} />
 {/if}
 
@@ -6833,7 +7009,7 @@
 {#if $uploadJobs.length > 0}
   <div class="upload-jobs" role="status" aria-live="polite">
     {#each $uploadJobs as job (job.id)}
-      <div class="upload-job" class:err={job.error !== null}>
+      <div class="upload-job" class:err={job.error !== null} class:notice={job.notice === true}>
         {#if job.error === null}
           {#if job.progress === null}
             <span class="upload-spinner" aria-hidden="true"></span>
@@ -8676,6 +8852,124 @@
     flex: 0 1 auto;
   }
 
+  /* Windows draws its title bar in the page (lib/layout/windowChrome.ts):
+     the window's first row is the title bar. Its left end is the app-menu
+     mark and its right end the window buttons (WindowTitleBar.svelte, fixed
+     over the row), so the row leaves their room; its free space drags the
+     window (data-title-drag, app.css). With the rail shown the row is the
+     rail's workspace header beside the top panes' tab strips, flush with the
+     window's top edge; in focus mode and detached windows the strip is
+     promoted to it, as on macOS. */
+  .windows-title-bar .rail {
+    padding-top: 0;
+  }
+
+  .windows-title-bar .workspace {
+    height: var(--title-bar-height);
+    padding: 0 8px 0 var(--title-menu-width);
+    margin-bottom: 10px;
+  }
+
+  .windows-title-bar .workspace .title-gap {
+    flex: 1 0 var(--title-drag-min);
+    align-self: stretch;
+  }
+
+  /* A peeked rail floats over the stage below the title row (the strip is
+     the row in focus mode): its header is no part of the row, so it neither
+     drags the window nor leaves the mark's room. */
+  .windows-title-bar .rail.peek .workspace {
+    padding-left: 8px;
+    -webkit-app-region: no-drag;
+  }
+
+  .windows-title-bar .body.title-row .stage {
+    padding-top: 0;
+  }
+
+  /* kai's docked pane (`chiDocked`, beside the panes) holds the corner under
+     the window buttons and runs up to the window's top edge like the pane
+     cards beside it: its card has no top border or top corners (Pane's
+     `.pane-shell.title-row`), and its header is the row's height, so its
+     rule lines up with the tab bars'. The header is the corner pane's tab
+     bar in all but name: it leaves the buttons' room with the same padding
+     (PaneTabs' `.bar.title-bar.corner`; both cards end 8px + 1px from the
+     window's right edge), its free space, mark and name are the window's
+     caption, and its buttons take their clicks back. */
+  .windows-title-bar .body.title-row :global(.chipanel) {
+    padding-top: 0;
+  }
+
+  .windows-title-bar .body.title-row :global(.chipanel:not(.overlay) > .card) {
+    border-top: none;
+    border-top-left-radius: 0;
+    border-top-right-radius: 0;
+  }
+
+  .windows-title-bar .body.title-row :global(.chipanel:not(.overlay) .head) {
+    height: var(--title-bar-height);
+    padding-right: calc(var(--title-controls-width) + 12px);
+    -webkit-app-region: drag;
+  }
+
+  /* kai's own buttons sit by its name, not against the window's: its close
+     and float glyphs look like the window's close and restore, and a click
+     meant for one must not land on the other. The header's free space moves
+     between the two groups (the spacer goes last), and the padding above
+     keeps a gap at the narrowest width, where the name gives way. */
+  .windows-title-bar .body.title-row :global(.chipanel:not(.overlay) .head .grow) {
+    order: 1;
+  }
+
+  .windows-title-bar .body.title-row :global(.chipanel:not(.overlay) .head .name) {
+    margin-right: 6px;
+  }
+
+  @container chi-panel (max-width: 340px) {
+    .windows-title-bar .body.title-row :global(.chipanel:not(.overlay) .head .name) {
+      display: none;
+    }
+  }
+
+  .windows-title-bar .body.title-row :global(.chipanel:not(.overlay) .head button) {
+    -webkit-app-region: no-drag;
+  }
+
+  /* The resize edge starts at the top too, as the divider between two top
+     panes does: in the row it is the gap beside the card, which is no
+     caption either way. WebView2 adds regions in document order, so the few
+     pixels it reaches over the card's edge stay the header's caption. */
+  .windows-title-bar .body.title-row :global(.chipanel > .resize) {
+    top: 0;
+  }
+
+  /* Over the panes (a narrow window) it holds no corner: it starts below the
+     row, whose tab strips and reserved corner stay the panes' to use, and
+     its header is no part of the row (the rules above skip `.overlay`). */
+  .windows-title-bar .body.title-row :global(.chipanel.overlay) {
+    top: var(--title-bar-height);
+  }
+
+  .windows-title-bar .strip {
+    order: -1;
+    position: relative;
+    height: var(--title-bar-height);
+    padding: 0 calc(var(--title-controls-width) + 8px) 0 calc(var(--title-menu-width) + 2px);
+    gap: 10px;
+    border-top: none;
+    border-bottom: 1px solid var(--edge);
+  }
+
+  .windows-title-bar .strip .chips {
+    flex: 0 1 auto;
+  }
+
+  .windows-title-bar .native-drag-region {
+    left: var(--title-menu-width);
+    right: var(--title-controls-width);
+    height: var(--title-bar-height);
+  }
+
   .strip-drag {
     align-self: stretch;
     flex: 1 0 80px;
@@ -9188,6 +9482,18 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  /* A copy that had to leave links out names them: let it wrap and read. */
+  .upload-job.notice {
+    border-radius: 10px;
+    color: var(--warn);
+    border-color: color-mix(in srgb, var(--warn) 45%, var(--edge));
+  }
+
+  .upload-job.notice .upload-name {
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
 
   .upload-spinner {

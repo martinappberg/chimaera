@@ -4,6 +4,7 @@
   import { dismiss, type DismissReason } from "../shared/dismiss";
   import Chevron from "../shared/Chevron.svelte";
   import { focusOnMount } from "../shared/focusOnMount";
+  import { isMac } from "../shared/keys";
   import SessionGlyph from "../shared/SessionGlyph.svelte";
   import { agentCatalog, listAgents } from "../workspace/launcher";
   import ThreadOptions from "./ThreadOptions.svelte";
@@ -55,7 +56,6 @@
   const agents = $derived(threadAgents($agentCatalog));
   const agentName = $derived(agents.find((a) => a.id === choice.agent)?.name ?? choice.agent);
   const line = $derived(threadChoiceLine(choice, chatAgent, agents, chatModel));
-  const mac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
 
   function start(): void {
     onStart(threadStart(choice, chatAgent, prompt), initial.trim() !== "");
@@ -168,8 +168,8 @@
     <ThreadOptions {choice} {chatAgent} onChange={(next) => (choice = next)} />
   {/if}
   <div class="actions">
-    <button type="button" class="opt primary" title="{startLabel} ({mac ? "⌘" : "Ctrl+"}Enter)" onclick={start}>
-      {startLabel}<kbd>{mac ? "⌘↩" : "Ctrl+↩"}</kbd>
+    <button type="button" class="opt primary" title="{startLabel} ({isMac ? "⌘" : "Ctrl+"}Enter)" onclick={start}>
+      {startLabel}<kbd>{isMac ? "⌘↩" : "Ctrl+↩"}</kbd>
     </button>
   </div>
 </div>

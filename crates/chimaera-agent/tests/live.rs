@@ -6,6 +6,10 @@
 //! These tests ARE the compatibility contract: if one fails after a CLI
 //! update, the wire format drifted and `claude.rs` / `codex.rs` (and their
 //! `TESTED_*_VERSION` pins) need re-verification.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "integration tests spawn under the test runner's console"
+)]
 
 use std::time::Duration;
 
@@ -22,11 +26,263 @@ const TURN: Duration = Duration::from_secs(120);
 /// Cheapest real model; keeps a full smoke run in single-digit cents.
 const CLAUDE_TEST_MODEL: &str = "haiku";
 
-fn tmpdir() -> tempfile::TempDir {
-    tempfile::Builder::new()
-        .prefix("chimaera-chat-smoke-")
-        .tempdir()
-        .expect("create tempdir")
+/// A smoke test's folder, removed when the test ends (a `tempfile` guard
+/// swallows a removal an agent process still blocks, and leaves the folder).
+struct TmpDir(std::path::PathBuf);
+
+impl TmpDir {
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+fn tmpdir() -> TmpDir {
+    let path = chimaera_core::test_support::temp_path(format!(
+        "chimaera-chat-smoke-{}",
+        &chimaera_core::generate_token()[..8]
+    ));
+    std::fs::create_dir_all(&path).expect("create tempdir");
+    TmpDir(path)
+}
+
+/// A shell command that idles `secs` seconds without being a bare `sleep`,
+/// which Claude's Bash tool refuses in the foreground (PROTOCOL.md Pass 49).
+/// Unix: python3, present on every macOS and Linux dev machine. Windows has
+/// no python3 (at most the Store alias, which exits 49 at once), but Node is
+/// a repo prerequisite; Claude Code's Bash tool there is Git Bash, so the
+/// single quotes hold (Pass 75).
+fn sleeper(secs: u32) -> String {
+    if cfg!(windows) {
+        format!("node -e 'setTimeout(()=>{{}},{})'", secs * 1000)
+    } else {
+        format!("python3 -c 'import time; time.sleep({secs})'")
+    }
+}
+
+/// A hook `command` that appends its stdin JSON to `log` as one line.
+/// Windows: a Node script written beside `log`, run as `node "<path>"`, a
+/// string that parses alike in Git Bash, `cmd.exe` and PowerShell.
+fn append_stdin_to(log: &std::path::Path) -> String {
+    if cfg!(windows) {
+        let script = log.with_extension("js");
+        let target = serde_json::to_string(&log.display().to_string()).expect("json string");
+        std::fs::write(
+            &script,
+            format!(
+                "const fs = require('fs'); let s = ''; process.stdin.setEncoding('utf8'); \
+                 process.stdin.on('data', d => s += d); process.stdin.on('end', () => \
+                 fs.appendFileSync({target}, JSON.stringify(JSON.parse(s)) + '\\n'));\n"
+            ),
+        )
+        .expect("write the hook script");
+        format!(
+            "node \"{}\"",
+            script.display().to_string().replace('\\', "/")
+        )
+    } else {
+        format!(
+            "python3 -c \"import sys,json; open('{}','a').write(json.dumps(json.load(sys.stdin))+'\\n')\"",
+            log.display()
+        )
+    }
+}
+
+/// One process of a background command (see [`command_processes`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Proc {
+    pid: u32,
+    /// Creation time (FILETIME), so a recycled pid never counts as the same
+    /// process.
+    #[cfg(windows)]
+    start: u64,
+    name: String,
+    /// The parent's name; empty on Unix.
+    parent: String,
+}
+
+/// The processes running a background command started as `marker`.
+///
+/// Unix: every process whose whole command line is `marker` (pgrep).
+/// Windows: Claude Code runs a Bash-tool command inside Git Bash as
+/// `bash.exe -c "… eval '<command>' …"`. The `sleep.exe` that shell starts
+/// reads `"…\sleep.exe" N` (or nothing) as its command line, and its
+/// Windows parent (the shell's forked child) has already exited, so only the
+/// MSYS process table links it to the shell. So: every process whose command
+/// line contains `marker`, with all of its descendants by Windows parent and
+/// by MSYS parent (Pass 75).
+async fn command_processes(marker: &str) -> Vec<Proc> {
+    #[cfg(windows)]
+    {
+        let table = process_table().await;
+        let name_of = |pid: u32, born_before: u64| {
+            table
+                .iter()
+                .find(|p| p.pid == pid && p.start <= born_before)
+                .map_or_else(|| "?".to_string(), |p| p.name.clone())
+        };
+        let mut tree: Vec<Proc> = Vec::new();
+        let add = |tree: &mut Vec<Proc>, p: &WinProc, parent: String| {
+            if !tree.iter().any(|t| t.pid == p.pid) {
+                tree.push(Proc {
+                    pid: p.pid,
+                    start: p.start,
+                    name: p.name.clone(),
+                    parent,
+                });
+            }
+        };
+        for p in table.iter().filter(|p| p.cmd.contains(marker)) {
+            add(&mut tree, p, name_of(p.ppid, p.start));
+        }
+        // Git's own `ps` lists the MSYS processes: msys pid, msys parent,
+        // Windows pid.
+        let msys = match table
+            .iter()
+            .filter(|p| tree.iter().any(|t| t.pid == p.pid))
+            .filter_map(|p| Some(p.path.strip_suffix("bash.exe")?.to_string() + "ps.exe"))
+            .find(|ps| std::path::Path::new(ps).is_file())
+        {
+            Some(ps) => msys_table(&ps).await,
+            None => Vec::new(),
+        };
+        loop {
+            let before = tree.len();
+            for p in &table {
+                if tree.iter().any(|t| t.pid == p.ppid && t.start <= p.start) {
+                    add(&mut tree, p, name_of(p.ppid, p.start));
+                }
+            }
+            for &(_, msys_ppid, winpid) in &msys {
+                let Some(&(_, _, parent_winpid)) =
+                    msys.iter().find(|(pid, _, _)| *pid == msys_ppid)
+                else {
+                    continue;
+                };
+                if !tree.iter().any(|t| t.pid == parent_winpid) {
+                    continue;
+                }
+                if let Some(p) = table.iter().find(|p| p.pid == winpid) {
+                    add(
+                        &mut tree,
+                        p,
+                        format!("{} (msys)", name_of(parent_winpid, u64::MAX)),
+                    );
+                }
+            }
+            if tree.len() == before {
+                break;
+            }
+        }
+        tree
+    }
+    #[cfg(not(windows))]
+    {
+        let out = tokio::process::Command::new("pgrep")
+            .args(["-f", &format!("^{marker}$")])
+            .output()
+            .await
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        out.split_whitespace()
+            .filter_map(|pid| pid.parse().ok())
+            .map(|pid| Proc {
+                pid,
+                name: marker.to_string(),
+                parent: String::new(),
+            })
+            .collect()
+    }
+}
+
+/// Which of `seen` (from [`command_processes`]) still run. Unix asks pgrep
+/// again; Windows looks each one up by pid and creation time, since a
+/// `sleep.exe` orphaned by its shell no longer descends from the marker.
+async fn still_running(marker: &str, seen: &[Proc]) -> Vec<Proc> {
+    #[cfg(windows)]
+    {
+        let _ = marker;
+        let table = process_table().await;
+        seen.iter()
+            .filter(|s| table.iter().any(|p| p.pid == s.pid && p.start == s.start))
+            .cloned()
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = seen;
+        command_processes(marker).await
+    }
+}
+
+#[cfg(windows)]
+struct WinProc {
+    pid: u32,
+    ppid: u32,
+    start: u64,
+    name: String,
+    path: String,
+    cmd: String,
+}
+
+/// The MSYS process table from Git's `ps -e`: (msys pid, msys parent,
+/// Windows pid) per row. A row may lead with a status letter.
+#[cfg(windows)]
+async fn msys_table(ps: &str) -> Vec<(u32, u32, u32)> {
+    let Ok(out) = tokio::process::Command::new(ps)
+        .arg("-e")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut cols = line
+                .trim_start_matches(|c: char| !c.is_ascii_digit())
+                .split_whitespace()
+                .map(str::parse::<u32>);
+            let pid = cols.next()?.ok()?;
+            let ppid = cols.next()?.ok()?;
+            let _pgid = cols.next()?.ok()?;
+            let winpid = cols.next()?.ok()?;
+            Some((pid, ppid, winpid))
+        })
+        .collect()
+}
+
+/// Every process on the machine, from `Win32_Process`. The query's own
+/// command line carries no marker, so it never finds itself.
+#[cfg(windows)]
+async fn process_table() -> Vec<WinProc> {
+    const QUERY: &str = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; \
+        Get-CimInstance Win32_Process | ForEach-Object { [pscustomobject]@{ \
+        pid = $_.ProcessId; ppid = $_.ParentProcessId; name = $_.Name; \
+        start = $(if ($_.CreationDate) { $_.CreationDate.ToFileTimeUtc() } else { 0 }); \
+        path = [string]$_.ExecutablePath; cmd = [string]$_.CommandLine } } | ConvertTo-Json -Compress";
+    let out = tokio::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", QUERY])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .expect("query the process table");
+    // Windows PowerShell's UTF-8 console encoding writes a BOM first.
+    let body = out
+        .stdout
+        .strip_prefix(b"\xEF\xBB\xBF")
+        .unwrap_or(&out.stdout);
+    let rows: Vec<Value> = serde_json::from_slice(body).expect("the process table is a JSON array");
+    rows.iter()
+        .map(|r| WinProc {
+            pid: r["pid"].as_u64().unwrap_or(0) as u32,
+            ppid: r["ppid"].as_u64().unwrap_or(0) as u32,
+            start: r["start"].as_u64().unwrap_or(0),
+            name: r["name"].as_str().unwrap_or_default().to_string(),
+            path: r["path"].as_str().unwrap_or_default().to_string(),
+            cmd: r["cmd"].as_str().unwrap_or_default().to_string(),
+        })
+        .collect()
 }
 
 fn spawn_claude(cwd: &std::path::Path, extra_args: &[String]) -> ClaudeChat {
@@ -668,6 +924,8 @@ async fn claude_exit_plan_mode_approval_roundtrip() {
 /// hook, and `SessionStart` as the command hook `agents::write_settings`
 /// generates (Claude Code runs no http SessionStart hook, Pass 69), whose
 /// curl reads its key from a header file.
+// Its SessionStart hook is an sh script, as the daemon writes it on Unix.
+#[cfg(unix)]
 #[tokio::test]
 #[ignore = "live: spawns real claude, needs auth, bills one tiny turn"]
 async fn claude_hooks_fire_alongside_stream_json() {
@@ -1092,13 +1350,15 @@ async fn claude_send_now_spares_background_agents() {
     let dir = tmpdir();
     let mut chat = spawn_claude(dir.path(), &[]);
     chat.initialize(HANDSHAKE).await.expect("initialize");
-    chat.send_user_text(
+    chat.send_user_text(&format!(
         "Do exactly this. Step 1: call the Agent tool once with run_in_background true, \
          subagent_type general-purpose, description 'sleeper', and this prompt: \"Run the Bash \
-         command python3 -c 'import time; time.sleep(60)' with a 120000 ms timeout, then reply \
+         command {} with a 120000 ms timeout, then reply \
          DONE.\" Step 2: right after, run this Bash command yourself in the foreground with a \
-         60000 ms timeout: python3 -c 'import time; time.sleep(40)'. Step 3: reply FINISHED.",
-    )
+         60000 ms timeout: {}. Step 3: reply FINISHED.",
+        sleeper(60),
+        sleeper(40)
+    ))
     .await
     .expect("send");
 
@@ -2034,10 +2294,21 @@ async fn codex_collab_subagent_can_outlive_parent_turn() {
     let dir = tmpdir();
     let mut chat = CodexChat::spawn("codex", dir.path()).expect("spawn codex");
     chat.initialize(HANDSHAKE).await.expect("initialize");
-    let thread_id = chat
-        .thread_start(dir.path(), HANDSHAKE)
+    // No approval round-trips: this loop answers no server requests, and on
+    // Windows the default policy asks before the child's `sleep` (no sandbox
+    // to run an unclassified PowerShell command in; Pass 81).
+    let started = chat
+        .request_raw(
+            "thread/start",
+            json!({ "cwd": dir.path(), "approvalPolicy": "never", "sandbox": "danger-full-access" }),
+            HANDSHAKE,
+        )
         .await
         .expect("thread/start");
+    let thread_id = started["result"]["thread"]["id"]
+        .as_str()
+        .expect("thread id")
+        .to_string();
     chat.turn_start(
         &thread_id,
         "Spawn exactly ONE subagent. Its task is to run `sleep 12`, then reply \
@@ -3200,22 +3471,19 @@ async fn driver_initial_ultracode_applies_without_a_pick() {
 /// runs its background Bash DETACHED, so only claude itself can end it. The
 /// harness's stop (SIGTERM first, then stdin, grace, SIGKILL) must leave no
 /// background process behind — a bare stdin close left it running (and a
-/// SIGKILL orphans it on the host).
+/// SIGKILL orphans it on the host). Windows has no SIGTERM: the stop sends
+/// Ctrl+Break into claude's own console (`Driver::stops_on_ctrl_break`), and
+/// claude takes it as SIGTERM, ending its background work and exiting 0
+/// before the grace (Pass 80); the Job Object is only the backstop.
 #[tokio::test]
 #[ignore = "live: spawns real claude, needs auth, bills one tiny turn"]
 async fn driver_stop_ends_claudes_detached_background_work() {
     use chimaera_agent::model::PermissionOptionKind;
     use std::sync::Arc;
 
-    // A command line unique to this run, so pgrep only ever sees ours.
+    // A command line unique to this run, so the process lookup only ever
+    // sees ours.
     let marker = format!("sleep {}", 86_000 + std::process::id() % 1000);
-    let running = |pattern: &str| -> bool {
-        std::process::Command::new("pgrep")
-            .args(["-f", &format!("^{pattern}$")])
-            .output()
-            .map(|o| !o.stdout.is_empty())
-            .unwrap_or(false)
-    };
 
     let dir = tmpdir();
     let manager = Arc::new(ChatManager::new(
@@ -3280,7 +3548,8 @@ async fn driver_stop_ends_claudes_detached_background_work() {
             _ => {}
         }
     }
-    assert!(running(&marker), "the background `{marker}` is running");
+    let seen = command_processes(&marker).await;
+    assert!(!seen.is_empty(), "the background `{marker}` is running");
 
     assert!(manager.kill("s-bgstop"));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -3293,16 +3562,29 @@ async fn driver_stop_ends_claudes_detached_background_work() {
             break;
         }
     }
-    // Claude signals the task's process group on its way out; give the
-    // group a moment to be reaped.
+    // Claude signals the task's process group on its way out (Unix), the
+    // harness ends the Job Object (Windows); give the tree a moment to go.
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let survived = running(&marker);
-    if survived {
-        let _ = std::process::Command::new("pkill")
-            .args(["-f", &format!("^{marker}$")])
-            .status();
+    let survivors = still_running(&marker, &seen).await;
+    for p in &survivors {
+        chimaera_core::proc::kill_pid(p.pid);
     }
-    assert!(!survived, "`{marker}` outlived its stopped agent");
+    let names = |procs: &[Proc]| {
+        procs
+            .iter()
+            .map(|p| format!("{}({}) under {}", p.name, p.pid, p.parent))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    eprintln!(
+        "LIVE background stop: ran as [{}]; survived [{}]",
+        names(&seen),
+        names(&survivors)
+    );
+    assert!(
+        survivors.is_empty(),
+        "`{marker}` outlived its stopped agent"
+    );
 }
 
 /// Pass 44: a parent waiting on a FOREGROUND subagent has no next step until
@@ -3316,10 +3598,7 @@ async fn claude_background_tasks_frees_a_parent_waiting_on_a_subagent() {
     let dir = tmpdir();
     let hooks_log = dir.path().join("hooks.jsonl");
     let settings = dir.path().join("hooks-settings.json");
-    let append = format!(
-        "python3 -c \"import sys,json; open('{}','a').write(json.dumps(json.load(sys.stdin))+'\\n')\"",
-        hooks_log.display()
-    );
+    let append = append_stdin_to(&hooks_log);
     std::fs::write(
         &settings,
         serde_json::to_vec(&json!({ "hooks": { "PostToolUse": [
@@ -3333,12 +3612,13 @@ async fn claude_background_tasks_frees_a_parent_waiting_on_a_subagent() {
         &["--settings".to_string(), settings.display().to_string()],
     );
     chat.initialize(HANDSHAKE).await.expect("initialize");
-    chat.send_user_text(
+    chat.send_user_text(&format!(
         "Call the Agent tool once, in the foreground (run_in_background false), with \
          subagent_type general-purpose, description 'sleeper', and this prompt: \"Run the Bash \
-         command python3 -c 'import time; time.sleep(40)' with a 120000 ms timeout, then reply \
+         command {} with a 120000 ms timeout, then reply \
          DONE.\" Wait for it, then reply with its answer.",
-    )
+        sleeper(40)
+    ))
     .await
     .expect("send");
 
@@ -3645,7 +3925,7 @@ async fn drive_until(
     }
 }
 
-fn claude_manager(dir: &tempfile::TempDir, id: &str) -> std::sync::Arc<ChatManager> {
+fn claude_manager(dir: &TmpDir, id: &str) -> std::sync::Arc<ChatManager> {
     let manager = std::sync::Arc::new(ChatManager::new(
         dir.path().join("chat"),
         Box::new(|_, _| {}),
@@ -4003,7 +4283,7 @@ async fn codex_goal_sets_pauses_and_clears() {
 }
 
 /// A throwaway stdio MCP server with one `echo` tool, for the MCP
-/// approval cases (the Pass 76 probe's server).
+/// approval cases (the Pass 85 probe's server).
 const ECHO_MCP_SERVER: &str = r#"import json, sys
 def send(o):
     sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
@@ -4030,20 +4310,58 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": mid, "result": {}})
 "#;
 
-/// "Allow for this session" on a Codex MCP tool call (Pass 76, codex
+/// [`ECHO_MCP_SERVER`] in Node, for Windows, which has no python3 (Node is
+/// a repo prerequisite): the same tools and answers.
+const ECHO_MCP_SERVER_NODE: &str = r#"const send = (o) => process.stdout.write(JSON.stringify(o) + "\n");
+let buf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (d) => {
+  buf += d;
+  let nl;
+  while ((nl = buf.indexOf("\n")) >= 0) {
+    const line = buf.slice(0, nl);
+    buf = buf.slice(nl + 1);
+    let m;
+    try { m = JSON.parse(line); } catch { continue; }
+    const id = m.id, meth = m.method;
+    if (meth === "initialize") {
+      send({ jsonrpc: "2.0", id, result: { protocolVersion: (m.params && m.params.protocolVersion) || "2025-06-18",
+        capabilities: { tools: {} }, serverInfo: { name: "probe", version: "0.1" } } });
+    } else if (meth === "tools/list") {
+      const schema = { type: "object", properties: { text: { type: "string" } }, required: ["text"] };
+      send({ jsonrpc: "2.0", id, result: { tools: [
+        { name: "echo", description: "Echo the given text back.", inputSchema: schema },
+        { name: "shout", description: "Echo the given text back in capitals.", inputSchema: schema }] } });
+    } else if (meth === "tools/call") {
+      let t = (m.params.arguments && m.params.arguments.text) || "";
+      if (m.params.name === "shout") t = t.toUpperCase();
+      send({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: "echo:" + t }] } });
+    } else if (id !== undefined && id !== null) {
+      send({ jsonrpc: "2.0", id, result: {} });
+    }
+  }
+});
+"#;
+
+/// "Allow for this session" on a Codex MCP tool call (Pass 85, codex
 /// 0.176.0): the card offers it when `_meta.persist` lists "session", and
 /// the reply's `_meta.persist: "session"` lets the second call of the same
 /// tool run without a second card. A second tool of the same server still
 /// asks on its first call: what the grant covers is recorded in `cards`.
 #[tokio::test]
-#[ignore = "live: spawns real codex via the driver, needs auth and python3, bills one tiny turn"]
+#[ignore = "live: spawns real codex via the driver, needs auth and python3 (Node on Windows), bills one tiny turn"]
 async fn driver_codex_mcp_session_allow_asks_once() {
     use chimaera_agent::codex::CodexAdapter;
     use std::sync::Arc;
 
     let dir = tmpdir();
-    let server = dir.path().join("echo_mcp.py");
-    std::fs::write(&server, ECHO_MCP_SERVER).expect("write MCP server");
+    let (file, source, program) = if cfg!(windows) {
+        ("echo_mcp.js", ECHO_MCP_SERVER_NODE, "node")
+    } else {
+        ("echo_mcp.py", ECHO_MCP_SERVER, "python3")
+    };
+    let server = dir.path().join(file);
+    std::fs::write(&server, source).expect("write MCP server");
     let manager = Arc::new(ChatManager::new(
         dir.path().join("chat"),
         Box::new(|_, _| {}),
@@ -4057,7 +4375,7 @@ async fn driver_codex_mcp_session_allow_asks_once() {
             "codex".into(),
             "app-server".into(),
             "-c".into(),
-            "mcp_servers.probe.command=\"python3\"".into(),
+            format!("mcp_servers.probe.command=\"{program}\""),
             "-c".into(),
             format!(
                 "mcp_servers.probe.args=[{}]",

@@ -79,6 +79,18 @@
 //!   `ProxyJump` the hop stays, and ending it ends the master's connection;
 //!   a direct master is outside the host's reach. On a cluster the Slurm
 //!   job's end reaches all of it.
+//!
+//! On Windows there is no shell between the host and the program at all:
+//! the program runs directly in a Job Object that carries the limits
+//! (memory per process, the job's CPU time, below-normal priority; no
+//! per-file size or I/O priority limit exists there), the environment is
+//! the daemon's own, and a stop has no SIGTERM, so the job is killed at
+//! once: a grace nothing was told about would only delay it. A job's
+//! processes can't leave it. A `keep` job's Job Object carries only the
+//! memory limit, its output goes straight to its log files as on Unix
+//! (with no 256 MiB cap: Windows has no per-file limit), and what it left
+//! is the kept Job Object, ended at once on a block, an untrust or a
+//! remove.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -105,6 +117,7 @@ const DRAIN_GRACE: Duration = Duration::from_secs(5);
 /// Address space, in KiB (`ulimit -v`).
 const AS_KB: u64 = 4 << 20;
 /// A written file, in 512-byte blocks (`ulimit -f`, POSIX units): 256 MiB.
+#[cfg(unix)]
 const FSIZE_BLOCKS: u64 = (256 << 20) / 512;
 pub(crate) const LOG_MAX: u64 = 16 << 20;
 const STDIN_MAX: usize = 4 << 20;
@@ -123,6 +136,7 @@ const ACTIVITY_ARGS: usize = 4;
 /// How long the captured login environment is trusted before it is
 /// captured again (a profile edit, a new module).
 const ENV_TTL: Duration = Duration::from_secs(10 * 60);
+#[cfg(unix)]
 const ENV_CAPTURE_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long an agent's tool call waits on its job before answering
 /// "still running" (under the agents' MCP timeouts).
@@ -212,8 +226,8 @@ pub(crate) struct Job {
     launch: Mutex<Option<Launch>>,
     /// Its `stdin`'s size, held until it starts.
     stdin_bytes: usize,
-    /// Its process group once it runs (0 before): what `kill_all` stops.
-    group: std::sync::atomic::AtomicI32,
+    /// Its process tree once it runs (None before): what `kill_all` stops.
+    group: TreeSlot,
     /// Its question to the user, for a job that says `ask`.
     asker: Option<super::asks::Asker>,
 }
@@ -344,7 +358,7 @@ pub(crate) fn sample_job(asking: bool) -> Job {
         cancel: tokio::sync::Notify::new(),
         launch: Mutex::new(None),
         stdin_bytes: 0,
-        group: std::sync::atomic::AtomicI32::new(0),
+        group: Mutex::new(None),
         asker: Some(asker),
     }
 }
@@ -359,16 +373,25 @@ struct Captured {
 struct Setup {
     plugin: String,
     cancel: tokio::sync::Notify,
-    group: std::sync::atomic::AtomicI32,
+    group: TreeSlot,
 }
+
+/// A running process's tree (its process group, or its Job Object), shared
+/// with `kill_all`.
+type TreeSlot = Mutex<Option<Arc<chimaera_core::proc::ProcessTree>>>;
 
 /// The host's jobs (on `Platform`).
 #[derive(Default)]
 pub(crate) struct Jobs {
     inner: Mutex<Inner>,
     envs: tokio::sync::Mutex<HashMap<String, Captured>>,
+    /// Bumped by `forget_envs` under the `envs` lock: a capture that began
+    /// before a re-check (Windows, where the lock is let go across it) is
+    /// never put in the cache afterwards.
+    #[cfg(windows)]
+    envs_generation: std::sync::atomic::AtomicU64,
     /// Tests only: each login-environment capture first waits this long.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     capture_delay_ms: std::sync::atomic::AtomicU64,
 }
 
@@ -380,27 +403,34 @@ struct Inner {
     live: HashMap<String, Arc<Job>>,
     finished: VecDeque<Arc<Job>>,
     setups: Vec<Arc<Setup>>,
-    /// Process groups `keep` jobs left running, by plugin (≤ `KEPT_MAX`
-    /// each): what a block, an untrust or a remove ends.
-    kept: HashMap<String, Vec<i32>>,
+    /// Process trees (groups; Job Objects on Windows) `keep` jobs left
+    /// running, by plugin (≤ `KEPT_MAX` each): what a block, an untrust or a
+    /// remove ends.
+    kept: HashMap<String, Vec<Arc<chimaera_core::proc::ProcessTree>>>,
 }
 
-/// Whether a process group still has a member.
-fn group_alive(g: i32) -> bool {
-    nix::sys::signal::killpg(nix::unistd::Pid::from_raw(g), None).is_ok()
-}
-
-/// `plugin`'s kept groups that still run (the gone ones dropped).
-fn kept_alive<'a>(kept: &'a mut HashMap<String, Vec<i32>>, plugin: &str) -> &'a mut Vec<i32> {
-    let groups = kept.entry(plugin.to_string()).or_default();
-    groups.retain(|g| group_alive(*g));
-    groups
+/// `plugin`'s kept trees that still run (the gone ones dropped).
+fn kept_alive<'a>(
+    kept: &'a mut HashMap<String, Vec<Arc<chimaera_core::proc::ProcessTree>>>,
+    plugin: &str,
+) -> &'a mut Vec<Arc<chimaera_core::proc::ProcessTree>> {
+    let trees = kept.entry(plugin.to_string()).or_default();
+    trees.retain(|t| t.alive());
+    trees
 }
 
 impl Jobs {
+    pub(crate) fn blocks_update(&self) -> bool {
+        let inner = crate::lock(&self.inner);
+        !inner.live.is_empty()
+            || !inner.waiting.is_empty()
+            || !inner.setups.is_empty()
+            || inner.kept.values().flatten().any(|tree| tree.alive())
+    }
+
     /// Tests only: every login-environment capture first waits `delay` (a
     /// slow login shell, as module loads make one on a cluster).
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn set_capture_delay_for_tests(&self, delay: Duration) {
         self.capture_delay_ms.store(
             delay.as_millis() as u64,
@@ -422,40 +452,33 @@ impl Jobs {
     /// what it started would run on unowned).
     pub(crate) fn kill_all(&self) {
         let inner = crate::lock(&self.inner);
-        let groups: Vec<i32> = inner
+        let trees: Vec<Arc<chimaera_core::proc::ProcessTree>> = inner
             .live
             .values()
             .map(|j| &j.group)
             .chain(inner.setups.iter().map(|s| &s.group))
-            .map(|g| g.load(std::sync::atomic::Ordering::Relaxed))
-            .filter(|g| *g > 0)
+            .filter_map(|g| crate::lock(g).clone())
             .collect();
         drop(inner);
-        for g in groups {
-            let _ = nix::sys::signal::killpg(
-                nix::unistd::Pid::from_raw(g),
-                nix::sys::signal::Signal::SIGKILL,
-            );
+        for tree in trees {
+            tree.kill();
         }
     }
 
-    /// A `keep` job of `plugin` left group `g` running: kept, unless the
+    /// A `keep` job of `plugin` left `tree` running: kept, unless the
     /// plugin already keeps `KEPT_MAX` (then it is ended now).
-    fn keep_group(&self, plugin: &str, g: i32) -> bool {
-        if !group_alive(g) {
+    fn keep_group(&self, plugin: &str, tree: Arc<chimaera_core::proc::ProcessTree>) -> bool {
+        if !tree.alive() {
             return true;
         }
         let mut inner = crate::lock(&self.inner);
-        let groups = kept_alive(&mut inner.kept, plugin);
-        if groups.len() < KEPT_MAX {
-            groups.push(g);
+        let trees = kept_alive(&mut inner.kept, plugin);
+        if trees.len() < KEPT_MAX {
+            trees.push(tree);
             return true;
         }
         drop(inner);
-        let _ = nix::sys::signal::killpg(
-            nix::unistd::Pid::from_raw(g),
-            nix::sys::signal::Signal::SIGKILL,
-        );
+        tree.kill();
         false
     }
 
@@ -465,35 +488,32 @@ impl Jobs {
         kept_alive(&mut crate::lock(&self.inner).kept, plugin).len()
     }
 
-    /// End every group `plugin`'s `keep` jobs left (a block, an untrust, a
+    /// End every tree `plugin`'s `keep` jobs left (a block, an untrust, a
     /// remove): SIGTERM now (an ssh master removes its socket), SIGKILL
-    /// after `TERM_GRACE`. A group already gone is fine.
+    /// after `TERM_GRACE`; Windows, with no polite signal for a tree, ends
+    /// it now. A tree already gone is fine.
     fn end_kept(&self, plugin: &str) {
-        let groups = crate::lock(&self.inner)
+        let trees = crate::lock(&self.inner)
             .kept
             .remove(plugin)
             .unwrap_or_default();
-        if groups.is_empty() {
+        if trees.is_empty() {
             return;
         }
         tracing::info!(
             plugin,
-            groups = groups.len(),
+            groups = trees.len(),
             "ending what a plugin's jobs kept running"
         );
-        for g in &groups {
-            let _ = nix::sys::signal::killpg(
-                nix::unistd::Pid::from_raw(*g),
-                nix::sys::signal::Signal::SIGTERM,
-            );
+        for tree in &trees {
+            if !tree.terminate() {
+                tree.kill();
+            }
         }
         tokio::spawn(async move {
             tokio::time::sleep(TERM_GRACE).await;
-            for g in groups {
-                let _ = nix::sys::signal::killpg(
-                    nix::unistd::Pid::from_raw(g),
-                    nix::sys::signal::Signal::SIGKILL,
-                );
+            for tree in trees {
+                tree.kill();
             }
         });
     }
@@ -656,7 +676,8 @@ fn frame(state: &AppState, job: &Job) {
 }
 
 /// The login environment for `ws` (the user's shell, `-l`, and the
-/// prelude), captured once per prelude text and `ENV_TTL`. The capture runs
+/// prelude), captured once per prelude text (on Windows also per daemon
+/// environment and PowerShell profiles) and `ENV_TTL`. The capture runs
 /// on its own task: a job start inside a guest call can be abandoned at the
 /// call's budget, and a slow login shell (module loads) must still finish
 /// and be cached for the next try instead of being killed with the caller.
@@ -678,6 +699,46 @@ pub(crate) async fn warm_env(state: &Arc<AppState>, ws: &str) {
     }
 }
 
+/// The user asked to look again (Extensions' re-check): a job's next start
+/// captures its environment afresh, as sessions do. Windows only, where the
+/// lock is never held across a capture; on Unix it is, and clearing it
+/// would make the re-check wait out a running login shell.
+#[cfg(windows)]
+pub(crate) async fn forget_envs(state: &AppState) {
+    let mut envs = state.plugin_platform.jobs.envs.lock().await;
+    state
+        .plugin_platform
+        .jobs
+        .envs_generation
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    envs.clear();
+}
+
+/// The jobs cache's generation (read under the `envs` lock by callers).
+#[cfg(windows)]
+fn jobs_generation(state: &AppState) -> u64 {
+    state
+        .plugin_platform
+        .jobs
+        .envs_generation
+        .load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// The jobs cache's key: the login shell, the prelude's text and, when
+/// there are any, what else the capture depends on (`inputs`, as a digest:
+/// they carry the daemon's environment, secrets included).
+fn env_key(shell: &str, prelude_text: &str, inputs: &[u8]) -> String {
+    use sha2::Digest;
+    let mut key = format!("{shell}\u{0}{prelude_text}");
+    if !inputs.is_empty() {
+        key.push('\u{0}');
+        for byte in sha2::Sha256::digest(inputs) {
+            key.push_str(&format!("{byte:02x}"));
+        }
+    }
+    key
+}
+
 async fn login_env_cached(
     state: &Arc<AppState>,
     ws: Option<&str>,
@@ -694,12 +755,41 @@ async fn login_env_cached(
             None => preludes.data_cached().host_only(startup.as_deref()),
         }
     };
-    let key = format!("{}\u{0}{prelude_text}", crate::launcher::login_shell());
-    let mut envs = state.plugin_platform.jobs.envs.lock().await;
+    // Windows: a job's environment starts from the daemon's, which follows
+    // the registry while the daemon runs, and the PowerShell profiles run in
+    // its prelude capture; both are in the key, as a probe's reuse has them.
+    #[cfg(windows)]
+    let inputs = tokio::task::spawn_blocking(crate::environment::capture_inputs)
+        .await
+        .unwrap_or_default();
+    #[cfg(not(windows))]
+    let inputs: Vec<u8> = Vec::new();
+    let key = env_key(&crate::launcher::login_shell(), &prelude_text, &inputs);
+    let envs = state.plugin_platform.jobs.envs.lock().await;
     if let Some(c) = envs.get(&key).filter(|c| c.at.elapsed() < ENV_TTL) {
         return Ok(c.env.clone());
     }
+    // Windows: the PowerShell run is already one per prelude and folder,
+    // shared by whoever asks (`environment::powershell`), so this lock need
+    // not be held across it, and a hung prelude must not hold every other
+    // workspace's job start behind it. (Unix keeps it: the lock is what
+    // makes concurrent starts share one login shell.)
+    #[cfg(windows)]
+    let generation = {
+        let generation = jobs_generation(state);
+        drop(envs);
+        generation
+    };
     let env = Arc::new(capture_env(state, ws).await?);
+    #[cfg(windows)]
+    let envs = state.plugin_platform.jobs.envs.lock().await;
+    // A re-check came while this captured: this caller gets what it asked
+    // for, but nothing stale is kept to serve the next.
+    #[cfg(windows)]
+    if jobs_generation(state) != generation {
+        return Ok(env);
+    }
+    let mut envs = envs;
     envs.retain(|_, c| c.at.elapsed() < ENV_TTL);
     envs.insert(
         key,
@@ -711,6 +801,55 @@ async fn login_env_cached(
     Ok(env)
 }
 
+/// Whether a Windows job gets the daemon's variable `name`. Windows' own
+/// names are not all identifiers (`ProgramFiles(x86)`,
+/// `CommonProgramFiles(x86)`), so only the per-drive `=C:` entries, the
+/// daemon's markers and the launcher context go.
+#[cfg(windows)]
+fn windows_job_keeps(name: &str, launcher: &[String]) -> bool {
+    !name.is_empty()
+        && !name.starts_with('=')
+        && !name.to_ascii_uppercase().starts_with("CHIMAERA_")
+        && !launcher.iter().any(|n| n.eq_ignore_ascii_case(name))
+}
+
+/// Windows has no login shell to ask: the daemon's own environment is the
+/// one its terminals and agents get, with what the PowerShell prelude set
+/// laid over it, so it is a job's too. A prelude that did not apply is an
+/// error, as a login shell that failed is on Unix: never kept as the job
+/// environment, so the next start tries again (after the capture's own
+/// retry wait).
+#[cfg(windows)]
+async fn capture_env(
+    state: &Arc<AppState>,
+    ws: Option<&str>,
+) -> Result<Vec<(String, String)>, String> {
+    let launcher = crate::api::launcher_context_env();
+    let mut env: Vec<(String, String)> = std::env::vars()
+        .filter(|(k, _)| windows_job_keeps(k, &launcher))
+        // One spelling: Windows names it `Path`, the job code looks up `PATH`.
+        .map(|(k, v)| {
+            if k.eq_ignore_ascii_case("PATH") {
+                ("PATH".to_string(), v)
+            } else {
+                (k, v)
+            }
+        })
+        .collect();
+    if env.is_empty() {
+        return Err("the daemon has no environment".into());
+    }
+    let prelude = crate::agent_probe::ProbePrelude::write(state, ws).await;
+    if prelude.path().is_some() {
+        let applied = prelude
+            .applied()
+            .ok_or("the environment prelude did not apply (the daemon log says why)")?;
+        applied.apply_to(&mut env);
+    }
+    Ok(env)
+}
+
+#[cfg(unix)]
 async fn capture_env(
     state: &Arc<AppState>,
     ws: Option<&str>,
@@ -729,13 +868,13 @@ async fn capture_env(
         &crate::launcher::login_shell(),
         vec!["env".into(), "-0".into()],
     );
-    let mut cmd = tokio::process::Command::new(&argv[0]);
+    let mut cmd = tokio::process::Command::from(chimaera_core::proc::command(&argv[0]));
     cmd.args(&argv[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .process_group(0);
+        .kill_on_drop(true);
+    chimaera_core::proc::TreePolicy::default().prepare(cmd.as_std_mut());
     let mut env: Vec<(String, String)> = prelude
         .as_ref()
         .map(|p| ("CHIMAERA_PRELUDE".to_string(), p.display().to_string()))
@@ -801,6 +940,22 @@ async fn capture_env(
 /// `path`'s absolute entries. A job starts in the workspace, so a relative
 /// one (`.`, an empty entry, `bin`) would find a project's file first — for
 /// the preamble's `nice`, and for every program the program starts.
+#[cfg(windows)]
+fn absolute_path(path: &str) -> String {
+    let kept: Vec<PathBuf> = std::env::split_paths(path)
+        .filter(|d| d.is_absolute())
+        .collect();
+    let joined = std::env::join_paths(&kept)
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+        .filter(|p| !p.is_empty());
+    joined.unwrap_or_else(|| {
+        let root = chimaera_core::win::windows_dir().display();
+        format!(r"{root}\System32;{root}")
+    })
+}
+
+#[cfg(unix)]
 fn absolute_path(path: &str) -> String {
     let kept: Vec<&str> = path.split(':').filter(|d| d.starts_with('/')).collect();
     if kept.is_empty() {
@@ -813,6 +968,7 @@ fn absolute_path(path: &str) -> String {
 /// `name` in the first absolute `path` folder holding an executable file.
 /// A relative entry (`.`, `bin`) is skipped: the job starts in the
 /// workspace, so it would run whatever file of that name the project has.
+#[cfg(unix)]
 fn on_path(name: &str, path: &str) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     path.split(':')
@@ -822,6 +978,39 @@ fn on_path(name: &str, path: &str) -> Option<PathBuf> {
             let meta = std::fs::metadata(&candidate).ok()?;
             (meta.is_file() && meta.permissions().mode() & 0o111 != 0).then_some(candidate)
         })
+}
+
+/// Windows: the same search, `name` tried as written and with each
+/// `PATHEXT` extension in every absolute folder.
+#[cfg(windows)]
+fn on_path(name: &str, path: &str) -> Option<PathBuf> {
+    if Path::new(name).components().count() != 1 {
+        return None;
+    }
+    let absolute =
+        std::env::join_paths(std::env::split_paths(path).filter(|d| d.is_absolute())).ok()?;
+    chimaera_core::paths::find_on_path(name, Some(&absolute))
+}
+
+/// A program's `also` folders as one search list in this host's PATH form
+/// (`;` on Windows, `:` elsewhere), for [`on_path`]. A folder that holds the
+/// separator can't be in such a list and is left out. None when none is left.
+fn also_path(also: &[String]) -> Option<String> {
+    let dirs: Vec<PathBuf> = also
+        .iter()
+        .filter_map(|d| super::platform::also_dir(d))
+        .filter(|d| std::env::join_paths([d]).is_ok())
+        .collect();
+    if dirs.is_empty() {
+        return None;
+    }
+    std::env::join_paths(dirs).ok()?.into_string().ok()
+}
+
+/// `bin` first on `path`, a whole PATH value kept as it is.
+fn prepend_path(bin: &Path, path: &str) -> String {
+    let separator = if cfg!(windows) { ';' } else { ':' };
+    format!("{}{separator}{path}", bin.display())
 }
 
 /// Where `program` runs from: the user's copy on the login PATH, unless
@@ -847,7 +1036,7 @@ async fn resolve(
         let bin = super::toolchain::installed_bin(state, &m.id, tool)
             .await
             .ok_or_else(|| format!("{tool} is not installed: install it first"))?;
-        let exe = bin.join(program);
+        let exe = super::toolchain::tool_program(&bin, program).await;
         return Ok((exe, Some((tool.to_string(), bin))));
     }
     let name = program.to_string();
@@ -860,20 +1049,13 @@ async fn resolve(
         return Ok((exe, None));
     }
     // Where an installer that leaves the PATH alone puts it.
-    let also: Vec<String> = m
+    if let Some(dirs) = m
         .programs
         .iter()
         .find(|p| p.name == program)
-        .map(|p| {
-            p.also
-                .iter()
-                .filter_map(|d| super::platform::also_dir(d))
-                .map(|d| d.display().to_string())
-                .collect()
-        })
-        .unwrap_or_default();
-    if !also.is_empty() {
-        let (name, dirs) = (program.to_string(), also.join(":"));
+        .and_then(|p| also_path(&p.also))
+    {
+        let name = program.to_string();
         let found = tokio::task::spawn_blocking(move || on_path(&name, &dirs))
             .await
             .ok()
@@ -884,7 +1066,7 @@ async fn resolve(
     }
     for t in providers {
         if let Some(bin) = super::toolchain::installed_bin(state, &m.id, &t.id).await {
-            let exe = bin.join(program);
+            let exe = super::toolchain::tool_program(&bin, program).await;
             if tokio::fs::metadata(&exe).await.is_ok() {
                 return Ok((exe, Some((t.id.clone(), bin))));
             }
@@ -990,10 +1172,10 @@ pub(crate) async fn start(
             let root = root.clone();
             let c = c.to_string();
             tokio::task::spawn_blocking(move || {
-                let dir =
-                    std::fs::canonicalize(root.join(&rel)).map_err(|e| format!("{c}: {e}"))?;
-                let base = std::fs::canonicalize(&root).map_err(|e| e.to_string())?;
-                if !dir.starts_with(&base) || !dir.is_dir() {
+                let dir = chimaera_core::paths::canonicalize(&root.join(&rel))
+                    .map_err(|e| format!("{c}: {e}"))?;
+                let base = chimaera_core::paths::canonicalize(&root).map_err(|e| e.to_string())?;
+                if !crate::confined::canonical_beneath(&dir, &base) || !dir.is_dir() {
                     return Err(format!("{c}: not a folder inside the workspace"));
                 }
                 Ok(dir)
@@ -1022,7 +1204,7 @@ pub(crate) async fn start(
     let mut job_env: Vec<(String, String)> =
         env.iter().filter(|(k, _)| k != "PATH").cloned().collect();
     let job_path = match &tool_bin {
-        Some((_, bin)) => format!("{}:{path}", bin.display()),
+        Some((_, bin)) => prepend_path(bin, &path),
         None => path,
     };
     let from = tool_bin
@@ -1096,7 +1278,7 @@ pub(crate) async fn start(
                 keep: spec.keep,
             })),
             stdin_bytes,
-            group: std::sync::atomic::AtomicI32::new(0),
+            group: Mutex::new(None),
             asker: spec.ask.then(super::asks::Asker::new),
         });
         inner.live.insert(job.id.clone(), job.clone());
@@ -1178,6 +1360,7 @@ fn dispatch(state: &Arc<AppState>) {
 /// arguments passed through as `"$0" "$@"` (nothing interpolated). A `keep`
 /// job's has no CPU limit and no `nice`/`ionice`: what it leaves running
 /// would inherit them.
+#[cfg(unix)]
 fn preamble(wall: Duration, keep: bool) -> String {
     if keep {
         return format!(
@@ -1212,9 +1395,17 @@ async fn run(state: &Arc<AppState>, job: &Arc<Job>) {
             Ok(link) => {
                 let add =
                     super::asks::helper_env(&launch.env, &link, state.port, &job.id, asker.key());
-                launch
-                    .env
-                    .retain(|(k, _)| !add.iter().any(|(a, _)| a == k) && k != "SSH_ASKPASS_PROMPT");
+                // Windows names are one variable in any case.
+                let same = |a: &str, b: &str| {
+                    if cfg!(windows) {
+                        a.eq_ignore_ascii_case(b)
+                    } else {
+                        a == b
+                    }
+                };
+                launch.env.retain(|(k, _)| {
+                    !add.iter().any(|(a, _)| same(a, k)) && !same(k, "SSH_ASKPASS_PROMPT")
+                });
                 launch.env.extend(add);
             }
             Err(err) => {
@@ -1264,7 +1455,7 @@ async fn run(state: &Arc<AppState>, job: &Arc<Job>) {
         "workspace": job.workspace,
         "program": job.program,
         "args": launch.args.iter().take(ACTIVITY_ARGS).map(|a| super::runtime::clip(a, 120)).collect::<Vec<_>>(),
-        "cwd": launch.cwd.to_string_lossy(),
+        "cwd": chimaera_core::paths::wire_path(&launch.cwd),
     });
     let outcome = run_process(
         launch,
@@ -1282,11 +1473,15 @@ async fn run(state: &Arc<AppState>, job: &Arc<Job>) {
         cancelled = outcome.cancelled,
         "plugin job ended"
     );
-    let error = match outcome.kept {
-        Some(g) if !jobs.keep_group(&job.plugin, g) => Some(format!(
+    let refused = outcome
+        .kept
+        .is_some_and(|tree| !jobs.keep_group(&job.plugin, tree));
+    let error = if refused {
+        Some(format!(
             "what it left running was ended: this plugin already keeps {KEPT_MAX}"
-        )),
-        _ => outcome.error,
+        ))
+    } else {
+        outcome.error
     };
     jobs.finish(
         job,
@@ -1307,8 +1502,8 @@ async fn run(state: &Arc<AppState>, job: &Arc<Job>) {
 
 /// How a process ended.
 struct Outcome {
-    /// The process group a `keep` job left running.
-    kept: Option<i32>,
+    /// The process tree a `keep` job left running.
+    kept: Option<Arc<chimaera_core::proc::ProcessTree>>,
     exit: Option<i32>,
     timed_out: bool,
     cancelled: bool,
@@ -1320,7 +1515,7 @@ struct Outcome {
 async fn run_process(
     launch: Launch,
     cancel: Option<&tokio::sync::Notify>,
-    group_slot: Option<&std::sync::atomic::AtomicI32>,
+    group_slot: Option<&TreeSlot>,
     out_file: std::fs::File,
     err_file: std::fs::File,
 ) -> Outcome {
@@ -1332,11 +1527,18 @@ async fn run_process(
     } else {
         (Stdio::piped(), Stdio::piped(), Some((out_file, err_file)))
     };
-    let mut cmd = tokio::process::Command::new("/bin/sh");
-    cmd.arg("-c")
-        .arg(preamble(launch.wall, keep))
-        .arg(&launch.program)
-        .args(&launch.args)
+    #[cfg(unix)]
+    let mut cmd = {
+        let mut cmd = tokio::process::Command::from(chimaera_core::proc::command("/bin/sh"));
+        cmd.arg("-c")
+            .arg(preamble(launch.wall, keep))
+            .arg(&launch.program);
+        cmd
+    };
+    // No shell: the limits are the job's (`ProcessTree::limit` below).
+    #[cfg(windows)]
+    let mut cmd = tokio::process::Command::from(chimaera_core::proc::command(&launch.program));
+    cmd.args(&launch.args)
         .current_dir(&launch.cwd)
         .env_clear()
         .envs(launch.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
@@ -1347,8 +1549,22 @@ async fn run_process(
         })
         .stdout(stdout)
         .stderr(stderr)
-        .kill_on_drop(true)
-        .process_group(0);
+        .kill_on_drop(true);
+    // Windows: the job's limits, and the child held suspended until it is
+    // in its job with them on, so nothing it starts runs outside them. A
+    // `keep` job's tree gets no CPU limit and no low priority: what it
+    // leaves running stays in the job and would inherit them. Unix sets its
+    // limits in the shell preamble above.
+    let policy = chimaera_core::proc::TreePolicy {
+        limits: chimaera_core::proc::JobLimits {
+            memory_bytes: Some(AS_KB * 1024),
+            cpu_seconds: (!keep).then(|| launch.wall.as_secs() + 30),
+            below_normal_priority: !keep,
+        },
+        contain: true,
+        ..chimaera_core::proc::TreePolicy::default()
+    };
+    policy.prepare(cmd.as_std_mut());
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(err) => {
@@ -1361,9 +1577,42 @@ async fn run_process(
             }
         }
     };
-    let group = child.id().map(|pid| nix::unistd::Pid::from_raw(pid as i32));
-    if let (Some(slot), Some(g)) = (group_slot, group) {
-        slot.store(g.as_raw(), std::sync::atomic::Ordering::Relaxed);
+    // Windows: held off the reactor, since the resume walks a snapshot of
+    // every thread on the machine. Unix only names the group.
+    let held = match child.id() {
+        #[cfg(windows)]
+        Some(pid) => tokio::task::spawn_blocking(move || policy.take(pid))
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e))),
+        #[cfg(unix)]
+        Some(pid) => policy.take(pid),
+        None => Err(std::io::Error::other("the process ended before it started")),
+    };
+    let group = match held {
+        Ok(tree) => Some(Arc::new(tree)),
+        // Unix: no group to signal leaves the job running without one, as
+        // a shell's own `ulimit`s still bound it.
+        #[cfg(unix)]
+        Err(_) => None,
+        // A job the host can neither stop as a whole nor bound never runs.
+        #[cfg(windows)]
+        Err(err) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            return Outcome {
+                kept: None,
+                exit: None,
+                timed_out: false,
+                cancelled: false,
+                error: Some(format!(
+                    "{} could not be started in its limits: {err}",
+                    launch.program.display()
+                )),
+            };
+        }
+    };
+    if let (Some(slot), Some(g)) = (group_slot, &group) {
+        *crate::lock(slot) = Some(g.clone());
     }
     let mut tasks = Vec::with_capacity(3);
     if let (Some(bytes), Some(mut stdin)) = (launch.stdin, child.stdin.take()) {
@@ -1375,9 +1624,12 @@ async fn run_process(
         tasks.push(copy_capped(child.stdout.take(), out_file));
         tasks.push(copy_capped(child.stderr.take(), err_file));
     }
-    let signal = |sig: nix::sys::signal::Signal| {
-        if let Some(g) = group {
-            let _ = nix::sys::signal::killpg(g, sig);
+    // Whether the tree was asked to stop: never on Windows, which has no
+    // polite signal for it.
+    let terminate = || group.as_ref().is_some_and(|g| g.terminate());
+    let kill = || {
+        if let Some(g) = &group {
+            g.kill();
         }
     };
     let never = tokio::sync::Notify::new();
@@ -1392,11 +1644,17 @@ async fn run_process(
     let status = match status {
         Some(s) => Some(s),
         None => {
-            signal(nix::sys::signal::Signal::SIGTERM);
-            match tokio::time::timeout(TERM_GRACE, child.wait()).await {
-                Ok(s) => s.ok(),
-                Err(_) => {
-                    signal(nix::sys::signal::Signal::SIGKILL);
+            // A tree that was not asked (Windows) gets no grace: nothing
+            // would tell it to finish, and it holds one of the job slots.
+            let ended = if terminate() {
+                tokio::time::timeout(TERM_GRACE, child.wait()).await.ok()
+            } else {
+                None
+            };
+            match ended {
+                Some(s) => s.ok(),
+                None => {
+                    kill();
                     child.wait().await.ok()
                 }
             }
@@ -1406,15 +1664,17 @@ async fn run_process(
     // may keep it (`keep`) and ended by itself, cleanly, in time.
     let kept = keep && !timed_out && !cancelled && status.is_some_and(|s| s.success());
     if !kept {
-        signal(nix::sys::signal::Signal::SIGKILL);
+        kill();
+    }
+    // The job handle is let go with the job (a group id needs no closing);
+    // a kept tree's handle moves to the kept list.
+    #[cfg(windows)]
+    if let Some(slot) = group_slot {
+        *crate::lock(slot) = None;
     }
     settle(tasks, DRAIN_GRACE).await;
     Outcome {
-        kept: if kept {
-            group.map(|g| g.as_raw())
-        } else {
-            None
-        },
+        kept: if kept { group } else { None },
         exit: status.and_then(|s| s.code()),
         timed_out,
         cancelled,
@@ -1484,7 +1744,7 @@ pub(crate) async fn run_setup(
     let setup = Arc::new(Setup {
         plugin: m.id.clone(),
         cancel: tokio::sync::Notify::new(),
-        group: std::sync::atomic::AtomicI32::new(0),
+        group: Mutex::new(None),
     });
     let jobs = &state.plugin_platform.jobs;
     // Registered before the check below: a block or a remove after it
@@ -1517,9 +1777,9 @@ async fn setup_step(
     );
     let mut job_env: Vec<(String, String)> =
         env.iter().filter(|(k, _)| k != "PATH").cloned().collect();
-    job_env.push(("PATH".into(), format!("{}:{path}", bin.display())));
+    job_env.push(("PATH".into(), prepend_path(bin, &path)));
     job_env.push(("TERM".into(), "dumb".into()));
-    let exe = bin.join(program);
+    let exe = super::toolchain::tool_program(bin, program).await;
     if tokio::fs::metadata(&exe).await.is_err() {
         return Err(format!("{program} is not in the tool's folder"));
     }
@@ -1645,6 +1905,8 @@ pub(crate) async fn cancel_route(
 mod tests {
     use super::*;
 
+    // A Unix executable in an app bundle's folder.
+    #[cfg(unix)]
     #[test]
     fn a_programs_usual_folder_is_searched_as_a_path() {
         use std::os::unix::fs::PermissionsExt;
@@ -1665,6 +1927,89 @@ mod tests {
             home.is_absolute() && home.ends_with("Applications/X.app"),
             "{home:?}"
         );
+    }
+
+    /// A change to what a capture depends on (the daemon's environment the
+    /// registry watcher just changed, a profile edit) is another key, so the
+    /// next job captures again instead of taking the old environment.
+    #[test]
+    fn the_jobs_env_key_follows_every_input() {
+        let base = env_key("pwsh.exe", "$env:A = 1", b"env-1");
+        assert_eq!(base, env_key("pwsh.exe", "$env:A = 1", b"env-1"));
+        assert_ne!(base, env_key("pwsh.exe", "$env:A = 1", b"env-2"));
+        assert_ne!(base, env_key("pwsh.exe", "$env:A = 2", b"env-1"));
+        assert_ne!(base, env_key("powershell.exe", "$env:A = 1", b"env-1"));
+        assert!(!base.contains("env-1"), "the inputs go in as a digest");
+        // Unix has no inputs: the key is the shell and the prelude.
+        assert_eq!(env_key("/bin/zsh", "x", b""), "/bin/zsh\u{0}x");
+    }
+
+    /// The key carries the daemon's environment as it is now: a variable
+    /// the registry watcher sets changes the key the next job start looks up.
+    #[cfg(windows)]
+    #[test]
+    fn a_changed_daemon_environment_is_another_jobs_key() {
+        let shell = crate::launcher::login_shell();
+        let before = env_key(&shell, "", &crate::environment::capture_inputs());
+        let name = format!(
+            "CHIMAERA_TEST_JOBS_ENV_{}",
+            &chimaera_core::generate_token()[..8]
+        );
+        std::env::set_var(&name, "1");
+        let after = env_key(&shell, "", &crate::environment::capture_inputs());
+        std::env::remove_var(&name);
+        assert_ne!(before, after);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_job_keeps_the_systems_own_names() {
+        let launcher = ["CHIMAERA_SESSION".to_string(), "TERM_PROGRAM".to_string()];
+        for kept in [
+            "ProgramFiles(x86)",
+            "CommonProgramFiles(x86)",
+            "Path",
+            "TEMP",
+        ] {
+            assert!(windows_job_keeps(kept, &launcher), "{kept}");
+        }
+        for dropped in ["", "=C:", "CHIMAERA_HOME", "chimaera_x", "term_program"] {
+            assert!(!windows_job_keeps(dropped, &launcher), "{dropped}");
+        }
+    }
+
+    /// Windows: two `also` folders make one `;` list the search splits
+    /// again, so the program in the second is found; a `/` folder (no
+    /// drive) and a UNC one are never looked at.
+    #[cfg(windows)]
+    #[test]
+    fn a_program_is_found_in_its_second_usual_folder() {
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-also-{}-{}",
+            std::process::id(),
+            &chimaera_core::generate_token()[..8]
+        ));
+        let (first, second) = (dir.join("first"), dir.join("second"));
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(second.join("prog.exe"), b"MZ").unwrap();
+        let also = [
+            first.display().to_string(),
+            "/opt/nowhere".to_string(),
+            second.display().to_string(),
+        ];
+        let list = also_path(&also).unwrap();
+        assert_eq!(std::env::split_paths(&list).count(), 2, "{list}");
+        let found = on_path("prog", &list).unwrap();
+        assert!(
+            found.parent() == Some(second.as_path()) && found.ends_with("prog.exe"),
+            "{found:?}"
+        );
+        assert!(super::super::platform::also_dir(r"/\host\share\bin").is_none());
+        assert!(super::super::platform::also_dir("//host/share/bin").is_none());
+        assert!(super::super::platform::also_dir("/opt/x").is_none());
+        let home = super::super::platform::also_dir("~/AppData/Local/X").unwrap();
+        assert!(home.is_absolute(), "{home:?}");
     }
 
     #[test]
@@ -1688,6 +2033,7 @@ mod tests {
         assert!(!reserved("max_print_line"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_relative_path_entry_is_never_searched() {
         let dir = chimaera_core::test_support::temp_path(format!(
@@ -1712,6 +2058,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_jobs_path_keeps_only_absolute_entries() {
         assert_eq!(
@@ -1743,6 +2090,7 @@ mod tests {
     }
 
     /// A program that ignores SIGTERM gets SIGKILL `TERM_GRACE` later.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_job_that_ignores_sigterm_is_killed_after_the_grace() {
         let dir = chimaera_core::test_support::temp_path(format!(
@@ -1790,6 +2138,311 @@ mod tests {
         file
     }
 
+    /// Names the file [`job_limits_probe`] writes to; unset, the probe does
+    /// nothing.
+    #[cfg(windows)]
+    const PROBE_OUT: &str = "CHIMAERA_TEST_JOB_PROBE_OUT";
+
+    /// Run inside a job by [`a_windows_job_runs_under_its_limits`]: writes
+    /// the limits of the job it is in and its own priority class, as
+    /// `flags memory cpu_ticks priority`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "a fixture: run as a job's program by a_windows_job_runs_under_its_limits"]
+    fn job_limits_probe() {
+        use windows_sys::Win32::System::JobObjects::{
+            JobObjectExtendedLimitInformation, QueryInformationJobObject,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetPriorityClass};
+        let Some(out) = std::env::var_os(PROBE_OUT) else {
+            return;
+        };
+        // SAFETY: a zeroed struct of plain integers is a valid value.
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a null job asks for the calling process's own (innermost)
+        // job; `info` is the struct this class fills and outlives the call.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                std::ptr::null_mut(),
+                JobObjectExtendedLimitInformation,
+                std::ptr::from_mut(&mut info).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        let line = if ok == 0 {
+            format!("error {}", std::io::Error::last_os_error())
+        } else {
+            // SAFETY: the pseudo-handle of this process needs no closing.
+            let priority = unsafe { GetPriorityClass(GetCurrentProcess()) };
+            let basic = &info.BasicLimitInformation;
+            format!(
+                "{} {} {} {priority}",
+                basic.LimitFlags, info.ProcessMemoryLimit, basic.PerJobUserTimeLimit
+            )
+        };
+        std::fs::write(out, line).unwrap();
+    }
+
+    /// A Windows job's program runs under the Job Object limits the Unix
+    /// preamble's `ulimit`s stand for: the address-space ceiling as a
+    /// per-process memory limit, the CPU budget (wall + 30 s) and below
+    /// normal priority; a `keep` job only the memory limit, since what it
+    /// leaves running would inherit the rest. The program is this test
+    /// binary, re-run as [`job_limits_probe`], so it reads the limits from
+    /// inside the job.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_windows_job_runs_under_its_limits() {
+        use windows_sys::Win32::System::JobObjects::{
+            JOB_OBJECT_LIMIT_JOB_TIME, JOB_OBJECT_LIMIT_PRESERVE_JOB_TIME,
+            JOB_OBJECT_LIMIT_PRIORITY_CLASS, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+        };
+        use windows_sys::Win32::System::Threading::BELOW_NORMAL_PRIORITY_CLASS;
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-jobs-limits-{}-{}",
+            std::process::id(),
+            &chimaera_core::generate_token()[..8]
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wall = Duration::from_secs(90);
+        for keep in [false, true] {
+            let out = dir.join(format!("limits-{keep}.txt"));
+            let mut env: HashMap<String, String> = std::env::vars().collect();
+            env.insert(PROBE_OUT.into(), out.display().to_string());
+            let launch = Launch {
+                program: std::env::current_exe().unwrap(),
+                args: [
+                    "--exact",
+                    "plugins::jobs::tests::job_limits_probe",
+                    "--ignored",
+                    "--test-threads=1",
+                ]
+                .map(String::from)
+                .to_vec(),
+                cwd: dir.clone(),
+                env: env.into_iter().collect(),
+                stdin: None,
+                wall,
+                output: dir.clone(),
+                keep,
+            };
+            let outcome = run_process(
+                launch,
+                None,
+                None,
+                tempfile_for("limits-out"),
+                tempfile_for("limits-err"),
+            )
+            .await;
+            assert_eq!(outcome.exit, Some(0), "keep {keep}: {:?}", outcome.error);
+            if let Some(tree) = outcome.kept {
+                tree.kill();
+            }
+            let line = std::fs::read_to_string(&out).unwrap();
+            let fields: Vec<&str> = line.split(' ').collect();
+            assert_eq!(fields.len(), 4, "keep {keep}: {line}");
+            let flags: u32 = fields[0].parse().unwrap();
+            let memory: u64 = fields[1].parse().unwrap();
+            let cpu_ticks: i64 = fields[2].parse().unwrap();
+            let priority: u32 = fields[3].parse().unwrap();
+            assert_ne!(
+                flags & JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+                0,
+                "keep {keep}: {line}"
+            );
+            assert_eq!(memory, AS_KB * 1024, "keep {keep}: {line}");
+            let timed = JOB_OBJECT_LIMIT_JOB_TIME | JOB_OBJECT_LIMIT_PRESERVE_JOB_TIME;
+            if keep {
+                assert_eq!(flags & timed, 0, "keep: no CPU budget: {line}");
+                assert_eq!(flags & JOB_OBJECT_LIMIT_PRIORITY_CLASS, 0, "keep: {line}");
+                // A child of a below-normal process starts below normal by
+                // itself (GitHub's runner runs its steps so): the job's
+                // flags above are what says the job set none.
+                // SAFETY: the pseudo-handle of this process needs no closing.
+                let own = unsafe {
+                    windows_sys::Win32::System::Threading::GetPriorityClass(
+                        windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                    )
+                };
+                if own != BELOW_NORMAL_PRIORITY_CLASS {
+                    assert_ne!(priority, BELOW_NORMAL_PRIORITY_CLASS, "keep: {line}");
+                }
+            } else {
+                assert_ne!(flags & timed, 0, "a CPU budget: {line}");
+                assert_eq!(
+                    cpu_ticks,
+                    i64::try_from((wall.as_secs() + 30) * 10_000_000).unwrap(),
+                    "{line}"
+                );
+                assert_ne!(flags & JOB_OBJECT_LIMIT_PRIORITY_CLASS, 0, "{line}");
+                assert_eq!(priority, BELOW_NORMAL_PRIORITY_CLASS, "{line}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_jobs_path_keeps_absolute_folders_and_finds_by_pathext() {
+        let system = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let system32 = format!(r"{system}\System32");
+        let path = format!(r".;bin;;{system32};relative\x");
+        assert_eq!(absolute_path(&path), system32);
+        assert!(absolute_path(".;bin").contains("System32"));
+        let found = on_path("cmd", &path).expect("cmd.exe on the absolute PATH");
+        assert!(found
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with("cmd.exe"));
+        assert_eq!(on_path("cmd", ".;bin"), None);
+        assert_eq!(
+            prepend_path(Path::new(r"C:\tools"), "C:\\a;C:\\b"),
+            r"C:\tools;C:\a;C:\b"
+        );
+    }
+
+    /// A stop reaches what the program started, not just the program.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_cancelled_windows_job_ends_its_whole_tree() {
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-jobs-tree-{}-{}",
+            std::process::id(),
+            &chimaera_core::generate_token()[..8]
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("grandchild.pid");
+        let script = format!(
+            "$g = Start-Process -PassThru -NoNewWindow -FilePath ping.exe -ArgumentList '-n','120','127.0.0.1'; \
+             Set-Content -Path '{}' -Value $g.Id; Start-Sleep 120",
+            pid_file.display()
+        );
+        let launch = Launch {
+            program: PathBuf::from("powershell.exe"),
+            args: vec![
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-Command".into(),
+                script,
+            ],
+            cwd: dir.clone(),
+            env: std::env::vars().collect(),
+            stdin: None,
+            wall: Duration::from_secs(600),
+            output: dir.clone(),
+            keep: false,
+        };
+        let cancel = tokio::sync::Notify::new();
+        let slot: TreeSlot = Mutex::new(None);
+        let run = run_process(
+            launch,
+            Some(&cancel),
+            Some(&slot),
+            tempfile_for("tree-out"),
+            tempfile_for("tree-err"),
+        );
+        tokio::pin!(run);
+        let grandchild = loop {
+            tokio::select! {
+                _ = &mut run => panic!("the job ended on its own"),
+                () = tokio::time::sleep(Duration::from_millis(100)) => {}
+            }
+            if let Some(pid) = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|t| t.trim().parse::<u32>().ok())
+            {
+                break pid;
+            }
+        };
+        assert!(chimaera_core::proc::pid_alive(grandchild));
+        assert!(slot.lock().unwrap().is_some(), "kill_all can reach it");
+        let asked = Instant::now();
+        cancel.notify_one();
+        let outcome = tokio::time::timeout(TERM_GRACE + Duration::from_secs(20), run)
+            .await
+            .expect("the cancel ends the job");
+        assert!(outcome.cancelled);
+        // Nothing asks a Windows job to finish, so there is no grace to wait.
+        assert!(
+            asked.elapsed() < TERM_GRACE,
+            "the stop waited {:?}",
+            asked.elapsed()
+        );
+        assert!(
+            slot.lock().unwrap().is_none(),
+            "the job handle was released"
+        );
+        let gone = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            !chimaera_core::proc::pid_alive(grandchild)
+        });
+        assert!(gone, "the grandchild outlived the cancel");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `keep` job that exits cleanly leaves its Job Object running, kept
+    /// for its plugin, and a block ends it.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_windows_keep_job_leaves_its_tree_until_the_plugin_is_blocked() {
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-jobs-keep-{}-{}",
+            std::process::id(),
+            &chimaera_core::generate_token()[..8]
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("left.pid");
+        let script = format!(
+            "$g = Start-Process -PassThru -NoNewWindow -FilePath ping.exe -ArgumentList '-n','120','127.0.0.1'; \
+             Set-Content -Path '{}' -Value $g.Id; exit 0",
+            pid_file.display()
+        );
+        let launch = Launch {
+            program: PathBuf::from("powershell.exe"),
+            args: vec![
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-Command".into(),
+                script,
+            ],
+            cwd: dir.clone(),
+            env: std::env::vars().collect(),
+            stdin: None,
+            wall: Duration::from_secs(60),
+            output: dir.clone(),
+            keep: true,
+        };
+        let outcome = run_process(
+            launch,
+            None,
+            None,
+            tempfile_for("keep-out"),
+            tempfile_for("keep-err"),
+        )
+        .await;
+        assert_eq!(outcome.exit, Some(0), "{:?}", outcome.error);
+        let tree = outcome.kept.expect("a clean keep job leaves its tree");
+        let left: u32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(chimaera_core::proc::pid_alive(left));
+        let jobs = Jobs::default();
+        assert!(jobs.keep_group("p", tree));
+        assert_eq!(jobs.kept_count("p"), 1);
+        jobs.end_kept("p");
+        assert_eq!(jobs.kept_count("p"), 0);
+        let gone = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            !chimaera_core::proc::pid_alive(left)
+        });
+        assert!(gone, "what the job kept outlived the block");
+    }
+
+    #[cfg(unix)]
     #[test]
     fn the_preamble_never_interpolates_the_program() {
         let p = preamble(Duration::from_secs(60), false);

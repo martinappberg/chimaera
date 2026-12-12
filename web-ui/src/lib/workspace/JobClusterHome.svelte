@@ -36,7 +36,7 @@
 </script>
 
 <div class="cluster-home" role="region" aria-label="{alias} — every workspace on the cluster">
-  <div class="drag" data-tauri-drag-region aria-hidden="true"></div>
+  <div class="drag" data-tauri-drag-region data-title-drag aria-hidden="true"></div>
   <ClusterPage
     {alias}
     host={hosts.find((h) => h.alias === alias) ?? null}
@@ -66,5 +66,13 @@
     left: 0;
     right: 0;
     height: 32px;
+  }
+
+  /* Windows: the page's own title bar row (layout/windowChrome.ts), beside
+     the app-menu mark and the window buttons. */
+  :global(html.windows-title-bar) .drag {
+    left: var(--title-menu-width);
+    right: var(--title-controls-width);
+    height: var(--title-bar-height);
   }
 </style>

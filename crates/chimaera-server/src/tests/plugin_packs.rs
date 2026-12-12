@@ -309,6 +309,26 @@ fn slot(state: &AppState, id: &str) -> PathBuf {
         .join(format!("icons+{id}"))
 }
 
+/// What a slot's `current` names, as this platform's install writes it (a
+/// link on Unix, a small file on Windows).
+fn current_of(dir: &std::path::Path) -> String {
+    crate::confined::Dir::open(dir)
+        .unwrap()
+        .read_pointer(
+            crate::plugins::packs::CURRENT,
+            crate::plugins::packs::POINTER_MAX,
+        )
+        .unwrap()
+}
+
+/// Point `dir`'s `current` at `target`, as an install does.
+fn set_current(dir: &std::path::Path, target: &str) {
+    crate::confined::Dir::open(dir)
+        .unwrap()
+        .point(crate::plugins::packs::CURRENT, ".current-test", target)
+        .unwrap();
+}
+
 /// What is in a slot's folder (empty when it isn't there).
 fn entries(dir: &std::path::Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(dir)
@@ -412,29 +432,29 @@ async fn a_pack_installs_lists_reads_and_removes() {
         .contains("declares no pack"));
 
     // On disk: its own slot, `current`, a record that says "any" and no
-    // bin, and no execute bit anywhere.
-    use std::os::unix::fs::PermissionsExt;
+    // bin, and (Unix, where files have modes) no execute bit anywhere.
     let dir = slot(&state, "good");
-    assert_eq!(
-        std::fs::read_link(dir.join("current")).unwrap(),
-        PathBuf::from("1.0.0")
-    );
+    assert_eq!(current_of(&dir), "1.0.0");
     let record: Value =
         serde_json::from_slice(&std::fs::read(dir.join("1.0.0/.chimaera-tool.json")).unwrap())
             .unwrap();
     assert_eq!(record["platform"], "any");
     assert_eq!(record["bin"], Value::Null);
     assert_eq!(record["sha256"], pack("good").declared.as_str());
-    let mode = |p: &str| {
-        std::fs::metadata(dir.join("1.0.0").join(p))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777
-    };
-    assert_eq!(mode("run.sh") & 0o111, 0, "an executable is stripped");
-    assert_eq!(mode("index.json") & 0o111, 0);
-    assert_eq!(mode("svg") & 0o700, 0o700);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &str| {
+            std::fs::metadata(dir.join("1.0.0").join(p))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        assert_eq!(mode("run.sh") & 0o111, 0, "an executable is stripped");
+        assert_eq!(mode("index.json") & 0o111, 0);
+        assert_eq!(mode("svg") & 0o700, 0o700);
+    }
     assert!(!crate::plugins::toolchain::tools_root(&state)
         .join(PID)
         .join("icons")
@@ -609,10 +629,7 @@ async fn an_update_waits_for_a_read_and_a_read_never_sees_it_half_done() {
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert!(!update.is_finished(), "the update waits for the read");
     let dir = slot(&state, "upd");
-    assert_eq!(
-        std::fs::read_link(dir.join("current")).unwrap(),
-        PathBuf::from("1.0.0")
-    );
+    assert_eq!(current_of(&dir), "1.0.0");
     assert_eq!(std::fs::read(dir.join("1.0.0/v.txt")).unwrap(), b"one");
     // The read ends: the update lands, and the old folder goes after it.
     drop(reading);
@@ -811,11 +828,11 @@ async fn remove_takes_every_version_and_a_sweep_takes_what_an_update_left() {
     // A program tool's folder is not a pack's slot, whatever is in it.
     plant(&tools.join(PID).join("jq"), "0.9.0", Some("any"));
     plant(&tools.join(PID).join("jq"), "1.0.0", Some("any"));
-    std::os::unix::fs::symlink("1.0.0", tools.join(PID).join("jq/current")).unwrap();
+    set_current(&tools.join(PID).join("jq"), "1.0.0");
     // Another plugin's pack of the same name.
     let other = tools.join("another").join("icons+good");
     plant(&other, "1.0.0", Some("any"));
-    std::os::unix::fs::symlink("1.0.0", other.join("current")).unwrap();
+    set_current(&other, "1.0.0");
 
     // Daemon start.
     {

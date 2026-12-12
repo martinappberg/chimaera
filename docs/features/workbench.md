@@ -50,6 +50,11 @@ Daemon side: `crates/chimaera-server/src/{workspaces.rs,view_state.rs,quickopen.
 - **Key behaviors.** Listings are dirs-only and capped server-side (`MAX_DIR_ENTRIES = 1000` —
   login-node scratch dirs are huge) with an honest `truncated` flag. `new window` targets *this
   window's own daemon* (remote-aware), so a remote workspace doesn't bounce to the launcher.
+- **On Windows.** Paths arrive as `C:/…` (`web-ui/src/lib/shared/paths.ts` handles `/`, drive and
+  UNC roots). Above a drive root sits **This PC**: `GET /api/v1/fs/dirs?path=/` lists the drives,
+  where the footer has nothing to open and no folder can be created. A typed `C:\Users` reads as
+  `C:/Users`, and names are checked against Windows' reserved characters and device names. Folders
+  Explorer hides (AppData, the home folder's "access denied" junctions) are hidden like dot folders.
 
 ## Quick-open palette
 
@@ -151,7 +156,10 @@ Daemon side: `crates/chimaera-server/src/{workspaces.rs,view_state.rs,quickopen.
   tabs are separated by a hairline and the
   active tab carries a thin accent underline; a tab drag hovering near either edge of an
   overflowed strip auto-scrolls it. The tab row is 28px high and starts flush with the
-  pane edge, with no reserved drag-handle gutter. Find and zoom stay directly
+  pane edge, with no reserved drag-handle gutter. In the Windows app a top-row pane's tab
+  row is the window's title row instead: 34px, its empty stretch drags the window, and the
+  rightmost pane leaves room for the window buttons
+  ([native app](native-app.md#windows-title-bar)). Find and zoom stay directly
   reachable, while split, text size/reset, **Move to New Window** (the active tab),
   and close-view actions share **Pane actions**. Window moves use the same unsaved-edit
   and chat-draft guards as the tab context menu, and are absent on empty panes.
@@ -298,13 +306,16 @@ Daemon side: `crates/chimaera-server/src/{workspaces.rs,view_state.rs,quickopen.
   the neighbor — or, when there is no pane in that direction, **auto-splits a new one** on that
   side (capped at `MAX_PANES` and a minimum pane size); `Mod+1–9` focuses that numbered pane;
   `⌘+`/`⌘−`/`⌘0` bump or reset one pane's terminal/markdown font, and zoom an HTML or browser
-  page in its own view (the macOS app) as a browser does; a trackpad pinch zooms such a page
+  page in its own view (the macOS and Windows apps) as a browser does; a trackpad pinch zooms such a page
   too. They match the character typed, so they work on any keyboard layout (`fontChord`). Two further chords step through the
   sidebar instead of the panes: `⌃⌘A` (`keys.cycleAgents`) opens the next agent in its agents
   list and `⌃⌘T` (`keys.cycleTerminals`) the next terminal in its terminals list (off macOS,
   `Alt+Shift+A/T`). Each wraps at the end and, from outside its group, starts at the first
   row. They open a row the way clicking it does, so an agent already shown in another pane is
   focused there; a detached window, which has no sidebar, ignores them.
+- **App menu chords on Windows.** The menu's Ctrl+W, Ctrl+T, Ctrl+Shift+T and Ctrl+, work in the
+  Windows app too; a focused terminal keeps Ctrl+W and Ctrl+T for the shell
+  ([native app](native-app.md#menu-bar--tray)).
 - **Empty panes & numbered moves.** `Mod+N` creates an empty pane to the right, up to
   `MAX_PANES` (4); the same action is available from Pane actions or Quick Open.
   The first split puts panes side by side (`1 | 2`). Subsequent new panes split the

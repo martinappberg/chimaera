@@ -25,7 +25,8 @@
    * view goes to an agent through the reference bridge.
   */
   import { tick, untrack, type Component } from "svelte";
-  import { basename, EDIT_MAX_BYTES, type FileChunk } from "./files";
+  import { EDIT_MAX_BYTES, type FileChunk } from "./files";
+  import { basename } from "../shared/paths";
   import { retain, release, type FileEntry } from "./fileStore.svelte";
   import SplitEditPreview from "./SplitEditPreview.svelte";
   import Spinner from "./Spinner.svelte";
@@ -595,7 +596,7 @@
         aria-label="select an area"
         aria-pressed={areaMode}
         title={!native
-          ? "selecting an area needs the macOS app"
+          ? "selecting an area needs the macOS or Windows app"
           : areaMode
             ? "drag a box on the page to reference it in an agent — click to stop (Esc)"
             : "select an area to reference in an agent"}

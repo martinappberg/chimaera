@@ -37,13 +37,14 @@
 //! for a short quiet window after each injected action on a shared one — the
 //! bridge's focus, link, chord and selection reports are the agent's doing
 //! and are dropped, so an agent's click can't focus a pane, open the user's
-//! browser, close a tab or take the reference.
+//! browser, close a tab or take the reference. Those rules, and what each
+//! message means, are `bridge.rs`'s; this file answers its hooks.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr::NonNull;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 mod agent;
@@ -71,8 +72,10 @@ use serde::Serialize;
 use tauri::{AppHandle, Webview};
 use tokio::sync::oneshot;
 
-use super::drive::{Injections, InputKind};
-use super::{NavAction, Policy, ViewRect};
+// `call` is `agent.rs`'s, through this module.
+use super::bridge::{bridge_call, call, notify, BridgeMut, JsFail, Realm, ViewState, APP};
+use super::drive::Injections;
+use super::{NavAction, ShowAs, ViewRect};
 
 /// The content world the bridge lives in (with its message handler).
 const WORLD: &str = "chimaera";
@@ -82,23 +85,8 @@ const WORLD: &str = "chimaera";
 /// chord, a reference.
 const AGENT_WORLD: &str = "chimaera-agent";
 
-/// Where a script call runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Realm {
-    /// The bridge's world: only the shell's own fixed scripts (`call`,
-    /// `fire`), never an agent's.
-    Bridge,
-    /// The agent's world (`AGENT_WORLD`).
-    Agent,
-    Page,
-}
 /// The message handler's name inside that world.
 const HANDLER: &str = "chimaeraPaneView";
-/// A message larger than this is dropped (the bridge caps its own text far
-/// below it; this bounds what a misbehaving page could make us parse).
-const MESSAGE_MAX: usize = 256 * 1024;
-
-static APP: OnceLock<AppHandle> = OnceLock::new();
 
 /// A view whose own process dies this many times within `CRASH_WINDOW` is
 /// left down (and the page told) instead of reloaded again: a page over
@@ -158,11 +146,6 @@ impl Pane {
             quiet_until: None,
             drag_prior: None,
         }
-    }
-
-    /// Whether the bridge's user-gesture reports now come from the agent.
-    fn agent_active(&self, now: Instant) -> bool {
-        self.agent || self.quiet_until.is_some_and(|t| now < t)
     }
 }
 
@@ -289,160 +272,73 @@ fn action_url(action: &WKNavigationAction) -> Option<tauri::Url> {
     url.absoluteString()?.to_string().parse().ok()
 }
 
-/// Whether `url` is the link the user just clicked in view `label` (the
-/// bridge reports trusted clicks; WebKit calls a script's `a.click()` a
-/// link activation too, so `navigationType` alone can't tell). Consumed: one
-/// click lets one URL out.
-fn clicked(label: &str, url: &tauri::Url) -> bool {
-    PANES.with(|panes| {
-        let mut panes = panes.borrow_mut();
-        let Some(pane) = panes.get_mut(label) else {
-            return false;
-        };
-        match pane.link.take() {
-            Some((href, at)) => super::link_lets_out(&href, at, Instant::now(), url),
-            None => false,
-        }
-    })
-}
-
+/// The navigation policy (`super::bridge`) for one action: true = allow.
 fn decide(label: &str, action: &WKNavigationAction) -> bool {
-    let Some(app) = APP.get() else { return false };
     // SAFETY: as above.
     let main_frame = unsafe { action.targetFrame() }.is_some_and(|f| unsafe { f.isMainFrame() });
     let Some(url) = action_url(action) else {
         return false;
     };
-    // A frame inside the page loads as it would in an iframe: the page is
-    // already sandboxed, and its own frames are its business — except in an
-    // agent's own view, which frames only inline documents and its daemon
-    // (an agent must not reach the open web through an iframe).
-    if !main_frame {
-        if url.scheme() == "file" {
-            return false;
-        }
-        let agent = with_pane(label, |pane| pane.agent).unwrap_or(true);
-        return !agent || super::agent_subframe_allowed(app, label, &url);
-    }
-    match super::main_frame_policy(app, label, &url) {
-        Policy::Allow => true,
-        Policy::Rescue(rescued) => {
-            // Re-issued after this decision returns: loading from inside
-            // WebKit's policy callback would re-enter it.
-            let label = label.to_string();
-            let _ = app.run_on_main_thread(move || load(&label, &rescued));
-            false
-        }
-        Policy::HandOff(out) => {
-            if clicked(label, &out) {
-                super::hand_off(&out);
-            }
-            false
-        }
+    if main_frame {
+        super::bridge::main_frame(label, &url)
+    } else {
+        super::bridge::sub_frame(label, &url)
     }
 }
 
 fn popup(label: &str, action: &WKNavigationAction) {
-    let Some(app) = APP.get() else { return };
     let Some(url) = action_url(action) else {
         return;
     };
-    match super::main_frame_policy(app, label, &url) {
-        Policy::Allow => {
-            let label = label.to_string();
-            let _ = app.run_on_main_thread(move || load(&label, &url));
-        }
-        Policy::Rescue(rescued) => {
-            let label = label.to_string();
-            let _ = app.run_on_main_thread(move || load(&label, &rescued));
-        }
-        Policy::HandOff(out) => {
-            if clicked(label, &out) {
-                super::hand_off(&out);
-            }
-        }
-    }
+    super::bridge::popup(label, url);
 }
 
-/// One bridge message → a `native-view` event on the view's owner.
+/// One bridge message: its text, to the shared half.
 fn forward(label: &str, message: &WKScriptMessage) {
-    let Some(app) = APP.get() else { return };
     // SAFETY: WKScriptMessage accessors on the main thread, during delivery.
     let body = unsafe { message.body() };
     let Some(text) = body.downcast_ref::<NSString>().map(|s| s.to_string()) else {
         return;
     };
-    if text.len() > MESSAGE_MAX {
-        return;
-    }
-    let Ok(serde_json::Value::Object(event)) = serde_json::from_str::<serde_json::Value>(&text)
-    else {
-        return;
-    };
-    let kind = event.get("kind").and_then(|k| k.as_str()).unwrap_or("");
-    let now = Instant::now();
-    // Trusted input, for take-over: matched against what the shell
-    // injected; only the user's (unmatched) becomes an event.
-    if kind == "input" {
-        let reported = event
-            .get("type")
-            .and_then(|t| t.as_str())
-            .and_then(InputKind::of_report);
-        let user = reported.is_some_and(|input| {
-            PANES.with(|panes| {
-                panes
-                    .borrow_mut()
-                    .get_mut(label)
-                    .is_some_and(|pane| pane.injections.report(input, now))
-            })
-        });
-        if user {
-            notify(label, serde_json::json!({"kind": "user_input"}));
-        }
-        return;
-    }
-    if matches!(
-        kind,
-        "focus"
-            | "link"
-            | "key"
-            | "selection"
-            | "reference"
-            | "page_send"
-            | "page_draft"
-            | "web_act"
-            | "web_reference"
-    ) && with_pane(label, |pane| pane.agent_active(now)).unwrap_or(false)
-    {
-        return;
-    }
-    // A trusted link click is the shell's own business (see `clicked`).
-    if kind == "link" {
-        if let Some(href) = event.get("href").and_then(|h| h.as_str()) {
-            let href = href.to_string();
-            PANES.with(|panes| {
-                if let Some(pane) = panes.borrow_mut().get_mut(label) {
-                    pane.link = Some((href, Instant::now()));
-                }
-            });
-        }
-        return;
-    }
-    let _ = app;
-    notify(label, serde_json::Value::Object(event));
+    super::bridge::forward(label, &text);
 }
 
-/// A `native-view` event for view `label`'s owner, tagged with its id.
-fn notify(label: &str, event: serde_json::Value) {
+// --- the hooks `bridge.rs` calls ----------------------------------------------------
+
+/// What the bridge reads of view `label`.
+pub(super) fn view_state(label: &str) -> Option<ViewState> {
+    with_pane(label, |pane| ViewState {
+        agent: pane.agent,
+        quiet_until: pane.quiet_until,
+    })
+}
+
+/// `f` over what the bridge changes of view `label` (keep it free of WebKit
+/// calls, as `with_pane_mut`).
+pub(super) fn with_bridge<T>(label: &str, f: impl FnOnce(BridgeMut<'_>) -> T) -> Option<T> {
+    with_pane_mut(label, |pane| {
+        f(BridgeMut {
+            link: &mut pane.link,
+            injections: &mut pane.injections,
+        })
+    })
+}
+
+/// No report is WebKit's own: every one takes the shared rules.
+pub(super) fn intercept(
+    _label: &str,
+    _kind: &str,
+    _event: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    false
+}
+
+/// Load `url` in view `label` after the WebKit callback under way returns:
+/// loading from inside its policy callback would re-enter it.
+pub(super) fn load_later(label: &str, url: tauri::Url) {
     let Some(app) = APP.get() else { return };
-    let serde_json::Value::Object(mut event) = event else {
-        return;
-    };
-    let Some((owner, id)) = super::owner_of(app, label) else {
-        return;
-    };
-    event.insert("id".into(), id.into());
-    let _ = super::super::deliver_to(app, &owner, "native-view", &event);
+    let label = label.to_string();
+    let _ = app.run_on_main_thread(move || load(&label, &url));
 }
 
 fn world(mtm: MainThreadMarker) -> Retained<WKContentWorld> {
@@ -868,22 +764,6 @@ fn on_owner(
         .map_err(|e| e.to_string())
 }
 
-/// How `show` treats a view.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct ShowAs {
-    /// Load the URL into an existing view (the page asked for a new one).
-    pub(super) navigate: bool,
-    /// Keep it hidden (the page reveals it once its document reports in,
-    /// so nothing flashes over the loading state).
-    pub(super) hidden: bool,
-    /// Cut it to this part of its scroller (an embed card).
-    pub(super) clip: Option<ViewRect>,
-    /// The wheel over it goes to the owner page (`Pane::passive`).
-    pub(super) passive: bool,
-    /// An agent's own view (`Pane::agent`), with the page-world recorder.
-    pub(super) agent: bool,
-}
-
 /// Place `label` at `rect` (cut to `how.clip`): create it on `url` (bridge
 /// first), or point an existing one at `url` when the page asked for a new
 /// URL.
@@ -1190,24 +1070,9 @@ fn png_of(image: &NSImage) -> Result<Snapshot, String> {
     })
 }
 
-/// Why a script call failed: the view is gone, or WebKit refused the
-/// script (it didn't parse, or threw outside a wrapper; WebKit's message is
+/// Where a script call's answer goes (`JsFail::Script`: WebKit refused the
+/// script, it didn't parse or threw outside a wrapper; WebKit's message is
 /// opaque).
-#[derive(Debug)]
-pub(super) enum JsFail {
-    Gone(String),
-    Script(String),
-}
-
-impl JsFail {
-    fn text(self) -> String {
-        match self {
-            JsFail::Gone(s) | JsFail::Script(s) => s,
-        }
-    }
-}
-
-/// Where a script call's answer goes.
 type JsDone = Box<dyn FnOnce(Result<Option<String>, JsFail>) + Send>;
 
 /// Start `source` (an async function body) in `world` with string
@@ -1295,46 +1160,6 @@ pub(super) async fn js(
         .map_err(|_| JsFail::Gone("the view closed".into()))?
 }
 
-/// The source that calls `__chimaeraPaneView.<method>(JSON.parse(arg))`
-/// and answers its JSON.
-fn bridge_call(method: &str) -> String {
-    format!(
-        "const b = globalThis.__chimaeraPaneView;\
-         if (b === undefined || typeof b.{method} !== 'function') return 'null';\
-         return JSON.stringify(b.{method}(JSON.parse(arg)) ?? null);"
-    )
-}
-
-/// A bridge call (rings, region, the pill) answers within this.
-const CALL_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Call `__chimaeraPaneView.<method>(arg)` in the bridge's world and answer
-/// its JSON result (`null` when the bridge isn't there yet).
-pub(super) async fn call(
-    app: &AppHandle,
-    label: String,
-    method: &'static str,
-    arg: serde_json::Value,
-) -> Result<serde_json::Value, String> {
-    let answer = tokio::time::timeout(
-        CALL_TIMEOUT,
-        js(
-            app,
-            label,
-            Realm::Bridge,
-            bridge_call(method),
-            vec![("arg", arg.to_string())],
-        ),
-    )
-    .await
-    .map_err(|_| "the page didn't answer in time (busy, or still loading)".to_string())?
-    .map_err(JsFail::text)?;
-    match answer {
-        Some(text) => Ok(serde_json::from_str(&text).unwrap_or(serde_json::Value::Null)),
-        None => Ok(serde_json::Value::Null),
-    }
-}
-
 /// Call a bridge method without waiting for it (the agent cursor).
 ///
 /// # Safety
@@ -1350,22 +1175,17 @@ unsafe fn fire(wk: &WKWebView, mtm: MainThreadMarker, method: &str, arg: &serde_
     );
 }
 
-/// Run `f` on the main thread and wait for its answer.
+/// Run `f` on the main thread and wait for its answer (`super::bridge`'s,
+/// with the main thread's marker).
 pub(super) async fn on_main<T: Send + 'static>(
     app: &AppHandle,
     f: impl FnOnce(MainThreadMarker) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    let (tx, rx) = oneshot::channel::<Result<T, String>>();
-    app.run_on_main_thread(move || {
-        let Some(mtm) = MainThreadMarker::new() else {
-            return;
-        };
-        let result = catch_unwind(AssertUnwindSafe(|| f(mtm)))
-            .unwrap_or_else(|_| Err("the shell failed on that action".into()));
-        let _ = tx.send(result);
+    super::bridge::on_main(app, move || match MainThreadMarker::new() {
+        Some(mtm) => f(mtm),
+        None => Err("the view closed".to_string()),
     })
-    .map_err(|e| e.to_string())?;
-    rx.await.map_err(|_| "the view closed".to_string())?
+    .await
 }
 
 /// Back, forward, reload or stop.

@@ -119,7 +119,8 @@ mode's ticketed `ANY /proxy/{id}[/{*path}]`; agent-opened panes add the MCP `ope
   match first, reserved namespaces (`/api/v1`, `/ws/`, `/raw/`, …) are never rescued,
   the workbench shell is protected (`/` and top-level `Sec-Fetch-Dest: document`
   navigations are never rescued — rescuing one would hand the whole UI to the app), and
-  chimaera's own embedded assets win before an app's `/assets/…` is tried. Two
+  chimaera's own embedded assets win before an app's `/assets/…` is tried. The daemon's
+  gzip selection applies only to those embedded assets and leaves proxied bodies alone. Two
   simultaneous absolute-path apps contend only on the cookie half (WS + redirects); the
   last document navigation owns it — reloading a pane re-claims it.
 - **Header fixups** (headers only, bodies are opaque): in path mode absolute-path
@@ -172,10 +173,11 @@ mode's ticketed `ANY /proxy/{id}[/{*path}]`; agent-opened panes add the MCP `ope
   panes ping health every 60s (doubles as the proxy keep-alive); navigation inside the
   app is tracked and persisted onto the tab so reloads land where you were; `openBrowser` dedupes on target so clicking Jupyter's URL twice focuses the
   pane you already have (Cmd/Ctrl+click opens a fresh browser tab beside).
-- **Zoom like a browser.** In the macOS app, ⌘+/⌘−/⌘0 zoom the focused browser pane's page
-  (WebKit page zoom, from the pane or from inside the page) and a trackpad pinch magnifies
-  it; each pane keeps its own zoom while its view lives, a move included.
-- **In the macOS app the page is a web view of its own** (`shared/paneView.ts` over
+- **Zoom like a browser.** In the macOS and Windows apps, ⌘+/⌘−/⌘0 (Ctrl there) zoom the
+  focused browser pane's page (the web view's page zoom, from the pane or from inside the
+  page) and a trackpad pinch magnifies it; each pane keeps its own zoom while its view lives,
+  a move included.
+- **In the macOS and Windows apps the page is a web view of its own** (`shared/paneView.ts` over
   `chimaera-app` `shell/native_view.rs`), laid over the pane: its own web process, so a heavy
   app or dev server can only slow itself down, never the workbench (an iframe shares the
   window's process and main thread — a 40 MB HTML report froze a whole window that way,
@@ -190,7 +192,7 @@ mode's ticketed `ANY /proxy/{id}[/{*path}]`; agent-opened panes add the MCP `ope
   real browser, and a script's own navigation away is cancelled. Selecting text in the page offers `@ reference in agent`
   (`FileSelection` whose path is the app's own address, `http://host:port/path#hash`, never
   the query — Jupyter's `?token=` is a credential — nor the proxy ticket). In a browser tab,
-  on Linux/Windows, or against an app build without pane views the page is an iframe: on the
+  on Linux, or against an app build without pane views the page is an iframe: on the
   app's origin when the window's ping passed (sandboxed: everything but moving the window;
   the main window's navigation guard admits that frame, `shell.rs` `app_navigation_allowed`),
   else the same-origin path-mode iframe. A frame on an app origin is cross-origin, so the pane
@@ -402,7 +404,7 @@ _Captured 2026-11-05 (the maintainer, issue #273)._
 
 - **Superseded:** agents now check pages with the agent browser's `browser_*` tools ([agent browser](agent-browser.md)). `open_browser` stays the "show the user" call: it reports nothing back, and its texts point agents at the `browser_*` tools for checking. The 2026-10-04 "never a way to validate" and "one direction" points are replaced by this; "silent, by decision" still holds.
 
-### In a web view of its own (the macOS app)
+### In a web view of its own (the macOS and Windows apps)
 _Captured 2026-11-04 (the maintainer)._ The why and its grade live with the HTML preview's entry in
 [files and previews](files-and-previews.md#html-in-a-web-view-of-its-own-and-marking-html--why-it-exists):
 all HTML and web apps run this way in the app, including web-dev pages; the implementation is

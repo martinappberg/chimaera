@@ -47,6 +47,12 @@
 //! `result` for that, with no API call, before it reads the first message,
 //! so the result lands between the message's `queued` and `started`; every
 //! turn ends itself).
+//!
+//! `FAKE_REPLY_TEXT=<markdown>`: the canned turn says this instead of "hello".
+//!
+//! `FAKE_ENV_DUMP=<file>`: every start appends its arguments and its whole
+//! environment to that file, so a live check can see what an agent spawn
+//! was given (the environment prelude, the user's profile) without billing.
 
 use std::io::{BufRead, Write};
 
@@ -69,6 +75,7 @@ fn flag_settings() -> Option<Value> {
 }
 
 fn main() {
+    dump_env();
     let mode = std::env::args().nth(1).unwrap_or_else(|| "normal".into());
     match mode.as_str() {
         "die" => std::process::exit(3),
@@ -477,7 +484,14 @@ fn run_canned_turn() {
         "type": "stream_event",
         "event": { "type": "message_start", "message": { "id": "m1" } },
     }));
-    for delta in ["hel", "lo"] {
+    // `FAKE_REPLY_TEXT` replaces the canned "hello", so a live UI check can
+    // show any markdown (a fenced block to run, say) without billing.
+    let reply = std::env::var("FAKE_REPLY_TEXT").ok();
+    let deltas = match &reply {
+        Some(text) => vec![text.as_str()],
+        None => vec!["hel", "lo"],
+    };
+    for delta in deltas {
         emit(json!({
             "type": "stream_event",
             "event": { "type": "content_block_delta",
@@ -487,7 +501,7 @@ fn run_canned_turn() {
     emit(json!({
         "type": "assistant",
         "message": { "id": "m1", "content": [
-            { "type": "text", "text": "hello" },
+            { "type": "text", "text": reply.as_deref().unwrap_or("hello") },
             { "type": "tool_use", "id": "tu-1", "name": "Bash",
               "input": { "command": "touch probe" } },
         ]},
@@ -1517,4 +1531,29 @@ fn run_loop_turn(frame: &Value, stop: &std::sync::Arc<std::sync::atomic::AtomicB
             );
         }
     });
+}
+
+/// `FAKE_ENV_DUMP`: append this start's arguments and environment to the
+/// named file (see the module doc). Best effort: a fixture never fails on it.
+fn dump_env() {
+    use std::io::Write as _;
+    let Some(path) = std::env::var_os("FAKE_ENV_DUMP").filter(|p| !p.is_empty()) else {
+        return;
+    };
+    let mut text = format!(
+        "=== fake-claude {:?}\n",
+        std::env::args().skip(1).collect::<Vec<_>>()
+    );
+    let mut vars: Vec<(String, String)> = std::env::vars().collect();
+    vars.sort();
+    for (name, value) in vars {
+        text.push_str(&format!("{name}={value}\n"));
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = file.write_all(text.as_bytes());
+    }
 }

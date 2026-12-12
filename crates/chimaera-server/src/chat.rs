@@ -1085,6 +1085,14 @@ async fn switch_to_pty(
         codex_theme,
         fork_context_file.as_deref(),
     );
+    argv.extend(
+        crate::runtimes::managed_tui_args_for(
+            recipe.kind,
+            crate::runtimes::owns_binary(state, &recipe.bin),
+            &recipe.bin,
+        )
+        .await,
+    );
     if recipe.kind == AgentKind::Codex {
         let at = crate::lock(&state.settings).auto_compact_at();
         crate::launcher::push_codex_compact_at(&mut argv, at);
@@ -1092,13 +1100,14 @@ async fn switch_to_pty(
     // A view-switch respawn is a real spawn too — same prelude as the chat
     // process it replaces (the recipe carries the launch scope).
     let startup = crate::environment::job_startup().await;
-    let prelude = crate::environment::materialize_prelude(
+    let prelude = crate::environment::materialize_prelude_off_reactor(
         state,
         id,
         &recipe.workspace_id,
         recipe.prelude.as_deref(),
         startup.as_deref(),
-    );
+    )
+    .await;
     let mut env = crate::api::session_env(state, id, &recipe.theme, prelude.as_deref());
     // The same managed-binary environment as a fresh terminal (agy's updater
     // off for Chimaera's own install), before the overlay so the user's rc
@@ -1108,6 +1117,9 @@ async fn switch_to_pty(
         crate::runtimes::owns_binary(state, &recipe.bin),
     ));
     crate::shell_env::overlay(&mut env).await;
+    let folder =
+        crate::environment::prelude_folder(state, &recipe.workspace_id, &recipe.workspace_root);
+    crate::environment::overlay_prelude(prelude.as_deref(), &folder, &mut env).await;
     let env_remove = crate::api::spawn_env_remove(&env);
     let opts = chimaera_pty::SpawnOpts {
         cwd: recipe.workspace_root,
@@ -1199,7 +1211,7 @@ pub(crate) fn chat_session_json(
     let mut row = json!({
         "id": info.id,
         "name": info.agent,
-        "cwd": info.cwd,
+        "cwd": chimaera_core::paths::wire_path(&info.cwd),
         "cols": 0,
         "rows": 0,
         "created_at": info.created_at_ms / 1000,
@@ -1211,7 +1223,7 @@ pub(crate) fn chat_session_json(
         // the pin and stops deriving a name over it).
         "renamed": agent.is_some_and(|a| a.custom_title.is_some()),
         "phase": "unknown",
-        "cwd_current": info.cwd,
+        "cwd_current": chimaera_core::paths::wire_path(&info.cwd),
         "exec_stage": null,
         "workspace_id": workspace_id,
         "kind": "agent",
@@ -1457,17 +1469,17 @@ async fn resolve_respawn_inputs(
         // blocking fs: one trip off the reactor.
         let (probe_settings, probe_mcp) = (settings_path.clone(), mcp_path.clone());
         let interrupt_hook = crate::agents::claude_interrupt_hook_now(state).await;
-        // The reused settings name the SessionStart hook script and its
-        // header file: written again, since a scrub may have taken them
-        // alone (the hook would fail at every start and compaction).
-        let hook = crate::lock(&state.agents).get(id).map(|record| {
-            (
-                state.runtime_dir(),
-                id.to_string(),
-                record.key.clone(),
-                state.port,
-            )
-        });
+        // The reused settings' status line and SessionStart hook read the
+        // key's header file: written again, since a scrub may have taken it
+        // alone (the hook would fail at every start and compaction). So is
+        // the user's own status line command the status line runs.
+        let hook = crate::lock(&state.agents)
+            .get(id)
+            .map(|record| (state.runtime_dir(), id.to_string(), record.key.clone()));
+        let (user_settings, root) = (
+            state.claude_settings_path.clone(),
+            workspace_root.to_path_buf(),
+        );
         // A file the refresh can't use (cut short by a full disk, say) is
         // regenerated like a scrubbed one: refusing would fail every later
         // rewind and view switch of the session with no way out.
@@ -1483,8 +1495,11 @@ async fn resolve_respawn_inputs(
                     interrupt_hook,
                 )
                 .and_then(|reused| {
-                    if let (true, Some((runtime, id, key, port))) = (reused, &hook) {
-                        crate::agents::write_hook_script(runtime, id, key, *port)?;
+                    if let (true, Some((runtime, id, key))) = (reused, &hook) {
+                        crate::agents::write_header_file(runtime, id, key)?;
+                        let user =
+                            crate::runtimes::claude_statusline_config(&user_settings, &root);
+                        crate::agents::refresh_user_line(runtime, id, user.as_ref())?;
                     }
                     Ok(reused)
                 });
@@ -3841,7 +3856,7 @@ pub(crate) async fn spawn_fresh_chat_at(
     // driver's version notice reflects the binary it actually spawns.
     let detection = crate::launcher::detect(state, spec.kind, false).await;
     let agent_version = detection.version.clone();
-    let bin = match detection.path {
+    let bin = match detection.path.clone() {
         Ok(path) => path,
         Err(msg) => return Err(ChatSpawnFailure::AgentUnavailable(msg)),
     };
@@ -3967,6 +3982,7 @@ pub(crate) async fn spawn_fresh_chat_at(
     crate::lock(&state.session_workspaces).insert(id.clone(), workspace.id.clone());
     match spawn_chat_session(state, id.clone(), recipe, None).await {
         Ok(info) => {
+            crate::agent_updates::after_launch(state, spec.kind, &workspace.id, &detection);
             crate::agents::spawn_agent_watch(state.clone(), id.clone(), spec.started_by);
             state.changes.notify_waiters();
             // The spawn judged the record (`shares_conversations`): answer
@@ -4070,6 +4086,18 @@ pub(crate) fn claude_compaction(
 fn conversation_auto_compact(state: &AppState, native: &str) -> Option<bool> {
     state.chat.index().settings(native).auto_compact
 }
+
+/// An Antigravity chat's startup deadline, in place of the drivers' 60 s.
+/// agy (a 280 MB Go program) starts slowly while the computer's CPUs are
+/// saturated: on Windows its `initialize` answered after 29 s and 46 s and
+/// `session/new` after 46 s and past 75 s under parallel builds, against 2 s
+/// idle (PROTOCOL.md, ACP › Runtimes). Three minutes covers those with room
+/// and still ends a hung agent. A start slower than that (none answered
+/// within 300 s with twice as many busy threads as CPUs) fails with a reason
+/// that says the agent was still starting. agy reads `GOMAXPROCS`, and one
+/// thread starts it in 20 s even then, but an agent's tools would inherit
+/// the variable, so a chat never sets it.
+const AGY_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
 pub(crate) async fn spawn_chat_session(
     state: &Arc<AppState>,
@@ -4240,6 +4268,9 @@ pub(crate) async fn spawn_chat_session(
     let argv = crate::launcher::wrap_login_shell(&crate::launcher::login_shell(), argv);
     let mut spec =
         chimaera_agent::driver::SpawnSpec::new(id.clone(), argv, recipe.workspace_root.clone());
+    if recipe.kind == AgentKind::Antigravity {
+        spec.handshake_timeout = AGY_HANDSHAKE_TIMEOUT;
+    }
     // A chat whose worktree is still being checked out starts its driver
     // now and its process once the folder exists.
     spec.start_gate = crate::lock(&state.worktree_setups)
@@ -4247,13 +4278,14 @@ pub(crate) async fn spawn_chat_session(
         .map(|setup| setup.gate.clone());
     // A driver respawn is a real spawn: re-materialize the environment
     // prelude (picks up config edits; the login-wrapper sources it).
-    let prelude = crate::environment::materialize_prelude(
+    let prelude = crate::environment::materialize_prelude_off_reactor(
         state,
         &id,
         &recipe.workspace_id,
         recipe.prelude.as_deref(),
         startup.as_deref(),
-    );
+    )
+    .await;
     spec.env = crate::api::session_env(state, &id, &recipe.theme, prelude.as_deref());
     spec.pinned_native_id = pinned;
     if recipe.kind.is_acp() {
@@ -4312,6 +4344,9 @@ pub(crate) async fn spawn_chat_session(
     // Last, so everything set above wins: what the user's rc files export
     // (the login wrap reads the profile only).
     crate::shell_env::overlay(&mut spec.env).await;
+    let folder =
+        crate::environment::prelude_folder(state, &recipe.workspace_id, &recipe.workspace_root);
+    crate::environment::overlay_prelude(prelude.as_deref(), &folder, &mut spec.env).await;
     // Strip the daemon's own launcher context (same set the PTY path removes)
     // so a chimaera launched from inside an agent can't leak that context into
     // the chat agent it spawns. Built once every add is in: the two must stay
@@ -4695,7 +4730,10 @@ pub(crate) async fn resurrect_chat(
     // thing said to it (`sleep`) — a restart no longer starts every open
     // chat's agent together. One the restart cut off mid-work, or that
     // holds scheduled work, a running goal or the Remote Control bridge,
-    // starts now as before.
+    // starts now as before. A chat that was asleep at the stop comes back
+    // asleep even where chats do not sleep by themselves (an agent that
+    // sleeps only when asked, or `agents.sleepAfterMinutes` at 0): the user
+    // or the sweep put it there, and a restart is no reason to wake it.
     let nothing_waits = carry.as_ref().is_none_or(|c| {
         !c.interrupted_work()
             && !c.remote_control
@@ -4703,11 +4741,13 @@ pub(crate) async fn resurrect_chat(
             && c.goal.as_ref().is_none_or(|g| g.status == "paused")
     });
     let bridge_at_start = carry.is_none() && crate::lock(&state.settings).remote_control_at_start();
+    let sleeps_now = agent.asleep
+        || (sleep::sleeps_by_itself(agent.kind)
+            && crate::lock(&state.settings).sleep_after().is_some());
     if let (true, Some(native)) = (
         nothing_waits
             && !bridge_at_start
-            && sleep::sleeps_by_itself(agent.kind)
-            && crate::lock(&state.settings).sleep_after().is_some()
+            && sleeps_now
             && !state.stopping.load(std::sync::atomic::Ordering::Relaxed),
         recipe.resume.clone(),
     ) {

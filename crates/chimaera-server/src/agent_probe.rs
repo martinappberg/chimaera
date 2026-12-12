@@ -51,6 +51,7 @@ mod answers;
 pub(crate) mod connections;
 mod extensions;
 pub(crate) mod probe_env;
+pub(crate) mod sandbox;
 pub(crate) mod usage;
 
 pub(crate) use answers::ProbeQuery;
@@ -81,6 +82,7 @@ const DETAILS_TIMEOUT: Duration = Duration::from_secs(45);
 /// as positional arguments, never as shell source. Each marker starts its
 /// own line (the leading newline) and carries the probe's random nonce, so
 /// no text a plugin ships can open, close or re-attribute a section.
+#[cfg(unix)]
 const DETAILS_SCRIPT: &str = r#"nonce=$1 bin=$2
 shift 2
 i=0
@@ -130,6 +132,8 @@ pub(crate) struct ProbeState {
     gate: Gate,
     /// `claude plugin details` totals per installed copy ([`details_key`]).
     details: Mutex<HashMap<String, (Instant, Totals)>>,
+    /// Codex's Windows sandbox reading and setup (`sandbox`).
+    pub(crate) sandbox: sandbox::SandboxState,
 }
 
 /// Daemon-wide: the agent CLI probes in flight ([`gate`]). Held by the
@@ -336,8 +340,16 @@ impl ProbeState {
 }
 
 /// One probe's Environment prelude file. It lives exactly as long as the
-/// probe; removal is best effort and never on the reactor.
-pub(crate) struct ProbePrelude(Option<PathBuf>);
+/// probe; removal is best effort and never on the reactor. On Windows it
+/// also holds what running the file set, for the probe's commands.
+pub(crate) struct ProbePrelude {
+    path: Option<PathBuf>,
+    /// What the prelude (and the PowerShell profiles before it) set; None
+    /// when it did not apply, which is what the probe then gets: it is not
+    /// run again under another key.
+    #[cfg(windows)]
+    applied: Option<Arc<crate::environment::PreludeEnv>>,
+}
 
 impl ProbePrelude {
     /// `workspace` None = the host scope alone. A failed write is "no
@@ -345,32 +357,73 @@ impl ProbePrelude {
     pub(crate) async fn write(state: &Arc<AppState>, workspace: Option<&str>) -> Self {
         let state = Arc::clone(state);
         let workspace = workspace.map(str::to_string);
-        let path = tokio::task::spawn_blocking(move || {
-            crate::environment::materialize_probe_prelude(&state, workspace.as_deref())
+        // The guard is made where the file is: if this future is dropped
+        // before the write lands, the finished task's output (the guard) is
+        // dropped with it, and the file goes.
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut prelude = tokio::task::spawn_blocking(move || {
+            ProbePrelude::at(crate::environment::materialize_probe_prelude(
+                &state,
+                workspace.as_deref(),
+            ))
         })
         .await
-        .ok()
-        .flatten();
+        .unwrap_or_else(|_| ProbePrelude::none());
+        // Windows runs it here, once per prelude text (reused after), for
+        // `base_command` to lay over each command. Dropped mid-run, the
+        // guard removes the file.
+        #[cfg(windows)]
+        if let Some(path) = prelude.path() {
+            prelude.applied = crate::environment::run_probe_prelude(path).await;
+        }
         // Every probe holds one of these before it builds its command, so
         // this is where the login shell's environment is made ready for
         // `base_command`.
         crate::shell_env::ready().await;
-        ProbePrelude(path)
+        prelude
+    }
+
+    fn at(path: Option<PathBuf>) -> Self {
+        ProbePrelude {
+            path,
+            #[cfg(windows)]
+            applied: None,
+        }
     }
 
     /// No prelude file: a probe whose environment is reused needs none.
     pub(crate) fn none() -> Self {
-        ProbePrelude(None)
+        ProbePrelude::at(None)
     }
 
     pub(crate) fn path(&self) -> Option<&Path> {
-        self.0.as_deref()
+        self.path.as_deref()
+    }
+
+    /// What the prelude set (Windows), None when there is no file or it did
+    /// not apply.
+    #[cfg(windows)]
+    pub(crate) fn applied(&self) -> Option<&Arc<crate::environment::PreludeEnv>> {
+        self.applied.as_ref()
+    }
+
+    /// Lay what the prelude set over a spawn's additions `env`, as
+    /// `environment::overlay_prelude` does for a session, without running
+    /// the file again (Windows). Unix: nothing to do, the spawn's login
+    /// shell sources the file `CHIMAERA_PRELUDE` names.
+    pub(crate) fn overlay(&self, env: &mut Vec<(String, String)>) {
+        #[cfg(windows)]
+        if let Some(applied) = &self.applied {
+            applied.overlay(env, &std::env::var("PATH").unwrap_or_default());
+        }
+        #[cfg(not(windows))]
+        let _ = env;
     }
 }
 
 impl Drop for ProbePrelude {
     fn drop(&mut self) {
-        let Some(path) = self.0.take() else {
+        let Some(path) = self.path.take() else {
             return;
         };
         match tokio::runtime::Handle::try_current() {
@@ -391,9 +444,9 @@ pub(crate) fn wrapped(bin: &Path, args: &[&str]) -> Vec<String> {
 pub(crate) fn base_command(
     argv: &[String],
     cwd: Option<&Path>,
-    prelude: Option<&Path>,
+    prelude: Option<&ProbePrelude>,
 ) -> tokio::process::Command {
-    let mut cmd = tokio::process::Command::new(&argv[0]);
+    let mut cmd = tokio::process::Command::from(chimaera_core::proc::command(&argv[0]));
     cmd.args(&argv[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -407,7 +460,11 @@ pub(crate) fn base_command(
     // A probe reads; it never updates an install. agy's updater would
     // otherwise spawn from a `/usage` read and overwrite the binary it was
     // started from (a managed activation link included), whoever owns it.
+    // Windows: what the prelude set, captured when the `ProbePrelude` was
+    // written; nothing there sources the file.
     let mut env: Vec<(String, String)> = prelude
+        .and_then(ProbePrelude::path)
+        .filter(|_| cfg!(unix))
         .map(|path| ("CHIMAERA_PRELUDE".to_string(), path.display().to_string()))
         .into_iter()
         .chain([crate::runtimes::agy_no_self_update()])
@@ -415,6 +472,9 @@ pub(crate) fn base_command(
     // The same rc exports a chat gets (`CLAUDE_CONFIG_DIR`, a proxy): a probe
     // that read a different environment would answer for a different install.
     crate::shell_env::overlay_current(&mut env);
+    if let Some(prelude) = prelude {
+        prelude.overlay(&mut env);
+    }
     for name in crate::api::spawn_env_remove(&env) {
         cmd.env_remove(name);
     }
@@ -468,19 +528,36 @@ async fn run_bounded(mut cmd: tokio::process::Command, name: &str) -> Result<Str
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
-/// Kills a batch's whole process group when dropped: the shell AND the
-/// call it has in flight, which `kill_on_drop` (the shell alone) misses — a
-/// `claude` hung on a stalled NFS read would outlive the probe on a shared
-/// login node. Dropped before the shell is reaped, so the group id can't
-/// have been reused.
-struct GroupKill(Option<nix::unistd::Pid>);
+/// Kills a batch's whole process group (Windows: its Job Object) when
+/// dropped: the shell AND the call it has in flight, which `kill_on_drop`
+/// (the shell alone) misses — a `claude` hung on a stalled NFS read would
+/// outlive the probe on a shared login node. Dropped before the shell is
+/// reaped, so the group id can't have been reused.
+pub(crate) struct GroupKill(Option<chimaera_core::proc::ProcessTree>);
+
+impl GroupKill {
+    /// The tree of `child`, spawned from a command given [`own_tree`].
+    pub(crate) fn of(child: &tokio::process::Child) -> Self {
+        Self(
+            child
+                .id()
+                .and_then(|pid| chimaera_core::proc::TreePolicy::default().take(pid).ok()),
+        )
+    }
+}
 
 impl Drop for GroupKill {
     fn drop(&mut self) {
-        if let Some(group) = self.0 {
-            let _ = nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGKILL);
+        if let Some(tree) = &self.0 {
+            tree.kill();
         }
     }
+}
+
+/// Make `cmd`'s child lead its own kill tree ([`GroupKill::of`] takes it).
+pub(crate) fn own_tree(cmd: &mut tokio::process::Command) -> &mut tokio::process::Command {
+    chimaera_core::proc::TreePolicy::default().prepare(cmd.as_std_mut());
+    cmd
 }
 
 /// Run a batch under one overall deadline and return the stdout that
@@ -492,14 +569,15 @@ impl Drop for GroupKill {
 /// login shell (`login_shell`: the probe environment couldn't be captured),
 /// since an rc tool killed mid-work leaves its lock for every later shell
 /// start to wait out (`launcher::end_shell_group`).
+#[cfg(unix)]
 async fn run_until(mut cmd: tokio::process::Command, limit: Duration, login_shell: bool) -> String {
     // Each call's failure is in its end marker's status; nothing reads stderr.
     cmd.stderr(Stdio::null());
     // Its own group: the login shell execs into the batch shell, whose
     // children are the calls (see `GroupKill`).
-    cmd.process_group(0);
+    own_tree(&mut cmd);
+    // A detached daemon's ignored SIGHUP would make the hang-up a no-op.
     if login_shell {
-        // A detached daemon's ignored SIGHUP would make the hang-up a no-op.
         crate::launcher::default_signals(&mut cmd);
     }
     let mut child = match cmd.spawn() {
@@ -511,11 +589,16 @@ async fn run_until(mut cmd: tokio::process::Command, limit: Duration, login_shel
     };
     // Declared after `child`, so on an abandoned probe they drop first; only
     // one of them holds the group.
-    let pid = child.id().map(|pid| nix::unistd::Pid::from_raw(pid as i32));
     let (kill, shell) = if login_shell {
-        (GroupKill(None), crate::launcher::ShellProbeGroup(pid))
+        (
+            GroupKill(None),
+            crate::launcher::ShellProbeGroup::of(&child),
+        )
     } else {
-        (GroupKill(pid), crate::launcher::ShellProbeGroup(None))
+        (
+            GroupKill::of(&child),
+            crate::launcher::ShellProbeGroup(None),
+        )
     };
     let Some(mut stdout) = child.stdout.take() else {
         return String::new();
@@ -555,9 +638,11 @@ async fn run_until(mut cmd: tokio::process::Command, limit: Duration, login_shel
 }
 
 /// How long a stopped batch's pipe is drained.
+#[cfg(unix)]
 const DRAIN_GRACE: Duration = Duration::from_millis(250);
 
 /// Read into `out` until EOF (true), the cap, an error or `until` (false).
+#[cfg(unix)]
 async fn read_until(
     stdout: &mut tokio::process::ChildStdout,
     out: &mut Vec<u8>,
@@ -588,7 +673,7 @@ struct CodexRpc {
 }
 
 impl CodexRpc {
-    async fn open(bin: &Path, cwd: &Path, prelude: Option<&Path>) -> Result<Self, String> {
+    async fn open(bin: &Path, cwd: &Path, prelude: Option<&ProbePrelude>) -> Result<Self, String> {
         let argv = wrapped(bin, &["app-server"]);
         Self::start(base_command(&argv, Some(cwd), prelude)).await
     }
@@ -600,13 +685,11 @@ impl CodexRpc {
 
     async fn start(mut cmd: tokio::process::Command) -> Result<Self, String> {
         let started = Instant::now();
-        cmd.stdin(Stdio::piped())
-            .stderr(Stdio::null())
-            .process_group(0);
+        own_tree(cmd.stdin(Stdio::piped()).stderr(Stdio::null()));
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("could not start codex app-server: {e}"))?;
-        let group = GroupKill(child.id().map(|pid| nix::unistd::Pid::from_raw(pid as i32)));
+        let group = GroupKill::of(&child);
         let stdin = child.stdin.take().ok_or("no stdin")?;
         let stdout = child.stdout.take().ok_or("no stdout")?;
         let mut rpc = CodexRpc {
@@ -782,6 +865,7 @@ fn parse_claude_details(text: &str) -> (Option<u64>, Option<u64>, Option<u64>) {
 /// sections that carry this probe's nonce on both markers and ended with
 /// status 0 count; anything else (the login profile's chatter, a forged
 /// marker, a section cut off by the deadline) is None or plain text.
+#[cfg(any(unix, test))]
 fn split_details(out: &str, nonce: &str, count: usize) -> Vec<Option<String>> {
     let start = format!("\u{1e}{nonce} start ");
     let end = format!("\u{1e}{nonce} end ");
@@ -824,31 +908,61 @@ async fn claude_details(
     if ids.is_empty() {
         return Vec::new();
     }
-    let per = ids.len().div_ceil(batches.max(1));
-    let asks = ids.chunks(per).map(|chunk| async move {
-        let nonce = chimaera_core::generate_token();
-        let mut argv = vec![
-            "/bin/bash".to_string(),
-            "-c".to_string(),
-            DETAILS_SCRIPT.to_string(),
-            "chimaera-probe".to_string(),
-            nonce.clone(),
-            bin.to_string_lossy().into_owned(),
-        ];
-        argv.extend(chunk.iter().map(|id| id.to_string()));
-        let out = run_until(
-            launch.command(argv, Some(root)),
-            DETAILS_TIMEOUT,
-            launch.via_login_shell(),
-        )
-        .await;
-        split_details(&out, &nonce, chunk.len())
-    });
-    futures::future::join_all(asks)
-        .await
-        .into_iter()
-        .flatten()
-        .collect()
+    #[cfg(windows)]
+    {
+        use futures::stream::StreamExt as _;
+        // No POSIX shell to batch them in: one CLI per id, `batches` of them
+        // at a time (as many as Unix runs shells), in ask order, all under
+        // the same overall deadline. Each `run_bounded` owns its process
+        // (killed on drop), so one past the deadline is ended.
+        let deadline = Instant::now() + DETAILS_TIMEOUT;
+        // Built up front, not in a `Stream::map` closure: a closure over
+        // borrowed ids makes the boxed probe future fail the `Send` check
+        // (a higher-ranked lifetime the compiler can't name).
+        let asks: Vec<_> = ids
+            .iter()
+            .map(|&id| async move {
+                let left = deadline.saturating_duration_since(Instant::now());
+                let cmd = launch.cli(bin, &["plugin", "details", id], Some(root));
+                tokio::time::timeout(left, run_bounded(cmd, "claude plugin details"))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+            })
+            .collect();
+        futures::stream::iter(asks)
+            .buffered(batches.max(1))
+            .collect()
+            .await
+    }
+    #[cfg(unix)]
+    {
+        let per = ids.len().div_ceil(batches.max(1));
+        let asks = ids.chunks(per).map(|chunk| async move {
+            let nonce = chimaera_core::generate_token();
+            let mut argv = vec![
+                "/bin/bash".to_string(),
+                "-c".to_string(),
+                DETAILS_SCRIPT.to_string(),
+                "chimaera-probe".to_string(),
+                nonce.clone(),
+                bin.to_string_lossy().into_owned(),
+            ];
+            argv.extend(chunk.iter().map(|id| id.to_string()));
+            let out = run_until(
+                launch.command(argv, Some(root)),
+                DETAILS_TIMEOUT,
+                launch.via_login_shell(),
+            )
+            .await;
+            split_details(&out, &nonce, chunk.len())
+        });
+        futures::future::join_all(asks)
+            .await
+            .into_iter()
+            .flatten()
+            .collect()
+    }
 }
 
 /// `claude plugin details` totals (skills, hooks, always-on tokens).
@@ -1185,8 +1299,15 @@ fn command_summary(command: &str) -> String {
         .map(|w| w.trim_matches(['"', '\'']))
         .filter(|w| !w.is_empty())
         .collect();
-    let is_script = |w: &str| w.ends_with(".sh") || w.ends_with(".py");
-    let base = |w: &'_ str| w.rsplit('/').next().unwrap_or(w).to_string();
+    // A Windows hook runs a `.ps1`, `.cmd` or `.bat` the same way, its path
+    // written with either slash and its extension in any case.
+    let is_script = |w: &str| {
+        let lower = w.to_ascii_lowercase();
+        [".sh", ".py", ".ps1", ".cmd", ".bat"]
+            .iter()
+            .any(|ext| lower.ends_with(ext))
+    };
+    let base = |w: &'_ str| w.rsplit(['/', '\\']).next().unwrap_or(w).to_string();
     if let Some(i) = words.iter().position(|w| is_script(w)) {
         return match words.get(i + 1) {
             // A dispatcher handing off to the real handler: name the handler.
@@ -1205,7 +1326,20 @@ fn command_summary(command: &str) -> String {
     // inline in config.toml is often `TOKEN=… curl -H "Authorization: …"`).
     // The program word itself is always shown: a name such as
     // `update-token` is what runs, not a credential.
-    let mut rest = words.iter().skip_while(|w| is_assignment(w));
+    let mut rest = words.iter().peekable();
+    // PowerShell's `$env:NAME = value` is three words.
+    while let Some(word) = rest.peek() {
+        if is_assignment(word) {
+            rest.next();
+        } else if env_name(word).is_some() {
+            rest.next();
+            if rest.next_if(|w| **w == "=").is_some() {
+                rest.next();
+            }
+        } else {
+            break;
+        }
+    }
     let Some(program) = rest.next() else {
         return "command".into();
     };
@@ -1230,13 +1364,22 @@ fn has_opaque_run(word: &str) -> bool {
     })
 }
 
-/// A shell `NAME=value` word (an environment assignment before a command).
+/// A shell `NAME=value` word (an environment assignment before a command),
+/// or PowerShell's `$env:NAME=value`.
 fn is_assignment(word: &str) -> bool {
     word.split_once('=').is_some_and(|(name, _)| {
+        let name = env_name(name).unwrap_or(name);
         !name.is_empty()
             && !name.starts_with(|c: char| c.is_ascii_digit())
             && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
     })
+}
+
+/// The `NAME` of a PowerShell `$env:NAME` word, its prefix in any case.
+fn env_name(word: &str) -> Option<&str> {
+    word.get(..5)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("$env:"))
+        .map(|_| &word[5..])
 }
 
 /// A word a hook's summary must not show, nor anything after it: a flag that
@@ -1262,9 +1405,14 @@ fn may_be_secret(word: &str) -> bool {
         "api_key",
         "api-key",
     ];
+    // PowerShell parameters, which match in any case: a header table, a
+    // credential object, and an encoded command (base64 of a script that may
+    // hold anything).
+    const POWERSHELL_FLAGS: [&str; 4] = ["-headers", "-credential", "-encodedcommand", "-enc"];
     let lower = word.to_ascii_lowercase();
     let flag = word.split('=').next().unwrap_or(word);
     FLAGS.contains(&flag)
+        || POWERSHELL_FLAGS.contains(&lower.as_str())
         || NAMES.iter().any(|n| lower.contains(n))
         || (word.contains("://") && word.contains('@'))
         || is_assignment(word)
@@ -1427,6 +1575,12 @@ pub(crate) async fn refresh_probes(state: &AppState) {
     state.probes.envs.invalidate();
     // "Check again" covers what the user's rc files export too.
     crate::shell_env::invalidate();
+    // And, on Windows, what the PowerShell prelude sets (it may compute it).
+    #[cfg(windows)]
+    {
+        crate::environment::forget_captures();
+        crate::plugins::jobs::forget_envs(state).await;
+    }
     // "Check again" means the agents too: a cached detection miss must not
     // outlive the user's explicit ask.
     crate::launcher::forget_misses(state);
@@ -1572,7 +1726,7 @@ pub(crate) async fn trust_hooks(
     let _permit = gate(&state).await;
     let prelude = ProbePrelude::write(&state, Some(&id)).await;
     let result = async {
-        let mut rpc = CodexRpc::open(&bin, &root, prelude.path()).await?;
+        let mut rpc = CodexRpc::open(&bin, &root, Some(&prelude)).await?;
         let cwd = root.to_string_lossy().into_owned();
         let listed = rpc.request("hooks/list", json!({"cwds": [cwd]})).await?;
         let current: Vec<Value> = listed
@@ -1986,7 +2140,7 @@ pub(crate) async fn skills(
     };
     let (claude, codex, agy, grok) = (answer(0), answer(1), answer(2), answer(3));
     let codex_pending = views[1].value(0).is_none();
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = chimaera_core::paths::home_dir();
     // (full id, the folder claude loads it from) of each enabled plugin.
     let plugin_dirs: Vec<(String, PathBuf)> = claude
         .get("plugins")
@@ -2106,8 +2260,8 @@ pub(crate) async fn skills(
                 "source": if row.source.is_empty() { "system" } else { row.source },
                 "plugin": row.plugin,
                 "paths": {
-                    "claude": row.claude.as_ref().and_then(|c| c.2.clone()),
-                    "codex": row.codex.as_ref().and_then(|c| c.2.clone()),
+                    "claude": row.claude.as_ref().and_then(|c| c.2.as_deref()).map(chimaera_core::paths::wire_path),
+                    "codex": row.codex.as_ref().and_then(|c| c.2.as_deref()).map(chimaera_core::paths::wire_path),
                 },
                 "agents": {
                     "claude": side(&row.claude, '/', claude_available, "claude"),
@@ -2155,6 +2309,28 @@ pub(crate) async fn skills(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A probe prelude that did not apply (a sign-in's) adds nothing to a
+    /// spawn and is never run again from another folder: the overlay only
+    /// reads what the probe already holds.
+    #[cfg(windows)]
+    #[test]
+    fn a_probe_prelude_that_did_not_apply_overlays_nothing() {
+        let probe = ProbePrelude {
+            path: Some(PathBuf::from("chimaera-no-such-probe-prelude.ps1")),
+            applied: None,
+        };
+        let mut env = vec![("A".to_string(), "1".to_string())];
+        probe.overlay(&mut env);
+        assert_eq!(env, [("A".to_string(), "1".to_string())]);
+        // An inherited `CHIMAERA_PRELUDE` is removed (`get_envs` lists that
+        // as `None`); nothing may set one.
+        let cmd = base_command(&["agy".into()], None, Some(&probe));
+        assert!(cmd
+            .as_std()
+            .get_envs()
+            .all(|(k, v)| k != "CHIMAERA_PRELUDE" || v.is_none()));
+    }
 
     /// codex 0.164's `plugin/installed`, trimmed to what is read: only an
     /// installed copy's `localVersion` counts.
@@ -2375,7 +2551,7 @@ mod tests {
 
     #[test]
     fn synced_skills_come_from_the_signed_in_accounts_folder() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-synced-{}-{}",
             std::process::id(),
             chimaera_core::generate_token()
@@ -2491,6 +2667,7 @@ mod tests {
         assert_eq!(split_details(&crossed, n, 2), vec![None, None]);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_batch_past_its_deadline_keeps_the_finished_sections() {
         use std::os::unix::fs::PermissionsExt;
@@ -2564,9 +2741,11 @@ mod tests {
 
     /// A batch under a login shell that runs out of time is hung up on (its
     /// HUP trap runs), never killed first; what it wrote still comes back.
+    // A bash batch hung up on: Unix's login-shell path.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_login_shell_batch_past_its_deadline_is_hung_up_on() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-probe-hup-{}-{}",
             std::process::id(),
             chimaera_core::generate_token()
@@ -2637,6 +2816,33 @@ mod tests {
             ("A=1 B=2 logger done", "logger done"),
             ("SECRET=x", "command"),
             ("run.sh 0123456789abcdef0123456789abcdef", "run.sh"),
+            // The forms a Windows hook takes: PowerShell's environment
+            // assignments, its parameters in any case, cmd, backslash paths.
+            (
+                "$env:API_TOKEN='abc123'; Invoke-RestMethod https://h/x",
+                "Invoke-RestMethod https://h/x",
+            ),
+            ("$Env:KEY = 'v'; notify done", "notify done"),
+            (
+                "powershell -NoProfile -EncodedCommand SQBFAFgAIAAoAGkAdwByACkA",
+                "powershell -NoProfile",
+            ),
+            ("pwsh -enc SQBFAFgA", "pwsh"),
+            (
+                "Invoke-WebRequest -Uri https://h/x -Headers @{a=1}",
+                "Invoke-WebRequest -Uri https://h/x",
+            ),
+            ("Send-Alert -Credential $c", "Send-Alert"),
+            ("notify -Token abc", "notify"),
+            (
+                r#""C:/Program Files/Tool/tool.exe" --token=abc"#,
+                "C:/Program Files/Tool/tool.exe",
+            ),
+            (
+                r"pwsh -NoProfile -File C:\hooks\guard.PS1 check",
+                "guard.PS1 check",
+            ),
+            (r"cmd /d /c C:\hooks\notify.cmd", "notify.cmd"),
         ];
         for (command, shown) in cases {
             assert_eq!(command_summary(command), shown, "{command}");

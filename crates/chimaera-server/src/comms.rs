@@ -17,7 +17,7 @@
 //!   (PROTOCOL.md Pass 44).
 //! - a chat whose driver takes `SendIfRunning` (codex; Antigravity's
 //!   `agy acp`, PROTOCOL.md Pass 62; not Grok yet, whose interject is
-//!   built and off, Pass 76): steered
+//!   built and off, Pass 85): steered
 //!   into the running turn, settled
 //!   `Dropped` (back in the inbox) when it misses. A codex steer ends the
 //!   parent's collab `wait` at once (Pass 44); a running command keeps it

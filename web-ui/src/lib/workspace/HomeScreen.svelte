@@ -7,7 +7,7 @@
   import { isMac } from "../shared/keys";
   import type ClusterPage from "./ClusterPage.svelte";
   import { keyHint } from "../shared/keybindings";
-  import { isBusy, needsApproval, type Session, type Workspace } from "./sessions";
+  import { fsHome, isBusy, needsApproval, type Session, type Workspace } from "./sessions";
   import {
     addHost,
     beginUpdate,
@@ -29,10 +29,14 @@
     clusterSetLoginServe,
     shutdownHost,
     updateLocalDaemon,
+    wslBetaStatus,
     type ConnectProgress,
     type HostState,
     type LocalDaemonState,
+    type WslBetaStatus,
   } from "../net/native";
+  import WslBetaNotice from "./WslBetaNotice.svelte";
+  import { requestSettingsSection } from "../settings/jump";
   import { computeStatus } from "./compute";
   import ComputeBanner from "./ComputeBanner.svelte";
   import { clusterNow, clusterOverviews } from "./clusterStore.svelte";
@@ -41,7 +45,7 @@
   import { getJobContext, isHomeHub, type Health } from "../net/api";
   import { asyncDisposer } from "../shared/asyncDisposer";
   import { relativeAge } from "./launcher";
-  import { isClusterHost, splitHosts, splitWorkspaces } from "./homeGroups";
+  import { isClusterHost, splitHosts, splitWorkspaces, tildify } from "./homeGroups";
   import { checkForUpdates, updateState } from "./update.svelte";
 
   interface Props {
@@ -251,6 +255,8 @@
   // --- local daemon build parity (native shell, local window only) ------------
 
   let localState = $state<LocalDaemonState | null>(null);
+  /** What the Windows app found of its WSL2 beta; null = nothing to say. */
+  let wslBeta = $state<WslBetaStatus | null>(null);
   let localUpdating = $state(false);
   let localError = $state<string | null>(null);
 
@@ -360,6 +366,7 @@
     // build exists.
     if (hostLabel === "local") {
       void checkAppUpdate().then((v) => (appUpdate = v));
+      void wslBetaStatus().then((s) => (wslBeta = s));
     }
     const unlisteners: Array<() => void> = [];
     // A cluster's workspaces changed (a start, stop, or handoff — from this
@@ -430,6 +437,9 @@
             hostErrors = new Map(hostErrors).set(e.alias, e.error);
           } else if (e.status === "connected" && !plainCluster) {
             hostErrors = mapWithout(hostErrors, e.alias);
+            // A background update can have replaced the daemon. The event
+            // knows its build, but only the shell knows its update decision.
+            if (row.outdated || (e.build !== undefined && row.remote_build !== e.build)) void refreshHosts();
             // A connect this window didn't run (startup restore, another
             // window) still gets its workspace list, so the row is browsable.
             if (!remoteWs.has(e.alias)) {
@@ -684,11 +694,15 @@
     return node.split(".")[0] || node;
   }
 
-  /** Shorten an absolute path with ~ for scanability. */
-  function tildify(path: string): string {
-    const m = path.match(/^\/(?:home|Users)\/[^/]+(\/.*)?$/);
-    return m ? `~${m[1] ?? ""}` : path;
-  }
+  /** This window's daemon's home, so its own rows shorten under the real
+   *  profile folder; null until read (or unreadable), when `tildify` guesses. */
+  let ownHome = $state<string | null>(null);
+  onMount(() => {
+    fsHome().then(
+      (h) => (ownHome = h),
+      () => {},
+    );
+  });
 
   function openRow(e: MouseEvent, w: Workspace): void {
     if ((e.metaKey || e.ctrlKey) && !jobScoped) {
@@ -773,7 +787,7 @@
               ? `${live?.live} live session${live?.live === 1 ? "" : "s"}`
               : "no live sessions"}
         ></span>
-        <span class="workspace-label" class:dup={dupNames.has(w.name)}><span class="name">{w.name}</span><span class="path">{tildify(w.root)}</span></span>
+        <span class="workspace-label" class:dup={dupNames.has(w.name)}><span class="name">{w.name}</span><span class="path">{tildify(w.root, ownHome)}</span></span>
       </button>
       <!-- The meta sits beside the row button (not inside it: a button
            cannot nest a button) so the live count can turn into the
@@ -1107,6 +1121,18 @@
         {/if}
       {/if}
     </header>
+
+    {#if wslBeta !== null && hostLabel === "local"}
+      <WslBetaNotice
+        status={wslBeta}
+        hasHosts={hosts.length > 0}
+        onAgentSettings={() => {
+          onSettings();
+          requestSettingsSection("Agents");
+        }}
+        onDismissed={() => (wslBeta = null)}
+      />
+    {/if}
 
     <TelemetryNotice />
 

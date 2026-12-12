@@ -296,7 +296,7 @@ impl ComputeService {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn with_bindir_and_job(dir: PathBuf, job: &str) -> Self {
         ComputeService {
             self_job: Some(job.to_string()),
@@ -583,6 +583,11 @@ pub(crate) async fn detect_tools(bindir: Option<&Path>) -> Option<Detection> {
         tracing::warn!(dir = %dir.display(), "CHIMAERA_SLURM_BINDIR set but scancel/squeue/sinfo not all present");
         return Some(Detection::None);
     }
+    // No Slurm client runs natively on Windows: definitively absent, never a
+    // login-shell probe to retry (CHIMAERA_SLURM_BINDIR above still applies).
+    if cfg!(windows) {
+        return Some(Detection::None);
+    }
     let shell = chimaera_core::login_shell();
     let out = run_capped(&shell, &["-lc".into(), "printf %s \"$PATH\"".into()]).await;
     let Some(path) = out else {
@@ -662,23 +667,7 @@ fn parse_queue_row(stdout: &str) -> Option<QueueRow> {
 /// PATH, resolved fresh). Empty PATH members are skipped — searching the cwd
 /// is sh legacy the daemon must not inherit.
 fn find_on_path(path: &str, name: &str) -> Option<PathBuf> {
-    std::env::split_paths(path)
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .map(|dir| dir.join(name))
-        .find(|p| is_executable(p))
-}
-
-#[cfg(unix)]
-fn is_executable(p: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    p.metadata()
-        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        .unwrap_or(false)
-}
-
-#[cfg(not(unix))]
-fn is_executable(p: &Path) -> bool {
-    p.is_file()
+    chimaera_core::paths::find_on_path(name, Some(std::ffi::OsStr::new(path)))
 }
 
 /// One refresh: the user's queue, the partitions, and — when `self_job` is
@@ -1082,7 +1071,12 @@ pub(crate) async fn run_capped(bin: &str, args: &[String]) -> Option<String> {
 /// would otherwise hold it until the deadline) and is reported unsuccessful,
 /// so memory is bounded by the cap, not by what the tool prints in 5 s.
 pub(crate) async fn run_checked(bin: &str, args: &[String]) -> Option<CmdResult> {
-    let mut cmd = tokio::process::Command::new(bin);
+    run_checked_within(bin, args, MAX_OUTPUT).await
+}
+
+/// [`run_checked`] with its own output cap per stream.
+async fn run_checked_within(bin: &str, args: &[String], cap: usize) -> Option<CmdResult> {
+    let mut cmd = tokio::process::Command::from(chimaera_core::proc::command(bin));
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1094,8 +1088,8 @@ pub(crate) async fn run_checked(bin: &str, args: &[String]) -> Option<CmdResult>
     let run = async move {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let read = tokio::try_join!(
-            read_capped(&mut stdout, &mut out),
-            read_capped(&mut stderr, &mut err)
+            read_capped(&mut stdout, &mut out, cap),
+            read_capped(&mut stderr, &mut err, cap)
         );
         if read.is_err() {
             let _ = child.start_kill();
@@ -1106,23 +1100,24 @@ pub(crate) async fn run_checked(bin: &str, args: &[String]) -> Option<CmdResult>
         let status = child.wait().await.ok()?;
         Some(CmdResult {
             success: status.success() && read.is_ok(),
-            stdout: capped_lossy(out),
-            stderr: capped_lossy(err),
+            stdout: capped_lossy(out, cap),
+            stderr: capped_lossy(err, cap),
         })
     };
     tokio::time::timeout(CMD_TIMEOUT, run).await.ok()?
 }
 
-/// Read `r` to EOF into `buf`, or fail once it holds more than
-/// [`MAX_OUTPUT`] (truncated back to the cap).
+/// Read `r` to EOF into `buf`, or fail once it holds more than `cap`
+/// bytes (truncated back to the cap).
 async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
     r: &mut R,
     buf: &mut Vec<u8>,
+    cap: usize,
 ) -> std::io::Result<()> {
     use tokio::io::AsyncReadExt;
-    r.take(MAX_OUTPUT as u64 + 1).read_to_end(buf).await?;
-    if buf.len() > MAX_OUTPUT {
-        buf.truncate(MAX_OUTPUT);
+    r.take(cap as u64 + 1).read_to_end(buf).await?;
+    if buf.len() > cap {
+        buf.truncate(cap);
         return Err(std::io::Error::other("output past the cap"));
     }
     Ok(())
@@ -1132,11 +1127,53 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
 /// decoded `String` at a fixed byte offset panics off a char boundary
 /// (a multi-byte job name straddling the cap would take the request task
 /// down), while a byte cut costs at most a trailing U+FFFD.
-fn capped_lossy(mut bytes: Vec<u8>) -> String {
-    if bytes.len() > MAX_OUTPUT {
-        bytes.truncate(MAX_OUTPUT);
+fn capped_lossy(mut bytes: Vec<u8>, cap: usize) -> String {
+    if bytes.len() > cap {
+        bytes.truncate(cap);
     }
     String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// What one read of the process table may print. `ps -A` with three or
+/// four numeric columns is about 30 bytes a row, so this holds a login
+/// node's tens of thousands of processes and is still a bound; only
+/// [`process_table`] gets it, every other command keeps [`MAX_OUTPUT`].
+#[cfg(any(unix, test))]
+const PROCESS_TABLE_MAX: usize = 2 * 1024 * 1024;
+
+/// Where `ps` is looked for, the first one present. Absolute paths and
+/// never the daemon's PATH: the table decides whether a chat may sleep and
+/// whether a host may be restarted under its sessions, and a `ps` an
+/// environment module or a conda env put first on PATH is not one to
+/// trust with that. Merged-/usr systems have both; some keep it in only
+/// one.
+#[cfg(unix)]
+const PS_PROGRAMS: [&str; 2] = ["/bin/ps", "/usr/bin/ps"];
+
+/// `ps -A` with one `-o` per column (each like `"pid="`): procps-ng 3.3.10
+/// reads everything after the first `=` in a single `-o` list as a header,
+/// silently printing only the first column. `None` when no `ps` is present,
+/// it failed, printed more than [`PROCESS_TABLE_MAX`] or did not answer in
+/// time; callers count that as busy. The child is awaited, never waited on
+/// the reactor.
+#[cfg(unix)]
+pub(crate) async fn process_table(columns: &[&str]) -> Option<String> {
+    let mut args = vec!["-A".to_string()];
+    for column in columns {
+        args.extend(["-o".to_string(), (*column).to_string()]);
+    }
+    let mut program = None;
+    for candidate in PS_PROGRAMS {
+        if tokio::fs::metadata(candidate)
+            .await
+            .is_ok_and(|meta| meta.is_file())
+        {
+            program = Some(candidate);
+            break;
+        }
+    }
+    let out = run_checked_within(program?, &args, PROCESS_TABLE_MAX).await?;
+    out.success.then_some(out.stdout)
 }
 
 fn env_nonempty(var: &str) -> Option<String> {
@@ -1185,15 +1222,13 @@ mod tests {
     }
 
     /// Write executable stand-ins into `dir`.
+    #[cfg(unix)]
     fn tools(dir: &Path, scripts: &[(&str, &str)]) {
         for (name, body) in scripts {
             let p = dir.join(name);
             std::fs::write(&p, body).unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-            }
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
     }
 
@@ -1449,6 +1484,8 @@ mod tests {
         );
     }
 
+    // The stand-in tools are sh scripts.
+    #[cfg(unix)]
     #[test]
     fn find_on_path_walks_skips_and_requires_exec() {
         let dir = test_dir("path");
@@ -1462,12 +1499,13 @@ mod tests {
 
         let path = format!("/nonexistent::{}", bin.display());
         assert_eq!(find_on_path(&path, "squeue"), Some(exe));
-        #[cfg(unix)]
         assert_eq!(find_on_path(&path, "sinfo"), None);
         assert_eq!(find_on_path("", "squeue"), None);
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    // The stand-in tools are sh scripts.
+    #[cfg(unix)]
     #[tokio::test]
     async fn snapshot_none_without_slurm_and_slurm_with_bindir() {
         // A bindir missing the binaries → none (and no login-shell probe).
@@ -1582,6 +1620,8 @@ mod tests {
         assert!(svc.inner.lock().await.agent_context.is_none());
     }
 
+    // The stand-in tools are sh scripts.
+    #[cfg(unix)]
     #[tokio::test]
     async fn cancel_self_stops_only_its_own_job() {
         // Not in a job → 404, without detecting anything.
@@ -1635,6 +1675,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    // The stand-in tools are sh scripts.
+    #[cfg(unix)]
     #[tokio::test]
     async fn job_is_live_reads_state_absence_and_refusal() {
         let dir = test_dir("live");
@@ -1661,7 +1703,6 @@ mod tests {
         assert_eq!(job_is_live(&squeue, "1").await, Some(true));
         // Asked about this user's jobs only, with the name to prove it ours.
         let asked = std::fs::read_to_string(&args).unwrap();
-        #[cfg(unix)]
         assert_eq!(
             asked.trim(),
             format!(
@@ -1718,6 +1759,8 @@ mod tests {
     /// floods its stdout and then hangs is stopped at the cap and answers
     /// at once (it used to be read whole and then waited out to the
     /// deadline, which reads as "unanswered").
+    // The stand-in tools are sh scripts.
+    #[cfg(unix)]
     #[tokio::test]
     async fn run_checked_caps_a_flood() {
         let dir = test_dir("flood");
@@ -1748,6 +1791,41 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// A big host's process table passes the usual cap; the table's own
+    /// bound still holds it.
+    #[tokio::test]
+    async fn the_process_table_has_a_bound_of_its_own() {
+        let big = vec![b'1'; MAX_OUTPUT * 4];
+        let mut buf = Vec::new();
+        assert!(read_capped(&mut &big[..], &mut buf, MAX_OUTPUT)
+            .await
+            .is_err());
+        let mut buf = Vec::new();
+        read_capped(&mut &big[..], &mut buf, PROCESS_TABLE_MAX)
+            .await
+            .unwrap();
+        assert_eq!(buf.len(), big.len());
+        let flood = vec![b'1'; PROCESS_TABLE_MAX + 1];
+        let mut buf = Vec::new();
+        assert!(read_capped(&mut &flood[..], &mut buf, PROCESS_TABLE_MAX)
+            .await
+            .is_err());
+        assert_eq!(buf.len(), PROCESS_TABLE_MAX);
+    }
+
+    /// One `-o` per column, read from a `ps` at a fixed path.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_process_table_lists_this_process_in_every_column() {
+        let table = process_table(&["pid=", "ppid=", "pgid="]).await.unwrap();
+        let me = std::process::id().to_string();
+        let row = table
+            .lines()
+            .find(|line| line.split_whitespace().next() == Some(me.as_str()))
+            .expect("this test's own row");
+        assert_eq!(row.split_whitespace().count(), 3, "{row}");
+    }
+
     /// A time left no clock can hold states the rule without an end, and
     /// never panics the bake.
     #[test]
@@ -1764,6 +1842,7 @@ mod tests {
     /// Run a just-written stand-in until the kernel lets it (a fork in
     /// another test can hold it busy for a moment), so the asserted calls
     /// that follow never meet "Text file busy".
+    #[cfg(unix)]
     fn runnable(script: &Path) {
         for _ in 0..100 {
             match std::process::Command::new(script).output() {

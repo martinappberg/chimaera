@@ -1,5 +1,5 @@
 //! The IPC command surface the daemon-served UI calls
-//! (`web-ui/src/lib/native.ts` is the other half of this contract — change
+//! (`web-ui/src/lib/net/native.ts` is the other half of this contract — change
 //! command and event names in lockstep). Thin delegators over the connect
 //! flight state machine and the window/tunnel state.
 
@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Manager, State};
 
 use super::connect::{do_connect, state_for, with_hosts, HostState};
 use super::restore::open_ui_window;
@@ -38,7 +38,7 @@ struct LocalDaemonMoved {
 
 /// The label of an open window showing `(alias, ws)`, if any, excluding
 /// `exclude` — used to raise an already-open workspace instead of duplicating.
-fn find_by_scope(
+pub(super) fn find_by_scope(
     windows: &Mutex<HashMap<String, WindowScope>>,
     alias: &Option<String>,
     ws: &Option<String>,
@@ -162,17 +162,6 @@ pub(super) async fn connect_host(
     update_daemon: Option<bool>,
 ) -> Result<HostState, String> {
     super::require_target(&app, window.label(), Some(&alias))?;
-    // On Windows ssh MUST run inside the WSL distro (Win32-OpenSSH has no
-    // ControlMaster). If the transport never got wired, fail with the real
-    // reason instead of letting host ssh produce baffling per-host errors.
-    #[cfg(windows)]
-    if !chimaera_remote::wsl_transport_ready() {
-        return Err(
-            "remote hosts need the WSL2 daemon running (its distro carries ssh); \
-             restart chimaera or finish WSL setup first"
-                .to_string(),
-        );
-    }
     let update_daemon = update_daemon.unwrap_or(false);
     // A job window's key is no ssh host. Every build's update toast sends it
     // here (an outdated job's window runs that job's older UI), so the update
@@ -183,7 +172,7 @@ pub(super) async fn connect_host(
             .compute_login()
             .filter(|_| scope.alias.as_deref() == Some(alias.as_str()))
         {
-            let port = super::cluster::update_job_workspace(&app, login, &alias).await?;
+            let port = Box::pin(super::cluster::update_job_workspace(&app, login, &alias)).await?;
             return Ok(HostState::compute(alias, port));
         }
     }
@@ -317,17 +306,26 @@ pub(super) async fn update_local_daemon(
     let fresh = crate::daemon::update_local_daemon()
         .await
         .map_err(|e| e.message)?;
+    adopt_local_daemon(&app, &state, fresh)
+}
+
+/// Point the shell and every local window at a (re)started local daemon.
+fn adopt_local_daemon(
+    app: &AppHandle,
+    state: &Shell,
+    fresh: crate::daemon::LocalDaemon,
+) -> Result<(), String> {
     let moved = LocalDaemonMoved {
         port: fresh.port,
         token: fresh.token.clone(),
         build: fresh.build.clone(),
     };
-    authorize_scope_origin(&app, None, fresh.port)
+    authorize_scope_origin(app, None, fresh.port)
         .map_err(|e| format!("could not authorize the updated daemon origin: {e}"))?;
     *lock(&state.local) = fresh;
     let targets = super::local_event_targets(&lock(&state.windows));
     for label in targets {
-        if let Err(error) = super::deliver_to(&app, &label, "local-daemon-updated", &moved) {
+        if let Err(error) = super::deliver_to(app, &label, "local-daemon-updated", &moved) {
             tracing::warn!(%error, window = label, "could not deliver local-daemon-updated");
         }
     }
@@ -351,19 +349,13 @@ pub(super) async fn remote_workspaces(
         (t.local_port, t.manifest.token.clone())
     };
     tokio::task::spawn_blocking(move || {
-        let mut response = crate::http::agent()
-            .get(&format!("http://127.0.0.1:{port}/api/v1/workspaces"))
-            .header("Authorization", &format!("Bearer {token}"))
-            .config()
-            .timeout_global(Some(Duration::from_secs(10)))
-            .build()
-            .call()
+        let listed = super::daemon_workspaces(port, &token, Duration::from_secs(10))
             .map_err(|e| format!("could not list workspaces: {e}"))?;
-        let body = response
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| format!("could not read workspaces: {e}"))?;
-        serde_json::from_str(&body).map_err(|e| format!("bad workspaces payload: {e}"))
+        if listed.is_array() {
+            Ok(listed)
+        } else {
+            Err("bad workspaces payload".to_string())
+        }
     })
     .await
     .map_err(|e| format!("{e}"))?
@@ -956,6 +948,43 @@ pub(super) async fn app_update_status(
     })
 }
 
+/// What Home tells someone who updated from the WSL2 beta, or None
+/// (`wsl_beta.rs`). File and registry reads only; never wsl.exe.
+#[tauri::command]
+pub(super) async fn wsl_beta_status(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<Option<crate::wsl_beta::WslBetaStatus>, String> {
+    super::require_local(&app, window.label())?;
+    tokio::task::spawn_blocking(crate::wsl_beta::status)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// The WSL2 beta notice was read: never show it again.
+#[tauri::command]
+pub(super) async fn wsl_beta_dismiss(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<(), String> {
+    super::require_local(&app, window.label())?;
+    tracing::info!("ipc: wsl_beta_dismiss");
+    tokio::task::spawn_blocking(crate::wsl_beta::dismiss)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Stop the WSL2 beta's daemon in its distro, on the user's click only.
+#[tauri::command]
+pub(super) async fn wsl_beta_stop(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<crate::wsl_beta::StopOutcome, String> {
+    super::require_local(&app, window.label())?;
+    tracing::info!("ipc: wsl_beta_stop");
+    crate::wsl_beta::stop_old_daemon().await
+}
+
 /// Answer an in-flight SSH auth prompt (see `askpass`): `secret` None means
 /// the user cancelled, which ends the waiting ssh (it would only ask again)
 /// and with it the connect, with no further prompts. The done
@@ -1217,7 +1246,7 @@ pub(super) fn report_window_view(
         scope.visible.clone_from(&visible);
         scope.alias.clone()
     };
-    if webview.is_focused().unwrap_or(false) {
+    if super::window_has_focus(&webview) {
         super::notices::mark_seen(webview.app_handle(), &alias, &visible);
     }
     Ok(())
@@ -1248,6 +1277,73 @@ pub(super) fn reply_unsaved(webview: tauri::WebviewWindow, id: u64, reply: super
     super::unsaved::reply(webview.app_handle(), webview.label(), id, reply);
 }
 
+/// What the Windows title bar draws for the calling window: its menu's
+/// per-window enabled states and the maximize button's glyph.
+#[derive(Serialize)]
+pub(super) struct MenuStateWire {
+    /// Settings… is enabled (`daemon_window_open`: not a login-node terminal).
+    settings: bool,
+    /// Edit › Paste is enabled: a local window only (`title_bar::edit_command`).
+    paste: bool,
+    maximized: bool,
+}
+
+/// The calling window's menu state, read when its title bar menu opens and
+/// when the window resizes.
+#[tauri::command]
+pub(super) fn menu_state(webview: tauri::WebviewWindow) -> Result<MenuStateWire, String> {
+    // Elsewhere the native menu bar is the app menu.
+    if !cfg!(windows) {
+        return Err("the app menu is the native menu here".to_string());
+    }
+    let app = webview.app_handle();
+    let scope = app
+        .state::<Shell>()
+        .window_scope(webview.label())
+        .ok_or_else(|| "this window is not registered".to_string())?;
+    Ok(MenuStateWire {
+        settings: super::daemon_window_open(app, webview.label()),
+        paste: super::caller_is_local(&scope),
+        maximized: webview.is_maximized().unwrap_or(false),
+    })
+}
+
+/// Run a shell-owned item of the Windows title bar's menu, or one of its
+/// window buttons, for the calling window (`menu::run_for_window`, which
+/// keeps what reaches beyond that window to local pages). Windows only:
+/// elsewhere the native menu bar runs these items.
+///
+/// Async on purpose: a synchronous command runs inside WebView2's message
+/// callback on the event loop's thread, and New Window builds a web view
+/// there, which deadlocks WebView2 (the window never finishes creating and
+/// the app stops responding).
+#[tauri::command]
+pub(super) async fn menu_action(
+    webview: tauri::WebviewWindow,
+    action: String,
+) -> Result<(), String> {
+    if !cfg!(windows) {
+        return Err("the app menu is the native menu here".to_string());
+    }
+    if webview
+        .app_handle()
+        .state::<Shell>()
+        .window_scope(webview.label())
+        .is_none()
+    {
+        return Err("this window is not registered".to_string());
+    }
+    crate::menu::run_for_window(&webview, &action)
+}
+
+/// The calling window's page shows its title bar, or hides it (an HTML
+/// fullscreen element, or the bar going away): the caption buttons' window
+/// follows, so it never lies over content (`title_bar::set_bar_shown`).
+#[tauri::command]
+pub(super) fn title_bar_shown(webview: tauri::WebviewWindow, shown: bool) {
+    super::title_bar::set_bar_shown(&webview, shown);
+}
+
 /// The session a notification click opened this window for (see
 /// `notices::take_pending_focus`); `None` once taken or when nothing is owed.
 #[tauri::command]
@@ -1275,6 +1371,7 @@ pub(super) async fn request_notification_permission() -> crate::notify::Permissi
 pub(super) fn test_notification() {
     crate::notify::post(crate::notify::Toast {
         id: format!("chimaera-test-{}", super::next_test_notification_id()),
+        #[cfg(target_os = "macos")]
         thread: "chimaera-test".to_string(),
         title: "Chimaera".to_string(),
         subtitle: "Notifications are on".to_string(),
@@ -1290,10 +1387,25 @@ pub(super) fn open_notification_settings() {
     crate::notify::open_settings();
 }
 
-/// This app binary's build id, for daemon-skew detection in the UI (the
-/// daemon's own build rides GET /api/v1/health).
+/// A dev tunnel can point at a separately built artifact. Compare its
+/// health against the accepted build so the UI doesn't re-offer the update.
 #[tauri::command]
-pub(super) fn shell_build() -> String {
+pub(super) async fn shell_build(webview: tauri::WebviewWindow) -> String {
+    if chimaera_core::is_dev_build() {
+        let state = webview.state::<Shell>();
+        if let Some(alias) = state.window_scope(webview.label()).and_then(|s| s.alias) {
+            if let Some(build) = state
+                .tunnels
+                .lock()
+                .await
+                .get(&alias)
+                .filter(|t| !t.outdated)
+                .and_then(|t| t.remote_build.clone())
+            {
+                return build;
+            }
+        }
+    }
     chimaera_core::BUILD_ID.to_string()
 }
 
@@ -1316,13 +1428,71 @@ pub(super) fn write_clipboard(app: AppHandle, text: String) -> Result<(), String
 /// A daemon-served page names the path, and remote hosts' pages hold the same
 /// command grants — so the callers first `require_local` (a local window's
 /// paths are this machine's; a remote page's would name whatever happens to
-/// sit at that path here). On Windows the local daemon lives inside WSL2, so
-/// its paths are not host paths either.
-pub(super) fn local_file_path(path: &str) -> Result<std::path::PathBuf, String> {
-    if cfg!(windows) {
-        return Err("not available on Windows".to_string());
+/// sit at that path here). Windows pages name paths in wire form
+/// (`C:/x/y`); the shell hands the OS its native backslash form.
+///
+/// Touches the filesystem (a UNC share or a dead mapped drive can block for
+/// the SMB timeout), so call it from a blocking thread. Device and verbatim
+/// paths (`\\.\…`, `\\?\…`) are refused before any lookup: no page names
+/// one, and they reach devices and pipes. A share path (`\\server\share\…`,
+/// `//server/share/…`) goes on only when it is on this machine or WSL, or
+/// on a server one of `workspace_roots()` stands on (workspaces on network
+/// shares are common): an agent can write `//attacker/share/x`, and looking
+/// it up signs in to that server with the user's Windows credentials
+/// (`chimaera_core::paths::may_touch`, the daemon's own rule). The roots are
+/// asked for only then.
+pub(super) fn local_file_path(
+    path: &str,
+    workspace_roots: impl FnOnce() -> Vec<std::path::PathBuf>,
+) -> Result<std::path::PathBuf, String> {
+    #[cfg(windows)]
+    let path = &path.replace('/', "\\");
+    #[cfg(windows)]
+    if is_device_or_verbatim(path) {
+        return Err("not a file path".to_string());
     }
+    #[cfg(windows)]
+    {
+        use chimaera_core::paths::may_touch;
+        let native = std::path::Path::new(path);
+        if !may_touch(native, &[]) && !may_touch(native, &workspace_roots()) {
+            return Err("not on this computer or a share one of your workspaces is on".to_string());
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = workspace_roots;
     existing_absolute_path(path)
+}
+
+/// The local daemon's workspace roots, for [`local_file_path`]: blocking (an
+/// HTTP request), and empty when the daemon does not answer, which leaves
+/// only this machine's own paths.
+pub(super) fn local_workspace_roots(app: &AppHandle) -> impl FnOnce() -> Vec<std::path::PathBuf> {
+    let daemon = app.try_state::<Shell>().map(|shell| {
+        let local = lock(&shell.local);
+        (local.port, local.token.clone())
+    });
+    move || {
+        let Some((port, token)) = daemon else {
+            return Vec::new();
+        };
+        let Ok(serde_json::Value::Array(listed)) =
+            super::daemon_workspaces(port, &token, Duration::from_secs(5))
+        else {
+            return Vec::new();
+        };
+        listed
+            .iter()
+            .filter_map(|ws| ws.get("root")?.as_str())
+            .map(std::path::PathBuf::from)
+            .collect()
+    }
+}
+
+/// A native-form path in the `\\.\` device or `\\?\` verbatim namespace.
+#[cfg(any(windows, test))]
+fn is_device_or_verbatim(native: &str) -> bool {
+    native.starts_with(r"\\.\") || native.starts_with(r"\\?\")
 }
 
 /// `path` as an absolute path to something that exists (a dangling symlink
@@ -1348,16 +1518,22 @@ pub(super) async fn copy_file_to_clipboard(
     path: String,
 ) -> Result<(), String> {
     super::require_local(webview.app_handle(), webview.label())?;
-    let path = local_file_path(&path)?;
     // X11 and Wayland serve a selection from the process that owns it, so the
     // clipboard that set it must outlive this call.
     static CLIPBOARD: Mutex<Option<arboard::Clipboard>> = Mutex::new(None);
+    let roots = local_workspace_roots(webview.app_handle());
     tauri::async_runtime::spawn_blocking(move || {
+        let path = local_file_path(&path, roots)?;
         let mut slot = lock(&CLIPBOARD);
         if slot.is_none() {
             *slot = Some(arboard::Clipboard::new().map_err(|e| e.to_string())?);
         }
         let clipboard = slot.as_mut().expect("just filled");
+        // arboard's Windows file list joins whatever the clipboard holds, so
+        // a paste into a text field would still give the text copied before.
+        // Explorer's Copy replaces it.
+        #[cfg(windows)]
+        clipboard.clear().map_err(|e| e.to_string())?;
         clipboard
             .set()
             .file_list(&[path])
@@ -1392,19 +1568,23 @@ const DROPPED_PATHS_MAX: usize = 32;
 /// daemon's machine, so the page asks here and references the file where it
 /// is instead of copying it into the workspace.
 ///
-/// macOS only: AppKit keeps the drag pasteboard's contents after a drop
-/// until the next drag begins. Elsewhere the answer is empty and the page
-/// uploads, as before. The pasteboard is the system's, so it may describe a
+/// macOS: AppKit keeps the drag pasteboard's contents after a drop until the
+/// next drag begins. The pasteboard is the system's, so it may describe a
 /// drag that was not this drop (one synthesized by a page, say): the page
 /// pairs each entry with its `File` by name and size and uploads what it
-/// cannot pair. Local windows only (`require_local`): a remote host's page
-/// has no claim on this machine's file names.
+/// cannot pair. Windows: the page posted the dropped `File`s to the shell
+/// under `drop_id`, in `posts` posts, just before asking (`webview_drop`),
+/// and the answer is their paths. Linux: empty, and the page uploads. Local
+/// windows only (`require_local`): a remote host's page has no claim on this
+/// machine's file names.
 #[tauri::command]
 pub(super) async fn dropped_paths(
     webview: tauri::WebviewWindow,
+    drop_id: Option<String>,
+    posts: Option<u32>,
 ) -> Result<Vec<DroppedPath>, String> {
     super::require_local(webview.app_handle(), webview.label())?;
-    let paths = drag_pasteboard_paths();
+    let paths = drag_paths(&webview, drop_id, posts.unwrap_or(1)).await;
     tauri::async_runtime::spawn_blocking(move || {
         paths
             .into_iter()
@@ -1440,8 +1620,12 @@ fn dropped_path(path: std::path::PathBuf) -> Option<DroppedPath> {
     if !readable {
         return None;
     }
+    // Not lossy: a reference to a path the page can't spell is no reference.
+    path.to_str()?;
     Some(DroppedPath {
-        path: path.to_str()?.to_string(),
+        // The wire form (`C:/Users/me/x.pdf`): the page compares it, as a
+        // string, with the daemon's paths of the same files.
+        path: chimaera_core::paths::wire_path(&path),
         name,
         size: if dir { 0 } else { meta.len() },
         dir,
@@ -1474,29 +1658,76 @@ fn drag_pasteboard_paths() -> Vec<std::path::PathBuf> {
         .collect()
 }
 
-#[cfg(not(target_os = "macos"))]
-fn drag_pasteboard_paths() -> Vec<std::path::PathBuf> {
+#[cfg(target_os = "macos")]
+async fn drag_paths(
+    _webview: &tauri::WebviewWindow,
+    _drop_id: Option<String>,
+    _posts: u32,
+) -> Vec<std::path::PathBuf> {
+    drag_pasteboard_paths()
+}
+
+/// The paths the page posted under `drop_id`. The posts and this command
+/// reach the shell on separate channels (web messages, the IPC request),
+/// so a post may land a moment after the question; past `DROP_POST_WAIT`
+/// the answer is what arrived, and the page uploads the rest. One drop per
+/// window waits at a time: a later drop's post replaces it, and it gets
+/// nothing.
+#[cfg(windows)]
+async fn drag_paths(
+    webview: &tauri::WebviewWindow,
+    drop_id: Option<String>,
+    posts: u32,
+) -> Vec<std::path::PathBuf> {
+    const DROP_POST_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+    const DROP_POST_TICK: std::time::Duration = std::time::Duration::from_millis(10);
+    let Some(id) = drop_id.filter(|id| super::webview_drop::valid_id(id)) else {
+        return Vec::new();
+    };
+    let deadline = tokio::time::Instant::now() + DROP_POST_WAIT;
+    loop {
+        let late = tokio::time::Instant::now() >= deadline;
+        let taken = webview
+            .try_state::<super::webview_drop::DropStash>()
+            .and_then(|stash| stash.take(webview.label(), &id, if late { 0 } else { posts }));
+        if let Some(paths) = taken {
+            return paths;
+        }
+        if late {
+            return Vec::new();
+        }
+        tokio::time::sleep(DROP_POST_TICK).await;
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+async fn drag_paths(
+    _webview: &tauri::WebviewWindow,
+    _drop_id: Option<String>,
+    _posts: u32,
+) -> Vec<std::path::PathBuf> {
     Vec::new()
 }
 
 /// Show a file or folder in the platform's file manager, selected in its
-/// parent folder (macOS Finder; a Linux file manager that speaks the
-/// freedesktop `FileManager1` interface, else the parent folder just opens).
+/// parent folder (macOS Finder; Windows Explorer; a Linux file manager that
+/// speaks the freedesktop `FileManager1` interface, else the parent folder
+/// just opens).
 #[tauri::command]
 pub(super) async fn reveal_in_file_manager(
     webview: tauri::WebviewWindow,
     path: String,
 ) -> Result<(), String> {
     super::require_local(webview.app_handle(), webview.label())?;
-    let path = local_file_path(&path)?;
-    tauri::async_runtime::spawn_blocking(move || reveal(&path))
+    let roots = local_workspace_roots(webview.app_handle());
+    tauri::async_runtime::spawn_blocking(move || reveal(&local_file_path(&path, roots)?))
         .await
         .map_err(|e| e.to_string())?
 }
 
 #[cfg(target_os = "macos")]
 fn reveal(path: &std::path::Path) -> Result<(), String> {
-    let status = std::process::Command::new("/usr/bin/open")
+    let status = chimaera_core::proc::command("/usr/bin/open")
         .arg("-R")
         .arg("--")
         .arg(path)
@@ -1509,10 +1740,32 @@ fn reveal(path: &std::path::Path) -> Result<(), String> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Explorer's `/select,` switch takes the rest of its argument verbatim, so
+/// the path is passed raw (quoted by hand, never through the CRT escaping
+/// `Command::arg` applies). Explorer exits 1 even when it shows the file, so
+/// its status says nothing; spawning it is the whole result.
+#[cfg(windows)]
+fn reveal(path: &std::path::Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    chimaera_core::proc::command("explorer.exe")
+        .raw_arg(explorer_select_arg(path))
+        .spawn()
+        .map(drop)
+        .map_err(|e| e.to_string())
+}
+
+/// `/select,"C:\x\y"`: the page hands over the wire form (`C:/x/y`), and
+/// Explorer only resolves backslashes.
+#[cfg(any(windows, test))]
+fn explorer_select_arg(path: &std::path::Path) -> String {
+    let native = path.to_string_lossy().replace('/', "\\");
+    format!("/select,\"{native}\"")
+}
+
+#[cfg(all(not(target_os = "macos"), not(windows)))]
 fn reveal(path: &std::path::Path) -> Result<(), String> {
     let shown = tauri::Url::from_file_path(path).is_ok_and(|url| {
-        std::process::Command::new("dbus-send")
+        chimaera_core::proc::command("dbus-send")
             .args([
                 "--session",
                 "--print-reply",
@@ -1599,14 +1852,36 @@ pub(super) async fn begin_update(
     {
         return Err(refusal);
     }
+    #[cfg(not(windows))]
     let updater = app.updater().map_err(|e| e.to_string())?;
+    // Windows' install exits the process right after starting the installer,
+    // past `RunEvent::Exit`: its hook is the only place the quit teardown can
+    // run. It replaces the plugin's default hook, so it calls that too.
+    #[cfg(windows)]
+    let updater = {
+        let hook_app = app.clone();
+        app.updater_builder()
+            .on_before_exit(move || {
+                super::quit_teardown(&hook_app);
+                hook_app.cleanup_before_exit();
+            })
+            .build()
+            .map_err(|e| e.to_string())?
+    };
     let update = updater
         .check()
         .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "no update available".to_string())?;
+    // Windows installs only after the download, from a stopped daemon (below).
+    #[cfg(not(windows))]
     update
         .download_and_install(|_downloaded, _total| {}, || {})
+        .await
+        .map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    let bytes = update
+        .download(|_downloaded, _total| {}, || {})
         .await
         .map_err(|e| e.to_string())?;
     // Edits made during the download: the restart would drop them. The new
@@ -1619,9 +1894,32 @@ pub(super) async fn begin_update(
     }
     // Consent for the new process to replace the local daemon, written only
     // now that the relaunch is certain.
-    crate::update::write_intent().map_err(|e| format!("{e:#}"))?;
-    tracing::info!("app update {} installed; relaunching", update.version);
-    app.restart();
+    let shell = app.state::<Shell>();
+    let connected = {
+        let tunnels = shell.tunnels.lock().await;
+        let unhealthy = lock(&shell.unhealthy_tunnels);
+        let mut aliases: HashSet<_> = tunnels
+            .keys()
+            .filter(|a| !unhealthy.contains(*a))
+            .cloned()
+            .collect();
+        drop(unhealthy);
+        drop(tunnels);
+        for (alias, cluster) in lock(&shell.clusters).iter() {
+            if cluster.info.is_some() {
+                aliases.insert(alias.clone());
+            }
+        }
+        aliases.into_iter().collect()
+    };
+    crate::update::write_intent(connected).map_err(|e| format!("{e:#}"))?;
+    #[cfg(windows)]
+    return install_from_stopped_daemon(&app, &update, bytes).await;
+    #[cfg(not(windows))]
+    {
+        tracing::info!("app update {} installed; relaunching", update.version);
+        app.restart();
+    }
 }
 
 /// The active-install count's state for Settings and the Home notice: the
@@ -1672,95 +1970,67 @@ pub(super) async fn telemetry_answer_notice(
         .map_err(|e| e.to_string())
 }
 
-// --- WSL setup (the Windows first-run wizard; clean errors elsewhere) -----
-
-/// Detection report for the wizard: registry facts plus the async WSL
-/// version gate (never blocks on wsl.exe when the package is absent).
-#[tauri::command]
-pub(super) async fn wsl_status() -> Result<crate::wsl::WslReport, String> {
-    tracing::debug!("ipc: wsl_status");
-    Ok(crate::wsl::full_report().await)
-}
-
-/// One-time WSL enablement (UAC prompt; a reboot usually follows).
-#[tauri::command]
-pub(super) async fn wsl_install() -> Result<(), String> {
-    tracing::info!("ipc: wsl_install");
-    crate::wsl::launch_wsl_install()
+/// Windows: the daemon runs this same executable, and a running image cannot
+/// be replaced, so it stops (gracefully, sessions handed off) before the
+/// installer starts. The updater then exits this process and the installer
+/// relaunches the app, whose startup brings up the new daemon. An install
+/// that fails to start brings the old daemon back.
+///
+/// The install runs on a blocking-pool thread: its `on_before_exit` hook
+/// (set in `begin_update`) runs `quit_teardown` there, which blocks on the
+/// tunnel closes and so must not run on an async worker.
+#[cfg(windows)]
+async fn install_from_stopped_daemon(
+    app: &AppHandle,
+    update: &tauri_plugin_updater::Update,
+    bytes: Vec<u8>,
+) -> Result<(), String> {
+    crate::daemon::stop_for_install()
         .await
-        .map_err(|e| format!("{e:#}"))
-}
-
-/// `wsl --update` for the needs-update wizard state (pre-2.1.1 WSL breaks
-/// daemonized processes after sleep/resume).
-#[tauri::command]
-pub(super) async fn wsl_update() -> Result<(), String> {
-    tracing::info!("ipc: wsl_update");
-    crate::wsl::launch_wsl_update()
+        .map_err(|e| format!("the update needs the local daemon stopped: {e:#}"))?;
+    tracing::info!("installing app update {}", update.version);
+    let installing = update.clone();
+    let installed = tauri::async_runtime::spawn_blocking(move || installing.install(bytes))
         .await
-        .map_err(|e| format!("{e:#}"))
-}
-
-/// Kick off the Ubuntu distro install; the wizard polls `wsl_status` until
-/// the distro registers (the image download runs minutes).
-#[tauri::command]
-pub(super) async fn wsl_install_distro() -> Result<(), String> {
-    tracing::info!("ipc: wsl_install_distro");
-    crate::wsl::launch_distro_install()
-        .await
-        .map_err(|e| format!("{e:#}"))
-}
-
-/// Provision + start + adopt the daemon in `distro` (None = persisted/
-/// default), then complete the startup the wizard interrupted and close the
-/// wizard window. Emits `wsl-setup` phase events for the wizard's progress
-/// line. Concurrency and retries are governed by the shell's startup gate —
-/// `try_state::<Shell>()` alone can neither exclude a concurrent invocation
-/// (minutes-long await) nor distinguish "done" from "failed after manage".
-#[tauri::command]
-pub(super) async fn wsl_setup_daemon(app: AppHandle, distro: Option<String>) -> Result<(), String> {
-    tracing::info!("ipc: wsl_setup_daemon ({distro:?})");
-    let claimed = match super::claim_startup() {
-        super::StartupClaim::Claimed => true,
-        super::StartupClaim::InFlight => {
-            return Err("setup is already running".to_string());
+        .map_err(|e| e.to_string())
+        .and_then(|r| r.map_err(|e| e.to_string()));
+    let failed = match installed {
+        // tauri-plugin-updater 2.x never returns `Ok` on Windows: after
+        // starting the installer it calls `std::process::exit(0)`, having run
+        // only the `on_before_exit` hook. Should a later version return, the
+        // installer is running and relaunches the app itself, so just exit
+        // (the teardown already ran, so Exit's is a no-op).
+        Ok(()) => {
+            app.exit(0);
+            return Ok(());
         }
-        // Startup already finished — recover any missing home window (a
-        // partial finish can leave Shell managed with zero real windows),
-        // then just retire the wizard below.
-        super::StartupClaim::Done => {
-            super::recover_windows(&app);
-            false
-        }
+        Err(e) => e,
     };
-    if claimed {
-        let progress = {
-            let app = app.clone();
-            move |phase: &str| {
-                let _ = app.emit("wsl-setup", phase.to_string());
-            }
-        };
-        let result = async {
-            let local = crate::wsl::ensure_daemon(distro, false, &progress)
-                .await
-                .map_err(|e| format!("{e:#}"))?;
-            super::finish_startup(&app, local).map_err(|e| format!("{e:#}"))
-        }
-        .await;
-        super::release_startup(result.is_ok());
-        result?;
-    }
-    for (label, w) in app.webview_windows() {
-        if label.starts_with("wsl-setup") {
-            let _ = w.close();
-        }
-    }
-    Ok(())
+    tracing::error!("app update did not install: {failed}");
+    // The installer may have failed to start after the hook tore down this
+    // process's tunnels and jobs; the app carries on from here.
+    super::quit_teardown_abandoned(app);
+    crate::update::clear_intent();
+    let back = crate::daemon::ensure_local_daemon()
+        .await
+        .map_err(|e| format!("the update did not install ({failed}), and the local daemon could not be restarted ({e:#}); quit and reopen chimaera"))?;
+    adopt_local_daemon(app, &app.state::<Shell>(), back)?;
+    Err(format!("the update did not install: {failed}"))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{dropped_path, existing_absolute_path, report_can_reclaim_local_home};
+    use super::{
+        dropped_path, existing_absolute_path, explorer_select_arg, report_can_reclaim_local_home,
+    };
+
+    #[test]
+    fn explorer_selects_the_native_form_of_a_wire_path() {
+        assert_eq!(
+            explorer_select_arg(std::path::Path::new("C:/Users/me/a b.txt")),
+            r#"/select,"C:\Users\me\a b.txt""#
+        );
+    }
 
     #[test]
     fn a_file_handed_to_the_os_must_be_an_existing_absolute_path() {
@@ -1775,15 +2045,90 @@ mod tests {
         );
     }
 
+    /// A share path (a workspace on a network share) goes on to the lookup in
+    /// either slash form; only the device and verbatim namespaces stop.
+    #[test]
+    fn share_paths_pass_and_device_and_verbatim_paths_do_not() {
+        let native = |p: &str| p.replace('/', "\\");
+        for share in [
+            r"\\server\share\deck.pptx",
+            "//server/share/deck.pptx",
+            r"C:\Users\me\deck.pptx",
+        ] {
+            assert!(!super::is_device_or_verbatim(&native(share)), "{share}");
+        }
+        for device in [
+            r"\\?\UNC\server\share",
+            r"\\?\C:\x",
+            "//?/C:/x",
+            r"\\.\pipe\x",
+            "//./pipe/x",
+        ] {
+            assert!(super::is_device_or_verbatim(&native(device)), "{device}");
+        }
+    }
+
+    /// Refused before any lookup, in either slash form.
+    #[cfg(windows)]
+    #[test]
+    fn a_device_or_verbatim_path_is_refused_in_either_slash_form() {
+        for path in [
+            r"\\.\pipe\x",
+            "//./pipe/x",
+            r"\\?\C:\Windows",
+            "//?/C:/Windows",
+        ] {
+            assert_eq!(
+                super::local_file_path(path, Vec::new),
+                Err("not a file path".to_string())
+            );
+        }
+    }
+
+    /// An agent-written `//attacker/share/x` is refused before any lookup (a
+    /// lookup signs in to that server), unless a workspace is on that
+    /// server; a drive path never asks for the workspaces at all.
+    #[cfg(windows)]
+    #[test]
+    fn another_machines_share_is_refused_unless_a_workspace_is_on_it() {
+        let refused =
+            Err("not on this computer or a share one of your workspaces is on".to_string());
+        for path in [
+            "//evil.example/s/deck.pptx",
+            r"\\evil.example\s\deck.pptx",
+            r"\\evil.example@80\s\deck.pptx",
+            r"\\fs.example@SSL\proj\deck.pptx",
+        ] {
+            assert_eq!(super::local_file_path(path, Vec::new), refused, "{path}");
+            assert_eq!(
+                super::local_file_path(path, || vec!["//fs.example/proj".into()]),
+                refused,
+                "{path}"
+            );
+        }
+        let here = std::env::temp_dir();
+        assert!(super::local_file_path(here.to_str().unwrap(), || unreachable!()).is_ok());
+    }
+
     #[test]
     fn a_dropped_entry_is_reported_only_when_it_is_there_and_opens() {
-        let dir = std::env::temp_dir().join(format!("chimaera-dropped-{}", std::process::id()));
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-dropped-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(dir.join("raw data")).unwrap();
         let file = dir.join("meeting notes.txt");
         std::fs::write(&file, b"hello drop\n").unwrap();
 
         let got = dropped_path(file.clone()).expect("a readable file is reported");
-        assert_eq!(got.path, file.to_str().unwrap());
+        assert_eq!(got.path, chimaera_core::paths::wire_path(&file));
+        // The wire form on Windows: forward slashes, an upper-case drive.
+        #[cfg(windows)]
+        {
+            assert!(!got.path.contains('\\'), "{}", got.path);
+            assert!(got.path.as_bytes()[0].is_ascii_uppercase(), "{}", got.path);
+            assert!(got.path.ends_with("/meeting notes.txt"), "{}", got.path);
+        }
         assert_eq!(got.name, "meeting notes.txt");
         assert_eq!((got.size, got.dir), (11, false));
 
@@ -1807,7 +2152,6 @@ mod tests {
                 assert!(dropped_path(file.clone()).is_none());
             }
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

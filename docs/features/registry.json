@@ -239,10 +239,19 @@
       "paths": [
         "crates/chimaera-server/src/launcher.rs",
         "crates/chimaera-server/src/shell_env.rs",
+        "crates/chimaera-server/src/git_bash.rs",
         "crates/chimaera-server/src/runtimes.rs",
+        "crates/chimaera-server/src/runtimes/**",
+        "crates/chimaera-server/shim/**",
+        "crates/chimaera-server/build.rs",
+        "crates/chimaera-server/src/runtime_retention.rs",
+        "crates/chimaera-server/src/agent_updates.rs",
+        "crates/chimaera-server/src/spawn.rs",
         "crates/chimaera-server/src/doc_check.rs",
         "crates/chimaera-server/src/agent_docs.rs",
         "crates/chimaera-server/src/agents.rs",
+        "crates/chimaera-server/src/agent_hook.rs",
+        "crates/chimaera-server/src/agent_hook/**",
         "crates/chimaera-server/src/agent_setup.rs",
         "crates/chimaera-server/src/recents.rs",
         "web-ui/src/lib/workspace/Launcher.svelte",
@@ -254,7 +263,12 @@
         "web-ui/src/lib/chat/NewThreadPopover.svelte",
         "web-ui/src/lib/chat/ThreadOptions.svelte",
         "web-ui/src/lib/chat/threadOptions.ts",
-        "web-ui/src/lib/shared/SessionGlyph.svelte"
+        "web-ui/src/lib/workspace/catalogFocus.ts",
+        "web-ui/src/lib/workspace/agentSandbox.ts",
+        "web-ui/src/lib/workspace/SandboxSetupConfirm.svelte",
+        "crates/chimaera-server/src/agent_probe/sandbox.rs",
+        "web-ui/src/lib/shared/SessionGlyph.svelte",
+        "crates/chimaera-agent/src/cursor_launcher.rs"
       ],
       "maps": [
         "crates/chimaera-server/AGENTS.md",
@@ -281,6 +295,7 @@
         "crates/chimaera-server/src/tests/agent_browser.rs",
         "crates/chimaera-app/src/shell/native_view/drive.rs",
         "crates/chimaera-app/src/shell/native_view/mac/agent.rs",
+        "crates/chimaera-app/src/shell/native_view/win/agent.rs",
         "crates/chimaera-core/src/pane_agent.js",
         "web-ui/src/lib/browser/agentBrowser.ts",
         "web-ui/src/lib/browser/agentBrowserRuntime.ts",
@@ -468,6 +483,7 @@
         "web-ui/src/lib/net/uploads.ts",
         "web-ui/src/lib/net/chunkedUpload.ts",
         "web-ui/src/lib/net/localDrop.ts",
+        "crates/chimaera-app/src/shell/webview_drop.rs",
         "web-ui/src/lib/chat/images.ts",
         "web-ui/src/lib/shared/reference.ts",
         "web-ui/src/lib/shared/fileHandle.ts",
@@ -477,16 +493,19 @@
         "crates/chimaera-server/AGENTS.md",
         "web-ui/src/lib/chat/AGENTS.md",
         "web-ui/src/lib/net/AGENTS.md",
-        "web-ui/src/lib/shared/AGENTS.md"
+        "web-ui/src/lib/shared/AGENTS.md",
+        "crates/chimaera-app/AGENTS.md"
       ],
       "rules": [
         ".claude/rules/daemon.md",
-        ".claude/rules/web-ui.md"
+        ".claude/rules/web-ui.md",
+        ".claude/rules/native-app.md"
       ],
       "checks": [
         "cargo test -p chimaera-server",
         "npm --prefix web-ui run check",
-        "npm --prefix web-ui run test"
+        "npm --prefix web-ui run test",
+        "just app-check"
       ]
     },
     {
@@ -495,11 +514,15 @@
       "page": "docs/features/environment.md",
       "paths": [
         "crates/chimaera-server/src/environment.rs",
+        "crates/chimaera-server/src/environment/powershell.rs",
+        "crates/chimaera-server/src/environment/registry.rs",
+        "crates/chimaera-core/src/win.rs",
         "web-ui/src/lib/settings/EnvironmentSettings.svelte",
         "web-ui/src/lib/settings/environment.ts"
       ],
       "maps": [
         "crates/chimaera-server/AGENTS.md",
+        "crates/chimaera-core/AGENTS.md",
         "web-ui/src/lib/settings/AGENTS.md"
       ],
       "rules": [
@@ -571,10 +594,12 @@
       "paths": [
         "crates/chimaera-server/src/ledger.rs",
         "crates/chimaera-server/src/lifecycle.rs",
+        "crates/chimaera-server/src/session_end.rs",
         "crates/chimaera-server/src/persist.rs",
         "crates/chimaera-server/src/update.rs",
         "crates/chimaera-server/src/api/shutdown.rs",
-        "crates/chimaera/src/kill.rs"
+        "crates/chimaera/src/kill.rs",
+        "crates/chimaera-server/src/chat/sleep.rs"
       ],
       "maps": [
         "crates/chimaera-server/AGENTS.md",
@@ -652,7 +677,21 @@
         "scripts/build-macos-release.sh",
         "scripts/build-macos-release.test.mjs",
         "scripts/notarize-macos-dmg.sh",
+        "scripts/windows-release-signing.mjs",
+        "scripts/windows-release-signing.test.mjs",
         "crates/chimaera-app/src/**",
+        "crates/chimaera-core/src/win.rs",
+        "crates/chimaera-core/src/proc/tray.rs",
+        "crates/chimaera-app/scripts/gen-windows-assets.mjs",
+        "crates/chimaera-app/tauri.windows.conf.json",
+        "crates/chimaera-app/installer/**",
+        "crates/chimaera-app/scripts/nsis-upstream.mjs",
+        "crates/chimaera-app/icons/windows/**",
+        "crates/chimaera-app/windows-app-manifest.xml",
+        "web-ui/src/lib/layout/windowChrome.ts",
+        "web-ui/src/lib/layout/appMenu.ts",
+        "web-ui/src/lib/layout/AppMenu.svelte",
+        "web-ui/src/lib/layout/WindowTitleBar.svelte",
         "web-ui/src/lib/net/native.ts",
         "web-ui/src/lib/workspace/UpdateToast.svelte",
         "web-ui/src/lib/workspace/HomeScreen.svelte",
@@ -661,10 +700,17 @@
         "web-ui/src/lib/shared/project.ts",
         ".github/ISSUE_TEMPLATE/bug_report.yml",
         "web-ui/src/lib/workspace/WindowNameCard.svelte",
-        "web-ui/src/lib/workspace/update.svelte.ts"
+        "web-ui/src/lib/workspace/WslBetaNotice.svelte",
+        "web-ui/src/lib/workspace/update.svelte.ts",
+        "scripts/check-spawn-flags.mjs",
+        "scripts/check-spawn-flags.test.mjs",
+        "web-ui/src/lib/shared/codeField.ts",
+        "crates/chimaera-app/Info.plist",
+        ".claude/rules/windows.md"
       ],
       "maps": [
         "crates/chimaera-app/AGENTS.md",
+        "web-ui/src/lib/layout/AGENTS.md",
         "web-ui/src/lib/net/AGENTS.md",
         "web-ui/src/lib/workspace/AGENTS.md"
       ],
@@ -676,6 +722,7 @@
         "just app-check",
         "just app-build-signed",
         "node --test scripts/build-macos-release.test.mjs",
+        "node --test scripts/windows-release-signing.test.mjs",
         "npm --prefix web-ui run check",
         "npm --prefix web-ui run test"
       ]
@@ -688,6 +735,7 @@
         "crates/chimaera-server/src/notices.rs",
         "crates/chimaera-app/src/shell/notices.rs",
         "crates/chimaera-app/src/notify.rs",
+        "crates/chimaera-app/src/notify/**",
         "web-ui/src/lib/workspace/notices.ts",
         "web-ui/src/lib/settings/NotificationStatus.svelte",
         "web-ui/public/sounds/*.wav",
@@ -735,7 +783,8 @@
         "plugins/test-api-0.5/**",
         "plugins/test-privileged/**",
         "crates/chimaera-server/src/tests/plugin_packs.rs",
-        "crates/chimaera-server/src/tests/plugin_jobs.rs"
+        "crates/chimaera-server/src/tests/plugin_jobs.rs",
+        "crates/chimaera-server/src/confined.rs"
       ],
       "maps": [
         "crates/chimaera-server/AGENTS.md",
@@ -805,6 +854,8 @@
       "name": "Remote connect (SSH orchestration)",
       "page": "docs/features/remote-connect.md",
       "paths": [
+        "crates/chimaera-server/src/assets.rs",
+        "web-ui/vite.config.ts",
         "crates/chimaera-remote/src/**",
         "crates/chimaera/src/connect.rs",
         "crates/chimaera-app/src/shell/connect.rs",
@@ -816,6 +867,7 @@
         "crates/chimaera-app/AGENTS.md",
         "crates/chimaera/AGENTS.md",
         "crates/chimaera-remote/AGENTS.md",
+        "crates/chimaera-server/AGENTS.md",
         "web-ui/src/lib/workspace/AGENTS.md"
       ],
       "rules": [
@@ -827,6 +879,7 @@
         "just app-check",
         "cargo test -p chimaera",
         "cargo test -p chimaera-remote",
+        "cargo test -p chimaera-server tests::router",
         "npm --prefix web-ui run check",
         "npm --prefix web-ui run test"
       ]
@@ -891,7 +944,11 @@
         "web-ui/src/lib/terminal/**",
         "crates/chimaera-server/src/exec.rs",
         "crates/chimaera-server/src/api/exec.rs",
-        "web-ui/src/lib/net/reconnect.ts"
+        "crates/chimaera-server/src/terminal_shell.rs",
+        "web-ui/src/lib/settings/TerminalShellPicker.svelte",
+        "web-ui/src/lib/settings/terminalShells.ts",
+        "web-ui/src/lib/net/reconnect.ts",
+        "crates/chimaera-core/src/proc/suspended.rs"
       ],
       "maps": [
         "crates/chimaera-server/AGENTS.md",

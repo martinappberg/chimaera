@@ -449,18 +449,9 @@ async fn auth(State(host): State<Arc<Host>>, req: Request, next: Next) -> Respon
 /// listener is routable on a shared node, and a byte-by-byte early exit
 /// would time out the token a prefix at a time.
 fn bearer_matches(header: &[u8], token: &str) -> bool {
-    let Some(given) = header.strip_prefix(b"Bearer ") else {
-        return false;
-    };
-    let want = token.as_bytes();
-    if given.len() != want.len() {
-        return false;
-    }
-    given
-        .iter()
-        .zip(want)
-        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-        == 0
+    header
+        .strip_prefix(b"Bearer ")
+        .is_some_and(|given| chimaera_core::tokens_equal(given, token.as_bytes()))
 }
 
 async fn health(State(host): State<Arc<Host>>) -> Json<serde_json::Value> {
@@ -773,7 +764,7 @@ async fn spawn_workspace(
         opts.open(&log_path).await.context("opening serve.log")?
     };
     let log = Arc::new(tokio::sync::Mutex::new(LogSink::new(log)));
-    let mut cmd = tokio::process::Command::new(&host.exe);
+    let mut cmd = tokio::process::Command::from(chimaera_core::proc::command(&host.exe));
     cmd.arg("serve")
         .arg("--bind-routable")
         .env(ENV_DATA_DIR, ws_dir.join("data"))
@@ -1135,6 +1126,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
     fn scratch(label: &str) -> PathBuf {
         let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-job-{label}-{}",
@@ -1250,6 +1242,7 @@ mod tests {
 
     /// End to end with stand-in tools: a reused id that the queue shows
     /// under another name is never scancelled; the real one is, once.
+    #[cfg(unix)] // the stand-in tools are /bin/sh scripts
     #[tokio::test]
     async fn stop_replaced_cancels_only_the_job_it_continues() {
         let dir = scratch("replace");

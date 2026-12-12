@@ -34,6 +34,7 @@
   import { openSettingsAt } from "../settings/jump";
   import KaiEmpty from "./KaiEmpty.svelte";
   import { keyHint, keyHintSuffix } from "../shared/keybindings";
+  import { TITLE_BAR_HEIGHT, windowsShell } from "../layout/windowChrome";
   import { activeSelection, takeHandedRange } from "../shared/reference";
   import { getAgentDefault } from "../workspace/launcher";
   import { putMastermind, type Session } from "../workspace/sessions";
@@ -72,6 +73,10 @@
   const DRAG_SLOP = 4;
   /** A card dropped this close to its home goes home. */
   const SNAP_HOME = 56;
+  /** The highest the card goes. In the Windows app the title row is the
+   *  window caption, and its minimize / maximize / close are a native window
+   *  over the page: a card under them would lose its own buttons to them. */
+  const TOP_EDGE = windowsShell ? TITLE_BAR_HEIGHT : 0;
 
   /** The remembered pick, else the launcher's default, each only if this
    *  host has it; else whichever of the two it does have. */
@@ -699,7 +704,7 @@
     const box = root.getBoundingClientRect();
     dragAt = {
       left: Math.min(Math.max(4, e.clientX - drag.dx), window.innerWidth - box.width - 4),
-      top: Math.min(Math.max(4, e.clientY - drag.dy), window.innerHeight - box.height - 4),
+      top: Math.min(Math.max(TOP_EDGE + 4, e.clientY - drag.dy), window.innerHeight - box.height - 4),
     };
     docking = chatId !== null && e.clientX >= window.innerWidth - DOCK_EDGE;
   }
@@ -756,7 +761,7 @@
     const left = box.left - shift.x;
     const top = box.top - shift.y;
     const x = Math.max(8 - left, Math.min(0, window.innerWidth - 8 - (left + box.width)));
-    const y = Math.max(8 - top, Math.min(0, window.innerHeight - 8 - (top + box.height)));
+    const y = Math.max(TOP_EDGE + 8 - top, Math.min(0, window.innerHeight - 8 - (top + box.height)));
     if (x !== shift.x || y !== shift.y) shift = { x, y };
   }
   $effect(() => {

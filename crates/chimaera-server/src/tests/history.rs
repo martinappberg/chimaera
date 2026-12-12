@@ -259,6 +259,7 @@ async fn a_resurrected_chat_opens_a_restart_record() {
             rows: 40,
             theme: "dark".to_string(),
             created_at: 0,
+            shell: None,
             agent: Some(ledger::LedgerAgent {
                 kind: agents::AgentKind::Claude,
                 resume: None,
@@ -268,6 +269,7 @@ async fn a_resurrected_chat_opens_a_restart_record() {
                 model: None,
                 carryover: None,
                 lineage: Default::default(),
+                asleep: false,
             }),
         }],
         links: std::collections::HashMap::new(),

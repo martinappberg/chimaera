@@ -116,8 +116,7 @@ async fn root_serves_html_without_auth() {
     assert!(!html.contains("__CHIMAERA_BUILD_ID__"));
 }
 
-#[tokio::test]
-async fn hashed_assets_are_immutable() {
+async fn first_startup_asset() -> String {
     let root = app(test_state())
         .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
         .await
@@ -129,10 +128,14 @@ async fn hashed_assets_are_immutable() {
         .find('"')
         .map(|offset| start + offset)
         .expect("asset URL ends at an attribute quote");
-    let asset = &html[start..end];
+    html[start..end].to_owned()
+}
 
+#[tokio::test]
+async fn hashed_assets_are_immutable() {
+    let asset = first_startup_asset().await;
     let res = app(test_state())
-        .oneshot(Request::builder().uri(asset).body(Body::empty()).unwrap())
+        .oneshot(Request::builder().uri(&asset).body(Body::empty()).unwrap())
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK, "missing built asset {asset}");
@@ -142,6 +145,41 @@ async fn hashed_assets_are_immutable() {
             .and_then(|v| v.to_str().ok()),
         Some("public, max-age=31536000, immutable")
     );
+}
+
+#[tokio::test]
+async fn startup_asset_gzip_matches_the_original_and_respects_opt_out() {
+    use std::io::Read;
+
+    let asset = first_startup_asset().await;
+    let router = app(test_state());
+    let fetch = |encoding| {
+        router.clone().oneshot(
+            Request::builder()
+                .uri(&asset)
+                .header(header::ACCEPT_ENCODING, encoding)
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    let plain = fetch("br, gzip;q=0").await.unwrap();
+    let zipped = fetch("gzip, deflate, br").await.unwrap();
+    assert!(!plain.headers().contains_key(header::CONTENT_ENCODING));
+    assert_eq!(zipped.headers()[header::CONTENT_ENCODING], "gzip");
+    for response in [&plain, &zipped] {
+        assert_eq!(response.headers()[header::VARY], "Accept-Encoding");
+    }
+    for key in [header::CONTENT_TYPE, header::CACHE_CONTROL] {
+        assert_eq!(plain.headers()[&key], zipped.headers()[&key]);
+    }
+    let original = plain.into_body().collect().await.unwrap().to_bytes();
+    let compressed = zipped.into_body().collect().await.unwrap().to_bytes();
+    assert!(compressed.len() < original.len());
+    let mut decoded = Vec::new();
+    flate2::read::GzDecoder::new(&compressed[..])
+        .read_to_end(&mut decoded)
+        .unwrap();
+    assert!(decoded == original);
 }
 
 #[tokio::test]

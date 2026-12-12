@@ -1224,7 +1224,7 @@ impl<W: Write> Write for HashingWriter<W> {
 #[cfg(target_os = "macos")]
 fn open_in_app(path: &Path) -> Result<String, String> {
     let open = |args: &[&str]| {
-        std::process::Command::new("/usr/bin/open")
+        chimaera_core::proc::command("/usr/bin/open")
             .args(args)
             .arg("--")
             .arg(path)
@@ -1591,8 +1591,9 @@ pub(super) async fn office_open(
     super::require_target(&app, webview.label(), alias.as_deref())?;
     let Some(alias) = alias else {
         check_deck(&path, false)?;
+        let roots = super::commands::local_workspace_roots(&app);
         let app_name = tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
-            let local = super::commands::local_file_path(&path)?;
+            let local = super::commands::local_file_path(&path, roots)?;
             open_in_app(&local)
         })
         .await
@@ -1909,7 +1910,7 @@ mod tests {
 
     #[test]
     fn trips_round_trip_through_their_file_and_stay_capped() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-office-test-{}",
             &chimaera_core::generate_token()[..12]
         ));

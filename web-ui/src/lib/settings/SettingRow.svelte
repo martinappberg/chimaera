@@ -13,6 +13,7 @@
   import { activeTheme, getSetting, isModified, resetSetting, setSetting } from "./store.svelte";
   import Segmented from "../shared/Segmented.svelte";
   import Switch from "../shared/Switch.svelte";
+  import TerminalShellPicker from "./TerminalShellPicker.svelte";
 
   interface Props {
     def: SettingDef;
@@ -310,6 +311,8 @@
           }}
         />
       </div>
+    {:else if def.control === "terminal-shell"}
+      <TerminalShellPicker value={value as string} title={def.title} onChange={(v) => set(v)} />
     {:else if def.type === "string-list"}
       <div class="chips" role="group" aria-label={def.title}>
         {#each value as string[] as chip (chip)}

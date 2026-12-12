@@ -28,7 +28,7 @@ Wire: `/api/v1/uploads` (begin, `PUT` a piece, `GET`
 the offset, `finish`, `DELETE`); the one-request `POST /api/v1/sessions/{id}/upload?name=` and
 `POST /api/v1/fs/upload` stay for scripts. Reuses `web-ui/src/lib/shared/reference.ts`
 (`composeAgentPathReference`/`composeShellPathReference`) — the same path-composition as terminal
-selection references (see [terminals.md](terminals.md)).
+selection references (see [terminals.md](terminals.md)): a path dropped on a terminal is quoted for the shell the terminal row says it runs, and a path cmd.exe cannot quote is refused with a flash rather than typed. A Mac or Linux terminal whose shell the row does not name (tcsh, nu) still gets POSIX single quotes. Uploads check the room on the target's volume with `fs::free_bytes`.
 
 ## Move and copy between folders
 
@@ -77,9 +77,11 @@ selection references (see [terminals.md](terminals.md)).
   own completion writes for a spaced path); every agent mention the app composes (drops, uploads,
   selection references, paste provenance, the composer's `@` picks) goes through one writer,
   `reference.ts` `agentMention`, and the chat's link parser reads the quoted form back as one link
-  (`extractFileRefs`). Shells get such a path single-quoted. Relativity is
-  per-target: workspace-relative for agents, live-cwd-relative for shells, absolute fallback
-  outside either root — identical to file references. Each dir drag mints a fresh Finder id, so
+  (`extractFileRefs`). Shells get such a path single-quoted; a PowerShell session on a Windows host
+  gets it in native form, with the typographic quotes PowerShell also reads as `'` (U+2018–U+201B)
+  doubled like `'`. Relativity is per-target: workspace-relative for agents, live-cwd-relative for
+  shells (case-insensitive under a Windows drive or UNC root), absolute fallback outside either
+  root — identical to file references. Each dir drag mints a fresh Finder id, so
   dropping the same folder onto a zone twice opens two Finder tabs (files dedupe by path); a
   reference drop opens nothing. Pure client — no wire change.
 
@@ -170,10 +172,11 @@ selection references (see [terminals.md](terminals.md)).
   **"@ reference in ⟨session⟩"**. A picture dropped on a chat still attaches its pixels. A remote
   window, a browser, a paste of image bytes, and a drop whose path the shell cannot name (a file
   promised by another app) upload as before. A web view never tells the page where a dropped file
-  lives, so the page asks the shell (`dropped_paths`: the system drag pasteboard, macOS only) and
-  pairs each answer with its dropped `File` by name, kind and size (`net/localDrop.ts`
-  `pairDroppedPaths`, `routeDrop`); an entry it cannot pair is ignored. Linux has no such
-  report, so there a local drop uploads and the wash says so
+  lives, so the page asks the shell (`dropped_paths`: the system drag pasteboard on macOS; on
+  Windows the paths of the dropped files themselves, which the page hands the shell through
+  WebView2) and pairs each answer with its dropped `File` by name, kind and size
+  (`net/localDrop.ts` `pairDroppedPaths`, `routeDrop`); an entry it cannot pair is ignored. Linux
+  has no such report, so there a local drop uploads and the wash says so
   (`native.ts::referencesLocalDrops`). A drop on a
   file-manager folder is still a copy into that folder.
 - **In a chat, a dropped file reads as its name, where you referenced it.** The composer shows the
@@ -241,7 +244,12 @@ selection references (see [terminals.md](terminals.md)).
   mention names the whole file for claude (TUI and chat), codex, and the UI's own link parser.
   Non-ASCII letters stay (a name that still ends in one is typed in claude's quoted form); a
   leading `-` goes, and a stem of nothing but separators becomes `upload` (`???.png` →
-  `upload.png`, never a dotfile). The cases live in one fixture both sides test
+  `upload.png`, never a dotfile), and a Windows device name gets `upload-` in front (`con.png` →
+  `upload-con.png`, `nul.txt`, `com1.log`: on Windows 10 such a file is the device, so its bytes
+  would go there). The device is named by what stands before the first dot, spaces at its end
+  dropped (`con .md`, `nul.tar.gz`), with `COM0`–`COM9`, `LPT0`–`LPT9` and their superscript
+  digits, `CONIN$` and `CONOUT$` (`upload::windows_device_stem`; the web UI's twin is
+  `shared/fsNames.ts` `windowsDeviceStem`). The cases live in one fixture both sides test
   (`web-ui/src/lib/net/uploadNames.fixture.json`: the Rust test pins the rename, the Vitest suite
   reads each result back through `extractFileRefs` and a pinned copy of claude's extractor). A
   taken name dedupes with a short random prefix instead of clobbering. Uploads land
@@ -251,7 +259,9 @@ selection references (see [terminals.md](terminals.md)).
   exhausted collision retries fail instead of falling back to a known name. Bearer-authed like every REST route; an unknown
   session id `404`s and never mints a directory. A drop caps at **8 files**; **folders** dropped
   from the OS are rejected with a toast (recursive upload is a follow-up). User-chosen Finder/tree
-  uploads are distinct: they land outside daemon-owned state, keep the user's name **verbatim**,
+  uploads are distinct: they land outside daemon-owned state, keep the user's name **verbatim**
+  (on a Windows host a name Windows can't hold is refused with the reason: `\ : * ? " < > |`, a
+  trailing dot or space, a device name like `aux.txt`; `upload::folder_name_error`),
   stay constant-memory and atomic, and accept up to **64 GB per file** (refused up front when the
   destination filesystem reports less free space than the file needs). Reading the dropped `Blob`
   piece by piece in the page is deliberately the common transport rather than `rsync`: it works
@@ -285,8 +295,22 @@ selection references (see [terminals.md](terminals.md)).
   would carry is meaningless on a *remote* host, whereas the upload path streams the bytes to the
   owning daemon regardless. One addition for local windows: `shell/commands.rs::dropped_paths`
   (local-only, `require_local`) reads the file URLs of AppKit's drag pasteboard, which keeps the
-  last drag's contents after the drop, so the page can reference a dropped file in place. It
-  reports each entry's path, name, size and kind, at most 32, and nothing off macOS. An entry
+  last drag's contents after the drop, so the page can reference a dropped file in place. On
+  Windows the page, at the drop, posts the dropped `File`s with a fresh id
+  (`chrome.webview.postMessageWithAdditionalObjects`, `native.ts::postDroppedFiles`), each reaching
+  the shell as an `ICoreWebView2File` with its path (`shell/webview_drop.rs`), and then asks
+  `dropped_paths` with that id; the post and the question travel apart, so the command waits up to
+  1 s for the post. When the runtime refuses the batch (an entry it cannot hand over), the page
+  posts one file at a time and skips each refused one, which then uploads alone. The shell takes
+  a post only from the window's own daemon page (its `Source` must be the exact origin of the
+  window's IPC grant) and passes over any message carrying no object before reading its text, so
+  tauri's IPC messages cost it one count. Each window holds one pending drop: a second drop on the
+  same window within the first one's wait replaces it, and the first falls back to upload after
+  1 s. Wry's drag-drop handler, the other way to a drop's `CF_HDROP`, is not used: on
+  Windows it disables WebView2's external drop and replaces the page's drop target, so the page
+  would get no drop at all. On Linux the same handler (tauri's, the only one it exposes) consumes
+  the GTK drop as well, so Linux reports nothing and uploads. `dropped_paths` reports each entry's
+  path (in the daemon's wire form, `C:/Users/me/x.pdf`, so the page compares it with the daemon's own paths), name, size and kind, at most 32. An entry
   the app cannot open is not reported (a file in Downloads, Desktop or Documents before macOS
   was told the app may read that folder: the open is what makes macOS ask), so it uploads
   instead of becoming a reference the agent cannot read.
@@ -313,6 +337,11 @@ _Captured 2026-07-11 (from the maintainer, confirming a draft read from code + t
     workbench that lives *on* the host. Firm.
   - A local-window OS-drop **always streams** through the upload — it never bypasses to insert a raw
     native path — for uniformity and remote-correctness.
+    - _**Pending note** (added 2026-12-05 by an agent, not the maintainer's words): a window whose
+      daemon runs on the same computer now references a dropped file in place (macOS and Windows;
+      Linux, remote windows and browsers still stream), which supersedes the sentence above for
+      those windows. The maintainer's why for that change has not been captured yet — run
+      **capture-feature-intent** for this entry._
   - **Chat image drops keep dual-writing** — the pixels go to the model *now*, and the uploaded
     host-side path stays as the durable artifact the agent can re-read later. Keep both.
   - The **caps** (32 MB/file · 256 MB/session · 8 files/drop) are **provisional** guardrails for

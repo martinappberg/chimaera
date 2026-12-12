@@ -4,7 +4,6 @@
 //! byte-for-byte guarantees are unit-tested in `fs/zip_splice.rs`.
 
 use std::io::{Cursor, Read, Write};
-use std::os::unix::fs::MetadataExt;
 
 use super::support::*;
 use crate::fs::sha256_hex;
@@ -380,12 +379,17 @@ async fn fs_file_stream_writes_chains_and_conflicts() {
         header_str(&headers, "x-content-hash"),
         sha256_hex(b"second")
     );
-    let ino = std::fs::metadata(&path).unwrap().ino();
+    #[cfg(unix)]
+    let ino = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&path).unwrap());
 
     // A lost reply's retry: the disk already holds the body.
     let (status, _, _) = put(&state, &stream_uri(&path, &expect), b"second".to_vec()).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    assert_eq!(std::fs::metadata(&path).unwrap().ino(), ino);
+    #[cfg(unix)]
+    assert_eq!(
+        std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&path).unwrap()),
+        ino
+    );
 
     let (status, headers, body) = put(&state, &stream_uri(&path, &expect), b"third".to_vec()).await;
     assert_eq!(status, StatusCode::CONFLICT);
@@ -411,6 +415,8 @@ async fn fs_file_stream_writes_chains_and_conflicts() {
 /// name sees the save.
 #[tokio::test]
 async fn big_writes_rewrite_hard_links_in_place() {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
     let state = test_state();
     let root = test_dir("big-hardlink");
     let path = root.join("deck.pptx");
@@ -418,6 +424,7 @@ async fn big_writes_rewrite_hard_links_in_place() {
     let original = deck();
     std::fs::write(&path, &original).unwrap();
     std::fs::hard_link(&path, &other).unwrap();
+    #[cfg(unix)]
     let ino = std::fs::metadata(&path).unwrap().ino();
 
     let expect = format!("&expect_hash={}", sha256_hex(&original));
@@ -439,8 +446,9 @@ async fn big_writes_rewrite_hard_links_in_place() {
     let (status, _, _) = put(&state, &stream_uri(&path, &expect), b"short".to_vec()).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert_eq!(std::fs::read(&other).unwrap(), b"short");
-    let meta = std::fs::metadata(&path).unwrap();
-    assert_eq!((meta.ino(), meta.nlink()), (ino, 2));
+    assert!(crate::fs::file_hard_linked(&std::fs::File::open(&path).unwrap()).unwrap());
+    #[cfg(unix)]
+    assert_eq!(std::fs::metadata(&path).unwrap().ino(), ino);
     assert!(strays(&root, &["deck.pptx", "alias.pptx"]).is_empty());
 }
 

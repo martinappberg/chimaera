@@ -1,0 +1,24 @@
+# The daemon and the app have no console on Windows: a console program they
+# start without CREATE_NO_WINDOW opens a window on the user's desktop. Every
+# spawn goes through chimaera_core::proc::command, which sets it (and nothing
+# on Unix). A site that needs its own flags still starts there and sets flags
+# that hold CREATE_NO_WINDOW (proc::TREE_CREATION_FLAGS,
+# proc::DETACHED_CREATION_FLAGS).
+#
+# Paths: std's canonicalize answers a `\\?\` verbatim path on Windows, which
+# never compares equal to one git, a shell or the user wrote, so every
+# canonicalize goes through chimaera_core::paths::canonicalize. The home
+# folder is chimaera_core::paths::home_dir everywhere (on Windows the profile
+# folder, never `HOME`), so a `~` means one folder throughout.
+#
+# Test modules allow this lint with a reason. Clippy reads this file for every
+# crate below it, the app workspace and plugins/ included.
+disallowed-methods = [
+    { path = "std::process::Command::new", reason = "use chimaera_core::proc::command: it hides the child's console on Windows" },
+    { path = "tokio::process::Command::new", reason = "use tokio::process::Command::from(chimaera_core::proc::command(..)): it hides the child's console on Windows" },
+    { path = "std::fs::canonicalize", reason = "use chimaera_core::paths::canonicalize: no `\\\\?\\` prefix on Windows, so it compares with paths written elsewhere" },
+    { path = "std::path::Path::canonicalize", reason = "use chimaera_core::paths::canonicalize: no `\\\\?\\` prefix on Windows, so it compares with paths written elsewhere" },
+    { path = "tokio::fs::canonicalize", reason = "use chimaera_core::paths::canonicalize in spawn_blocking: no `\\\\?\\` prefix on Windows" },
+    { path = "std::env::home_dir", reason = "use chimaera_core::paths::home_dir: one home folder for the whole daemon" },
+    { path = "dirs::home_dir", reason = "use chimaera_core::paths::home_dir: one home folder for the whole daemon" },
+]

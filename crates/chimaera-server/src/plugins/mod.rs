@@ -1946,9 +1946,14 @@ pub(crate) mod test_catalog {
     /// `plugins/dist-test/<dir>` on disk: what a test installs by path (the
     /// first-party releases the build script downloads there, the fixture).
     pub(crate) fn dist_test_dir(dir: &str) -> PathBuf {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../plugins/dist-test")
-            .join(dir);
+        // A cross-compiled Windows test binary carries the build host's
+        // drive-less manifest dir; installs take only absolute paths.
+        let path = std::path::absolute(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../plugins/dist-test")
+                .join(dir),
+        )
+        .unwrap();
         assert!(
             path.join("plugin.wasm").is_file(),
             "{} — run scripts/build-plugins.sh",
@@ -2111,7 +2116,7 @@ pub(crate) fn manifest_json(state: &AppState, m: &Manifest) -> Value {
     v["verified"] = json!(o.verified);
     v["sha256_wasm"] = json!(&*m.wasm.sha256);
     if let Some(path) = &o.path {
-        v["path"] = json!(path);
+        v["path"] = json!(chimaera_core::paths::wire_path(path));
     }
     if let Some(repo) = &o.release {
         v["repo"] = json!(repo);
@@ -2122,7 +2127,7 @@ pub(crate) fn manifest_json(state: &AppState, m: &Manifest) -> Value {
         }
     }
     if let Some(dir) = &o.local_path {
-        v["local_path"] = json!(dir);
+        v["local_path"] = json!(chimaera_core::paths::wire_path(dir));
     }
     if let Some(previous) = &o.previous {
         v["previous"] = json!(previous);
@@ -2324,7 +2329,7 @@ pub(crate) async fn workspace_plugins(
     Json(json!({
         "schema": 1,
         "workspace_id": id,
-        "root": workspace.root,
+        "root": chimaera_core::paths::wire_path(&workspace.root),
         "plugins": plugins,
         "policy": trust::policy(&state).json(),
     }))
@@ -2530,7 +2535,8 @@ pub(crate) fn bad_request(msg: impl Into<String>) -> Response {
 /// `update`, update the installed copy), with the AGENT's own plugin manager
 /// (chimaera never reimplements `claude plugin` / `codex plugin`). With
 /// `background` (claude and codex), the same script runs as a bounded job
-/// (`agent_install`) and the answer is `{job}`; otherwise in a visible
+/// (`agent_install`) and the answer is `{job}` (always on Windows, where the
+/// job runs the agent's commands itself); otherwise in a visible
 /// terminal the user watches, `{session_id}`: the session is theirs to read
 /// and close; the probe cache is invalidated when the command finishes, even
 /// while its terminal waits for the user to dismiss the result.
@@ -2587,7 +2593,11 @@ pub(crate) async fn install_requirement(
     if !cli_safe(&req.id) || !cli_safe(&req.marketplace) {
         return bad_request("manifest requirement is not CLI-safe");
     }
-    if body.background {
+    // The terminal path runs `install-agent.sh` under bash. A Windows host
+    // has no POSIX shell to run it, so every install there is the background
+    // job, which runs the agent's own commands itself.
+    let background = body.background || cfg!(windows);
+    if background {
         // A held plugin's manifest is not acted on: the same rule as its
         // tools (`still_current`).
         if m.origin.fault.is_some() || trust::hold(&state, &m).is_some() {
@@ -2681,6 +2691,7 @@ pub(crate) async fn install_requirement(
     };
     let mut env = crate::api::session_env(&state, &session_id, "dark", prelude.as_deref());
     crate::shell_env::overlay(&mut env).await;
+    crate::environment::overlay_prelude(prelude.as_deref(), &workspace.root, &mut env).await;
     let env_remove = crate::api::spawn_env_remove(&env);
     // The agent's plugin manager runs a bare `git`; the Git binary path
     // setting's goes first on its PATH, after the login shell and the
@@ -2689,6 +2700,31 @@ pub(crate) async fn install_requirement(
         .await
         .map(|dir| dir.to_string_lossy().into_owned())
         .unwrap_or_default();
+    if cfg!(windows) {
+        // No script to put it there: first on the PATH the job's commands
+        // get. A `;` would split it into two PATH entries.
+        if let Some((_, path)) = env
+            .iter_mut()
+            .find(|(name, _)| name.eq_ignore_ascii_case("PATH"))
+            .filter(|_| !git_dir.is_empty() && !git_dir.contains(';'))
+        {
+            *path = format!("{git_dir};{path}");
+        }
+    }
+    let steps = agent_install::Steps {
+        plugin_name: m.name.clone(),
+        // Values are arguments of the agent's own executable: nothing is
+        // parsed by a shell (an npm `.cmd` shim is replaced by its program).
+        agent: crate::launcher::wrap_login_shell(
+            &crate::launcher::login_shell(),
+            vec![bin.to_string_lossy().into_owned()],
+        ),
+        marketplace: req.marketplace.clone(),
+        install_verb: install_verb.to_string(),
+        refresh_verb: refresh_verb.to_string(),
+        market: market.to_string(),
+        scope: scope.clone(),
+    };
     // Login-shell wrap, like every agent spawn and the probes that found
     // this CLI: an npm-installed agent (`#!/usr/bin/env node`) needs the
     // user's PATH, which an app-launched daemon's own env lacks.
@@ -2715,9 +2751,14 @@ pub(crate) async fn install_requirement(
             scope,
         ],
     );
-    if body.background {
+    if background {
         // The same program, arguments and environment, without a PTY: its
         // stdin is not a terminal, so the script never waits for Enter.
+        let program = if cfg!(windows) {
+            agent_install::Program::Steps(steps)
+        } else {
+            agent_install::Program::Script(argv)
+        };
         return agent_install::start(
             state,
             agent_install::Start {
@@ -2727,7 +2768,7 @@ pub(crate) async fn install_requirement(
                 agent_plugin_id: req.id.clone(),
                 update: body.update,
                 cwd: workspace.root.clone(),
-                argv,
+                program,
                 env,
                 env_remove,
                 completion,

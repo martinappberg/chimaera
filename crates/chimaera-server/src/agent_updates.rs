@@ -48,7 +48,7 @@ pub(crate) async fn run_checker(state: Arc<AppState>) {
     tokio::time::sleep(INITIAL_DELAY).await;
     loop {
         if crate::lock(&state.settings).update_auto_check() {
-            check_all(&state).await;
+            check_releases(&state, false).await;
         }
         tokio::time::sleep(CHECK_INTERVAL).await;
     }
@@ -58,9 +58,51 @@ pub(crate) async fn run_checker(state: Arc<AppState>) {
 /// A failed probe keeps the previous entry (stale beats absent); any change
 /// wakes `/ws/events` subscribers so open surfaces can refetch.
 pub(crate) async fn check_all(state: &Arc<AppState>) {
+    check_releases(state, true).await;
+}
+
+fn is_recent(release: &AgentLatest, now: u64) -> bool {
+    now.checked_sub(release.checked_at)
+        .is_some_and(|age| age < CHECK_INTERVAL.as_secs())
+}
+
+/// Whether the periodic checker leaves `kind` alone this round: a launch
+/// already checked it successfully within the interval. A failed check
+/// (offline at that launch) is retried.
+fn checked_lately(cached: Option<&AgentLatest>, now: u64) -> bool {
+    cached.is_some_and(|release| release.error.is_none() && is_recent(release, now))
+}
+
+/// Whether a launch asks for `kind`'s release again rather than trust the
+/// `cached` one. A check older than the interval, or none, is asked. So is
+/// a recent one that says an update is available: the update is about to
+/// start, and a release up to six hours old may since have moved, which
+/// the install would only find out about after downloading it (Codex). An
+/// update is rare, so that is one extra request only then. A recent failed
+/// check is not asked again.
+fn launch_rechecks(cached: Option<&AgentLatest>, current: &str, now: u64) -> bool {
+    match cached.filter(|release| is_recent(release, now)) {
+        None => true,
+        Some(release) => {
+            release.error.is_none() && update_available(Some(current), &release.version)
+        }
+    }
+}
+
+/// A launch may already have checked one provider before the startup timer fired.
+async fn check_releases(state: &AppState, force: bool) {
+    let now = crate::update::unix_now();
+    let skip: Vec<AgentKind> = {
+        let cache = crate::lock(&state.agent_updates);
+        AgentKind::ALL
+            .into_iter()
+            .filter(|kind| checked_lately(cache.get(kind), now))
+            .collect()
+    };
     let results = futures::future::join_all(
         AgentKind::ALL
             .into_iter()
+            .filter(|kind| force || !skip.contains(kind))
             .map(|kind| async move { (kind, fetch_latest(kind).await) }),
     )
     .await;
@@ -77,6 +119,63 @@ pub(crate) async fn check_all(state: &Arc<AppState>) {
     if changed {
         state.changes.notify_waiters();
     }
+}
+
+/// Only successful launches enter here, after the process has leased its
+/// package. Never put a release request or installer on the launch path.
+pub(crate) fn after_launch(
+    state: &Arc<AppState>,
+    kind: AgentKind,
+    workspace_id: &str,
+    detection: &crate::launcher::AgentDetection,
+) {
+    if !detection.managed
+        || detection.explicit
+        || !AgentKind::ALL.contains(&kind)
+        || !crate::lock(&state.settings).auto_update_agents()
+    {
+        return;
+    }
+    let Some(current) = detection.version.as_deref().and_then(bare_version) else {
+        return;
+    };
+    if chimaera_core::parse_version(release_core(current)).is_none() {
+        return;
+    }
+    // Reserve synchronously so a burst of chats, even offline or over
+    // quota, cannot queue a download or a failed check per session.
+    {
+        let mut attempts = crate::lock(&state.agent_update_attempts);
+        if attempts
+            .get(&kind)
+            .is_some_and(|last| last.elapsed() < CHECK_INTERVAL)
+        {
+            return;
+        }
+        attempts.insert(kind, std::time::Instant::now());
+    }
+    let state = state.clone();
+    let workspace_id = workspace_id.to_owned();
+    let current = current.to_owned();
+    tokio::spawn(async move {
+        let cached = crate::lock(&state.agent_updates).get(&kind).cloned();
+        let release = if launch_rechecks(cached.as_ref(), &current, crate::update::unix_now()) {
+            let result = fetch_latest(kind).await;
+            let mut cache = crate::lock(&state.agent_updates);
+            let release = checked_result(cache.get(&kind), result, crate::update::unix_now());
+            cache.insert(kind, release.clone());
+            state.changes.notify_waiters();
+            release
+        } else {
+            match cached {
+                Some(release) => release,
+                None => return,
+            }
+        };
+        if release.error.is_none() && update_available(Some(&current), &release.version) {
+            crate::agent_setup::auto_update(state, kind, workspace_id, &release.version).await;
+        }
+    });
 }
 
 // Keep a known release after a failed re-check, but never represent that
@@ -166,7 +265,7 @@ async fn fetch_latest(kind: AgentKind) -> anyhow::Result<String> {
                 &[],
             )
             .await?;
-            parse_claude_latest(&body)
+            parse_plain_version(&body)
         }
         AgentKind::Codex => {
             let body = curl(
@@ -188,10 +287,11 @@ async fn fetch_latest(kind: AgentKind) -> anyhow::Result<String> {
             .await?;
             parse_agy_manifest(&body)
         }
-        // The official registry carries the same release as the standalone CLI.
+        // Compare against the standalone installer's stable channel, even
+        // when the npm dist-tag advances independently.
         AgentKind::Grok => {
-            let body = curl("https://registry.npmjs.org/@xai-official/grok/latest", &[]).await?;
-            parse_npm_latest(&body)
+            let body = curl("https://x.ai/cli/stable", &[]).await?;
+            parse_plain_version(&body)
         }
         // Cursor publishes no version endpoint; its official installer pins
         // the current release inside its download URL.
@@ -218,20 +318,43 @@ fn agy_platform() -> &'static str {
     }
 }
 
-/// The one `curl` invocation every phone-home shares: fail on HTTP errors,
-/// follow redirects (release assets live behind one), a wall clock and a
-/// size cap, chimaera's User-Agent.
-fn curl_command(
+/// Which addresses one fetch may use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Schemes {
+    /// https, for the address and for every redirect: what installs an agent
+    /// runtime or a plugin's tool.
+    HttpsOnly,
+    /// Whatever curl takes. The phone-homes here, whose addresses are the
+    /// daemon's own constants or come from an https API answer (the daemon's
+    /// update check also takes a dev override, which may be `file://`), and
+    /// an installer pointed at a local fixture server by a test or a debug
+    /// build.
+    Any,
+}
+
+/// The one `curl` command line the daemon builds, for every fetch it makes
+/// (the phone-homes here, `runtimes::install`, `plugins::toolchain`): fail
+/// on HTTP errors, follow redirects (release assets live behind one), a wall
+/// clock and a size cap, chimaera's User-Agent, the address taken literally
+/// (`--globoff`: no `[1-9]` or `{a,b}` in it becomes a list of
+/// addresses), nothing on stdin, both outputs piped, killed when dropped.
+/// The caller counts the bytes too: an old curl enforces `--max-filesize`
+/// only on an announced length.
+pub(crate) fn curl_command(
     url: &str,
     headers: &[&str],
     max_bytes: u64,
     timeout_secs: u64,
+    schemes: Schemes,
 ) -> tokio::process::Command {
-    let mut cmd = tokio::process::Command::new("curl");
+    let mut cmd = tokio::process::Command::from(chimaera_core::proc::command("curl"));
     // -S keeps curl's own one-line diagnosis on stderr under -s: it is the
     // part of a failed check a user can act on ("Could not resolve host").
-    cmd.args(["-fsSL", "-S", "-m", &timeout_secs.to_string()]);
+    cmd.args(["-fsSL", "-S", "--globoff", "-m", &timeout_secs.to_string()]);
     cmd.args(["--max-filesize", &max_bytes.to_string()]);
+    if schemes == Schemes::HttpsOnly {
+        cmd.args(["--proto", "=https", "--proto-redir", "=https"]);
+    }
     for header in headers {
         cmd.args(["-H", header]);
     }
@@ -240,7 +363,10 @@ fn curl_command(
         concat!("User-Agent: chimaera/", env!("CARGO_PKG_VERSION")),
         url,
     ]);
-    cmd.kill_on_drop(true);
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
     cmd
 }
 
@@ -250,10 +376,7 @@ fn curl_command(
 pub(crate) async fn curl(url: &str, headers: &[&str]) -> anyhow::Result<Vec<u8>> {
     use tokio::io::AsyncReadExt;
     const CAP: u64 = 1 << 20;
-    let mut child = curl_command(url, headers, CAP, 10)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+    let mut child = curl_command(url, headers, CAP, 10, Schemes::Any)
         .spawn()
         .context("failed to run curl")?;
     // Older curl versions don't enforce max-filesize for chunked bodies.
@@ -294,11 +417,9 @@ pub(crate) async fn curl_file(
     timeout_secs: u64,
 ) -> anyhow::Result<u64> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut cmd = curl_command(url, headers, max_bytes, timeout_secs);
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    let mut child = cmd.spawn().context("failed to run curl")?;
+    let mut child = curl_command(url, headers, max_bytes, timeout_secs, Schemes::Any)
+        .spawn()
+        .context("failed to run curl")?;
     let mut out = child.stdout.take().context("curl has no stdout")?;
     let mut file = tokio::fs::File::create(dest)
         .await
@@ -347,9 +468,8 @@ fn checked_version(version: &str) -> anyhow::Result<String> {
     Ok(version.to_string())
 }
 
-/// `downloads.claude.ai/claude-code-releases/latest` — the version, as
-/// plain text (the same URL the install script reads).
-fn parse_claude_latest(body: &[u8]) -> anyhow::Result<String> {
+/// Claude's latest and Grok's stable channels return a plain version.
+fn parse_plain_version(body: &[u8]) -> anyhow::Result<String> {
     checked_version(std::str::from_utf8(body).context("non-utf8 version body")?)
 }
 
@@ -443,6 +563,41 @@ mod tests {
         }
     }
 
+    /// A launch about to update asks for the release again; one with
+    /// nothing to update, or whose recent check failed, makes no request.
+    /// The periodic round skips only a recent successful check.
+    #[test]
+    fn a_launch_rechecks_before_it_updates_and_a_failed_check_is_retried() {
+        let now = 100_000;
+        let at = |version: &str, age: u64, error: Option<&str>| AgentLatest {
+            version: version.into(),
+            checked_at: now - age,
+            error: error.map(str::to_string),
+        };
+        let stale = CHECK_INTERVAL.as_secs() + 1;
+        assert!(launch_rechecks(None, "1.0.0", now));
+        assert!(launch_rechecks(
+            Some(&at("1.1.0", stale, None)),
+            "1.0.0",
+            now
+        ));
+        assert!(launch_rechecks(Some(&at("1.1.0", 60, None)), "1.0.0", now));
+        assert!(!launch_rechecks(Some(&at("1.0.0", 60, None)), "1.0.0", now));
+        assert!(!launch_rechecks(
+            Some(&at("1.1.0", 60, Some("offline"))),
+            "1.0.0",
+            now
+        ));
+
+        assert!(checked_lately(Some(&at("1.0.0", 60, None)), now));
+        assert!(!checked_lately(
+            Some(&at("1.0.0", 60, Some("offline"))),
+            now
+        ));
+        assert!(!checked_lately(Some(&at("1.0.0", stale, None)), now));
+        assert!(!checked_lately(None, now));
+    }
+
     #[test]
     fn failed_rechecks_keep_the_release_but_report_failure() {
         let good = checked_result(None, Ok("1.2.3".into()), 10);
@@ -455,6 +610,29 @@ mod tests {
         let unknown = checked_result(None, Err(anyhow::anyhow!("offline")), 40);
         assert!(unknown.version.is_empty());
         assert!(unknown.error.is_some());
+    }
+
+    /// Every fetch takes its address literally, and one that installs
+    /// something never leaves https, by a redirect either.
+    #[test]
+    fn the_curl_command_is_one_fence() {
+        let args = |schemes| {
+            curl_command("https://x/a[1-2]", &["Accept: text/plain"], 7, 3, schemes)
+                .as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let strict = args(Schemes::HttpsOnly);
+        let any = args(Schemes::Any);
+        for line in [&strict, &any] {
+            assert!(line.starts_with("-fsSL -S --globoff -m 3 --max-filesize 7 "));
+            assert!(line.ends_with(" https://x/a[1-2]"), "{line}");
+            assert!(line.contains("-H Accept: text/plain -H User-Agent: chimaera/"));
+        }
+        assert!(strict.contains(" --proto =https --proto-redir =https "));
+        assert!(!any.contains("--proto"));
     }
 
     #[tokio::test]
@@ -479,9 +657,9 @@ mod tests {
 
     #[test]
     fn parses_the_official_payload_shapes() {
-        assert_eq!(parse_claude_latest(b"2.1.207\n").unwrap(), "2.1.207");
-        assert!(parse_claude_latest(b"<html>proxy login</html>").is_err());
-        assert!(parse_claude_latest(b"../../etc/passwd").is_err());
+        assert_eq!(parse_plain_version(b"2.1.207\n").unwrap(), "2.1.207");
+        assert!(parse_plain_version(b"<html>proxy login</html>").is_err());
+        assert!(parse_plain_version(b"../../etc/passwd").is_err());
 
         let codex = br#"{"tag_name": "rust-v0.146.0", "html_url": "x"}"#;
         assert_eq!(parse_codex_release(codex).unwrap(), "0.146.0");

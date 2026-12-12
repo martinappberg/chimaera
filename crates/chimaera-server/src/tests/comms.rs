@@ -64,6 +64,19 @@ async fn chat(state: &Arc<AppState>, ws: &str, label: &str) -> (String, String) 
         );
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
+    // Past the handshake's `Init`: it settles a record that says Running
+    // with no turn in flight, so a state a test sets before it lands is
+    // overwritten (`chat::apply_chat_event`).
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while lock(&state.agents)
+            .get(&sid)
+            .is_some_and(|r| r.state == agent_state::AgentState::Unknown)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the fake's Init lands");
     let key = lock(&state.agents).get(&sid).unwrap().key.clone();
     (sid, key)
 }
@@ -105,7 +118,6 @@ async fn comms(state: &Arc<AppState>, ws: &str) -> serde_json::Value {
     body
 }
 
-/// Poll a chat session's journal until it holds `needle`.
 /// Waits until the chat has started `turns` turns. A woken turn's message
 /// reaches the journal before its `turn_started`, so a test that marks the
 /// chat idle on the message alone can see the turn start after that and
@@ -126,6 +138,32 @@ async fn turns_started(state: &Arc<AppState>, sid: &str, turns: usize) {
     }
 }
 
+/// Marks a chat idle once its first turn's start has reached the record.
+/// The fake never ends a turn, so every later wake joins that open turn and
+/// no other `TurnStarted` comes; but that one is journaled before the event
+/// pump applies it, so a record set by hand before then is set back to
+/// Running, and the next message reads "it's working". Only that event
+/// makes this record Running here.
+async fn idle_after_its_turn_started(state: &Arc<AppState>, sid: &str) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        {
+            let mut agents = lock(&state.agents);
+            let record = agents.get_mut(sid).unwrap();
+            if record.state == agent_state::AgentState::Running {
+                record.state = agent_state::AgentState::Finished;
+                return;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the woken turn never reached the record"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// Poll a chat session's journal until it holds `needle`.
 async fn journal_has(state: &Arc<AppState>, sid: &str, needle: &str) -> String {
     let journal = state.chat.journal_dir().join(format!("{sid}.jsonl"));
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -460,7 +498,7 @@ async fn the_wake_policy_decides_what_an_idle_chat_gets() {
     assert!(body["unread"].get(&c).is_none(), "{body}");
 
     // The fake never ends the turn the wake opened; a real one would.
-    lock(&state.agents).get_mut(&c).unwrap().state = agent_state::AgentState::Finished;
+    idle_after_its_turn_started(&state, &c).await;
 
     // Never: it waits for the user's hand-over.
     set_comms(&state, true, "never").await;
@@ -547,6 +585,7 @@ async fn always_wakes_every_time_and_loosening_the_policy_releases_requests() {
         .is_empty());
 
     // Many fresh messages from one sender in a row: every one wakes.
+    idle_after_its_turn_started(&state, &c1).await;
     for i in 0..6 {
         lock(&state.agents).get_mut(&c1).unwrap().state = agent_state::AgentState::Finished;
         let body = format!("again-{i}");
@@ -598,6 +637,7 @@ async fn a_long_back_and_forth_warns_the_sender_and_still_wakes() {
         .unwrap();
     journal_has(&state, &c, "round-1").await;
     turns_started(&state, &c, 1).await;
+    idle_after_its_turn_started(&state, &c).await;
     for round in 2..=6 {
         lock(&state.agents).get_mut(&c).unwrap().state = agent_state::AgentState::Finished;
         let body = format!("round-{round}");

@@ -16,12 +16,93 @@ fn test_state() -> Arc<AppState> {
     state
 }
 
+/// A stand-in agent CLI `name` in `dir` that runs `script`, which is the
+/// platform's: a `#!/bin/bash` file on Unix; on Windows a Windows PowerShell
+/// script behind the daemon's agent shim (`<name>.exe` + `<name>.shim`, as
+/// `support::FakeAgent` does), so it is a real `.exe` the probes start
+/// directly and its arguments never pass through cmd.exe. The script reads
+/// its arguments as `$argv` (taken from its own command line: `-File` would
+/// bind `--` and `-p` words itself), its name as `$name`, and prints with
+/// `Say` (UTF-8, LF, flushed).
 fn fake_cli(dir: &std::path::Path, name: &str, script: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-    let bin = dir.join(name);
-    std::fs::write(&bin, script).unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
-    bin
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = dir.join(name);
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        bin
+    }
+    #[cfg(windows)]
+    {
+        const SHIM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/agent-shim.exe"));
+        let ps1 = dir.join(format!("{name}.ps1"));
+        // A byte-order mark, or Windows PowerShell reads the script in the
+        // ANSI code page and mangles the status glyphs.
+        std::fs::write(
+            &ps1,
+            format!("\u{FEFF}{PS_PREAMBLE}$name = '{name}'\n{script}"),
+        )
+        .unwrap();
+        let bin = dir.join(format!("{name}.exe"));
+        std::fs::write(&bin, SHIM).unwrap();
+        // A name no PATH holds, so the shim runs the "managed install":
+        // PowerShell with the script.
+        let mut config = format!(
+            "name=chimaera-test-stand-in-{name}\nmanaged={}\n",
+            chimaera_core::win::windows_powershell().display()
+        );
+        for arg in [
+            "-NoLogo",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ] {
+            config.push_str(&format!("managed-arg={arg}\n"));
+        }
+        config.push_str(&format!("managed-arg={}\n", ps1.display()));
+        std::fs::write(dir.join(format!("{name}.shim")), config).unwrap();
+        bin
+    }
+}
+
+/// What every Windows stand-in starts with (`fake_cli`).
+#[cfg(windows)]
+const PS_PREAMBLE: &str = r#"$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
+$all = [Environment]::GetCommandLineArgs()
+$at = [Array]::IndexOf($all, '-File')
+$argv = @(if ($all.Count -gt $at + 2) { $all[($at + 2)..($all.Count - 1)] })
+function Say([string]$text) { [Console]::Out.Write($text + "`n"); [Console]::Out.Flush() }
+"#;
+
+/// The platform's stand-in script: `sh` on Unix, `ps` (PowerShell, see
+/// `fake_cli`) on Windows.
+fn script<'a>(sh: &'a str, ps: &'a str) -> &'a str {
+    if cfg!(windows) {
+        ps
+    } else {
+        sh
+    }
+}
+
+/// An Environment prelude line that sets `name` to `value`.
+fn export(name: &str, value: &str) -> String {
+    if cfg!(windows) {
+        format!("$env:{name} = '{value}'")
+    } else {
+        format!("export {name}={value}")
+    }
+}
+
+/// An Environment prelude line that adds a line to `runs`.
+fn count_run(runs: &std::path::Path) -> String {
+    if cfg!(windows) {
+        format!("Add-Content -LiteralPath '{}' -Value run", runs.display())
+    } else {
+        format!("echo run >> '{}'", runs.display())
+    }
 }
 
 async fn put_environment(state: &Arc<AppState>, map: serde_json::Value) {
@@ -33,8 +114,9 @@ async fn put_environment(state: &Arc<AppState>, map: serde_json::Value) {
 fn counting_prelude(root: &std::path::Path) -> serde_json::Value {
     let runs = root.join("prelude-runs");
     serde_json::json!({"host": {"text": format!(
-        "export PROBE_MARK=from-prelude\necho run >> '{}'\n",
-        runs.display()
+        "{}\n{}\n",
+        export("PROBE_MARK", "from-prelude"),
+        count_run(&runs)
     )}})
 }
 
@@ -72,15 +154,16 @@ async fn connections_are_workspace_scoped_cached_and_redacted() {
     put_environment(
         &state,
         serde_json::json!({
-            "host":{"text":"export CONNECTION_HOST=yes"},
-            "workspaces":{(ws.clone()):{"text":"export CONNECTION_WORKSPACE=yes"}}
+            "host":{"text":export("CONNECTION_HOST", "yes")},
+            "workspaces":{(ws.clone()):{"text":export("CONNECTION_WORKSPACE", "yes")}}
         }),
     )
     .await;
     let bin = fake_cli(
         &root,
         "claude",
-        r#"#!/bin/bash
+        script(
+            r#"#!/bin/bash
 if [ "$1 $2" = 'mcp list' ]; then
     printf '%s|%s\n' "$CONNECTION_HOST" "$CONNECTION_WORKSPACE" >> "$PWD/probe-runs"
     printf 'docs: https://example.test/?token=private - ⚠ Needs authentication\n'
@@ -89,6 +172,14 @@ elif [ "$1 $2 $3" = 'mcp login --help' ]; then
 else exit 1
 fi
 "#,
+            r##"if ("$($argv[0]) $($argv[1])" -eq 'mcp list') {
+    [IO.File]::AppendAllText("$PWD\probe-runs", "$env:CONNECTION_HOST|$env:CONNECTION_WORKSPACE`n")
+    Say 'docs: https://example.test/?token=private - ⚠ Needs authentication'
+} elseif ("$($argv[0]) $($argv[1]) $($argv[2])" -eq 'mcp login --help') {
+    Say 'Usage: claude mcp login --no-browser'
+} else { exit 1 }
+"##,
+        ),
     );
     preset_agent(&state, AgentKind::Claude, Ok(bin), Some("test"));
     preset_agent(&state, AgentKind::Codex, Err("unavailable".into()), None);
@@ -148,6 +239,7 @@ async fn auth_state(state: &Arc<AppState>, url: &str, expected: &str) -> serde_j
     .unwrap_or_else(|_| panic!("auth flow stalled waiting for {expected}"))
 }
 
+#[cfg(unix)]
 const AUTH_CLI: &str = r#"#!/bin/bash
 if [ "$1" = 'app-server' ]; then
     n=0
@@ -182,6 +274,61 @@ else
     touch "$PWD/connected"
 fi
 "#;
+/// Where [`AUTH_CLI`]'s sign-in writes its arguments, where it answers
+/// `mcp list`, and a line there that counts the run.
+#[cfg(unix)]
+const AUTH_LOGIN_ARGS: &str = "    printf '%s'";
+#[cfg(unix)]
+const AUTH_MCP_LIST: &str = "elif [ \"$1 $2\" = 'mcp list' ]; then\n";
+#[cfg(unix)]
+const COUNT_LIST_RUN: &str = "    echo run >> \"$PWD/list-runs\"\n";
+
+/// [`AUTH_CLI`] on Windows. Claude's sign-in runs on a ConPTY there
+/// (`connections::auth_pty`): it refuses unless all three of its streams
+/// are the console and reads the callback key by key, as raw mode does.
+#[cfg(windows)]
+const AUTH_CLI: &str = r##"if ($argv[0] -eq 'app-server') {
+    $n = 0
+    while ($null -ne ($line = [Console]::In.ReadLine())) {
+        if ($line -like '*"id"*') { $n++; Say ('{"id":' + $n + ',"result":{"apps":[]}}') }
+    }
+} elseif ("$($argv[0]) $($argv[1])" -eq 'mcp list') {
+    if (Test-Path -LiteralPath "$PWD\connected") { $status = '✔ Connected'; $auth = 'oauth' } else { $status = '! Needs authentication'; $auth = 'not_logged_in' }
+    if ($name -eq 'codex') { Say ('[{"name":"docs $(touch escaped)","enabled":true,"auth_status":"' + $auth + '"}]') }
+    else { Say ('docs $(touch escaped): https://example.test - ' + $status) }
+} elseif ($argv[2] -eq '--help') {
+    Say 'Usage: mcp login --no-browser'
+} else {
+    if ($name -eq 'claude') {
+        if ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected -or [Console]::IsErrorRedirected) { exit 1 }
+    } elseif ($name -eq 'codex') {
+        if (-not [Console]::IsInputRedirected) { exit 1 }
+    }
+    [IO.File]::WriteAllText("$PWD\login-args", (-join ($argv | ForEach-Object { "$_`n" })))
+    Say 'Visit this URL to authorize:'
+    Say '  https://example.test/oauth?state=private'
+    if ($name -eq 'claude') {
+        $typed = New-Object System.Text.StringBuilder
+        while ($true) {
+            $char = [Console]::ReadKey($true).KeyChar
+            if ($char -eq "`r" -or $char -eq "`n") { break }
+            [void]$typed.Append($char)
+        }
+        $callback = $typed.ToString()
+    } else {
+        $callback = [Console]::In.ReadLine()
+    }
+    [IO.File]::WriteAllText("$PWD\callback", $callback)
+    if (Test-Path -LiteralPath "$PWD\fail") { exit 1 }
+    [IO.File]::WriteAllText("$PWD\connected", '')
+}
+"##;
+#[cfg(windows)]
+const AUTH_LOGIN_ARGS: &str = "    [IO.File]::WriteAllText(\"$PWD\\login-args\"";
+#[cfg(windows)]
+const AUTH_MCP_LIST: &str = "} elseif (\"$($argv[0]) $($argv[1])\" -eq 'mcp list') {\n";
+#[cfg(windows)]
+const COUNT_LIST_RUN: &str = "    [IO.File]::AppendAllText(\"$PWD\\list-runs\", \"run`n\")\n";
 
 #[tokio::test]
 async fn connector_dialog_revalidates_and_completes_both_cli_callbacks() {
@@ -274,7 +421,11 @@ async fn hosted_connector_uses_settings_without_forcing_oauth_and_is_workspace_s
     let script = AUTH_CLI
         .replace("docs $(touch escaped)", "claude.ai Docs")
         .replace("Usage: mcp login --no-browser", "Unsupported command")
-        .replace("    printf '%s'", "    exit 1\n    printf '%s'");
+        .replace(AUTH_LOGIN_ARGS, &format!("    exit 1\n{AUTH_LOGIN_ARGS}"));
+    assert_ne!(
+        script.matches("exit 1").count(),
+        AUTH_CLI.matches("exit 1").count()
+    );
     let bin = fake_cli(&root, "claude", &script);
     preset_agent(&state, AgentKind::Claude, Ok(bin), Some("test"));
     let url = format!("/api/v1/workspaces/{ws}/connections/login");
@@ -368,12 +519,20 @@ async fn host_prelude_reaches_claude_plugin_list() {
     let bin = fake_cli(
         &root,
         "claude",
-        r#"#!/bin/bash
+        script(
+            r#"#!/bin/bash
 cd -- "${0%/*}" || exit 1
 case "$2" in
     list) printf '%s\n' "${PROBE_MARK:-unset}" > list-env; printf '[]\n';;
 esac
 "#,
+            r#"if ($argv[1] -eq 'list') {
+    $mark = if ($env:PROBE_MARK) { $env:PROBE_MARK } else { 'unset' }
+    [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'list-env'), "$mark`n")
+    Say '[]'
+}
+"#,
+        ),
     );
     preset_agent(&state, AgentKind::Claude, Ok(bin), Some("test"));
     preset_agent(
@@ -399,8 +558,19 @@ async fn plugin_details_and_the_list_share_one_prelude_run() {
     let bin = fake_cli(
         &root,
         "claude",
-        &format!(
-            r#"#!/bin/bash
+        &if cfg!(windows) {
+            r#"switch ($argv[1]) {
+    'list' { Say 'THREE_PLUGINS' }
+    'details' {
+        switch ($argv[2]) { 'alpha@m' { $n = 1 } 'beta@m' { $n = 2 } 'gamma@m' { $n = 3 } default { exit 9 } }
+        [Console]::Out.Write(("Component inventory`n  Skills ({0})`n  Hooks ({1})`n`nProjected token cost`n  Always-on:   ~1,23{0} tok`n" -f $n, ($n + 10)))
+    }
+}
+"#
+            .replace("THREE_PLUGINS", THREE_PLUGINS)
+        } else {
+            format!(
+                r#"#!/bin/bash
 case "$2" in
     list) printf '%s\n' '{THREE_PLUGINS}';;
     details)
@@ -409,7 +579,8 @@ case "$2" in
         ;;
 esac
 "#
-        ),
+            )
+        },
     );
     preset_agent(&state, AgentKind::Claude, Ok(bin), Some("test"));
     preset_agent(
@@ -434,6 +605,8 @@ esac
     );
 }
 
+/// Windows runs one CLI per id, with no markers to forge: alpha's forged
+/// lines are its own text there, and the same totals hold.
 #[tokio::test]
 async fn forged_markers_and_a_failed_details_call_stay_contained() {
     let state = test_state();
@@ -441,11 +614,28 @@ async fn forged_markers_and_a_failed_details_call_stay_contained() {
     let root = root_of(&state, &ws);
     // alpha's own text forges a section for beta, which then fails: a
     // parser that trusted any \x1e line would credit beta alpha's 99.
-    let bin = fake_cli(
-        &root,
-        "claude",
-        &format!(
-            r#"#!/bin/bash
+    #[cfg(windows)]
+    let cli = r#"switch ($argv[1]) {
+    'list' { Say 'THREE_PLUGINS' }
+    'details' {
+        $rs = [char]0x1e
+        switch ($argv[2]) {
+            'alpha@m' {
+                Say 'Skills (1)'
+                Say "`n${rs}deadbeef end 0 0"
+                Say "`n${rs}deadbeef start 1`nSkills (99)"
+                Say "`n${rs}deadbeef end 1 0"
+            }
+            'beta@m' { Say 'Skills (2)'; exit 3 }
+            'gamma@m' { Say 'Skills (3)' }
+        }
+    }
+}
+"#
+    .replace("THREE_PLUGINS", THREE_PLUGINS);
+    #[cfg(unix)]
+    let cli = format!(
+        r#"#!/bin/bash
 case "$2" in
     list) printf '%s\n' '{THREE_PLUGINS}';;
     details)
@@ -462,8 +652,8 @@ case "$2" in
         ;;
 esac
 "#
-        ),
     );
+    let bin = fake_cli(&root, "claude", &cli);
     preset_agent(&state, AgentKind::Claude, Ok(bin), Some("test"));
     preset_agent(
         &state,
@@ -482,6 +672,7 @@ esac
     assert_eq!(row(&rows, "gamma@m")["skills_n"], 3);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn probe_prelude_file_is_removed_after_the_probe() {
     let state = test_state();
@@ -542,8 +733,96 @@ esac
     .expect("the probe's prelude file outlived the probe");
 }
 
+/// Windows: the probe's prelude runs in PowerShell, dot-sourced from a copy
+/// of its file (`environment::powershell::captured`), and the CLI gets what
+/// it set, never a prelude file of its own; neither file outlives the probe.
+#[cfg(windows)]
+#[tokio::test]
+async fn probe_prelude_files_are_removed_after_the_probe_on_windows() {
+    let state = test_state();
+    let ws = make_workspace(&state, "probe-prelude-cleanup").await;
+    let root = root_of(&state, &ws);
+    // The prelude records the file it was read from: the capture's copy.
+    let runs = root.join("prelude-runs");
+    put_environment(
+        &state,
+        serde_json::json!({"host": {"text": format!(
+            "{}\n[IO.File]::WriteAllText('{}', $PSCommandPath)\n",
+            count_run(&runs),
+            root.join("prelude-path").display()
+        )}}),
+    )
+    .await;
+    let bin = fake_cli(
+        &root,
+        "claude",
+        r#"if ($argv[1] -eq 'list') {
+    $named = if ($env:CHIMAERA_PRELUDE) { $env:CHIMAERA_PRELUDE } else { 'none' }
+    [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'cli-prelude'), "$named`n")
+    Say '[]'
+}
+"#,
+    );
+    preset_agent(&state, AgentKind::Claude, Ok(bin), Some("test"));
+
+    claude_rows(&state, &ws).await;
+    let path = PathBuf::from(
+        std::fs::read_to_string(root.join("prelude-path"))
+            .unwrap()
+            .trim(),
+    );
+    assert!(path.parent().unwrap().ends_with("preludes"), "{path:?}");
+    assert_eq!(prelude_runs(&root), 1, "the file was there for the capture");
+    assert_eq!(
+        std::fs::read_to_string(root.join("cli-prelude")).unwrap(),
+        "none\n",
+        "the CLI runs in the captured environment, with no prelude of its own"
+    );
+    let preludes = state.runtime_dir().join("preludes");
+    let left = || -> Vec<String> {
+        std::fs::read_dir(&preludes)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !left().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the probe's prelude files outlived the probe: {:?}", left()));
+}
+
 /// A fake claude whose `plugin list` takes `delay` seconds and names its own
 /// run (`run-<n>@m`), counting runs in `list-runs`.
+#[cfg(windows)]
+fn counting_claude(root: &std::path::Path, delay: &str) -> PathBuf {
+    fake_cli(
+        root,
+        "claude",
+        &r#"switch ($argv[1]) {
+    'list' {
+        $runs = Join-Path $PSScriptRoot 'list-runs'
+        [IO.File]::AppendAllText($runs, "run`n")
+        $n = [IO.File]::ReadAllLines($runs).Count
+        $mark = if ($env:PROBE_MARK) { $env:PROBE_MARK } else { 'unset' }
+        [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'list-env'), "$mark`n")
+        Start-Sleep -Seconds DELAY
+        Say ('[{"id":"run-' + $n + '@m","enabled":true}]')
+    }
+    'details' { exit 1 }
+}
+"#
+        .replace("DELAY", delay),
+    )
+}
+
+#[cfg(unix)]
 fn counting_claude(root: &std::path::Path, delay: &str) -> PathBuf {
     fake_cli(
         root,
@@ -734,7 +1013,11 @@ async fn partial_answers_fill_in_as_agents_finish() {
         Ok(counting_claude(&root, "1")),
         Some("test"),
     );
-    let cursor = fake_cli(&root, "cursor-agent", "#!/bin/bash\nexit 0\n");
+    let cursor = fake_cli(
+        &root,
+        "cursor-agent",
+        script("#!/bin/bash\nexit 0\n", "exit 0\n"),
+    );
     preset_agent(&state, AgentKind::Cursor, Ok(cursor), Some("test"));
     let url = format!("/api/v1/workspaces/{ws}/agent-plugins?partial=true");
     let started = std::time::Instant::now();
@@ -790,7 +1073,12 @@ async fn partial_answers_fill_in_as_agents_finish() {
         None,
     )
     .await;
-    assert!(started.elapsed() < std::time::Duration::from_millis(500));
+    // Windows asks `plugin details` one CLI per id once the list lands, and
+    // the stand-in is a Windows PowerShell start (over 0.5 s under load):
+    // this ask may wait out that part, never another `plugin list` (which
+    // `list_runs` below rules out).
+    let at_once = std::time::Duration::from_millis(if cfg!(windows) { 2000 } else { 500 });
+    assert!(started.elapsed() < at_once, "{:?}", started.elapsed());
     for agent in settled["agents"].as_array().unwrap() {
         assert!(
             agent.get("pending").is_none() && agent.get("refreshing").is_none(),
@@ -841,8 +1129,9 @@ async fn a_prelude_change_reaches_the_next_probe() {
     let runs = root.join("prelude-runs");
     let prelude = |mark: &str| {
         serde_json::json!({"host": {"text": format!(
-            "export PROBE_MARK={mark}\necho run >> '{}'\n",
-            runs.display()
+            "{}\n{}\n",
+            export("PROBE_MARK", mark),
+            count_run(&runs)
         )}})
     };
     put_environment(&state, prelude("one")).await;
@@ -881,8 +1170,8 @@ async fn both_probes_get_the_workspace_prelude_and_cwd() {
     put_environment(
         &state,
         serde_json::json!({
-            "host": {"text": "export PROBE_MARK=host"},
-            "workspaces": {ws.clone(): {"text": "export WS_MARK=workspace"}},
+            "host": {"text": export("PROBE_MARK", "host")},
+            "workspaces": {ws.clone(): {"text": export("WS_MARK", "workspace")}},
         }),
     )
     .await;
@@ -892,19 +1181,28 @@ async fn both_probes_get_the_workspace_prelude_and_cwd() {
     let claude = fake_cli(
         &bin_dir,
         "claude",
-        r#"#!/bin/bash
+        script(
+            r#"#!/bin/bash
 here=$PWD
 cd -- "${0%/*}/.." || exit 1
 case "$2" in
     list) printf '%s|%s|%s\n' "${PROBE_MARK:-}" "${WS_MARK:-}" "$here" > claude-env; printf '[]\n';;
 esac
 "#,
+            r#"$here = (Get-Location).ProviderPath
+if ($argv[1] -eq 'list') {
+    [IO.File]::WriteAllText((Join-Path (Split-Path $PSScriptRoot) 'claude-env'), "$env:PROBE_MARK|$env:WS_MARK|$here`n")
+    Say '[]'
+}
+"#,
+        ),
     );
     // Just enough app-server: answer every request in order (ids 1, 2, …).
     let codex = fake_cli(
         &root,
         "codex",
-        r#"#!/bin/bash
+        script(
+            r#"#!/bin/bash
 cd -- "${0%/*}" || exit 1
 printf '%s|%s\n' "${PROBE_MARK:-}" "${WS_MARK:-}" > codex-env
 n=0
@@ -914,6 +1212,13 @@ while IFS= read -r line; do
     esac
 done
 "#,
+            r#"[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'codex-env'), "$env:PROBE_MARK|$env:WS_MARK`n")
+$n = 0
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+    if ($line -like '*"id"*') { $n++; Say ('{"id":' + $n + ',"result":{"data":[]}}') }
+}
+"#,
+        ),
     );
     preset_agent(&state, AgentKind::Claude, Ok(claude), Some("test"));
     preset_agent(&state, AgentKind::Codex, Ok(codex), Some("test"));
@@ -927,7 +1232,7 @@ done
     assert_eq!(read("codex-env"), "host|workspace\n");
     // claude's plugin list depends on its cwd (project and local scopes):
     // asked in the workspace, under the workspace's prelude too.
-    let canonical = std::fs::canonicalize(&root).unwrap();
+    let canonical = canonical(&root);
     assert_eq!(
         read("claude-env"),
         format!("host|workspace|{}\n", canonical.display()),
@@ -945,7 +1250,8 @@ async fn new_agent_inventory_routes_preserve_identity_and_native_provenance() {
     let agy = fake_cli(
         &root,
         "agy",
-        r##"#!/bin/bash
+        script(
+            r##"#!/bin/bash
 case "$1 $2" in
 '-p /skills') printf '%s' '{"status":"SUCCESS","num_turns":0,"command":{"name":"skills","data":{"skills":[{"name":"native-review","path":"/fixture/skills/native-review/SKILL.md"}]}}}' ;;
 'plugin list') printf '%s' '{"imports":[{"name":"native-kit"}]}' ;;
@@ -953,17 +1259,33 @@ case "$1 $2" in
 *) exit 1 ;;
 esac
 "##,
+            r##"switch -Exact ("$($argv[0]) $($argv[1])") {
+'-p /skills' { [Console]::Out.Write('{"status":"SUCCESS","num_turns":0,"command":{"name":"skills","data":{"skills":[{"name":"native-review","path":"/fixture/skills/native-review/SKILL.md"}]}}}') }
+'plugin list' { [Console]::Out.Write('{"imports":[{"name":"native-kit"}]}') }
+'mcp list' { [Console]::Out.Write("NAME TYPE STATUS COMMAND/URL`nnative-docs http disabled https://private.invalid/?token=secret`n") }
+default { exit 1 }
+}
+"##,
+        ),
     );
     let grok = fake_cli(
         &root,
         "grok",
-        r##"#!/bin/bash
+        script(
+            r##"#!/bin/bash
 case "$1 $2" in
 'inspect --json') printf '%s' '{"projectTrusted":false,"plugins":[{"name":"compatible-kit","path":"/home/test/.claude/plugins/kit","enabled":true}],"skills":[{"name":"native-review","source":{"type":"user","path":"/different/skills/review/SKILL.md"},"userInvocable":false}],"mcpServers":[{"name":"compatible-docs","vendor":"claude","target":"https://private.invalid/?token=secret"}]}' ;;
 'mcp list') printf '[]' ;;
 *) exit 1 ;;
 esac
 "##,
+            r##"switch -Exact ("$($argv[0]) $($argv[1])") {
+'inspect --json' { [Console]::Out.Write('{"projectTrusted":false,"plugins":[{"name":"compatible-kit","path":"/home/test/.claude/plugins/kit","enabled":true}],"skills":[{"name":"native-review","source":{"type":"user","path":"/different/skills/review/SKILL.md"},"userInvocable":false}],"mcpServers":[{"name":"compatible-docs","vendor":"claude","target":"https://private.invalid/?token=secret"}]}') }
+'mcp list' { [Console]::Out.Write('[]') }
+default { exit 1 }
+}
+"##,
+        ),
     );
     preset_agent(&state, AgentKind::Antigravity, Ok(agy), Some("1.2.14"));
     preset_agent(&state, AgentKind::Grok, Ok(grok), Some("1.0.46"));
@@ -1041,9 +1363,12 @@ async fn skills_say_which_agent_could_not_list() {
     let claude = fake_cli(
         &root,
         "claude",
-        "#!/bin/bash\necho 'token=secret-stderr' >&2\nexit 1\n",
+        script(
+            "#!/bin/bash\necho 'token=secret-stderr' >&2\nexit 1\n",
+            "[Console]::Error.WriteLine('token=secret-stderr')\nexit 1\n",
+        ),
     );
-    let codex = fake_cli(&root, "codex", "#!/bin/bash\nexit 3\n");
+    let codex = fake_cli(&root, "codex", script("#!/bin/bash\nexit 3\n", "exit 3\n"));
     preset_agent(&state, AgentKind::Claude, Ok(claude), Some("test"));
     preset_agent(&state, AgentKind::Codex, Ok(codex), Some("test"));
     let url = format!("/api/v1/workspaces/{ws}/skills");
@@ -1074,6 +1399,29 @@ async fn skill_retry_recovers_a_failed_version_check_without_prompting_unknown_b
     for kind in [AgentKind::Claude, AgentKind::Codex, AgentKind::Grok] {
         preset_agent(&state, kind, Err("not installed".into()), None);
     }
+    // Windows: a batch file, as an npm-installed agent is. The version check
+    // has 2 s (`launcher::VERSION_TIMEOUT`), which a Windows PowerShell
+    // stand-in's start can exceed on a loaded host; cmd.exe starts at once.
+    #[cfg(windows)]
+    let agy = {
+        let agy = root.join("agy.cmd");
+        std::fs::write(
+            &agy,
+            "@echo off\r\n\
+             if \"%~1\"==\"--version\" if \"%~2\"==\"\" goto version\r\n\
+             if \"%~1 %~2\"==\"-p /skills\" goto skills\r\n\
+             if \"%~1 %~2\"==\"plugin list\" goto plugins\r\n\
+             exit /b 1\r\n\
+             :version\r\necho 1.2.14\r\nexit /b 0\r\n\
+             :skills\r\n\
+             echo {\"status\":\"SUCCESS\",\"num_turns\":0,\"command\":{\"name\":\"skills\",\"data\":{\"skills\":[{\"name\":\"retry-probe\",\"path\":\"/fixture/SKILL.md\"}]}}}\r\n\
+             exit /b 0\r\n\
+             :plugins\r\necho {\"imports\":[]}\r\nexit /b 0\r\n",
+        )
+        .unwrap();
+        agy
+    };
+    #[cfg(unix)]
     let agy = fake_cli(
         &root,
         "agy",
@@ -1115,6 +1463,9 @@ esac
     assert_eq!(detection.version.as_deref(), Some("1.2.14"));
 }
 
+/// Windows runs the action in a terminal too, through Windows PowerShell
+/// (`actions::SCRIPT_PS`), which starts the agent with a command line Rust
+/// quoted: the same arguments arrive.
 #[tokio::test]
 async fn native_extension_action_preserves_arguments_and_invalidates_inventory() {
     let state = test_state();
@@ -1123,7 +1474,10 @@ async fn native_extension_action_preserves_arguments_and_invalidates_inventory()
     let bin = fake_cli(
         &root,
         "grok",
-        "#!/bin/bash\nprintf '%s\\n' \"$@\" > \"$PWD/action-args\"\n",
+        script(
+            "#!/bin/bash\nprintf '%s\\n' \"$@\" > \"$PWD/action-args\"\n",
+            "[IO.File]::WriteAllText(\"$PWD\\action-args\", (-join ($argv | ForEach-Object { \"$_`n\" })))\n",
+        ),
     );
     preset_agent(&state, AgentKind::Antigravity, Ok(bin), Some("1.0.46"));
     let route = format!("/api/v1/workspaces/{ws}/agent-extensions/action");
@@ -1232,8 +1586,8 @@ async fn a_refresh_never_stops_a_sign_ins_own_check() {
     let ws = make_workspace(&state, "connection-login-refresh").await;
     let root = root_of(&state, &ws);
     let script = AUTH_CLI.replacen(
-        "elif [ \"$1 $2\" = 'mcp list' ]; then\n",
-        "elif [ \"$1 $2\" = 'mcp list' ]; then\n    echo run >> \"$PWD/list-runs\"\n",
+        AUTH_MCP_LIST,
+        &format!("{AUTH_MCP_LIST}{COUNT_LIST_RUN}"),
         1,
     );
     assert_ne!(script, AUTH_CLI);

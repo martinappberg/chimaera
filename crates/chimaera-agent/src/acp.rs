@@ -12,25 +12,26 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use tokio::task::JoinHandle;
 
 /// Grok Build's stable channel, verified by chat-smoke-acp (PROTOCOL.md
-/// Pass 76).
+/// Pass 85).
 pub const TESTED_GROK_VERSION: &str = "1.0.106";
 /// The standalone `agy-acp-server` release the installer fetches beside the
 /// agy CLI (`runtimes.rs`), verified by chat-smoke-acp (Pass 59). Not the
 /// CLI's built-in `agy acp`, a different server.
 pub const TESTED_AGY_VERSION: &str = "1.4.5";
 /// The agy CLI whose own `agy acp` server was probed (PROTOCOL.md Pass 62
-/// on 1.5.12, Pass 64 on 1.5.18, Pass 73 on 1.5.26, Pass 76 on 1.5.28). Chat
+/// on 1.5.12, Pass 64 on 1.5.18, Pass 73 on 1.5.26, Pass 78 on the
+/// earlier 1.5.25 on native Windows, Pass 85 on 1.5.28, Pass 88 on 1.5.29). Chat
 /// prefers it from [`AGY_CLI_CHAT_MIN`] (the daemon's launcher).
-pub const TESTED_AGY_CLI_VERSION: &str = "1.5.28";
+pub const TESTED_AGY_CLI_VERSION: &str = "1.5.29";
 /// The first agy CLI whose `agy acp` keeps a turn open while a subagent it
 /// started still runs: 1.5.12 ended the turn first, and 1.5.15 fixed it per
 /// agy's changelog. Verified live on 1.5.18 (Pass 64: `end_turn` came after
 /// the child reported); 1.5.15–1.5.17 were not run.
 pub const AGY_CLI_CHAT_MIN: (u64, u64, u64) = (1, 5, 15);
 /// `cursor-agent --version` of the build whose `acp` server was probed
-/// (PROTOCOL.md, ACP › Cursor; Pass 59). Not moved in Pass 76: 2026.12.10's
-/// handshake matches, but no turn could be run to pass the live gate.
-pub const TESTED_CURSOR_VERSION: &str = "2026.10.22-27dcf5f";
+/// (PROTOCOL.md, ACP › Cursor; pinned in Pass 77, and Passes 79, 82 and 83
+/// ran on it).
+pub const TESTED_CURSOR_VERSION: &str = "2026.12.04-3564be9";
 const MAX_PENDING: usize = 64;
 /// The option Chimaera adds to an MCP tool ask that offers no lasting
 /// allow of its own (`agy acp` 1.5.26 sends only Allow and Deny): the
@@ -70,7 +71,7 @@ pub struct AcpAdapter {
     /// under the new request.
     pub steers: bool,
     /// A message sent while a turn runs goes to `_x.ai/interject {sessionId,
-    /// text}` (Grok, Pass 76): a later model call of the running turn reads
+    /// text}` (Grok, Pass 85): a later model call of the running turn reads
     /// it. Text only — Grok refuses content blocks (`-32602 missing field
     /// text`) — so a message with an image keeps the queue.
     pub interjects: bool,
@@ -104,7 +105,7 @@ pub const GROK: AcpAdapter = AcpAdapter {
     steers: false,
     // Built, and off: an interjection taken while the final reply streams,
     // one taken and then stopped, and one Grok carries into the next turn
-    // wait on a live run (Pass 76). Until then a mid-turn message waits for
+    // wait on a live run (Pass 85). Until then a mid-turn message waits for
     // the turn's end, as live-verified.
     interjects: false,
     launch_bypass: false,
@@ -514,7 +515,7 @@ struct Steer {
     /// (its echo, or a `queued` answer) it moves to `AcpMapper::grok_held`.
     interject: bool,
 }
-/// An interjection Grok took and holds for its next model call (Pass 76:
+/// An interjection Grok took and holds for its next model call (Pass 85:
 /// the echo and the `queued` answer only acknowledge the queueing).
 struct Held {
     item: Queued,
@@ -597,7 +598,7 @@ pub struct AcpMapper {
     rate_limit_sent: Option<AgentEvent>,
     always_approve: bool,
     /// Grok switches always-approve with `session/resume {_meta.yoloMode}`
-    /// on its open session (Pass 76): no prompt, no wait for the turn. Set
+    /// on its open session (Pass 85): no prompt, no wait for the turn. Set
     /// when Grok advertises `sessionCapabilities.resume`; cleared for good
     /// only when Grok answers that it has no such method or parameter
     /// (-32601, -32602), which falls back to the `/always-approve` prompt.
@@ -788,11 +789,14 @@ fn output_content(output: &str) -> ToolContent {
 /// with code N.\n\nCommand output:\n" (the two time lines absent when the
 /// command went async), and both servers keep the terminal's `\r\n`. A
 /// command that printed nothing is the whole sentence "Command exited with
-/// code N.\n\nNo output from the command." (1.5.28, Pass 76), which is no
+/// code N.\n\nNo output from the command." (1.5.28, Pass 85), which is no
 /// output at all. Only those exact forms are cut; capped text in, so the
-/// copy stays bounded.
+/// copy stays bounded. The forms are matched after `\r\n` becomes `\n`, so a
+/// frame whose own lines end in `\r\n` (an agy on Windows may write them)
+/// is cut the same way.
 fn agy_shell_text(text: &str) -> String {
-    let mut rest = text;
+    let text = text.replace("\r\n", "\n");
+    let mut rest = text.as_str();
     for label in ["Created At: ", "Completed At: "] {
         if let Some(line) = rest.strip_prefix(label) {
             if let Some((_, after)) = line.split_once('\n') {
@@ -805,11 +809,11 @@ fn agy_shell_text(text: &str) -> String {
         !code.is_empty() && code.len() <= 12 && code.bytes().all(|b| b.is_ascii_digit())
     };
     let Some(after) = rest.strip_prefix("Command exited with code ") else {
-        return text.replace("\r\n", "\n");
+        return text;
     };
     if let Some((code, body)) = after.split_once(".\n\nCommand output:\n") {
         if exit_code(code) {
-            return body.replace("\r\n", "\n");
+            return body.to_string();
         }
     }
     if let Some((code, tail)) = after.split_once(".\n\nNo output from the command.") {
@@ -817,7 +821,7 @@ fn agy_shell_text(text: &str) -> String {
             return String::new();
         }
     }
-    text.replace("\r\n", "\n")
+    text
 }
 
 /// A frame's `content` list as one row content (≤ 4 blocks, capped).
@@ -2120,7 +2124,7 @@ impl AcpMapper {
         self.withdraw_questions(true, step);
         // An interjection Grok took is never sent again: Grok drains one it
         // still holds before completing the turn, and a stopped turn keeps
-        // it for the next prompt (Pass 76). One whose answer is still out
+        // it for the next prompt (Pass 85). One whose answer is still out
         // stays in flight, holding the next prompt until that answer says
         // whether Grok took it, for `INTERJECT_ANSWER_WAIT` at most.
         self.grok_sampling = false;
@@ -2698,7 +2702,7 @@ impl Mapper for AcpMapper {
                 // Grok's to deliver (it is never sent again); the read is
                 // settled by a later model call. Anything else, for the
                 // steer still in flight, puts it back on the queue path
-                // (Pass 76).
+                // (Pass 85).
                 Pending::Interject => {
                     let result = &frame["result"];
                     let queued = error.is_none()
@@ -2851,7 +2855,7 @@ impl Mapper for AcpMapper {
             return step;
         }
         let params = &frame["params"];
-        // Grok echoes an interjection it queued (Pass 76). The echo is not
+        // Grok echoes an interjection it queued (Pass 85). The echo is not
         // the read: the message is held `queued` until a model call that
         // began after it. Only our own text is ours: another client of the
         // session can interject too.
@@ -5719,6 +5723,7 @@ mod tests {
         assert_eq!(ANTIGRAVITY_CLI.kind, ANTIGRAVITY.kind);
     }
 
+    #[cfg(unix)] // the fake agent is a /bin/sh script
     #[tokio::test]
     async fn mcp_registration_retry_preserves_resume_and_the_other_server() {
         let refusals = [
@@ -6162,7 +6167,7 @@ mod tests {
     }
 
     /// Grok with its interject switch on, as it ships once the unprobed
-    /// cases have run live (Pass 76).
+    /// cases have run live (Pass 85).
     const GROK_INTERJECTS: AcpAdapter = AcpAdapter {
         interjects: true,
         ..GROK
@@ -6299,7 +6304,7 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-    /// Live 1.0.106 (Pass 76): `_x.ai/interject {sessionId, text}` while a
+    /// Live 1.0.106 (Pass 85): `_x.ai/interject {sessionId, text}` while a
     /// turn runs answers `{result: {status: "queued"}}` and Grok echoes the
     /// text as `_x.ai/session/interjection`; the next model call reads it.
     #[test]
@@ -6503,7 +6508,7 @@ mod tests {
         assert!(send(&mut c, "wait").outbound.is_empty());
         assert!(c.on_frame(&interjection("wait")).events.is_empty());
     }
-    /// Live 1.0.106 (Pass 76): `session/resume {sessionId, cwd, mcpServers,
+    /// Live 1.0.106 (Pass 85): `session/resume {sessionId, cwd, mcpServers,
     /// _meta: {yoloMode}}` on the open session switches always-approve, mid-turn
     /// too, answered at once; `_x.ai/sessions/changed` reports `yolo`.
     #[test]
@@ -6661,7 +6666,7 @@ mod tests {
         });
         assert_eq!(retry.outbound[0]["method"], "session/resume");
     }
-    /// Live 1.0.106 (Pass 76): Grok's turn tokens ride `result._meta.usage`,
+    /// Live 1.0.106 (Pass 85): Grok's turn tokens ride `result._meta.usage`,
     /// `inputTokens` holding the cached reads already.
     #[test]
     fn grok_turn_usage_comes_from_the_prompt_meta() {
@@ -6690,7 +6695,7 @@ mod tests {
         );
         assert!(grok_turn_usage(&json!({})).is_none());
     }
-    /// Live 1.0.106 (Pass 76): `_x.ai/session/info` reports the threshold Grok
+    /// Live 1.0.106 (Pass 85): `_x.ai/session/info` reports the threshold Grok
     /// compacts at, as a percentage of the window.
     #[test]
     fn grok_context_carries_its_auto_compact_threshold() {
@@ -6755,7 +6760,7 @@ mod tests {
             m.on_frame(&json!({"id":billing["id"],"error":{"message":"no"}}));
         }
     }
-    /// Live 1.5.28 (Pass 76): a command that printed nothing.
+    /// Live 1.5.28 (Pass 85): a command that printed nothing.
     #[test]
     fn agy_shell_without_output_draws_none() {
         assert_eq!(
@@ -6776,6 +6781,15 @@ mod tests {
         assert_eq!(
             agy_shell_text("Command exited with code 0.\n\nNo output from the command. But more"),
             "Command exited with code 0.\n\nNo output from the command. But more"
+        );
+        // Lines ended in `\r\n`, as a Windows agy may write them.
+        assert_eq!(
+            agy_shell_text("Created At: a\r\nCompleted At: b\r\nCommand exited with code 0.\r\n\r\nNo output from the command.\r\n"),
+            ""
+        );
+        assert_eq!(
+            agy_shell_text("Command exited with code 2.\r\n\r\nCommand output:\r\nboom\r\n"),
+            "boom\n"
         );
         let mut m = agy_cli();
         send(&mut m, "go");

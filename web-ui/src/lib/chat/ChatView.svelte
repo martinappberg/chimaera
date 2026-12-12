@@ -2,7 +2,7 @@
   import { customModelSelection, modelChoice } from "./modelPicker";
   import { agentProductName } from "../shared/agentNames";
   import { onDestroy, setContext, tick, untrack, type Snippet } from "svelte";
-  import { runCommandKey, type RunCommand } from "./runCommand";
+  import { runCommandKey, type RunShell, type RunTarget } from "./runCommand";
   import {
     closeThreadSuggestion,
     displayName,
@@ -143,6 +143,10 @@
   import FailureRow from "./FailureRow.svelte";
   import { TURN_FAILED_LEAD } from "./failureText";
   import SameFileNotice from "../workspace/SameFileNotice.svelte";
+  import SandboxSetupConfirm from "../workspace/SandboxSetupConfirm.svelte";
+  import {
+    agentSandbox, codexChatNotice, ensureAgentSandbox, loadAgentSandbox, modeSandboxNote, sandboxFor, setupRunning,
+  } from "../workspace/agentSandbox";
   import ModsWorkbench from "./ModsWorkbench.svelte";
   import ModSite from "./ModSite.svelte";
   import { modsFor } from "./mods.svelte";
@@ -193,6 +197,7 @@
   import { activeTheme, flushSettings, getSetting, setSetting, threadsEnabled } from "../settings/store.svelte";
   import { hostCanDictate, voiceProblem } from "./voice.svelte";
   import { keyHint } from "../shared/keybindings";
+  import { basename } from "../shared/paths";
   import { SvelteSet } from "svelte/reactivity";
 
   interface Props {
@@ -233,8 +238,12 @@
     /** Open one of this chat's subagents as a view of its own. */
     onOpenSubagent?: (agentId: string, title: string, newSplit: boolean) => void;
     /** Type a shell block from the transcript into this chat's terminal
-     *  and run it (the block's Run button; `runCommand.ts`). */
-    onRunCommand?: (command: string) => void;
+     *  and run it (the block's Run button; `runCommand.ts`). `lang` is the
+     *  block's fence language, checked against the receiving terminal. */
+    onRunCommand?: (command: string, lang: string) => void;
+    /** The shell that Run is expected to type into, null when not known:
+     *  which fences get a Run button (`runCommand.ts` `isShellFence`). */
+    runShell?: () => RunShell;
     /** Start a thread of this chat (a conversation under it): a suggestion
      *  card's Start thread, or the composer's New thread. */
     onStartThread?: (first: ThreadStart) => void;
@@ -256,14 +265,21 @@
     subagent,
     onOpenSubagent,
     onRunCommand,
+    runShell,
     onStartThread,
     onOpenThread,
   }: Props = $props();
 
   // Every Markdown in this transcript reads it; set once, at init, and
-  // forwarding through `onRunCommand` keeps it current with the prop.
+  // forwarding through `onRunCommand` keeps it current with the prop. The
+  // shell is derived here, once per chat: each block's Run buttons follow
+  // it, and re-check only when the flavor itself changes.
+  const runShellNow = $derived(runShell?.() ?? null);
   if (untrack(() => onRunCommand) !== undefined) {
-    setContext<RunCommand>(runCommandKey, (command) => onRunCommand?.(command));
+    setContext<RunTarget>(runCommandKey, {
+      run: (command, lang) => onRunCommand?.(command, lang),
+      shell: () => runShellNow,
+    });
   }
 
   // The component is keyed on session id by its parent: one instance per
@@ -347,6 +363,25 @@
   // catalog's verdict can predate a sign-out); a successful start with a
   // stale "signed out" re-asks too, so the launcher row comes right.
   const catalogAgent = $derived($agentCatalog.find((a) => a.id === agentKind) ?? null);
+  // The agent's command sandbox on this host. Only a Windows daemon reports
+  // one; elsewhere every value below is empty and nothing is drawn.
+  const sandboxRow = $derived(sandboxFor($agentSandbox, agentKind));
+  const sandboxNote = $derived(modeSandboxNote(agentKind, sandboxRow, $agentSandbox?.os === "windows"));
+  let sandboxNoticeDismissed = $state(false);
+  let sandboxAsk = $state(false);
+  const sandboxNotice = $derived(
+    readOnly || agentKind !== "codex" || sandboxNoticeDismissed ? null : codexChatNotice(sandboxRow),
+  );
+  $effect(() => {
+    if (visible && !readOnly) untrack(ensureAgentSandbox);
+  });
+  // A setup started here or in Settings waits on the administrator prompt:
+  // a shown Codex chat follows it (the daemon answers from memory meanwhile).
+  $effect(() => {
+    if (agentKind !== "codex" || !visible || !$pageVisible || !setupRunning($agentSandbox)) return;
+    const timer = setInterval(() => void loadAgentSandbox(), 2000);
+    return () => clearInterval(timer);
+  });
   const signInNeeded = $derived(!readOnly && needsSignIn(catalogAgent));
   // The newest error the agent reported that reads like a missing login: a
   // process that started signed out (codex's app-server does) fails only at
@@ -2251,8 +2286,7 @@
   /** Words dictation should favor: where this chat works, and who it's with. */
   const voiceTerms = $derived.by(() => {
     const ctx = linkContext();
-    const base = (p: string | null | undefined) =>
-      p ? (p.replace(/\/+$/, "").split("/").pop() ?? "") : "";
+    const base = (p: string | null | undefined) => (p ? basename(p) : "");
     return ["Chimaera", "Claude", "Codex", base(ctx.root), base(ctx.cwd)].filter(
       (t) => t.length > 0,
     );
@@ -3624,6 +3658,8 @@
     onToggleThinking={toggleThinking}
     onPickActivityView={pickActivityView}
     onSetRemoteControl={setRemoteControl}
+    {sandboxNote}
+    onSetUpSandbox={readOnly || sandboxRow?.setup == null ? undefined : () => (sandboxAsk = true)}
     onCompact={canCompact ? compactNow : undefined}
     autoCompact={autoCompactShown}
     autoCompactDisabledBy={store.autoCompactDisabledBy}
@@ -4664,6 +4700,15 @@
     {/if}
   {/snippet}
   {#snippet fileNotice()}
+    {#if sandboxNotice !== null}
+      <span class="sandbox-notice" role="status">
+        <span class="sandbox-text">{sandboxNotice}</span>
+        {#if !sandboxRow?.setup?.running}
+          <button class="sandbox-act" onclick={() => (sandboxAsk = true)}>Set up</button>
+          <button class="sandbox-act dismiss" aria-label="Dismiss the sandbox notice" title="Dismiss" onclick={() => (sandboxNoticeDismissed = true)}>✕</button>
+        {/if}
+      </span>
+    {/if}
     <SameFileNotice sessionId={session.id} {visible} />
   {/snippet}
   <Composer
@@ -4680,7 +4725,7 @@
     workspaceId={session.workspace_id ?? null}
     {terminals}
     context={session.git && !mastermindNeedsMcp ? branchContext : undefined}
-    contextEnd={sameFile.notesFor(session.id).length > 0 ? fileNotice : undefined}
+    contextEnd={sameFile.notesFor(session.id).length > 0 || sandboxNotice !== null ? fileNotice : undefined}
     {focused}
     {visible}
     {onSubmit}
@@ -4699,7 +4744,36 @@
   {/if}
 </div>
 
+{#if sandboxAsk && sandboxRow !== null}
+  <SandboxSetupConfirm row={sandboxRow} name={agentName} onClose={() => (sandboxAsk = false)} />
+{/if}
+
 <style>
+  /* A Codex chat on Windows without its sandbox: one quiet warn line in the
+     composer's context row, with the setup and a dismiss. */
+  .sandbox-notice {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 8px;
+    min-width: 0;
+    max-width: 100%;
+    font-size: var(--text-xs);
+    color: var(--warn);
+  }
+  .sandbox-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .sandbox-act {
+    flex: none;
+    appearance: none;
+    border: 0;
+    padding: 0;
+    background: none;
+    font: inherit;
+    color: var(--accent);
+    cursor: pointer;
+  }
+  .sandbox-act:hover { text-decoration: underline; text-underline-offset: 2px; }
+  .sandbox-act.dismiss { color: var(--muted); }
+  .sandbox-act:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; border-radius: 2px; }
   .chat {
     box-sizing: border-box;
     position: relative; /* anchors the rewind dialog + /mcp panel overlays */

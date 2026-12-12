@@ -13,13 +13,15 @@
    * navigates. A disk change re-renders in place, keeping the reading spot.
    */
   import { untrack } from "svelte";
-  import { basename, fsDownload } from "./files";
+  import { fsDownload } from "./files";
+  import { basename } from "../shared/paths";
   import { onDiskVersion, paneVisibility, useFileEntry } from "./viewLifecycle.svelte";
   import { fetchRawBytes, TooLargeError } from "./rawBytes";
   import { sanitizeRendered } from "./officeSafety";
   import { captureBlobUrls, revokeAll } from "./blobUrls";
   import { activateUrl } from "../shared/urlOpen";
   import { isRemoteHost } from "../net/api";
+  import { PINNED } from "../shared/keys";
   import Spinner from "./Spinner.svelte";
 
   interface Props {
@@ -335,13 +337,13 @@
 <div class="docx-view">
   <div class="docx-bar">
     {#if rendered !== null}
-      <button class="bbtn icon" onclick={() => step(-1)} title="zoom out (⌘−)" aria-label="zoom out">
+      <button class="bbtn icon" onclick={() => step(-1)} title="zoom out ({PINNED.fontMinus})" aria-label="zoom out">
         <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M3.5 8h9" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" /></svg>
       </button>
-      <button class="bbtn zoom" class:on={zoom === "auto"} onclick={() => (zoom = "auto")} title="reset: fit the pane, at most 100% (⌘0)">
+      <button class="bbtn zoom" class:on={zoom === "auto"} onclick={() => (zoom = "auto")} title="reset: fit the pane, at most 100% ({PINNED.fontReset})">
         {Math.round(scale * 100)}%
       </button>
-      <button class="bbtn icon" onclick={() => step(1)} title="zoom in (⌘+)" aria-label="zoom in">
+      <button class="bbtn icon" onclick={() => step(1)} title="zoom in ({PINNED.fontPlus})" aria-label="zoom in">
         <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M3.5 8h9M8 3.5v9" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" /></svg>
       </button>
       <button class="bbtn" class:on={zoom === "width"} onclick={() => (zoom = "width")} title="fit the page width to the pane">fit width</button>

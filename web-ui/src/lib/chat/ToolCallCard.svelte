@@ -1,5 +1,6 @@
 <script lang="ts">
   import { copyText } from "../shared/clipboard";
+  import { stripAnsi } from "../previews/ansi";
   import { contextMenu } from "../shared/contextMenu.svelte";
   import { menuPoint, resolveAndOpen, type OpenPathFn, type PathResolver } from "./paths";
   import type { ChatBlock, SubagentInfo } from "./store.svelte";
@@ -67,9 +68,14 @@
     const d = toolDescription(block);
     return d !== null && d !== shownTitle ? d : null;
   });
+  /** The output as text. A command an agent ran on a console carries the
+   *  console's own sequences (Codex on Windows: ConPTY's clear, cursor and
+   *  title codes, CRLF); none of them is drawn, and Copy gives this text. */
+  const outputText = $derived(
+    block.content?.kind === "output" ? stripAnsi(block.content.text ?? "") : "",
+  );
   const hasContent = $derived(
-    block.content !== null &&
-      !(block.content.kind === "output" && (block.content.text ?? "").trim() === ""),
+    block.content !== null && !(block.content.kind === "output" && outputText.trim() === ""),
   );
   /** The whole command, for the opened row: the head keeps one clipped line. */
   const command = $derived(
@@ -126,7 +132,7 @@
   let copied = $state(false);
   let copiedTimer: ReturnType<typeof setTimeout> | null = null;
   function copyOutput() {
-    const text = block.content?.kind === "output" ? (block.content.text ?? "") : "";
+    const text = outputText;
     if (text === "") return;
     void copyText(text).then((ok) => {
       if (!ok) return;
@@ -347,7 +353,7 @@
             <span class="none">no output</span>
           {/if}
         {:else if block.content.kind === "output"}
-          <pre>{block.content.text}</pre>
+          <pre>{outputText}</pre>
           {#if block.streaming}
             <span class="cursor" aria-hidden="true"></span>
           {/if}

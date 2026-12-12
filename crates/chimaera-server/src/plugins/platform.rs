@@ -254,23 +254,37 @@ pub(crate) struct ProgramDecl {
     pub(crate) keeps: Option<String>,
 }
 
-/// An `also` folder as an absolute path (`~/` is the daemon user's home);
-/// None when there is no home to expand.
+/// An `also` folder as an absolute path on this host (`~/` is the daemon
+/// user's home), read with this host's own path rules. None when there is
+/// no home to expand, when it is not absolute here (a `/opt/…` folder has
+/// no drive on Windows, so only `~/` folders apply there), when a part is
+/// `.` or `..`, or when looking at it could reach another machine
+/// (`paths::may_touch`: a share is allowed only on the server the home
+/// itself is on).
 pub(crate) fn also_dir(dir: &str) -> Option<std::path::PathBuf> {
-    match dir.strip_prefix("~/") {
-        Some(rest) => std::env::var_os("HOME")
-            .filter(|h| !h.is_empty())
-            .map(|h| std::path::PathBuf::from(h).join(rest)),
-        None => Some(std::path::PathBuf::from(dir)),
-    }
+    use std::path::Component;
+    let (path, bases) = match dir.strip_prefix("~/") {
+        Some(rest) => {
+            let home = chimaera_core::paths::home_dir()?;
+            (home.join(rest), vec![home])
+        }
+        None => (std::path::PathBuf::from(dir), Vec::new()),
+    };
+    let plain = path.is_absolute()
+        && path
+            .components()
+            .all(|c| !matches!(c, Component::CurDir | Component::ParentDir));
+    (plain && chimaera_core::paths::may_touch(&path, &bases)).then_some(path)
 }
 
-/// `also` folders: a few, each absolute or under `~/`, plain components.
+/// `also` folders: a few, each absolute or under `~/`, plain components
+/// separated by `/` (a manifest means the same folder on every host, so a
+/// `\`, which Windows reads as a separator, is refused everywhere).
 fn valid_also(dir: &str) -> bool {
     let rest = dir.strip_prefix("~/").or_else(|| dir.strip_prefix('/'));
     rest.is_some_and(|rest| {
         dir.len() <= 200
-            && !dir.chars().any(|c| c.is_control() || c == ':')
+            && !dir.chars().any(|c| c.is_control() || c == ':' || c == '\\')
             && rest
                 .split('/')
                 .all(|part| !part.is_empty() && part != "." && part != "..")
@@ -278,11 +292,36 @@ fn valid_also(dir: &str) -> bool {
 }
 
 /// Programs that run anything they are given: a plugin declaring one gets
-/// the strongest wording on its card.
+/// the strongest wording on its card. One list on every host — a manifest
+/// names its programs the same way wherever it runs — matched by
+/// [`is_shell`] without regard to case or a Windows extension.
 pub(crate) const SHELLS: &[&str] = &[
     "sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh", "python", "python3", "perl", "ruby",
     "node", "env", "xargs",
+    // Windows programs that run a script, a command line or a library
+    // they are handed.
+    "wscript", "cscript", "mshta", "rundll32", "regsvr32", "msiexec", "forfiles",
 ];
+
+/// Windows shells and launchers (the Python launcher `py` among them): each
+/// runs whatever command it is given, and started bare or with flags alone
+/// (`pwsh -NoLogo`) it is an interactive session, which is how
+/// `episodes.rs` reads a terminal command. Part of [`is_shell`]'s list too.
+pub(crate) const WINDOWS_SHELLS: [&str; 5] = ["pwsh", "powershell", "cmd", "wsl", "py"];
+
+/// Whether `program` (a bare name or a path, either separator) is one of
+/// [`SHELLS`] or [`WINDOWS_SHELLS`]: compared case-insensitively, with a
+/// trailing `.exe`, `.cmd`, `.bat` or `.com` ignored, because Windows
+/// resolves `PowerShell.EXE` and `powershell` to the same program.
+pub(crate) fn is_shell(program: &str) -> bool {
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let lower = name.to_ascii_lowercase();
+    let stem = [".exe", ".cmd", ".bat", ".com"]
+        .iter()
+        .find_map(|ext| lower.strip_suffix(ext))
+        .unwrap_or(&lower);
+    SHELLS.contains(&stem) || WINDOWS_SHELLS.contains(&stem)
+}
 
 /// What a `[[tools]]` entry downloads: programs (the default), or data
 /// packs that are only ever read (0.6).
@@ -352,7 +391,8 @@ pub(crate) struct PackDecl {
 #[derive(Deserialize, Debug, Clone)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ArtifactDecl {
-    /// `linux-x86_64`, `linux-aarch64`, `macos-x86_64`, `macos-aarch64`.
+    /// One of [`PLATFORMS`]: `linux-x86_64`, `linux-aarch64`, `macos-x86_64`,
+    /// `macos-aarch64`, `windows-x86_64`, `windows-aarch64`.
     pub(crate) platform: String,
     pub(crate) url: String,
     pub(crate) sha256: String,
@@ -379,6 +419,8 @@ pub(crate) const PLATFORMS: &[&str] = &[
     "linux-aarch64",
     "macos-x86_64",
     "macos-aarch64",
+    "windows-x86_64",
+    "windows-aarch64",
 ];
 const UNPACKS: &[&str] = &["tar", "tar.gz", "tar.xz", "zip", "none"];
 /// A pack is an archive of files: `none` would name a lone file after a
@@ -404,6 +446,8 @@ pub(crate) fn this_platform() -> Option<&'static str> {
         ("linux", "aarch64") => Some("linux-aarch64"),
         ("macos", "x86_64") => Some("macos-x86_64"),
         ("macos", "aarch64") => Some("macos-aarch64"),
+        ("windows", "x86_64") => Some("windows-x86_64"),
+        ("windows", "aarch64") => Some("windows-aarch64"),
         _ => None,
     }
 }
@@ -1123,6 +1167,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shells_match_whatever_the_case_or_windows_extension() {
+        for program in [
+            "sh",
+            "bash",
+            "PowerShell.EXE",
+            "pwsh",
+            "cmd.exe",
+            r"C:\Windows\System32\cmd.exe",
+            "/bin/sh",
+            "Python3",
+            "py.exe",
+            "mshta",
+            "RunDll32.exe",
+            "wsl",
+        ] {
+            assert!(is_shell(program), "{program}");
+        }
+        for program in ["latexmk", "typst", "shell", "cmdline.exe", "git", "pyright"] {
+            assert!(!is_shell(program), "{program}");
+        }
+    }
+
+    #[test]
+    fn an_also_folder_is_written_with_slashes_only() {
+        assert!(valid_also("/Applications/LibreOffice.app/Contents/MacOS"));
+        assert!(valid_also("~/Applications/X.app"));
+        for bad in [
+            r"/\host\share\bin",
+            r"~/a\..\b",
+            "//host/share",
+            "/a/../b",
+            "C:/x",
+            "relative/x",
+        ] {
+            assert!(!valid_also(bad), "{bad}");
+        }
+    }
+
+    #[test]
     fn globs_match_like_a_shell() {
         assert!(matches("*.tex", "main.tex"));
         assert!(matches("*.tex", "chapters/intro.tex"));
@@ -1187,6 +1270,15 @@ mod tests {
         let escaped = with(r"Evil\u001B[2KGood").unwrap_err();
         assert!(escaped.contains("control characters"), "{escaped}");
         assert!(with("  ").unwrap_err().contains("the name"));
+    }
+
+    /// Every host a daemon runs on picks its own `[[tools.artifacts]]`
+    /// entry; Windows hosts included.
+    #[test]
+    fn this_host_names_its_tool_downloads() {
+        let here = this_platform().expect("a platform for this host");
+        assert!(PLATFORMS.contains(&here), "{here}");
+        assert_eq!(here.starts_with("windows-"), cfg!(windows), "{here}");
     }
 
     #[test]

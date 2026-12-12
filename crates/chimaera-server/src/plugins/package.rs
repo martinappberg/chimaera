@@ -48,6 +48,13 @@
 //!   judged afterwards, when readers may already have seen the new one.
 //!   Package writes are serialized daemon-wide (`Writes::writer`), so two
 //!   plugin writes never interleave on one file.
+//! - **On Windows** the same steps go through cap-std beneath the parent's
+//!   handle (`create_temp`): no modes or owners to carry, a read-only target
+//!   is refused, the link count and a version's file id (volume serial and
+//!   file index) come from the open handle, and the move renames the temp
+//!   by its handle (`rename_into`) to a full path taken from the parent's
+//!   handle, with replacing off for a new file, so one that appeared
+//!   meanwhile is never replaced there either.
 //! - **What may be written.** A zip `zip_splice::read_archive` accepts, with
 //!   `[Content_Types].xml`; never a CFB file (an encrypted or legacy Office
 //!   file), a macro-enabled package or Strict Open XML, and never an edit
@@ -126,17 +133,18 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags};
 use serde_json::{json, Value};
 
 use super::holds::HoldBy;
 use super::runtime::wit;
 use super::Manifest;
+use crate::confined::{Beneath, Create, Dir};
 use crate::fs::zip_splice::{self, EntryData, EntryEdit, SpliceError};
 use crate::fs::MAX_PACKAGE_BYTES;
 use crate::AppState;
@@ -202,7 +210,9 @@ const ROOT_RELS: &str = "_rels/.rels";
 /// ctime ns).
 type FileKey = (u64, u64, u64, i128, i128);
 
-fn file_key(meta: &std::fs::Metadata) -> FileKey {
+/// The version of the open `file` whose metadata is `meta`.
+#[cfg(unix)]
+fn file_key(_file: &File, meta: &std::fs::Metadata) -> FileKey {
     let ns = |s: i64, n: i64| i128::from(s) * 1_000_000_000 + i128::from(n);
     (
         meta.dev(),
@@ -210,6 +220,28 @@ fn file_key(meta: &std::fs::Metadata) -> FileKey {
         meta.len(),
         ns(meta.mtime(), meta.mtime_nsec()),
         ns(meta.ctime(), meta.ctime_nsec()),
+    )
+}
+
+/// Windows: the handle's volume serial and file index stand in for device
+/// and inode (a replace makes a new index), the write time for mtime, and
+/// the creation time for ctime, which Windows doesn't keep. A handle that
+/// can't be asked keeps a zero id, so the times and size still decide.
+#[cfg(windows)]
+fn file_key(file: &File, meta: &std::fs::Metadata) -> FileKey {
+    use std::os::windows::fs::MetadataExt;
+    let (volume, index) = crate::fs::handle_info(file).map_or((0, 0), |info| {
+        (
+            u64::from(info.dwVolumeSerialNumber),
+            (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        )
+    });
+    (
+        volume,
+        index,
+        meta.len(),
+        i128::from(meta.last_write_time()),
+        i128::from(meta.creation_time()),
     )
 }
 
@@ -391,39 +423,33 @@ fn plain(c: char) -> bool {
     super::surfaces::plain_char(c, false)
 }
 
+/// A path as a plugin and the Activity dialog read it: `/`-separated on
+/// every platform.
 fn shown(rel: &Path) -> String {
-    rel.display().to_string()
+    chimaera_core::paths::wire_path(rel)
 }
 
 /// `rel` as written, '/'-separated: what `writes` patterns match.
 fn slash(rel: &Path) -> Result<String, String> {
-    rel.to_str()
-        .map(str::to_string)
+    // By component: Windows joins them with `\`.
+    rel.components()
+        .map(|c| c.as_os_str().to_str())
+        .collect::<Option<Vec<_>>>()
+        .map(|parts| parts.join("/"))
         .ok_or_else(|| format!("{}: not UTF-8", rel.display()))
 }
 
-fn open_dir(path: &Path, what: &str) -> Result<File, String> {
-    rustix::fs::open(
-        path,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map(File::from)
-    .map_err(|e| format!("{what}: {e}"))
-}
-
-fn dir_flags() -> OFlags {
-    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
-}
-
-fn file_flags() -> OFlags {
-    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK
+/// A folder by its path (links in the path itself followed): where a
+/// confined walk starts.
+fn open_dir(path: &Path, what: &str) -> Result<Dir, String> {
+    Dir::open(path).map_err(|e| format!("{what}: {e}"))
 }
 
 /// A regular file `rel` beneath `root_fd` (`root` names it in messages),
 /// with no symlink anywhere on the way.
-fn open_file(root_fd: &File, root: &Path, rel: &Path) -> Result<(File, std::fs::Metadata), String> {
-    let file = crate::download::open_beneath(root_fd, rel, file_flags())
+fn open_file(root_fd: &Dir, root: &Path, rel: &Path) -> Result<(File, std::fs::Metadata), String> {
+    let file = root_fd
+        .open_beneath(rel, Beneath::Any)
         .map_err(|e| super::hostfns::refused(root, rel, e))?;
     let meta = file
         .metadata()
@@ -741,7 +767,7 @@ pub(super) fn read_blocking(
         let meta = file
             .metadata()
             .map_err(|e| format!("{}: {e}", shown(rel)))?;
-        let key = file_key(&meta);
+        let key = file_key(&file, &meta);
         let sha256 = match writes.cached(&key) {
             Some(hash) => hash,
             None => {
@@ -754,7 +780,7 @@ pub(super) fn read_blocking(
         let after = file
             .metadata()
             .map_err(|e| format!("{}: {e}", shown(rel)))?;
-        if file_key(&after) == key {
+        if file_key(&file, &after) == key {
             return Ok(view);
         }
     }
@@ -830,7 +856,7 @@ impl Origin {
     fn shown(&self) -> String {
         match self {
             Origin::Workspace(rel) => shown(rel),
-            Origin::Output(rel) => format!("output:{}", rel.display()),
+            Origin::Output(rel) => format!("output:{}", shown(rel)),
         }
     }
 }
@@ -1098,7 +1124,7 @@ pub(super) struct Checks<'a> {
 /// The temp file a write is spliced into, removed (through the directory's
 /// descriptor) unless renamed into place.
 struct TempAt<'a> {
-    dir: &'a File,
+    dir: &'a Dir,
     name: OsString,
     armed: bool,
 }
@@ -1106,7 +1132,7 @@ struct TempAt<'a> {
 impl Drop for TempAt<'_> {
     fn drop(&mut self) {
         if self.armed {
-            let _ = rustix::fs::unlinkat(self.dir, &self.name, AtFlags::empty());
+            let _ = self.dir.remove_file(&self.name);
         }
     }
 }
@@ -1122,7 +1148,7 @@ thread_local! {
 /// descriptor, or an output file beneath the output folder's. Either is a
 /// regular file of at most `MAX_PACKAGE_BYTES`.
 fn open_from(
-    root_fd: &File,
+    root_fd: &Dir,
     job: &WriteJob,
     from: &Origin,
 ) -> Result<(File, std::fs::Metadata), String> {
@@ -1130,7 +1156,8 @@ fn open_from(
         Origin::Workspace(rel) => open_file(root_fd, &job.root, rel),
         Origin::Output(rel) => {
             let dir = open_dir(&job.output_dir, &from.shown())?;
-            let file = crate::download::open_beneath(&dir, rel, file_flags())
+            let file = dir
+                .open_beneath(rel, Beneath::Any)
                 .map_err(|e| format!("{}: {e}", from.shown()))?;
             let meta = file
                 .metadata()
@@ -1162,7 +1189,7 @@ enum Opened<'a> {
 /// their names, are read whole and judged (they decide what the package
 /// is).
 fn open_parts<'a>(
-    root_fd: &File,
+    root_fd: &Dir,
     job: &WriteJob,
     list: &'a [(String, Part)],
     bytes: &mut u64,
@@ -1230,23 +1257,33 @@ fn hash_or(file: &mut File, what: &str) -> Result<String, String> {
 
 /// The target, opened by name in `parent` without following a link: None
 /// when it is not there.
-fn open_target(parent: &File, name: &OsStr, what: &str) -> Result<Option<File>, String> {
-    match rustix::fs::openat(parent, name, file_flags(), Mode::empty()) {
-        Ok(fd) => Ok(Some(File::from(fd))),
-        Err(rustix::io::Errno::NOENT) => Ok(None),
-        Err(rustix::io::Errno::LOOP) => Err(format!(
+fn open_target(parent: &Dir, name: &OsStr, what: &str) -> Result<Option<File>, String> {
+    // Windows' ERROR_INVALID_NAME: a name Windows can't hold (a newline,
+    // say) is not there, as on Unix; the new-name check then refuses it in
+    // words.
+    let invalid_name = |e: &std::io::Error| cfg!(windows) && e.raw_os_error() == Some(123);
+    match parent.open_beneath(Path::new(name), Beneath::Any) {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound || invalid_name(&e) => Ok(None),
+        Err(e) if crate::confined::is_link_refusal(&e) => Err(format!(
             "{what} is a symlink — refused (no component of a path may be one)"
         )),
         Err(e) => Err(format!("{what}: {e}")),
     }
 }
 
-/// A target that may be replaced: a regular file with one link.
-fn check_target(meta: &std::fs::Metadata, what: &str) -> Result<(), String> {
+/// A target that may be replaced: a regular file with one link (`file` is
+/// the open target `meta` came from).
+fn check_target(file: &File, meta: &std::fs::Metadata, what: &str) -> Result<(), String> {
     if !meta.is_file() {
         return Err(format!("{what}: not a regular file"));
     }
-    if meta.nlink() > 1 {
+    // Windows won't rename over a read-only file.
+    #[cfg(windows)]
+    if meta.permissions().readonly() {
+        return Err(format!("{what}: read-only; refused"));
+    }
+    if crate::fs::file_hard_linked(file).map_err(|e| format!("{what}: {e}"))? {
         return Err(format!(
             "{what}: has other hard links, which a write would split from it; refused"
         ));
@@ -1278,28 +1315,34 @@ pub(super) fn write_blocking(job: &WriteJob, checks: &Checks<'_>) -> Result<Done
     let root_fd = open_dir(&job.root, "the workspace root")?;
     let name = job.target.file_name().expect("prepare checked a file name");
     let parent_rel = job.target.parent().unwrap_or(Path::new(""));
-    let parent = crate::download::open_beneath(&root_fd, parent_rel, dir_flags())
+    let parent = root_fd
+        .open_dir_beneath(parent_rel)
         .map_err(|e| super::hostfns::refused(&job.root, parent_rel, e))?;
 
     // The target now, and the version check against `expect`.
     let mut target = open_target(&parent, name, &what)?;
     let mut seen: Option<(std::fs::Metadata, String)> = None;
+    // The version `seen` was taken at, kept apart from the handle it came
+    // from: the late check compares a fresh open against it.
+    let mut seen_key: Option<FileKey> = None;
     if let Some(file) = target.as_mut() {
         let meta = file.metadata().map_err(|e| format!("{what}: {e}"))?;
-        check_target(&meta, &what)?;
+        check_target(file, &meta, &what)?;
         if job.source.is_some() && job.expect.is_none() {
             // A new file was asked for, and one is there.
             return Ok(Done::Changed(None));
         }
+        let key = file_key(file, &meta);
         let hash = hash_or(file, &what)?;
         let after = file.metadata().map_err(|e| format!("{what}: {e}"))?;
-        if file_key(&after) != file_key(&meta) {
+        if file_key(file, &after) != key {
             return Ok(Done::Changed(Some(hash_or(file, &what)?)));
         }
         if job.expect.as_deref() != Some(hash.as_str()) {
             return Ok(Done::Changed(Some(hash)));
         }
         seen = Some((meta, hash));
+        seen_key = Some(key);
     } else if job.expect.is_some() {
         return Ok(Done::Changed(None));
     } else if let Some(c) = job.target.to_string_lossy().chars().find(|c| !plain(*c)) {
@@ -1376,28 +1419,14 @@ pub(super) fn write_blocking(job: &WriteJob, checks: &Checks<'_>) -> Result<Done
     }
 
     // The temp, beside the target in the same descriptor.
-    let mode = seen
-        .as_ref()
-        .map_or(0o644, |(meta, _)| meta.permissions().mode() & 0o7777);
     let tmp_name = crate::fs::temp_name(name);
-    let tmp_fd = rustix::fs::openat(
-        &parent,
-        &tmp_name,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_raw_mode(mode as _),
-    )
-    .map_err(|e| format!("{what}: could not create a temporary file beside it: {e}"))?;
+    let tmp = create_temp(&parent, &tmp_name, seen.as_ref().map(|(meta, _)| meta))
+        .map_err(|e| format!("{what}: could not create a temporary file beside it: {e}"))?;
     let mut temp = TempAt {
         dir: &parent,
         name: tmp_name,
         armed: true,
     };
-    let tmp = File::from(tmp_fd);
-    if let Some((meta, _)) = &seen {
-        crate::fs::carry_owner(&tmp, meta);
-    }
-    // The open's mode was filtered by the umask.
-    let _ = tmp.set_permissions(std::fs::Permissions::from_mode(mode));
     let mut out = std::io::BufWriter::with_capacity(256 << 10, crate::fs::HashingWriter::new(tmp));
     let total = replace.len() + add.len() + job.remove.len();
     if total == 0 {
@@ -1429,7 +1458,7 @@ pub(super) fn write_blocking(job: &WriteJob, checks: &Checks<'_>) -> Result<Done
     let source_now = source_file
         .metadata()
         .map_err(|e| format!("{source_what}: {e}"))?;
-    if file_key(&source_now) != file_key(&source_meta) {
+    if file_key(&source_file, &source_now) != file_key(&source_file, &source_meta) {
         if job.source.is_none() {
             return Ok(Done::Changed(Some(hash_or(&mut source_file, &what)?)));
         }
@@ -1466,10 +1495,10 @@ pub(super) fn write_blocking(job: &WriteJob, checks: &Checks<'_>) -> Result<Done
     match (&seen, open_target(&parent, name, &what)?) {
         (Some(_), None) => return Ok(Done::Changed(None)),
         (None, Some(_)) => return Ok(Done::Changed(None)),
-        (Some((meta, _)), Some(mut now)) => {
+        (Some(_), Some(mut now)) => {
             let now_meta = now.metadata().map_err(|e| format!("{what}: {e}"))?;
-            if file_key(&now_meta) != file_key(meta) {
-                check_target(&now_meta, &what)?;
+            if Some(file_key(&now, &now_meta)) != seen_key {
+                check_target(&now, &now_meta, &what)?;
                 let hash = hash_or(&mut now, &what)?;
                 if job.expect.as_deref() != Some(hash.as_str()) {
                     return Ok(Done::Changed(Some(hash)));
@@ -1479,29 +1508,56 @@ pub(super) fn write_blocking(job: &WriteJob, checks: &Checks<'_>) -> Result<Done
         (None, None) => {}
     }
 
-    let renamed = if seen.is_none() {
-        // A new file: never over one that appeared since the check.
-        match rustix::fs::renameat_with(&parent, &temp.name, &parent, name, RenameFlags::NOREPLACE)
-        {
-            Err(rustix::io::Errno::EXIST) => return Ok(Done::Changed(None)),
-            Err(
-                rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS | rustix::io::Errno::NOTSUP,
-            ) => rustix::fs::renameat(&parent, &temp.name, &parent, name),
-            other => other,
-        }
-    } else {
-        rustix::fs::renameat(&parent, &temp.name, &parent, name)
-    };
-    renamed.map_err(|e| format!("{what}: could not move the new version into place: {e}"))?;
+    // A new file: never over one that appeared since the check.
+    let moved = rename_into(&parent, &temp.name, name, seen.is_none())
+        .map_err(|e| format!("{what}: could not move the new version into place: {e}"))?;
+    if !moved {
+        return Ok(Done::Changed(None));
+    }
     temp.armed = false;
     // Best effort: some filesystems refuse to sync a directory.
-    let _ = parent.sync_all();
+    let _ = parent.sync();
     Ok(Done::Written {
         hash: new_hash,
         size: new_size,
         old: seen.map(|(_, h)| h),
         over_hold,
     })
+}
+
+/// The temp beside the target in `parent`, created exclusively, born with
+/// the target's mode (0644 for a new file) and given its owner where
+/// allowed (Unix; Windows has no modes or owners to carry).
+fn create_temp(
+    parent: &Dir,
+    name: &OsStr,
+    target: Option<&std::fs::Metadata>,
+) -> std::io::Result<File> {
+    #[cfg(unix)]
+    let mode = target.map_or(0o644, |meta| meta.permissions().mode() & 0o7777);
+    #[cfg(windows)]
+    let mode = {
+        let _ = target;
+        0o644
+    };
+    let tmp = parent.create_file(name, Create::New, mode)?;
+    #[cfg(unix)]
+    {
+        if let Some(meta) = target {
+            crate::fs::carry_owner(&tmp, meta);
+        }
+        // The open's mode was filtered by the umask.
+        let _ = tmp.set_permissions(std::fs::Permissions::from_mode(mode));
+    }
+    Ok(tmp)
+}
+
+/// Move the temp `from` onto `to` within `parent`. A `new_file` never
+/// replaces one that appeared since the check: `Ok(false)` then
+/// (`confined::Dir::rename_into`: `RENAME_NOREPLACE` on Unix, a rename by
+/// handle with `ReplaceIfExists` off on Windows).
+fn rename_into(parent: &Dir, from: &OsStr, to: &OsStr, new_file: bool) -> std::io::Result<bool> {
+    parent.rename_into(from, to, !new_file)
 }
 
 fn clip(text: &str, max: usize) -> String {
@@ -1641,6 +1697,7 @@ pub(super) async fn write(
 mod tests {
     use super::*;
     use std::io::{Cursor, Write};
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
     use zip::write::SimpleFileOptions;
@@ -1843,6 +1900,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    // Windows files have no mode.
+    #[cfg(unix)]
     #[test]
     fn keeps_the_mode_of_the_file_it_replaces() {
         let root = tree("mode");
@@ -2217,6 +2276,7 @@ mod tests {
         let made = std::fs::read(root.join("b.pptx")).unwrap();
         assert!(matches!(&done, Done::Written { hash, old: None, .. } if *hash == sha(&made)));
         assert_eq!(contents(&made)["ppt/slides/slide1.xml"], b"<p:sld/>");
+        #[cfg(unix)]
         assert_eq!(
             std::fs::metadata(root.join("b.pptx"))
                 .unwrap()
@@ -2243,6 +2303,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    // Symlinks need privileges on Windows (`refuses_a_hard_linked_target`
+    // covers the hard link there).
+    #[cfg(unix)]
     #[test]
     fn refuses_symlinks_and_hard_links() {
         let root = tree("links");
@@ -2268,9 +2331,65 @@ mod tests {
         let _ = std::fs::remove_dir_all(real);
     }
 
+    /// Every platform, Windows included: the link count comes from the
+    /// open target's handle.
+    #[test]
+    fn refuses_a_hard_linked_target() {
+        let root = tree("hardlink");
+        let real = tree("hardlink-real");
+        let before = deck();
+        std::fs::write(real.join("a.pptx"), &before).unwrap();
+        std::fs::hard_link(real.join("a.pptx"), root.join("h.pptx")).unwrap();
+        let err = run(&job(&root, "h.pptx", Some(sha(&before)), one_edit()).unwrap()).unwrap_err();
+        assert!(err.contains("hard links"), "{err}");
+        assert_eq!(std::fs::read(real.join("a.pptx")).unwrap(), before);
+        assert_eq!(entries(&root), ["h.pptx"]);
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(real);
+    }
+
+    /// The move itself: a new file never replaces one already there, and an
+    /// update does. A parent renamed after it was opened keeps the write on
+    /// Unix (the rename follows the descriptor); on Windows the open handle,
+    /// which doesn't share delete, keeps the parent from being renamed at
+    /// all, so the final path read from it stays the folder that was opened.
+    #[test]
+    fn the_move_never_replaces_a_file_that_appeared() {
+        let root = tree("move");
+        std::fs::create_dir(root.join("d")).unwrap();
+        let parent = Dir::open(&root.join("d")).unwrap();
+        std::fs::write(root.join("d/.t1"), b"new").unwrap();
+        std::fs::write(root.join("d/a.pptx"), b"theirs").unwrap();
+        let moved = rename_into(&parent, OsStr::new(".t1"), OsStr::new("a.pptx"), true).unwrap();
+        assert!(!moved, "a new file never replaces one that appeared");
+        assert_eq!(std::fs::read(root.join("d/a.pptx")).unwrap(), b"theirs");
+        assert_eq!(std::fs::read(root.join("d/.t1")).unwrap(), b"new");
+        assert!(rename_into(&parent, OsStr::new(".t1"), OsStr::new("a.pptx"), false).unwrap());
+        assert_eq!(std::fs::read(root.join("d/a.pptx")).unwrap(), b"new");
+        std::fs::write(root.join("d/.t2"), b"fresh").unwrap();
+        #[cfg(unix)]
+        let now = {
+            std::fs::rename(root.join("d"), root.join("e")).unwrap();
+            root.join("e")
+        };
+        #[cfg(windows)]
+        let now = {
+            std::fs::rename(root.join("d"), root.join("e"))
+                .expect_err("an opened parent can't be renamed on Windows");
+            root.join("d")
+        };
+        assert!(rename_into(&parent, OsStr::new(".t2"), OsStr::new("b.pptx"), true).unwrap());
+        assert_eq!(std::fs::read(now.join("b.pptx")).unwrap(), b"fresh");
+        assert_eq!(entries(&now), ["a.pptx", "b.pptx"]);
+        drop(parent);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// The parent swapped for a symlink after it was opened: the write
     /// stays in the directory it opened (now moved aside), never the link's
     /// target.
+    // Symlinks need privileges on Windows.
+    #[cfg(unix)]
     #[test]
     fn a_parent_swapped_for_a_symlink_mid_write_cannot_redirect_it() {
         let root = tree("swap");
@@ -2394,10 +2513,14 @@ mod tests {
         std::fs::write(root.join("many.pptx"), zip_of(&parts)).unwrap();
         let err = read_blocking(&writes, &root, Path::new("many.pptx"), &[], 0, 10).unwrap_err();
         assert!(err.contains("more than the 4096"), "{err}");
-        // Symlinks refused for reads too.
-        symlink(root.join("a.pptx"), root.join("l.pptx")).unwrap();
-        let err = read_blocking(&writes, &root, Path::new("l.pptx"), &[], 0, 10).unwrap_err();
-        assert!(err.contains("is a symlink"), "{err}");
+        // Symlinks refused for reads too (making one needs privileges on
+        // Windows).
+        #[cfg(unix)]
+        {
+            symlink(root.join("a.pptx"), root.join("l.pptx")).unwrap();
+            let err = read_blocking(&writes, &root, Path::new("l.pptx"), &[], 0, 10).unwrap_err();
+            assert!(err.contains("is a symlink"), "{err}");
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -2654,6 +2777,7 @@ mod tests {
 
     /// What lands between the temp and the rename, staged by
     /// `BEFORE_RENAME`, and what the late check answers.
+    #[cfg(unix)]
     fn raced(root: &Path, target: &str, stage: impl FnOnce() + 'static) -> Result<Done, String> {
         let before = deck();
         let j = job(root, target, Some(sha(&before)), one_edit()).unwrap();
@@ -2661,6 +2785,8 @@ mod tests {
         run(&j)
     }
 
+    // Symlinks need privileges on Windows.
+    #[cfg(unix)]
     #[test]
     fn the_late_check_refuses_what_replaced_the_target() {
         let root = tree("late");

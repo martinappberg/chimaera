@@ -54,7 +54,9 @@ pub(crate) async fn acquire(
         let mut locks = Vec::new();
         for root in roots {
             std::fs::create_dir_all(&root)?;
-            let canonical_root = root.canonicalize()?;
+            // Never std's own: on Windows that answers a `\\?\` path, which
+            // would become the spawned program's argv[0].
+            let canonical_root = chimaera_core::paths::canonicalize(&root)?;
             for kind in AgentKind::ALL {
                 if agent.is_some_and(|agent| agent != kind) {
                     continue;
@@ -70,9 +72,9 @@ pub(crate) async fn acquire(
                     continue;
                 }
                 // Pin argv to the same package whose lease we acquire. An
-                // activation symlink may change before the child executes.
+                // activation pointer may change before the child executes.
                 for executable in &mut executables {
-                    let resolved = match executable.canonicalize() {
+                    let resolved = match chimaera_core::paths::canonicalize(&*executable) {
                         Ok(path) => path,
                         Err(error) if executable.starts_with(&root) => return Err(error.into()),
                         Err(_) => continue,
@@ -100,15 +102,26 @@ pub(crate) async fn acquire(
     .await?
 }
 
+/// Whether session `id` may still run from the packages its spawn leased: a
+/// terminal, a chat with a process (or one still stopping), or a view
+/// switch in between. A sleeping chat runs nothing: its lease goes, and the
+/// wake leases the package it then starts from (`chat::sleep`), so a chat
+/// that sleeps and wakes holds one watch, not one per wake.
+pub(crate) fn in_use(state: &AppState, id: &str) -> bool {
+    state.sessions.get(id).is_some()
+        || state
+            .chat
+            .get(id)
+            .is_some_and(|info| info.has_process() || state.chat.is_stopping(id))
+        || crate::lock(&state.chat_switching).contains_key(id)
+}
+
 pub(crate) fn watch(state: Arc<AppState>, id: String, usage: Usage) {
     if usage.0.is_empty() {
         return;
     }
     tokio::spawn(async move {
-        while state.sessions.get(&id).is_some()
-            || state.chat.get(&id).is_some_and(|info| info.alive)
-            || crate::lock(&state.chat_switching).contains_key(&id)
-        {
+        while in_use(&state, &id) {
             tokio::time::sleep(crate::agents::poll_interval()).await;
         }
         // Registry removal can precede the driver's polite shutdown + kill
@@ -140,6 +153,9 @@ pub(crate) fn boot(state: Arc<AppState>) {
         }
         let root = state.managed_root.clone();
         let _ = tokio::task::spawn_blocking(move || {
+            // An uninstall's leftover whole-agent folder, which a cleanup of
+            // the agent's own folder never sees.
+            crate::runtimes::activation::sweep_gone_root(&root, None);
             for kind in AgentKind::ALL {
                 cleanup(&root, kind);
             }
@@ -222,6 +238,15 @@ pub(crate) fn prune_locked(root: &Path, kind: AgentKind) -> anyhow::Result<()> {
     if kind == AgentKind::Antigravity && root.join("bin/agy-acp").exists() {
         keep.push(active_version(root, kind, "agy-acp")?);
     }
+    // The package an automatic update replaced stays, whole (an agy chat
+    // runtime inside it included), for a person to go back to.
+    let mut protected = keep.clone();
+    for name in [kind.as_str(), "agy-acp"] {
+        if name == "agy-acp" && kind != AgentKind::Antigravity {
+            continue;
+        }
+        protected.extend(previous_version(root, kind, name));
+    }
     for entry in bounded_entries(&tree)? {
         let name = entry.file_name();
         let Some(version) = name.to_str().filter(|name| valid_version(name)) else {
@@ -229,9 +254,9 @@ pub(crate) fn prune_locked(root: &Path, kind: AgentKind) -> anyhow::Result<()> {
         };
         // Never follow a version-directory symlink or delete an unfamiliar
         // directory. Staging trees are owned exclusively by the installer.
-        if keep.iter().any(|current| current == version)
+        if protected.iter().any(|current| current == version)
             || !entry.file_type()?.is_dir()
-            || !entry.path().join("bin").join(kind.as_str()).is_file()
+            || crate::runtimes::activation::package_entry(kind, &entry.path()).is_none()
         {
             continue;
         }
@@ -242,9 +267,16 @@ pub(crate) fn prune_locked(root: &Path, kind: AgentKind) -> anyhow::Result<()> {
             Err(error) => return Err(error.into()),
         }
         let _lease = LeaseLock(lease);
-        std::fs::remove_dir_all(entry.path()).with_context(|| {
-            format!("Could not remove unused {} {version}", kind.product_name())
-        })?;
+        // Windows also refuses here while any program still runs from the
+        // package (a typed agent in a terminal of an older daemon holds no
+        // lease): it stays, whole, for a later sweep.
+        let removed =
+            crate::runtimes::activation::remove_unused_tree(&entry.path()).with_context(|| {
+                format!("Could not remove unused {} {version}", kind.product_name())
+            })?;
+        if !removed {
+            continue;
+        }
         std::fs::remove_file(root.join(format!(".{}-{version}.use", kind.as_str())))?;
         tracing::info!(
             agent = kind.as_str(),
@@ -252,6 +284,7 @@ pub(crate) fn prune_locked(root: &Path, kind: AgentKind) -> anyhow::Result<()> {
             "removed superseded agent package"
         );
     }
+    crate::runtimes::activation::sweep_gone(&tree);
     if kind == AgentKind::Antigravity {
         prune_agy_chat(root, &keep)?;
     }
@@ -259,7 +292,15 @@ pub(crate) fn prune_locked(root: &Path, kind: AgentKind) -> anyhow::Result<()> {
 }
 
 fn prune_agy_chat(root: &Path, versions: &[String]) -> anyhow::Result<()> {
-    let active = match root.join("bin/agy-acp").canonicalize() {
+    // What the pointer names, as a link in `bin` resolves it (a Windows
+    // pointer is a file: canonicalizing it would answer the file itself).
+    let bin = root.join("bin");
+    let named = match crate::runtimes::activation::read_target(&bin.join("agy-acp")) {
+        Ok(target) => bin.join(target),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let active = match chimaera_core::paths::canonicalize(&named) {
         Ok(path) => path,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
@@ -279,7 +320,7 @@ fn prune_agy_chat(root: &Path, versions: &[String]) -> anyhow::Result<()> {
         for entry in bounded_entries(&chat)? {
             if entry.file_type()?.is_dir()
                 && entry.file_name().to_str().is_some_and(valid_version)
-                && !active.starts_with(entry.path().canonicalize()?)
+                && !active.starts_with(chimaera_core::paths::canonicalize(&entry.path())?)
                 && entry.path().join("agy_acp_server.par").is_file()
                 && entry.path().join("localharness_external").is_file()
             {
@@ -304,12 +345,12 @@ fn active_version(root: &Path, kind: AgentKind, executable: &str) -> anyhow::Res
     // from (agy did, 2026-11-03). Which package is live is then unknown, so
     // nothing is pruned until the next managed install restores the link.
     anyhow::ensure!(
-        std::fs::symlink_metadata(&link)?.file_type().is_symlink(),
+        crate::runtimes::activation::is_pointer(&link)?,
         "{} replaced its activation link with a file (its own updater); \
          keeping every package until the next install or update",
         kind.product_name()
     );
-    let target = std::fs::read_link(link)?;
+    let target = crate::runtimes::activation::read_target(&link)?;
     let components: Vec<_> = target.components().collect();
     anyhow::ensure!(
         components.len() >= 4
@@ -324,18 +365,43 @@ fn active_version(root: &Path, kind: AgentKind, executable: &str) -> anyhow::Res
         .to_str()
         .filter(|s| valid_version(s))
         .context("invalid activated version")?;
+    // What the pointer names, as a link in `bin` resolves it.
+    let entry = root.join("bin").join(&target);
+    anyhow::ensure!(entry.is_file(), "activated agent package is missing");
+    let canonical = chimaera_core::paths::canonicalize;
     anyhow::ensure!(
-        root.join("bin").join(executable).is_file(),
-        "activated agent package is missing"
-    );
-    anyhow::ensure!(
-        root.join("bin")
-            .join(executable)
-            .canonicalize()?
-            .starts_with(root.join(kind.as_str()).join(version).canonicalize()?),
+        crate::confined::canonical_beneath(
+            &canonical(&entry)?,
+            &canonical(&root.join(kind.as_str()).join(version))?
+        ),
         "agent activation link leaves its version directory"
     );
     Ok(version.to_string())
+}
+
+/// The package folder `bin/<name>`'s previous record names
+/// (`activation::previous_name`), read through the activation module, so a
+/// link (Unix) and a pointer file (Windows) alike. Read by name only: it
+/// keeps a folder and never removes one, so a record whose package is gone
+/// (or one that is unreadable) protects nothing and stops no cleanup.
+fn previous_version(root: &Path, kind: AgentKind, name: &str) -> Option<String> {
+    let record = root
+        .join("bin")
+        .join(crate::runtimes::activation::previous_name(name));
+    let target = crate::runtimes::activation::read_target(&record).ok()?;
+    let mut parts = target.components();
+    if parts.next() != Some(Component::ParentDir)
+        || parts.next() != Some(Component::Normal(kind.as_str().as_ref()))
+    {
+        return None;
+    }
+    match parts.next() {
+        Some(Component::Normal(version)) => version
+            .to_str()
+            .filter(|version| valid_version(version))
+            .map(str::to_string),
+        _ => None,
+    }
 }
 
 fn bounded_entries(path: &Path) -> anyhow::Result<Vec<std::fs::DirEntry>> {
@@ -385,7 +451,12 @@ fn untracked_daemon(root: &Path) -> anyhow::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{symlink, PermissionsExt};
+    use crate::runtimes::activation::{self, exe_name};
+
+    /// A package's entrypoint, as this platform names it.
+    fn entry(package: &Path, kind: &str) -> PathBuf {
+        package.join("bin").join(exe_name(kind))
+    }
 
     struct Fixture(PathBuf);
     impl Fixture {
@@ -403,16 +474,20 @@ mod tests {
         fn package(&self, kind: &str, version: &str) -> PathBuf {
             let dir = self.root().join(kind).join(version);
             std::fs::create_dir_all(dir.join("bin")).unwrap();
-            std::fs::write(dir.join("bin").join(kind), "executable fixture").unwrap();
+            std::fs::write(entry(&dir, kind), "executable fixture").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(entry(&dir, kind), std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+            }
             std::fs::write(dir.join("companion"), "needed by a running session").unwrap();
             dir
         }
+        /// As an install does: a link on Unix, a pointer file on Windows.
         fn activate(&self, kind: &str, version: &str) {
-            symlink(
-                format!("../{kind}/{version}/bin/{kind}"),
-                self.root().join("bin").join(kind),
-            )
-            .unwrap();
+            let target = format!("../{kind}/{version}/bin/{}", exe_name(kind));
+            activation::point(&self.root(), kind, &target).unwrap();
         }
     }
     impl Drop for Fixture {
@@ -442,7 +517,8 @@ mod tests {
         let f = Fixture::new();
         let old = f.package("agy", "1.2.16");
         let chat_owner = f.package("agy", "1.3.4");
-        std::fs::write(f.root().join("bin/agy"), "a newer build, written in place").unwrap();
+        // A build, far larger than any pointer.
+        std::fs::write(f.root().join("bin/agy"), vec![b'x'; 64 << 10]).unwrap();
         let error = prune_locked(&f.root(), AgentKind::Antigravity).unwrap_err();
         assert!(
             error.to_string().contains("replaced its activation link"),
@@ -467,7 +543,7 @@ mod tests {
             f.0.join("config"),
         );
         state.managed_root = f.root();
-        let first = acquire(&state, Some(AgentKind::Codex), vec![old.join("bin/codex")])
+        let first = acquire(&state, Some(AgentKind::Codex), vec![entry(&old, "codex")])
             .await
             .unwrap()
             .0;
@@ -497,21 +573,21 @@ mod tests {
             f.0.join("config"),
         );
         state.managed_root = f.root();
-        let (usage, binaries) = acquire(
-            &state,
-            Some(AgentKind::Codex),
-            vec![f.root().join("bin/codex")],
-        )
-        .await
-        .unwrap();
+        // What detection hands a spawn: the link itself on Unix, the
+        // package's own executable on Windows. Either way argv is pinned to
+        // the package, with no `\\?\` prefix on Windows.
+        let resolved = activation::resolve(&f.root().join("bin"), "codex").unwrap();
+        let (usage, binaries) = acquire(&state, Some(AgentKind::Codex), vec![resolved])
+            .await
+            .unwrap();
         assert_eq!(
             binaries,
-            vec![current.join("bin/codex").canonicalize().unwrap()]
+            vec![chimaera_core::paths::canonicalize(&entry(&current, "codex")).unwrap()]
         );
+        assert!(!binaries[0].to_string_lossy().starts_with(r"\\?\"));
         cleanup(&f.root(), AgentKind::Codex);
         assert!(!old.exists());
         let next = f.package("codex", "0.160.0");
-        std::fs::remove_file(f.root().join("bin/codex")).unwrap();
         f.activate("codex", "0.160.0");
         cleanup(&f.root(), AgentKind::Codex);
         assert!(current.join("companion").exists());
@@ -563,6 +639,8 @@ mod tests {
         assert!(lock_removal(&f.root(), AgentKind::Codex).unwrap().is_some());
     }
 
+    // A fork's inherited descriptor is a Unix matter.
+    #[cfg(unix)]
     #[tokio::test]
     async fn original_usage_and_removal_unlock_before_inherited_descriptors_close() {
         let f = Fixture::new();
@@ -620,11 +698,6 @@ mod tests {
             .into_iter()
             .map(|f| {
                 let package = f.package("codex", "0.159.2");
-                std::fs::set_permissions(
-                    package.join("bin/codex"),
-                    std::fs::Permissions::from_mode(0o755),
-                )
-                .unwrap();
                 f.activate("codex", "0.159.2");
                 package
             })
@@ -648,7 +721,7 @@ mod tests {
         // leases. Every refusal must leave BOTH installations intact.
         for executable in packages
             .iter()
-            .map(|p| Some(p.join("bin/codex")))
+            .map(|p| Some(entry(p, "codex")))
             .chain([None])
         {
             let agent = executable.as_ref().map(|_| AgentKind::Codex);
@@ -672,7 +745,7 @@ mod tests {
         assert!(acquire(
             &owner,
             Some(AgentKind::Codex),
-            vec![packages[0].join("bin/codex")]
+            vec![entry(&packages[0], "codex")]
         )
         .await
         .is_err());
@@ -695,13 +768,60 @@ mod tests {
         let old = f.package("codex", "0.155.1");
         cleanup(&f.root(), AgentKind::Codex);
         assert!(old.exists());
-        symlink("../codex/0.159.2/bin/codex", f.root().join("bin/codex")).unwrap();
+        // A pointer to a package that is not there, then one that leaves
+        // the agent's own folder.
+        f.activate("codex", "0.159.2");
         cleanup(&f.root(), AgentKind::Codex);
         assert!(old.exists());
+        for target in [
+            "../claude/0.155.1/bin/codex",
+            "../../codex/0.155.1/bin/codex",
+            "../codex/../codex/0.155.1/bin/codex",
+        ] {
+            activation::point(&f.root(), "codex", target).unwrap();
+            assert!(
+                prune_locked(&f.root(), AgentKind::Codex).is_err(),
+                "{target}"
+            );
+            assert!(old.exists());
+        }
     }
 
+    /// Windows refuses to move a folder a program still runs from, lease or
+    /// no lease (a typed agent in a terminal of an older daemon holds none):
+    /// the package stays whole, with its lease file, and goes on a later
+    /// sweep.
+    #[cfg(windows)]
+    #[test]
+    fn a_package_still_open_stays_whole_and_goes_on_a_later_sweep() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let f = Fixture::new();
+        let old = f.package("codex", "0.155.1");
+        f.package("codex", "0.159.2");
+        f.activate("codex", "0.159.2");
+        // No sharing, as a running image has none for writers or deleters.
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(entry(&old, "codex"))
+            .unwrap();
+        cleanup(&f.root(), AgentKind::Codex);
+        assert!(entry(&old, "codex").is_file() && old.join("companion").is_file());
+        drop(held);
+        cleanup(&f.root(), AgentKind::Codex);
+        assert!(!old.exists());
+        let left: Vec<_> = std::fs::read_dir(f.root().join("codex"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(left, ["0.159.2"]);
+    }
+
+    #[cfg(unix)]
     #[test]
     fn cleanup_does_not_follow_version_symlinks_or_remove_unknown_directories() {
+        use std::os::unix::fs::symlink;
         let f = Fixture::new();
         f.package("codex", "0.159.2");
         f.activate("codex", "0.159.2");
@@ -728,9 +848,10 @@ mod tests {
             std::fs::write(chat.join("agy_acp_server.par"), "server").unwrap();
             std::fs::write(chat.join("localharness_external"), "harness").unwrap();
         }
-        symlink(
+        activation::point(
+            &f.root(),
+            "agy-acp",
             "../agy/1.1.2/chat/0.1.0-200/agy_acp_server.par",
-            f.root().join("bin/agy-acp"),
         )
         .unwrap();
         cleanup(&f.root(), AgentKind::Antigravity);

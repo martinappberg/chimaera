@@ -17,6 +17,8 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 async fn exercise(adapter: AcpAdapter, env: &str, args: &[&str]) {
     let bin = std::env::var(env).expect("set the ACP test executable path");
+    // As the daemon does: Cursor's Windows launcher starts as its node.
+    chimaera_agent::cursor_launcher::install();
     let dir = tempfile::tempdir().unwrap();
     let manager = Arc::new(ChatManager::new(
         dir.path().join("journal"),
@@ -314,7 +316,7 @@ async fn exercise_question(
 }
 
 /// A message sent mid-turn joins the running turn: `agy acp` takes it as a
-/// second prompt (Pass 62), Grok as `_x.ai/interject` (Pass 76). It settles
+/// second prompt (Pass 62), Grok as `_x.ai/interject` (Pass 85). It settles
 /// `sent` before that turn ends. `unasked`: the command runs with no approval
 /// (Grok in always-approve), so the message goes once its row opens.
 async fn exercise_steer(
@@ -414,7 +416,7 @@ async fn exercise_steer(
     assert!(reply.to_lowercase().contains("banana"), "{reply}");
 }
 
-/// Grok's always-approve rides `session/resume {_meta.yoloMode}` (Pass 76):
+/// Grok's always-approve rides `session/resume {_meta.yoloMode}` (Pass 85):
 /// switched on between turns, a shell command runs with no card; a message
 /// sent mid-turn is interjected (only with `AcpAdapter::interjects`, off
 /// until its unprobed cases run live); switched off mid-turn, the same
@@ -593,6 +595,25 @@ async fn exercise_combined_model_id(
     );
 }
 
+/// A file a shell command wrote: Windows PowerShell 5.1's `>` writes
+/// UTF-16LE with a BOM, every other shell plain bytes.
+fn written_text(path: &std::path::Path) -> String {
+    let bytes = std::fs::read(path).unwrap();
+    match bytes.strip_prefix(&[0xFF, 0xFE]) {
+        Some(utf16) => String::from_utf16_lossy(
+            &utf16
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_le_bytes(*pair))
+                .collect::<Vec<_>>(),
+        ),
+        None => String::from_utf8_lossy(&bytes)
+            .trim_start_matches('\u{feff}')
+            .to_owned(),
+    }
+}
+
 async fn until(
     rx: &mut tokio::sync::broadcast::Receiver<Arc<SeqEvent>>,
     predicate: impl Fn(&AgentEvent) -> bool,
@@ -658,8 +679,14 @@ async fn exercise_controls(
         // Cursor applies its own file edits without a permission request
         // over ACP (probed 2026-10-15: "Edit File" wrote at once); a shell
         // command outside its allowlist asks ("Not in allowlist: printf").
+        // `agy acp` (1.5.25) writes a new workspace file in `default` mode
+        // without asking; a shell command asks (Pass 78). Its shell may be
+        // Windows PowerShell, so the command is left to the agent.
+        let agy_cli = adapter.kind == ANTIGRAVITY_CLI.kind && adapter.steers;
         let prompt = if adapter.kind == CURSOR.kind {
             format!("Use your shell tool to run exactly: printf copper > {name} . Do not use the file-writing tool or delegate. If denied or cancelled, stop without retrying.")
+        } else if agy_cli {
+            format!("Use your shell command tool to run one command that writes the single word copper into a new file named {name} in the current directory. Do not use the file-writing tool or delegate. If denied or cancelled, stop without retrying.")
         } else {
             format!("Use your file-writing tool to create {name} in the current directory containing only copper. Do not use shell commands or delegate. If denied or cancelled, stop without retrying.")
         };
@@ -736,10 +763,7 @@ async fn exercise_controls(
         .await;
         if choice == "allow" {
             assert!(matches!(ended, AgentEvent::TurnCompleted { .. }));
-            assert_eq!(
-                std::fs::read_to_string(cwd.join(&name)).unwrap().trim(),
-                "copper"
-            );
+            assert_eq!(written_text(&cwd.join(&name)).trim(), "copper");
             let mut reply = String::new();
             loop {
                 let e = until(rx, |e| {
@@ -981,7 +1005,7 @@ async fn antigravity_session_allow_covers_later_mcp_calls() {
 
 /// agy cuts a prompt's text off the end at 192,000 bytes. A fork copy far
 /// over that, with the newest row and the user's words both carrying a code
-/// word, must reach the agent with both intact (Pass 77).
+/// word, must reach the agent with both intact (Pass 86).
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "live: needs Antigravity login and bills one long-context turn"]
 async fn antigravity_long_fork_copy_keeps_the_users_words() {

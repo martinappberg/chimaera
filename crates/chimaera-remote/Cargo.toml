@@ -7,13 +7,23 @@ repository.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-dirs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 sha2.workspace = true
 chimaera-core.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+# The relay's terminal (a pty and its session) and the terminal bridge's raw
+# mode and SIGWINCH.
+nix = { workspace = true, features = ["term", "fs", "signal", "ioctl"] }
+
+[target.'cfg(windows)'.dependencies]
+# The terminal bridge's console: raw VT input and output, resize events; the
+# `ssh-agent` service's start type, read from the registry to explain a refused
+# public-key sign-in (`key_agent.rs`).
+windows-sys.workspace = true
 
 [dev-dependencies]
 # Tests only: temp paths that remove themselves (`chimaera_core::test_support`).

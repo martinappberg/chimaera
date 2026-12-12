@@ -249,6 +249,7 @@ fn parse_capture(
 /// [`parse_capture`] for another module's dump between the same kind of
 /// nonce lines (`agent_probe::probe_env`): None on any failure, no reason —
 /// the output may hold the values this module must not log.
+#[cfg(unix)]
 pub(crate) fn parse_env_dump(
     bytes: &[u8],
     start: &str,
@@ -295,7 +296,7 @@ async fn capture(source: &Source, budget: Duration) -> Result<Vec<(String, Strin
     let nonce = chimaera_core::generate_token();
     let start = format!("chimaera-env-{nonce}-start");
     let end = format!("chimaera-env-{nonce}-end");
-    let mut command = tokio::process::Command::new(&source.shell);
+    let mut command = tokio::process::Command::from(chimaera_core::proc::command(&source.shell));
     command
         .arg("-ilc")
         .arg(capture_script(&source.shell, &start, &end))
@@ -304,15 +305,18 @@ async fn capture(source: &Source, budget: Duration) -> Result<Vec<(String, Strin
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .process_group(0)
         .kill_on_drop(true);
-    crate::launcher::default_signals(&mut command);
+    // Never reached on Windows (`ready`).
+    #[cfg(unix)]
+    {
+        chimaera_core::proc::TreePolicy::default().prepare(command.as_std_mut());
+        crate::launcher::default_signals(&mut command);
+    }
     let mut child = command.spawn().map_err(|e| CaptureError::Start(e.kind()))?;
     // Dropped unless the shell is reaped first: an rc's children are hung up
     // on with a capture that was abandoned.
-    let mut group = crate::launcher::ShellProbeGroup(
-        child.id().map(|pid| nix::unistd::Pid::from_raw(pid as i32)),
-    );
+    #[cfg(unix)]
+    let mut group = crate::launcher::ShellProbeGroup::of(&child);
     let mut stdout = child.stdout.take().expect("piped stdout");
     let end_line = format!("\n{end}\n");
     let work = async {
@@ -337,18 +341,22 @@ async fn capture(source: &Source, budget: Duration) -> Result<Vec<(String, Strin
                 break;
             }
         }
-        if tokio::time::timeout(Duration::from_secs(1), child.wait())
+        let reaped = tokio::time::timeout(Duration::from_secs(1), child.wait())
             .await
-            .is_ok()
-        {
-            // The leader has been reaped: never signal this group id again.
+            .is_ok();
+        // The leader has been reaped: never signal this group id again.
+        #[cfg(unix)]
+        if reaped {
             group.0 = None;
         }
+        #[cfg(not(unix))]
+        let _ = reaped;
         parse_capture(&bytes, &start, &end)
     };
     let result = tokio::time::timeout(budget, work)
         .await
         .unwrap_or(Err(CaptureError::Timeout));
+    #[cfg(unix)]
     if group.0.is_some() {
         // Not reaped (out of time, or an rc job outlived the answer): end it
         // the way a probe's shell ends, so no rc tool's lock is left behind.
@@ -560,7 +568,11 @@ static CACHE: LazyLock<Arc<ShellEnvCache>> = LazyLock::new(Default::default);
 pub(crate) async fn ready() {
     // Tests never read the developer's own rc files: it would make their
     // spawns depend on the machine, and cost a login shell per test binary.
-    if cfg!(test) {
+    // Windows has no login shell: the user's PowerShell profile runs in the
+    // prelude capture, before the prelude (`environment::powershell`), and
+    // the daemon's own environment follows the registry
+    // (`environment::registry`).
+    if cfg!(test) || cfg!(windows) {
         return;
     }
     CACHE.ready(Source::daemon(), WAIT, BUDGET).await;
@@ -572,6 +584,15 @@ pub(crate) fn overlay_current(env: &mut Vec<(String, String)>) {
     if let Some(shell_env) = CACHE.current() {
         shell_env.overlay(env, &std::env::var("PATH").unwrap_or_default());
     }
+}
+
+/// The login shell's own `PATH` ([`ready`] first), where a program the user
+/// names by its bare name is looked up, as their terminal would. `None`
+/// when there is none to read (Windows, tests, a capture that failed): the
+/// daemon's own `PATH` is the answer then.
+pub(crate) async fn login_path() -> Option<String> {
+    ready().await;
+    CACHE.current().and_then(|shell_env| shell_env.path.clone())
 }
 
 /// [`ready`], then [`overlay_current`]: what every agent spawn calls once its
@@ -589,6 +610,8 @@ pub(crate) fn invalidate() {
     CACHE.invalidate();
 }
 
-#[cfg(test)]
+// unix-only: the captures drive sh stand-ins; Windows never captures
+// (`ready`).
+#[cfg(all(test, unix))]
 #[path = "shell_env_tests.rs"]
 mod tests;

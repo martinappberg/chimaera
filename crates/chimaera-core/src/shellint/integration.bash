@@ -33,6 +33,36 @@ __chimaera_urlencode() {
     printf '%s' "$out"
 }
 
+# The cwd as a path, in __chimaera_cwd_path: set in place, never printed,
+# so the prompt's one command substitution (the URL encoding) stays its only
+# fork. Git Bash (MSYS2) and Cygwin on Windows see drives as /c/...: report
+# the Windows path (/C:/...), which is what the daemon there opens. A drive
+# folder converts in-process; anything else (/usr, a Cygwin /cygdrive path)
+# asks cygpath, a fork only off the common case. Every other bash reports
+# $PWD as it is.
+case "${OSTYPE:-}" in
+    msys*|cygwin*)
+        __chimaera_cwd() {
+            case "$PWD" in
+                /[a-zA-Z]|/[a-zA-Z]/*) __chimaera_cwd_path="/${PWD:1:1}:${PWD:2}" ;;
+                *)
+                    local win
+                    if win=$(cygpath -m "$PWD" 2>/dev/null) && [ -n "$win" ]; then
+                        __chimaera_cwd_path="/$win"
+                    else
+                        __chimaera_cwd_path=$PWD
+                    fi
+                    ;;
+            esac
+        }
+        ;;
+    *)
+        __chimaera_cwd() {
+            __chimaera_cwd_path=$PWD
+        }
+        ;;
+esac
+
 # DEBUG fires for every simple command; only the first one after the prompt
 # was re-armed is the command line the user (or a linked agent) submitted.
 __chimaera_preexec() {
@@ -53,7 +83,8 @@ __chimaera_precmd() {
         printf '\033]133;D;%s\007' "$__chimaera_status"
         __chimaera_in_command=0
     fi
-    printf '\033]7;file://%s%s\007' "${HOSTNAME:-}" "$(__chimaera_urlencode "$PWD")"
+    __chimaera_cwd
+    printf '\033]7;file://%s%s\007' "${HOSTNAME:-}" "$(__chimaera_urlencode "$__chimaera_cwd_path")"
     printf '\033]133;A\007'
     return $__chimaera_status
 }

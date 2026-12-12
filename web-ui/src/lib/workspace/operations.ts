@@ -13,7 +13,8 @@ export type OperationPhase = "running" | "cancelling" | "succeeded" | "failed" |
 export interface OperationProgress {
   id: string;
   phase: OperationPhase;
-  workspace_id: string;
+  /** Null: started with no workspace open (Settings over Home). */
+  workspace_id: string | null;
   started_at: number;
   message: string;
 }

@@ -10,6 +10,12 @@ they land, not just unit-tested.** Terminal state, reconnect semantics, resize,
 and agent integrations have repeatedly had bugs that pass tests but break against
 the real thing. Your PR should say what you ran and what you observed.
 
+**On Windows**, the isolated daemon and `scripts/worktree-gc` need `bash` (Git for Windows'
+Git Bash); see the **develop** skill's preflight for what to run without it. The checks that
+use `just`, `cargo`, `npm` and `node` work in PowerShell. The daemon, terminals, agents and the
+native app run natively there, so verify a Windows-specific change on Windows and read the Unix
+arm of the code twice, since only CI compiles it.
+
 ## 1. Tests + lints first (necessary, not sufficient)
 
 ```sh

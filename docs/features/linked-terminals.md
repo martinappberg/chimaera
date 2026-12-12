@@ -76,7 +76,7 @@ leash-drawing in `web-ui/src/App.svelte`; the drag band that arms a link is in
   During daemon restore, a bound Claude or Codex Mastermind whose launch settings exclude
   these tools stays parked and keeps its workspace binding.
   The endpoint is `POST /api/v1/mcp/{agent_id}?key={secret}` (JSON-RPC over MCP streamable-HTTP, stateless). Tools:
-  `list_terminals` (the agent's granted terminals), `run_in_terminal` (type a command, await the
+  `list_terminals` (the agent's granted terminals, each with its phase, the program in front — its shell, such as powershell or cmd on Windows, or ssh — and its current folder), `run_in_terminal` (type a command, await the
   outcome — the same [exec engine](terminals.md#the-exec-engine-and-command-journal)), `read_terminal`
   (the command journal). The same server also carries `notify` (every MCP-equipped session; native Claude/Codex pre-allow it) — see
   [notifications.md](notifications.md) — and `open_browser` (show the user a web app in a browser pane beside the

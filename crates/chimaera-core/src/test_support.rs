@@ -7,6 +7,11 @@
 //! Tests used to build a path under `std::env::temp_dir()` and leave it: one
 //! run of the daemon's suite left thousands of folders, and nothing ever
 //! removed them.
+//!
+//! What can't be removed at once is retried: by a sweep when the test process
+//! exits, and on Windows (where a file a process still holds can't be
+//! deleted) by a hidden helper process that keeps trying for about 2 minutes
+//! after the test process is gone (`remove_later`).
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -45,9 +50,16 @@ thread_local! {
 /// calling thread ends. libtest runs each test on a thread of its own and
 /// joins it, so that is the end of the test, whether it passed or panicked.
 ///
-/// Every path is removed once more when the process exits (unix): the daemon
+/// Every path is removed once more when the process exits: the daemon
 /// writes from threads no test joins (the timeline's writer), and one of them
 /// can make a test's folder again just after the test ended.
+///
+/// Windows refuses to delete a file a process still holds open (a browser a
+/// test ended, still being torn down): a path that can't be removed when its
+/// thread ends, or at the exit sweep, goes to a hidden helper process that
+/// retries for about 2 minutes, after the test and the test process have
+/// moved on, then exits either way. A helper that can't start says so on
+/// stderr, with the path.
 ///
 /// Nothing is created here, and the name is used as given, so a leftover from
 /// a killed run still says which test made it.
@@ -123,12 +135,152 @@ fn release(path: &Path) {
             Err(_) => {
                 // Nothing there, or it would not move: remove it in place,
                 // still under the lock.
-                remove(path);
+                remove_now_or_later(path);
                 return;
             }
         }
     };
-    remove(&moved);
+    remove_now_or_later(&moved);
+}
+
+/// [`remove`], and on Windows, what a process still holds a file in goes to
+/// `remove_later`.
+fn remove_now_or_later(path: &Path) {
+    remove(path);
+    #[cfg(windows)]
+    if std::fs::symlink_metadata(path).is_ok() {
+        remove_later(path);
+    }
+}
+
+/// The variable [`remove_later`]'s helper reads its path from.
+#[cfg(windows)]
+const REMOVE_LATER_ENV: &str = "CHIMAERA_TEST_REMOVE_LATER";
+
+/// The helper's script: up to 40 tries 3 s apart (about 2 minutes), ending
+/// as soon as the path is gone. The path comes from the environment, never
+/// spliced into the script.
+#[cfg(windows)]
+const REMOVE_LATER_SCRIPT: &str = "$p = $env:CHIMAERA_TEST_REMOVE_LATER; \
+     for ($i = 0; $i -lt 40 -and (Test-Path -LiteralPath $p); $i++) { \
+     Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue; \
+     if (Test-Path -LiteralPath $p) { Start-Sleep -Seconds 3 } }";
+
+/// The helpers this process started, with their paths, for this module's
+/// test.
+#[cfg(all(windows, test))]
+static REMOVERS: Mutex<Vec<(PathBuf, u32)>> = Mutex::new(Vec::new());
+
+/// Windows' stand-in for the Unix exit sweep. Windows refuses to delete a
+/// file a process still has open, and a process being torn down (a browser
+/// a test ended) can hold one past the end of the test, and past the test
+/// process. So the path goes to a hidden PowerShell that retries for about
+/// 2 minutes and then exits, done or not. Created with `CreateProcessW`
+/// and no handle inheritance, since std's `Command` always inherits: a
+/// harness capturing the test's output through a pipe would otherwise wait
+/// for the helper to end. It gets a console of its own (no window), its
+/// own process group, and leaves the test's job when that is allowed, so
+/// it outlives the test process. Silent and best effort, like [`remove`].
+#[cfg(windows)]
+fn remove_later(path: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::Threading::{
+        CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW,
+    };
+    /// `CREATE_UNICODE_ENVIRONMENT` (winbase.h).
+    const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+    /// `ERROR_ACCESS_DENIED` (winerror.h): a job that forbids breakaway.
+    const ERROR_ACCESS_DENIED: i32 = 5;
+
+    if keeps(std::env::var_os(KEEP_ENV).as_deref()) {
+        return;
+    }
+    use crate::win::wide;
+    // By full path: a `powershell.exe` earlier on PATH or in the test's
+    // folder is not this one.
+    let exe = crate::win::windows_powershell();
+    let app = wide(&exe);
+    // The working folder is System32: the test's own would be held open
+    // for the helper's whole life.
+    let cwd = wide(crate::win::system_dir());
+    let mut env: Vec<u16> = Vec::new();
+    for (key, value) in std::env::vars_os() {
+        if key.eq_ignore_ascii_case(REMOVE_LATER_ENV) {
+            continue;
+        }
+        env.extend(key.encode_wide());
+        env.push(u16::from(b'='));
+        env.extend(value.encode_wide());
+        env.push(0);
+    }
+    env.extend(OsStr::new(REMOVE_LATER_ENV).encode_wide());
+    env.push(u16::from(b'='));
+    env.extend(path.as_os_str().encode_wide());
+    env.extend([0, 0]);
+
+    let spawn = |flags: u32| -> Result<u32, i32> {
+        // No double quote in the script, so it rides one quoted argument.
+        let line = format!(
+            "\"{}\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"{REMOVE_LATER_SCRIPT}\"",
+            exe.display()
+        );
+        let mut cmd = wide(&line);
+        let si = STARTUPINFOW {
+            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+            ..Default::default()
+        };
+        let mut pi = PROCESS_INFORMATION::default();
+        // SAFETY: every pointer is valid for the call: `app`, `cwd` and
+        // `cmd` are NUL-terminated and `cmd` writable as the API requires;
+        // `env` is a double-NUL-terminated UTF-16 block; `si` and `pi`
+        // outlive it. No handle is inherited (FALSE).
+        let ok = unsafe {
+            CreateProcessW(
+                app.as_ptr(),
+                cmd.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                flags | CREATE_UNICODE_ENVIRONMENT,
+                env.as_ptr().cast(),
+                cwd.as_ptr(),
+                &si,
+                &mut pi,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
+        }
+        // SAFETY: CreateProcessW succeeded, so both handles are ours; they
+        // are closed here, the helper runs on.
+        drop(unsafe {
+            (
+                OwnedHandle::from_raw_handle(pi.hProcess),
+                OwnedHandle::from_raw_handle(pi.hThread),
+            )
+        });
+        Ok(pi.dwProcessId)
+    };
+    let flags = crate::proc::TREE_CREATION_FLAGS;
+    let spawned = match spawn(flags | crate::proc::CREATE_BREAKAWAY_FROM_JOB) {
+        Err(ERROR_ACCESS_DENIED) => spawn(flags),
+        spawned => spawned,
+    };
+    #[cfg(test)]
+    if let Ok(pid) = spawned {
+        REMOVERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((path.to_path_buf(), pid));
+    }
+    #[cfg(not(test))]
+    if let Err(code) = spawned {
+        eprintln!(
+            "test_support: left {} behind (helper failed to start, os error {code})",
+            path.display()
+        );
+    }
 }
 
 /// Best effort, and silent: this runs while a thread or the process ends,
@@ -141,16 +293,15 @@ fn remove(path: &Path) {
         let _ = std::fs::remove_file(path);
         return;
     }
-    if std::fs::remove_dir_all(path).is_ok() {
-        return;
-    }
     // A test that took a folder's write or search bit away, and panicked
-    // before giving it back.
+    // before giving it back (Unix: Windows has no such bits to take).
     #[cfg(unix)]
-    {
+    if std::fs::remove_dir_all(path).is_err() {
         unlock(path);
         let _ = std::fs::remove_dir_all(path);
     }
+    #[cfg(not(unix))]
+    let _ = std::fs::remove_dir_all(path);
 }
 
 /// Give the owner back read, write and search on every folder under `dir`,
@@ -169,10 +320,17 @@ fn unlock(dir: &Path) {
     }
 }
 
-/// Remove every path this process handed out, once, as it exits.
-#[cfg(unix)]
+/// Remove every path this process handed out, once, as it exits. On Windows
+/// what still can't be removed then goes to `remove_later`.
 fn sweep_at_exit() {
     static ONCE: std::sync::Once = std::sync::Once::new();
+    #[cfg(unix)]
+    use nix::libc::atexit;
+    #[cfg(windows)]
+    extern "C" {
+        /// The C runtime's, which Rust's own startup links on Windows.
+        fn atexit(callback: extern "C" fn()) -> i32;
+    }
     ONCE.call_once(|| {
         SWEEPER.store(std::process::id(), Ordering::Relaxed);
         // SAFETY: `atexit` asks for a function pointer that stays valid
@@ -180,27 +338,25 @@ fn sweep_at_exit() {
         // panics (the lock's poison is taken, not unwrapped): a panic leaving
         // an `extern "C"` fn would abort a run that was exiting cleanly.
         unsafe {
-            nix::libc::atexit(sweep);
+            atexit(sweep);
         }
     });
 }
 
-#[cfg(not(unix))]
-fn sweep_at_exit() {}
-
 /// The process that registered [`sweep`]. A forked child that calls `exit`
 /// runs the parent's exit handlers: it must not remove the folders of tests
 /// still running in the parent.
-#[cfg(unix)]
 static SWEEPER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-#[cfg(unix)]
 extern "C" fn sweep() {
     if SWEEPER.load(Ordering::Relaxed) != std::process::id() {
         return;
     }
     let paths = PATHS.lock().unwrap_or_else(PoisonError::into_inner);
     for path in paths.keys() {
+        #[cfg(windows)]
+        remove_now_or_later(path);
+        #[cfg(not(windows))]
         remove(path);
     }
 }
@@ -342,6 +498,72 @@ mod tests {
         assert!(!path.exists());
     }
 
+    /// A file still held without delete sharing when the test's thread ends
+    /// (as by a process Windows is still tearing down) keeps the folder
+    /// then; the helper removes it once the file is let go, and exits.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_still_held_when_its_thread_ends_goes_later() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::time::{Duration, Instant};
+        if kept() {
+            return;
+        }
+        let label = name("held");
+        let (path, held) = on_a_thread({
+            let label = label.clone();
+            move || {
+                let path = temp_path(&label);
+                std::fs::create_dir_all(path.join("inner")).unwrap();
+                let held = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .share_mode(0)
+                    .open(path.join("inner").join("held"))
+                    .unwrap();
+                (path, held)
+            }
+        })
+        .unwrap();
+        // The folder, or the name it was moved to on its way out.
+        let left = || {
+            std::fs::read_dir(std::env::temp_dir())
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with(&label))
+        };
+        assert!(left(), "a held file kept its folder when the thread ended");
+        let helpers: Vec<u32> = REMOVERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|(p, _)| p.to_string_lossy().contains(&label))
+            .map(|(_, pid)| *pid)
+            .collect();
+        assert_eq!(helpers.len(), 1, "one helper took the folder");
+
+        std::thread::sleep(Duration::from_secs(2));
+        drop(held);
+        let t0 = Instant::now();
+        while left() {
+            assert!(
+                t0.elapsed() < Duration::from_secs(30),
+                "the helper never removed {}",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        while crate::proc::pid_alive(helpers[0]) {
+            assert!(
+                t0.elapsed() < Duration::from_secs(30),
+                "the helper outlived its folder"
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_link_goes_and_what_it_points_at_stays() {
@@ -456,7 +678,6 @@ mod tests {
             run("panic", false, threads);
         }
         run("pass", true, "1");
-        #[cfg(unix)]
         run("parked", false, "1");
     }
 }

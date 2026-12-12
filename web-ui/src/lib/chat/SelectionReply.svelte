@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isMac } from "../shared/keys";
   import { handRange, requestChi } from "../shared/reference";
   import { tick } from "svelte";
   import { quotableRange } from "./quoteSelection";
@@ -41,7 +42,7 @@
   let { column, scroller, host, onSelection, onReply, onSide }: Props = $props();
 
   const WIDTH = 400;
-  const sideChord = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘Enter" : "Ctrl+Enter";
+  const sideChord = isMac ? "⌘Enter" : "Ctrl+Enter";
   const GAP = 8;
   const ICON = 26;
 

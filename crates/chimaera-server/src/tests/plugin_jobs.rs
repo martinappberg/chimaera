@@ -8,13 +8,18 @@
 //! wrong checksum installs nothing; an agent's tool waits for its job; and
 //! switching the plugin off, or a hard block, stops its jobs.
 
+// Most of these tests drive the fixture's POSIX programs and tool, so the
+// helpers only they use are Unix-only with them.
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
 use super::plugin_updates::FakeReleases;
 use super::support::*;
-use crate::{lock, AppState};
+#[cfg(unix)]
+use crate::lock;
+use crate::AppState;
 
 const PID: &str = "test-privileged";
 
@@ -22,6 +27,7 @@ const PID: &str = "test-privileged";
 /// server run one at a time (in parallel, one would fetch from the other's
 /// server after it stopped).
 static TOOL_DOWNLOADS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+#[cfg(unix)]
 const TOOL: &[u8] = include_bytes!("../../../../plugins/test-privileged/fixture-tool-1.0.0.tar.gz");
 
 async fn switch(state: &Arc<AppState>, ws: &str, on: bool) {
@@ -64,6 +70,7 @@ async fn act(
     }
 }
 
+#[cfg(unix)]
 async fn query(state: &Arc<AppState>, ws: &str, name: &str, args: Value) -> Value {
     let (status, body) = request(
         state,
@@ -80,6 +87,7 @@ async fn query(state: &Arc<AppState>, ws: &str, name: &str, args: Value) -> Valu
 }
 
 /// Wait (≤ `limit`) for the fixture to record `finished <id> …`.
+#[cfg(unix)]
 async fn finished(state: &Arc<AppState>, ws: &str, id: &str, limit: Duration) -> String {
     let started = Instant::now();
     loop {
@@ -142,6 +150,7 @@ async fn a_plugin_that_runs_programs_is_privileged_and_says_so() {
     );
 }
 
+#[cfg(unix)] // the fixture's programs and tool are POSIX stand-ins
 #[tokio::test]
 async fn a_declared_program_runs_as_a_job_and_the_plugin_hears_it_end() {
     let (state, ws) = jobs_workspace("jobs-echo").await;
@@ -207,6 +216,7 @@ async fn what_a_job_may_not_do_is_refused_before_it_runs() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_job_past_its_time_loses_its_whole_process_group() {
     let (state, ws) = jobs_workspace("jobs-timeout").await;
@@ -237,6 +247,7 @@ async fn a_job_past_its_time_loses_its_whole_process_group() {
 }
 
 /// The newest activity entry of `kind` (it lands just after the job ends).
+#[cfg(unix)]
 async fn activity(state: &Arc<AppState>, kind: &str) -> Value {
     let started = Instant::now();
     loop {
@@ -252,6 +263,7 @@ async fn activity(state: &Arc<AppState>, kind: &str) -> Value {
     }
 }
 
+#[cfg(unix)]
 /// Whether `pid` still runs. A killed child whose parent died first is
 /// reparented to init and stays a zombie until init reaps it (a container's
 /// init may never do so), which `kill(pid, 0)` still finds.
@@ -267,6 +279,7 @@ fn running(pid: i32) -> bool {
     !stat.is_empty() && !stat.starts_with('Z')
 }
 
+#[cfg(unix)] // the fixture's programs and tool are POSIX stand-ins
 #[tokio::test]
 async fn the_queue_runs_one_per_plugin_and_caps_the_waiting() {
     let (state, ws) = jobs_workspace("jobs-queue").await;
@@ -303,6 +316,7 @@ async fn the_queue_runs_one_per_plugin_and_caps_the_waiting() {
         .is_done());
 }
 
+#[cfg(unix)] // the fixture's programs and tool are POSIX stand-ins
 #[tokio::test]
 async fn a_hard_block_stops_a_running_job_at_once() {
     use crate::plugins::revoke::{Entry, Level};
@@ -353,6 +367,7 @@ async fn a_hard_block_stops_a_running_job_at_once() {
     );
 }
 
+#[cfg(unix)] // the fixture's programs and tool are POSIX stand-ins
 #[tokio::test]
 async fn a_tool_downloads_checks_unpacks_sets_up_and_runs() {
     let _one = TOOL_DOWNLOADS.lock().await;
@@ -431,6 +446,7 @@ async fn a_tool_downloads_checks_unpacks_sets_up_and_runs() {
     assert!(!dir.exists());
 }
 
+#[cfg(unix)] // the fixture's programs and tool are POSIX stand-ins
 #[tokio::test]
 async fn a_download_that_is_not_the_declared_file_installs_nothing() {
     let _one = TOOL_DOWNLOADS.lock().await;
@@ -460,6 +476,7 @@ async fn a_download_that_is_not_the_declared_file_installs_nothing() {
     assert!(!dir.join("1.0.0").exists());
 }
 
+#[cfg(unix)] // the fixture's programs and tool are POSIX stand-ins
 #[tokio::test]
 async fn an_agents_tool_waits_for_its_job_and_gets_the_final_answer() {
     crate::plugins::test_catalog::privileged();
@@ -476,6 +493,7 @@ async fn an_agents_tool_waits_for_its_job_and_gets_the_final_answer() {
     state.sessions.kill(&sid).ok();
 }
 
+#[cfg(unix)] // the fixture's programs and tool are POSIX stand-ins
 #[tokio::test]
 async fn a_tool_answer_shows_pictures_from_its_own_output_folder() {
     crate::plugins::test_catalog::privileged();
@@ -516,6 +534,7 @@ async fn a_tool_answer_shows_pictures_from_its_own_output_folder() {
     state.sessions.kill(&sid).ok();
 }
 
+#[cfg(unix)] // the fixture's programs and tool are POSIX stand-ins
 #[tokio::test]
 async fn a_tools_folder_setting_moves_where_tools_install() {
     let _one = TOOL_DOWNLOADS.lock().await;
@@ -579,6 +598,7 @@ async fn a_job_starts_only_for_the_current_build_where_it_is_on() {
 
 /// An update whose build no longer declares a program stops that program's
 /// running job; a job of a program it still declares keeps going (D6).
+#[cfg(unix)] // the fixture's programs and tool are POSIX stand-ins
 #[tokio::test]
 async fn an_update_that_drops_a_program_stops_its_jobs() {
     let state = test_state();
@@ -638,6 +658,7 @@ async fn an_update_that_drops_a_program_stops_its_jobs() {
     switch(&state, &ws, false).await;
 }
 
+#[cfg(unix)]
 /// A tool's setup step is reachable like a job: a block, an untrust or a
 /// remove (`cancel_where`) stops its process group, and a build that is no
 /// longer current never starts one (D7).
@@ -703,6 +724,8 @@ async fn a_tool_setup_step_stops_with_its_plugin() {
 /// A slow login shell: the job start inside a guest call is abandoned at
 /// the call's budget, yet the capture finishes and is cached, so a later
 /// start finds it (D8).
+// Windows captures no login shell: a job gets the daemon's own environment.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_login_environment_capture_outlives_a_caller_that_gave_up() {
     let state = test_state();
@@ -738,7 +761,9 @@ async fn a_login_environment_capture_outlives_a_caller_that_gave_up() {
 
 /// A plugin that names one of its tools' programs as `provides.browser`
 /// (the privileged fixture's component under another manifest).
+#[cfg(unix)]
 const BROWSER_PID: &str = "test-browser";
+#[cfg(unix)]
 fn browser_manifest() -> String {
     let artifacts: String = crate::plugins::platform::PLATFORMS
         .iter()
@@ -764,6 +789,7 @@ fn browser_manifest() -> String {
 /// `provides.browser`: refused unless a tool installs the program; on the
 /// card's Can list; offered to the Chromium engine only where the plugin is
 /// switched on and its tool is installed, and each missing step is named.
+#[cfg(unix)] // the fixture's programs and tool are POSIX stand-ins
 #[tokio::test]
 async fn a_plugin_tool_supplies_the_agent_browser_where_it_is_on() {
     use crate::plugins::browser::{offer, Offer};
@@ -872,7 +898,8 @@ const PACK: &[u8] = include_bytes!("../../../../plugins/test-privileged/shapes-1
 /// A data pack end to end, from inside the sandbox (API 0.6): the fixture
 /// component sees nothing of a pack until the person's click installs it,
 /// then reads it through `tool-read` in bounded pieces, and only as plain
-/// relative paths inside that one pack; the pack is never a program.
+/// relative paths inside that one pack; the pack is never a program. Every
+/// platform: a pack is `platform = "any"`.
 #[tokio::test]
 async fn a_component_reads_its_data_pack_only_once_installed() {
     let _one = TOOL_DOWNLOADS.lock().await;
@@ -965,6 +992,8 @@ async fn a_component_reads_its_data_pack_only_once_installed() {
     state.sessions.kill(&sid).ok();
 }
 
+// Unix: the fixture's `sh` prints the job's variables.
+#[cfg(unix)]
 /// The lines a job printed so far (its stdout log in the output folder).
 async fn stdout_lines(state: &Arc<AppState>, ws: &str, id: &str, want: usize) -> Vec<String> {
     let roots = query(state, ws, "roots", json!({})).await;
@@ -987,6 +1016,7 @@ async fn stdout_lines(state: &Arc<AppState>, ws: &str, id: &str, want: usize) ->
     }
 }
 
+#[cfg(unix)]
 /// The helper's question, as the askpass helper sends it: the job's own
 /// key as the bearer, never the daemon token.
 async fn helper_asks(
@@ -1014,6 +1044,7 @@ async fn helper_asks(
     )
 }
 
+#[cfg(unix)]
 /// The pending question a window sees (waiting ≤ 10 s for one to be there
 /// or gone, as `present` says).
 async fn question(state: &Arc<AppState>, ws: &str, id: &str, present: bool) -> Value {
@@ -1035,6 +1066,7 @@ async fn question(state: &Arc<AppState>, ws: &str, id: &str, present: bool) -> V
     }
 }
 
+#[cfg(unix)]
 async fn answer(state: &Arc<AppState>, ws: &str, id: &str, body: Value) -> (StatusCode, Value) {
     request(
         state,
@@ -1045,6 +1077,7 @@ async fn answer(state: &Arc<AppState>, ws: &str, id: &str, body: Value) -> (Stat
     .await
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_program_that_asks_shows_its_question_and_only_it_gets_the_answer() {
     let (state, ws) = jobs_workspace("jobs-ask").await;
@@ -1212,6 +1245,7 @@ async fn a_program_that_asks_shows_its_question_and_only_it_gets_the_answer() {
     assert!(!json!(activity).to_string().contains(secret));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_job_that_may_keep_something_leaves_it_running_only_after_a_clean_exit() {
     let (state, ws) = jobs_workspace("jobs-keep").await;
@@ -1239,6 +1273,7 @@ async fn a_job_that_may_keep_something_leaves_it_running_only_after_a_clean_exit
     assert!(running(pid), "a clean exit leaves what it kept");
     let jobs = &state.plugin_platform.jobs;
     assert_eq!(jobs.kept_count(PID), 1);
+    assert!(jobs.blocks_update());
     // Switched off in a workspace: what it kept stays (a connection the
     // user opened outlives a view).
     crate::plugins::jobs::cancel_where(&state, PID, Some(&ws));
@@ -1304,6 +1339,7 @@ async fn a_job_that_may_keep_something_leaves_it_running_only_after_a_clean_exit
     }
 }
 
+#[cfg(unix)]
 /// An asking job's helper path and key (the lines its program printed).
 async fn asking_job(state: &Arc<AppState>, ws: &str) -> (String, String, String) {
     let id = act(
@@ -1324,6 +1360,7 @@ async fn asking_job(state: &Arc<AppState>, ws: &str) -> (String, String, String)
     (id, path, env[1].clone())
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_question_is_cancelled_when_the_daemon_stops() {
     let (state, ws) = jobs_workspace("jobs-ask-stop").await;
@@ -1349,6 +1386,7 @@ async fn a_question_is_cancelled_when_the_daemon_stops() {
     act(&state, &ws, "cancel", json!({"id": id})).await.ok();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_helper_that_goes_away_takes_its_question_with_it() {
     use tokio::io::AsyncWriteExt;

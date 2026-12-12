@@ -12,7 +12,7 @@ async fn ledger_resurrects_sessions_across_restart() {
     let state = test_state_with_data_dir(0, data.clone());
     // Canonicalized like create_workspace canonicalizes it (macOS /var
     // is a symlink to /private/var).
-    let root = std::fs::canonicalize(test_dir("ledger-restart-root")).unwrap();
+    let root = canonical(&test_dir("ledger-restart-root"));
     let (_, ws) = request(
         &state,
         Method::POST,
@@ -62,6 +62,7 @@ async fn ledger_resurrects_sessions_across_restart() {
         rows: 24,
         theme: "dark".to_string(),
         created_at: 0,
+        shell: None,
         agent: Some(ledger::LedgerAgent {
             kind: agents::AgentKind::Codex,
             resume: None,
@@ -71,6 +72,7 @@ async fn ledger_resurrects_sessions_across_restart() {
             model: None,
             carryover: None,
             lineage: Default::default(),
+            asleep: false,
         }),
     });
     ledger::restore(&state2, boot).await;
@@ -152,6 +154,7 @@ async fn ledger_restore_disabled_still_lands_recents() {
                 rows: 24,
                 theme: "dark".to_string(),
                 created_at: 0,
+                shell: None,
                 agent: None,
             },
             ledger::LedgerEntry {
@@ -163,6 +166,7 @@ async fn ledger_restore_disabled_still_lands_recents() {
                 rows: 24,
                 theme: "dark".to_string(),
                 created_at: 0,
+                shell: None,
                 agent: Some(ledger::LedgerAgent {
                     kind: agents::AgentKind::Claude,
                     resume: Some("conv-1".to_string()),
@@ -172,6 +176,7 @@ async fn ledger_restore_disabled_still_lands_recents() {
                     model: None,
                     carryover: None,
                     lineage: Default::default(),
+                    asleep: false,
                 }),
             },
         ],
@@ -201,7 +206,10 @@ async fn journal_budget_spares_chats_the_ledger_resurrects() {
 
     fn backdate(path: &std::path::Path, secs_ago: u64) {
         let mtime = std::time::SystemTime::now() - std::time::Duration::from_secs(secs_ago);
-        std::fs::File::open(path)
+        // Write access: Windows refuses to set times through a read-only handle.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
             .unwrap()
             .set_times(std::fs::FileTimes::new().set_modified(mtime))
             .unwrap();
@@ -260,6 +268,7 @@ async fn journal_budget_spares_chats_the_ledger_resurrects() {
         rows: 40,
         theme: "dark".to_string(),
         created_at: 0,
+        shell: None,
         agent: Some(ledger::LedgerAgent {
             kind: agents::AgentKind::Claude,
             resume: None,
@@ -269,6 +278,7 @@ async fn journal_budget_spares_chats_the_ledger_resurrects() {
             model: None,
             carryover: None,
             lineage: Default::default(),
+            asleep: false,
         }),
     };
     let boot = ledger::BootLedger {
@@ -305,7 +315,7 @@ async fn journal_budget_spares_chats_the_ledger_resurrects() {
 #[tokio::test]
 async fn hidden_workspace_is_unlisted_and_its_sessions_stay_out_of_the_ledger() {
     let state = test_state();
-    let root = std::fs::canonicalize(test_dir("ledger-hidden-root")).unwrap();
+    let root = chimaera_core::paths::canonicalize(&test_dir("ledger-hidden-root")).unwrap();
     let body = serde_json::json!({"root": root.to_string_lossy(), "hidden": true});
     let (status, ws) = request(
         &state,
@@ -324,7 +334,7 @@ async fn hidden_workspace_is_unlisted_and_its_sessions_stay_out_of_the_ledger() 
         "idempotent per root"
     );
 
-    let shown = std::fs::canonicalize(test_dir("ledger-shown-root")).unwrap();
+    let shown = chimaera_core::paths::canonicalize(&test_dir("ledger-shown-root")).unwrap();
     let (_, plain) = request(
         &state,
         Method::POST,
@@ -385,6 +395,7 @@ fn ledger_shell(id: &str) -> ledger::LedgerEntry {
         rows: 24,
         theme: "dark".into(),
         created_at: 1,
+        shell: None,
         agent: None,
     }
 }
@@ -418,6 +429,7 @@ fn ledger_store_oversized_file_boots_empty_and_is_replaced() {
     assert_eq!(boot.sessions, vec![ledger_shell("s-1")]);
 }
 
+#[cfg(unix)] // a mode bit makes the file unreadable
 /// Unreadable at boot: the previous daemon's sessions are still in the
 /// file, unresurrected — no write replaces it for this daemon's lifetime,
 /// so the next boot can try again.
@@ -460,6 +472,7 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
     panic!("timed out waiting for {what}");
 }
 
+#[cfg(unix)] // a mode bit makes the file unreadable
 /// The production boot path (`run`: the boot read on the blocking pool,
 /// then the hold): an unreadable ledger holds every write; once it reads,
 /// the next tick retires the previous daemon's agents into Recents and the
@@ -565,6 +578,7 @@ async fn mid_restore_ledger(
         rows: 40,
         theme: "dark".to_string(),
         created_at: 1_700_000_000,
+        shell: None,
         agent: Some(ledger::LedgerAgent {
             kind: agents::AgentKind::Claude,
             resume: None,
@@ -578,6 +592,7 @@ async fn mid_restore_ledger(
                 ..Default::default()
             }),
             lineage: Default::default(),
+            asleep: false,
         }),
     };
     let shell = ledger::LedgerEntry {
@@ -756,10 +771,10 @@ async fn ledger_stop_waits_for_a_stuck_restore_only_within_the_stop_budget() {
     ledger::final_flush(&state).await;
     let waited = started.elapsed();
     assert!(waited >= ledger::FLUSH_RESTORE_WAIT, "{waited:?}");
-    assert!(
-        waited < ledger::FLUSH_RESTORE_WAIT + std::time::Duration::from_secs(2),
-        "{waited:?}"
-    );
+    // Inside the callers' stop budget, the point of the cap. Not a tight
+    // bound on the wait: the write after it took 2.5 s on a loaded Windows
+    // CI runner.
+    assert!(waited < std::time::Duration::from_secs(9), "{waited:?}");
     let kept = ledger::LedgerStore::new(data.join("sessions.json")).load_boot();
     assert_eq!(
         kept.sessions, old.sessions,

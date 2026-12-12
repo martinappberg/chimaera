@@ -16,7 +16,7 @@
    */
   import { focusOnMount } from "../shared/focusOnMount";
   import { modalFocus } from "../shared/modalFocus";
-  import { basename } from "../previews/files";
+  import { basename } from "../shared/paths";
 
   interface Props {
     /** Absolute paths of the dirty files being closed. */

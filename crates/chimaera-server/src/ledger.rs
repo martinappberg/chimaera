@@ -65,6 +65,10 @@ pub(crate) struct LedgerEntry {
     /// older ledger, or a session that predates the field) — the resurrection
     /// path then lets the fresh spawn stamp now, as before.
     pub(crate) created_at: u64,
+    /// The program a plain terminal ran, restored as it was. `None` for
+    /// agents and for an older ledger (the terminal then starts the shell
+    /// `terminal.shell` names).
+    pub(crate) shell: Option<String>,
     /// `None` = plain shell.
     pub(crate) agent: Option<LedgerAgent>,
 }
@@ -101,6 +105,10 @@ pub(crate) struct LedgerAgent {
     /// Where the conversation sits among threads, so a restart keeps a
     /// thread under its parent. Additive: an older ledger has none.
     pub(crate) lineage: crate::agent_state::Lineage,
+    /// A chat that was asleep (no agent process) when this was written. It
+    /// comes back asleep whatever the sleep settings say: a chat the user
+    /// put to sleep stays so. Additive: an older ledger reads `false`.
+    pub(crate) asleep: bool,
 }
 
 /// What the previous daemon left behind.
@@ -125,6 +133,7 @@ impl LedgerEntry {
             "rows": self.rows,
             "theme": self.theme,
             "created_at": self.created_at,
+            "shell": self.shell,
             "agent": self.agent.as_ref().map(|a| json!({
                 "kind": a.kind.as_str(),
                 "resume": a.resume,
@@ -134,6 +143,7 @@ impl LedgerEntry {
                 "model": a.model,
                 "carryover": a.carryover,
                 "lineage": a.lineage.to_json(),
+                "asleep": a.asleep,
             })),
         })
     }
@@ -161,6 +171,10 @@ impl LedgerEntry {
                     .filter(|c| !c.is_null())
                     .and_then(|c| serde_json::from_value(c.clone()).ok()),
                 lineage: crate::agent_state::Lineage::from_json(a.get("lineage")),
+                asleep: a
+                    .get("asleep")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
             }),
         };
         Some(LedgerEntry {
@@ -183,6 +197,11 @@ impl LedgerEntry {
                 .get("created_at")
                 .and_then(|c| c.as_u64())
                 .unwrap_or(0),
+            // Additive: an older ledger has no "shell".
+            shell: value
+                .get("shell")
+                .and_then(|s| s.as_str())
+                .map(str::to_string),
             agent,
         })
     }
@@ -571,11 +590,8 @@ pub(crate) fn snapshot(state: &AppState) -> (Vec<LedgerEntry>, HashMap<String, S
         .collect();
     // The theme map has no other reaper: prune it to live sessions here.
     crate::lock(&state.session_themes).retain(|id, _| live_ids.contains(id));
+    crate::lock(&state.session_shells).retain(|id, _| live_ids.contains(id));
 
-    let install_ids: std::collections::HashSet<String> = crate::lock(&state.installs)
-        .values()
-        .map(|(id, _)| id.clone())
-        .collect();
     // A hidden workspace's sessions (the app's login-node terminal) live only
     // as long as their window: a restart must not bring one back as a plain
     // local shell. Read before — never nested in — the locks below.
@@ -584,10 +600,11 @@ pub(crate) fn snapshot(state: &AppState) -> (Vec<LedgerEntry>, HashMap<String, S
     let agents = crate::lock(&state.agents);
     let cwds = crate::lock(&state.current_cwds);
     let themes = crate::lock(&state.session_themes);
+    let shells = crate::lock(&state.session_shells);
 
     let mut entries: Vec<LedgerEntry> = infos
         .iter()
-        .filter(|info| info.alive && !install_ids.contains(&info.id))
+        .filter(|info| info.alive)
         .filter_map(|info| {
             let workspace_id = workspaces.get(&info.id)?.clone();
             if hidden.contains(&workspace_id) {
@@ -602,6 +619,7 @@ pub(crate) fn snapshot(state: &AppState) -> (Vec<LedgerEntry>, HashMap<String, S
                 model: None,
                 carryover: None,
                 lineage: record.lineage.clone(),
+                asleep: false,
             });
             Some(LedgerEntry {
                 id: info.id.clone(),
@@ -618,6 +636,10 @@ pub(crate) fn snapshot(state: &AppState) -> (Vec<LedgerEntry>, HashMap<String, S
                     .cloned()
                     .unwrap_or_else(|| "dark".into()),
                 created_at: info.created_at,
+                shell: agent
+                    .is_none()
+                    .then(|| shells.get(&info.id).cloned())
+                    .flatten(),
                 agent,
             })
         })
@@ -631,7 +653,7 @@ pub(crate) fn snapshot(state: &AppState) -> (Vec<LedgerEntry>, HashMap<String, S
     let pty_ids: std::collections::HashSet<&str> = entries.iter().map(|e| e.id.as_str()).collect();
     let chat_entries: Vec<LedgerEntry> = chats
         .iter()
-        .filter(|c| c.alive && !install_ids.contains(&c.id) && !pty_ids.contains(c.id.as_str()))
+        .filter(|c| c.alive && !pty_ids.contains(c.id.as_str()))
         .filter_map(|c| {
             let workspace_id = workspaces.get(&c.id)?.clone();
             if hidden.contains(&workspace_id) {
@@ -651,6 +673,7 @@ pub(crate) fn snapshot(state: &AppState) -> (Vec<LedgerEntry>, HashMap<String, S
                 rows: 40,
                 theme: themes.get(&c.id).cloned().unwrap_or_else(|| "dark".into()),
                 created_at: c.created_at_ms / 1000,
+                shell: None,
                 agent: Some(LedgerAgent {
                     kind,
                     // A resumed claude reports its id only with its first
@@ -672,6 +695,7 @@ pub(crate) fn snapshot(state: &AppState) -> (Vec<LedgerEntry>, HashMap<String, S
                     model: c.model.clone(),
                     carryover: carries.get(&c.id).cloned(),
                     lineage: record.map(|r| r.lineage.clone()).unwrap_or_default(),
+                    asleep: c.asleep,
                 }),
             })
         })
@@ -690,7 +714,7 @@ pub(crate) fn snapshot(state: &AppState) -> (Vec<LedgerEntry>, HashMap<String, S
 /// `snapshot`, plus the boot entries restore has not settled. Pending is
 /// read first: an entry is live before it settles, so it can be in both
 /// (deduped by id) but never in neither.
-/// What the next ledger write would hold (tests).
+/// What the next ledger write would hold (the Mastermind boot tests).
 #[cfg(test)]
 pub(crate) fn snapshot_for_tests(state: &AppState) -> (Vec<LedgerEntry>, HashMap<String, String>) {
     snapshot_with_pending(state)
@@ -815,6 +839,10 @@ pub(crate) async fn restore(state: &Arc<AppState>, boot: BootLedger) {
     if boot.sessions.is_empty() {
         return;
     }
+    // Restored agents' settings name this build's own copy, not the path
+    // another build can replace: the pin runs in the background from the
+    // same moment, so its first attempt is waited for, for a bounded time.
+    crate::agent_hook::pin::first_outcome(crate::agent_hook::pin::RESTORE_WAITS).await;
     // `daemon.restoreSessions` off = retire agents into Recents (their
     // conversations must still be findable) and let shells go.
     let restore = crate::lock(&state.settings).restore_sessions();
@@ -1333,6 +1361,7 @@ async fn respawn(
         // Launch text isn't persisted: a resurrected session re-runs the
         // durable prelude scopes (host ⊕ workspace) only.
         prelude: None,
+        shell: entry.shell.clone(),
         kind,
         started_by: crate::history::StartedBy::Restart,
         lineage: entry
@@ -1430,6 +1459,7 @@ mod tests {
             rows: 40,
             theme: "dark".into(),
             created_at: 1_700_000_000,
+            shell: Some("/bin/zsh".into()),
             agent: None,
         }
     }
@@ -1445,6 +1475,7 @@ mod tests {
                 model: None,
                 carryover: None,
                 lineage: Default::default(),
+                asleep: false,
             }),
             ..shell_entry()
         }
@@ -1713,6 +1744,7 @@ mod tests {
             rank: Some(3),
             proposed: true,
         };
+        chat.agent.as_mut().unwrap().asleep = true;
         chat.agent.as_mut().unwrap().carryover = Some(chimaera_agent::Carryover {
             remote_control: true,
             ultracode: true,
@@ -1775,6 +1807,10 @@ mod tests {
         let old = LedgerStore::new(path.clone()).load_boot();
         assert_eq!(old.sessions.len(), 1);
         assert_eq!(old.sessions[0].created_at, 0);
+        assert_eq!(
+            old.sessions[0].shell, None,
+            "an older ledger names no shell"
+        );
 
         // An older chat entry without "carryover" (or a malformed one) loads
         // as None, which resurrection reads as "fall back to the settings".
@@ -1789,6 +1825,11 @@ mod tests {
             .sessions
             .iter()
             .all(|e| e.agent.as_ref().unwrap().carryover.is_none()));
+        // Nor does it say the chat was asleep.
+        assert!(old
+            .sessions
+            .iter()
+            .all(|e| !e.agent.as_ref().unwrap().asleep));
 
         // Unchanged snapshots skip the write (mtime stays put).
         let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();

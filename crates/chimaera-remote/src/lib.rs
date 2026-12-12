@@ -4,16 +4,38 @@
 //! protocol to a host — including inheriting the user's `~/.ssh/config`
 //! (ProxyJump, 2FA) by never reimplementing the ssh client.
 //!
-//! Every ssh/scp invocation here rides one chimaera-owned ControlMaster (see
-//! [`ssh_opts`]): the user authenticates once — password or 2FA — and every
-//! subsequent command, tunnel, and new window multiplexes that single
-//! connection with no further prompts, kept warm by `ControlPersist` so
-//! opening new things on the host stays instant. The same options set a
-//! trust-on-first-use host-key policy, so a freshly installed app can connect
-//! to a host it has never seen without a tty to confirm the key.
+//! The user authenticates to a host once — password or 2FA — and every
+//! subsequent command, file copy, tunnel and new window shares that one
+//! connection with no further prompts. Two transports do the sharing
+//! ([`transport`]): a chimaera-owned OpenSSH ControlMaster that every
+//! ssh/scp call rides (see [`ssh_opts`]; macOS and Linux by default), or one
+//! long-lived ssh running `chimaera relay` on the host, whose stdio carries
+//! every call as a stream ([`relay`]; Windows, whose OpenSSH has no
+//! ControlMaster, and any host or process that asks for it). The shared ssh
+//! options also set a trust-on-first-use host-key policy, so a freshly
+//! installed app can connect to a host it has never seen without a tty to
+//! confirm the key.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_methods,
+        reason = "unit tests spawn under the test runner's console and may use std's canonicalize and home; production code is linted in the non-test build"
+    )
+)]
 
 pub mod cluster;
 pub mod hosts;
+// Read only on Windows; its classifier is unit-tested everywhere.
+#[cfg(any(windows, test))]
+mod key_agent;
+pub mod relay;
+mod ssh_stdin;
+pub mod terminal_bridge;
+pub mod transport;
+
+pub use transport::{
+    set_host_transport, transport_kind, RemoteChild, TransportKind, TRANSPORT_ENV,
+};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -39,6 +61,20 @@ pub const ASKPASS_ALIAS_ENV: &str = "CHIMAERA_ASKPASS_ALIAS";
 /// unreachable host.
 pub const ASKPASS_CANCELLED: &str = "authentication cancelled";
 
+/// Environment every ssh/scp this process spawns gets on top of its own
+/// (`transport_command`), set once at startup. The native app on Windows
+/// puts its askpass relay here rather than in its own environment, which
+/// every program it starts (a browser, Explorer, the update's installer and
+/// the app that relaunches) would otherwise inherit.
+static SSH_CHILD_ENV: std::sync::OnceLock<Vec<(std::ffi::OsString, std::ffi::OsString)>> =
+    std::sync::OnceLock::new();
+
+/// Set the environment every ssh/scp child gets (`SSH_CHILD_ENV`). Only the
+/// first call takes effect; a later one returns `false`.
+pub fn set_ssh_child_env(vars: Vec<(std::ffi::OsString, std::ffi::OsString)>) -> bool {
+    SSH_CHILD_ENV.set(vars).is_ok()
+}
+
 /// The ssh ControlMaster socket path pattern for chimaera connections. `%C`
 /// is ssh's own hash of (localhost, remotehost, port, user): unique per
 /// destination and short. The parent dir is created on demand (ssh will not
@@ -54,8 +90,9 @@ pub const ASKPASS_CANCELLED: &str = "authentication cancelled";
 /// app's master never collides with the real app's. A normal home is
 /// unaffected — it keeps `data_dir()/cm/%C`.
 fn control_path() -> String {
-    if let Some(t) = wsl_transport() {
-        return wsl_control_path(&t.home);
+    // Win32-OpenSSH has no ControlMaster; there is no socket to place.
+    if cfg!(windows) {
+        return "none".to_string();
     }
     let data_dir = chimaera_core::data_dir();
     let dir = control_dir(&data_dir);
@@ -128,69 +165,33 @@ fn tighten_own_dir(dir: &Path, ours: &Path) -> bool {
     }
 }
 
-/// On Windows every ssh/scp runs INSIDE the WSL2 distro that hosts the local
-/// daemon: `connect`'s whole architecture rides on ControlMaster, which
-/// Win32-OpenSSH does not implement — Linux OpenSSH in the distro does. The
-/// shell wires this once the distro is known; `None` (always, on unix) means
-/// spawn the system ssh directly.
-#[derive(Clone, Debug)]
-pub struct WslTransport {
-    /// The distro whose ssh (and daemon) we ride.
-    pub distro: String,
-    /// The distro user every spawn pins with `-u` (the default user can
-    /// change under us — Ubuntu's OOBE flips it on first interactive run).
-    pub user: String,
-    /// The distro-side `$HOME`, anchoring the ControlMaster sockets — a
-    /// socket ssh creates inside the distro cannot live on a Windows path.
-    pub home: String,
+/// Whether ssh calls to `host` share a ControlMaster. Over the relay the one
+/// ssh is chimaera's own connection, and with one login per call there is
+/// nothing to share; in both the `-O` control operations have no master to
+/// address. (Windows' built-in OpenSSH does not implement ControlMaster, so
+/// it never is the transport there.)
+fn multiplexing(host: &str) -> bool {
+    transport::transport_kind(host) == TransportKind::ControlMaster
 }
 
-static WSL_TRANSPORT: std::sync::RwLock<Option<WslTransport>> = std::sync::RwLock::new(None);
-
-pub fn set_wsl_transport(t: Option<WslTransport>) {
-    *WSL_TRANSPORT.write().unwrap_or_else(|p| p.into_inner()) = t;
-}
-
-fn wsl_transport() -> Option<WslTransport> {
-    WSL_TRANSPORT
-        .read()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone()
-}
-
-/// Whether the WSL transport is wired and remote connects can work at all
-/// on this host — the shell refuses a connect when wiring failed rather
-/// than silently spawning Win32-OpenSSH (which lacks ControlMaster).
-pub fn wsl_transport_ready() -> bool {
-    wsl_transport().is_some()
-}
-
-/// The ssh/scp process builder, transport-aware. `--exec` bypasses the
-/// distro's login shell; env the ssh children need (`SSH_ASKPASS` et al)
-/// crosses the boundary via `WSLENV`, which the shell exports. The user is
-/// pinned with `-u` so a later change of the distro's default user (Ubuntu
-/// OOBE) can never silently re-home ssh's config/keys/sockets mid-flight.
+/// The ssh/scp process builder. Windows children get no console window (the
+/// app is a GUI process); every child gets `SSH_CHILD_ENV`.
 fn transport_command(program: &str) -> Command {
+    let mut c = transport_program(program);
+    if let Some(vars) = SSH_CHILD_ENV.get() {
+        c.envs(vars.iter().map(|(key, value)| (key, value)));
+    }
+    c
+}
+
+fn transport_program(program: &str) -> Command {
     #[cfg(test)]
     if let Some(fake) = FAKE_TRANSPORT.with(|f| f.borrow().clone()) {
         let mut c = Command::new(fake);
         c.arg(program);
         return c;
     }
-    match wsl_transport() {
-        Some(t) => {
-            let mut c = Command::new("wsl.exe");
-            c.args(["-d", &t.distro, "-u", &t.user, "--exec", program]);
-            // wsl.exe's own diagnostics are UTF-16LE without this; every
-            // caller decodes stderr as UTF-8 (legacy inbox WSL ignores the
-            // var — its errors stay mojibake, acceptably rare).
-            c.env("WSL_UTF8", "1");
-            #[cfg(windows)]
-            c.creation_flags(chimaera_core::CREATE_NO_WINDOW);
-            c
-        }
-        None => Command::new(program),
-    }
+    Command::from(chimaera_core::proc::command(program))
 }
 
 #[cfg(test)]
@@ -205,11 +206,7 @@ thread_local! {
 /// A `curl` invocation with the same no-console discipline as every other
 /// child this GUI-adjacent crate spawns on Windows.
 fn curl_command() -> Command {
-    #[allow(unused_mut)]
-    let mut c = Command::new("curl");
-    #[cfg(windows)]
-    c.creation_flags(chimaera_core::CREATE_NO_WINDOW);
-    c
+    Command::from(chimaera_core::proc::command("curl"))
 }
 
 /// Per-child output ceilings. Every caller expects small control-plane JSON,
@@ -274,9 +271,9 @@ async fn collect_child_bounded(
     }
 }
 
-/// Collect a command's output with hard byte and time bounds. Under the WSL
-/// transport a wedged wsl.exe would otherwise hang forever — ssh's own
-/// `ConnectTimeout` only bounds the TCP connect *inside* the distro.
+/// Collect a command's output with hard byte and time bounds, so a wedged
+/// child cannot hang a caller forever (ssh's own `ConnectTimeout` only bounds
+/// the TCP connect).
 async fn output_bounded(
     cmd: &mut Command,
     secs: u64,
@@ -293,40 +290,6 @@ async fn output_bounded(
         .spawn()
         .with_context(|| format!("failed to run {what}"))?;
     collect_child_bounded(child, secs, what).await
-}
-
-/// ssh runs inside the distro, so its ControlMaster socket must live on a
-/// distro-side path (the shell `mkdir -p`s the dir when wiring the
-/// transport). Deliberately the same `~/.chimaera/cm` an in-distro `connect`
-/// would use: the app and the distro share one authenticated master per
-/// host. Pure so the shape is testable without touching the global.
-fn wsl_control_path(home: &str) -> String {
-    format!("{home}/.chimaera/cm/%C")
-}
-
-/// How a local file path is spelled for a process inside WSL (`C:\x\y` →
-/// `/mnt/c/x/y`) — scp's "local" side runs in the distro under the transport.
-pub fn local_path_for_scp(path: &std::path::Path) -> String {
-    if wsl_transport().is_none() {
-        return path.to_string_lossy().into_owned();
-    }
-    windows_path_as_wsl(&path.to_string_lossy())
-}
-
-/// How a Windows path is spelled for a process inside WSL: drive-letter
-/// absolutes (including `\\?\`-verbatim ones, which `current_exe`/
-/// canonicalize can produce) become `/mnt/<drive>/…`; UNC and other shapes
-/// pass through untouched — callers must treat an un-translated result as
-/// "not reachable from the distro", not silently use it. Shared by scp's
-/// local side AND the shell's askpass-wrapper exe path, so the two can't
-/// drift.
-pub fn windows_path_as_wsl(s: &str) -> String {
-    let s = s.strip_prefix(r"\\?\").unwrap_or(s).replace('\\', "/");
-    if s.len() >= 3 && s.as_bytes()[1] == b':' && s.as_bytes()[2] == b'/' {
-        format!("/mnt/{}{}", s[..1].to_ascii_lowercase(), &s[2..])
-    } else {
-        s
-    }
 }
 
 /// The ControlMaster socket DIRECTORY for a given state dir: `<data_dir>/cm`
@@ -377,15 +340,29 @@ fn control_dir(data_dir: &std::path::Path) -> std::path::PathBuf {
 /// tunnel keeps its local listener open for hours, so every liveness probe
 /// lies "up" and reconnect becomes a no-op.
 fn ssh_opts(host: &str) -> Vec<String> {
-    let mut opts: Vec<String> = vec![
-        "-o".into(),
-        "ControlMaster=auto".into(),
-        "-o".into(),
-        format!("ControlPath={}", control_path()),
-        "-o".into(),
-        "ControlPersist=10m".into(),
-    ];
+    let mut opts: Vec<String> = if multiplexing(host) {
+        vec![
+            "-o".into(),
+            "ControlMaster=auto".into(),
+            "-o".into(),
+            format!("ControlPath={}", control_path()),
+            "-o".into(),
+            "ControlPersist=10m".into(),
+        ]
+    } else {
+        // Explicit, so a `ControlMaster` in the user's config cannot reach
+        // these calls: Win32 OpenSSH rejects or ignores it, and the relay's
+        // one ssh must be its own connection, never a client of a master
+        // that can exit under it.
+        vec![
+            "-o".into(),
+            "ControlMaster=no".into(),
+            "-o".into(),
+            "ControlPath=none".into(),
+        ]
+    };
     opts.extend(host_key_opts(host));
+    opts.extend(mac_opts(host));
     opts.extend([
         "-o".into(),
         "ConnectTimeout=15".into(),
@@ -422,18 +399,89 @@ fn host_key_opts(host: &str) -> Vec<String> {
     }
 }
 
+/// MACs the ssh client Windows ships computes wrongly. OpenSSH_for_Windows
+/// 9.5p2 (LibreSSL 3.8.2; reports name builds back to 8.6) gets the umac-128
+/// pair wrong: when one is negotiated the connection dies before
+/// authentication with "Corrupted MAC on input" / "message authentication
+/// code incorrect". A MAC
+/// is only negotiated beside a cipher that carries none of its own, so this
+/// bites servers whose cipher list has no chacha20 and puts aes-ctr first —
+/// found live on such a server, which another OpenSSH client on the same
+/// machine reached with the very same cipher and MAC. The umac-64 pair is
+/// left in: nothing here offered it, and no report names it.
+const WINDOWS_BROKEN_MACS: [&str; 2] = ["umac-128-etm@openssh.com", "umac-128@openssh.com"];
+
+/// The `MACs=` option that keeps a Windows connection off
+/// [`WINDOWS_BROKEN_MACS`], given the host's effective list from `ssh -G`
+/// (`None` = not learned). Learned: that list without them, so a `MACs`
+/// line in the user's own config keeps its choices and its order; nothing
+/// when the list has none of them, or nothing else (the user chose exactly
+/// those — ssh's own error is the honest answer). Not learned: they are
+/// taken out of ssh's default list, which does replace a `MACs` line the
+/// config may have.
+fn mac_option(effective: Option<&str>) -> Option<String> {
+    let Some(list) = effective else {
+        return Some(format!("MACs=-{}", WINDOWS_BROKEN_MACS.join(",")));
+    };
+    let all: Vec<&str> = list
+        .split(',')
+        .map(str::trim)
+        .filter(|mac| !mac.is_empty())
+        .collect();
+    let kept: Vec<&str> = all
+        .iter()
+        .copied()
+        .filter(|mac| !WINDOWS_BROKEN_MACS.contains(mac))
+        .collect();
+    (kept.len() != all.len() && !kept.is_empty()).then(|| format!("MACs={}", kept.join(",")))
+}
+
+/// [`mac_option`] as `-o` arguments for `host`, on Windows; nothing anywhere
+/// else. Every ssh and scp this crate starts carries it, the node leg
+/// included (that leg has no config stanza of its own to learn, so it goes
+/// by the alias's).
+fn mac_opts(host: &str) -> Vec<String> {
+    if !cfg!(windows) {
+        return Vec::new();
+    }
+    let learned = HOST_MACS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(host)
+        .cloned();
+    match mac_option(learned.as_deref()) {
+        Some(option) => vec!["-o".into(), option],
+        None => Vec::new(),
+    }
+}
+
+/// Per alias: the effective `MACs` list (from `ssh -G`), learned with
+/// [`HOST_KEY_STRICT`].
+static HOST_MACS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Per alias: the `IdentityAgent` its ssh config sets (from `ssh -G`),
+/// learned with [`HOST_KEY_STRICT`]; absent when it sets none. Read only on
+/// Windows, to explain a refused public-key sign-in ([`key_agent`]).
+static HOST_IDENTITY_AGENT: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, String>>,
+> = std::sync::LazyLock::new(Default::default);
+
 /// Per alias: whether the user's effective `StrictHostKeyChecking` (from
 /// `ssh -G`) is stricter than trust-on-first-use. Absent = not learned yet.
 static HOST_KEY_STRICT: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, bool>>,
 > = std::sync::LazyLock::new(Default::default);
 
-/// Learn `host`'s effective ssh settings this crate defers to — today, whether
-/// its `StrictHostKeyChecking` is `yes` — once per alias per process. `ssh -G`
+/// Learn `host`'s effective ssh settings this crate defers to — whether its
+/// `StrictHostKeyChecking` is `yes`, and its `MACs` list (see
+/// [`mac_option`]) — once per alias per process. `ssh -G`
 /// only resolves the config locally (no connection, no prompt). A failure is
 /// not cached: the next connect asks again, and until then the TOFU default
-/// applies. Every public entry point that dials calls this first.
+/// applies. Every public entry point that dials calls this first; it also
+/// reads the saved transports (`hosts.json`) off the async workers, once.
 pub async fn learn_ssh_config(host: &str) {
+    transport::warm_saved_kinds().await;
     if HOST_KEY_STRICT
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -443,13 +491,29 @@ pub async fn learn_ssh_config(host: &str) {
     }
     let mut cmd = transport_command("ssh");
     cmd.env(ASKPASS_ALIAS_ENV, host).arg("-G").arg(host);
-    let stricter = match output_bounded(&mut cmd, 15, "ssh -G").await {
-        Ok(out) if out.status.success() => stricter_than_tofu(ssh_g_value(
-            &String::from_utf8_lossy(&out.stdout),
-            "stricthostkeychecking",
-        )),
+    let (stricter, macs, agent) = match output_bounded(&mut cmd, 15, "ssh -G").await {
+        Ok(out) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            (
+                stricter_than_tofu(ssh_g_value(&stdout, "stricthostkeychecking")),
+                ssh_g_value(&stdout, "macs").map(str::to_string),
+                ssh_g_value(&stdout, "identityagent").map(str::to_string),
+            )
+        }
         _ => return,
     };
+    if let Some(agent) = agent {
+        HOST_IDENTITY_AGENT
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(host.to_string(), agent);
+    }
+    if let Some(macs) = macs {
+        HOST_MACS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(host.to_string(), macs);
+    }
     if stricter {
         tracing::info!("{host}: StrictHostKeyChecking is on in your ssh config; chimaera won't add new host keys for it");
     }
@@ -474,10 +538,11 @@ fn stricter_than_tofu(value: Option<&str>) -> bool {
     matches!(value, Some("yes" | "true"))
 }
 
-/// An `ssh` command pre-loaded with the shared options, no host yet. For
-/// flag-heavy invocations where the destination must come last
-/// (`-O cancel -L …`, `-N -L …`); otherwise prefer [`ssh_cmd`]. Follows
-/// `host`'s current [`Route`].
+/// An `ssh` command pre-loaded with the shared options, no host yet: the
+/// destination comes after whatever flags the caller adds (`-N -L …`,
+/// `-tt`). Follows `host`'s current [`Route`]. Remote commands, copies and
+/// forwards don't build one themselves — they go through [`transport`],
+/// which picks between an ssh like this and a relay stream.
 fn ssh_base(host: &str) -> Command {
     ssh_base_via(host, &route_of(host))
 }
@@ -492,21 +557,12 @@ fn ssh_base_via(host: &str, route: &Route) -> Command {
     c
 }
 
-/// An `ssh` command pre-loaded with the shared ControlMaster options and
-/// pointed at `host`, ready for the remote command to be appended. The common
-/// shape (`ssh <opts> host <cmd>`); every plain remote command goes through
-/// here so they all share one authenticated connection.
-fn ssh_cmd(host: &str) -> Command {
-    let mut c = ssh_base(host);
-    c.arg(host);
-    c
-}
-
-/// The argv of an interactive `ssh` to `host` over chimaera's own
-/// ControlMaster (the user's terminal on a cluster's login node): the shared
-/// options along the host's current route, a forced tty, the host. No
-/// password prompt when the master is up; ssh's own prompt in the terminal
-/// when it isn't.
+/// The argv of an interactive `ssh` to `host` (the user's terminal on a
+/// cluster's login node): the shared options along the host's current
+/// route, a forced tty, the host. Over chimaera's own ControlMaster when the
+/// host's transport has one, so no password prompt while the master is up;
+/// otherwise (Direct, or a relay whose host predates terminals, and always on
+/// Windows) a login of its own, with ssh's prompts in the terminal.
 pub fn interactive_ssh_argv(host: &str) -> Vec<String> {
     let mut argv = vec!["ssh".to_string()];
     argv.extend(route_opts(host, &route_of(host)));
@@ -541,7 +597,7 @@ fn scp_cmd(host: &str) -> Command {
 // the alias is routed to the daemon's node.
 
 /// Which node an ssh/scp call for a host alias lands on.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Route {
     /// Wherever the alias's own ssh config sends a new connection.
     #[default]
@@ -902,7 +958,7 @@ pub struct Tunnel {
     /// alias is a login-node pool and the daemon runs on a node other than
     /// the one a new connection lands on.
     pub route: Route,
-    child: Child,
+    child: transport::ForwardChild,
 }
 
 impl Tunnel {
@@ -915,8 +971,9 @@ impl Tunnel {
         )
     }
 
-    /// Wait for the tunnel child to exit (never returns for a healthy
-    /// direct forward; returns quickly when delegated to a ControlMaster).
+    /// Wait for the forward to end (never returns for a healthy direct
+    /// forward or a relay one; returns quickly when delegated to a
+    /// ControlMaster).
     pub async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
         self.child.wait().await
     }
@@ -944,6 +1001,11 @@ impl Tunnel {
 /// forward must cancel it by the exact spec it was opened with, on the
 /// master (the `route`) it was registered with.
 async fn cancel_master_forward(host: &str, route: &Route, spec: &str) {
+    if !multiplexing(host) {
+        // No master holds the forward: it dies with its own ssh child, or
+        // with the listener the relay transport keeps in this process.
+        return;
+    }
     if bounded_mux_ssh(host, route, &["-O", "cancel", "-L", spec], &[], 10)
         .await
         .is_none()
@@ -981,6 +1043,9 @@ async fn cancel_master_forward(host: &str, route: &Route, spec: &str) {
 /// the connect first landed through) — and both are checked, the node's first
 /// so its `-W` leg is gone before the master it rides.
 pub async fn clear_wedged_master(host: &str, session_bound_secs: u64) -> bool {
+    // It may be this process's first call for the host (a launch-time
+    // restore), and it asks the host's transport before anything dials.
+    transport::warm_saved_kinds().await;
     let route = route_of(host);
     let mut cleared = clear_wedged_master_via(host, &route, session_bound_secs).await;
     if route != Route::Alias {
@@ -990,6 +1055,15 @@ pub async fn clear_wedged_master(host: &str, session_bound_secs: u64) -> bool {
 }
 
 async fn clear_wedged_master_via(host: &str, route: &Route, session_bound_secs: u64) -> bool {
+    match transport::transport_kind(host) {
+        TransportKind::ControlMaster => {}
+        // The relay's own check: one ping under the same bound.
+        TransportKind::Relay => {
+            return transport::clear_wedged_relay(host, route, session_bound_secs).await
+        }
+        // One login per call: nothing outlives a call to be wedged.
+        TransportKind::Direct => return false,
+    }
     match bounded_mux_ssh(host, route, &["-O", "check"], &[], 10).await {
         // No master (or ssh cannot even run): nothing to clear.
         Some(false) => return false,
@@ -1172,6 +1246,8 @@ pub async fn http_alive_authed(port: u16, token: &str) -> bool {
 /// Every op runs along `host`'s current [`Route`]; [`locate`] is the only
 /// place that changes it.
 trait RemoteOps {
+    fn home(&self) -> RemoteHome;
+    async fn matches_dev_binary(&self, host: &str, pid: u32, binary: Option<&Path>) -> bool;
     fn route(&self, host: &str) -> Route;
     fn set_route(&self, host: &str, route: Route);
     /// Where THIS machine resolves `node` (see [`routes_to`]).
@@ -1192,7 +1268,9 @@ trait RemoteOps {
         binary: Option<&Path>,
         progress: &impl Fn(Phase),
     ) -> anyhow::Result<PathBuf>;
-    async fn stop_remote(&self, host: &str, pid: u32) -> anyhow::Result<()>;
+    /// Whether the host's installed binary is already `path`. Anything it
+    /// cannot tell reads as `false`: the caller uploads.
+    async fn installed_binary_matches(&self, host: &str, path: &Path) -> bool;
     async fn deploy_binary(
         &self,
         host: &str,
@@ -1200,6 +1278,15 @@ trait RemoteOps {
         progress: &impl Fn(Phase),
     ) -> anyhow::Result<()>;
     async fn start_remote(&self, host: &str) -> anyhow::Result<Manifest>;
+    /// Stop the daemon `pid` and start a new one, emitting
+    /// [`Phase::Starting`] between the two. Once the stop is under way the
+    /// pair finishes even if the caller drops this future.
+    async fn restart_remote(
+        &self,
+        host: &str,
+        pid: u32,
+        progress: &impl Fn(Phase),
+    ) -> anyhow::Result<Manifest>;
     async fn ensure_remote_binary(
         &self,
         host: &str,
@@ -1209,9 +1296,7 @@ trait RemoteOps {
 }
 
 /// The production [`RemoteOps`]: every method is a one-line delegation to the
-/// existing free function, so behavior is preserved by construction. Carries
-/// the [`RemoteHome`] so the whole decision phase is scoped to one root — the
-/// policy in [`resolve_daemon`] never needs to know which.
+/// existing free function. The whole decision phase is scoped to one home.
 struct SshOps {
     home: RemoteHome,
     /// The host isn't a cluster, by the user's word (`ConnectOpts::not_cluster`).
@@ -1219,6 +1304,12 @@ struct SshOps {
 }
 
 impl RemoteOps for SshOps {
+    fn home(&self) -> RemoteHome {
+        self.home
+    }
+    async fn matches_dev_binary(&self, host: &str, pid: u32, binary: Option<&Path>) -> bool {
+        matches_dev_binary(host, pid, binary).await.unwrap_or(false)
+    }
     fn route(&self, host: &str) -> Route {
         route_of(host)
     }
@@ -1249,8 +1340,14 @@ impl RemoteOps for SshOps {
     ) -> anyhow::Result<PathBuf> {
         resolve_local_binary(host, binary, self.home, &progress).await
     }
-    async fn stop_remote(&self, host: &str, pid: u32) -> anyhow::Result<()> {
-        stop_remote(host, pid).await
+    async fn installed_binary_matches(&self, host: &str, path: &Path) -> bool {
+        match cluster::installed_binary_matches(host, self.home, path).await {
+            Ok(matches) => matches,
+            Err(e) => {
+                tracing::debug!("could not compare the binary on {host}: {e:#}");
+                false
+            }
+        }
     }
     async fn deploy_binary(
         &self,
@@ -1263,6 +1360,22 @@ impl RemoteOps for SshOps {
     async fn start_remote(&self, host: &str) -> anyhow::Result<Manifest> {
         start_remote(host, self.home, self.not_cluster).await
     }
+    async fn restart_remote(
+        &self,
+        host: &str,
+        pid: u32,
+        progress: &impl Fn(Phase),
+    ) -> anyhow::Result<Manifest> {
+        let (home, not_cluster) = (self.home, self.not_cluster);
+        let (stop_host, start_host) = (host.to_string(), host.to_string());
+        restart_detached(
+            host,
+            async move { stop_remote(&stop_host, pid).await },
+            async move { start_remote(&start_host, home, not_cluster).await },
+            progress,
+        )
+        .await
+    }
     async fn ensure_remote_binary(
         &self,
         host: &str,
@@ -1271,6 +1384,33 @@ impl RemoteOps for SshOps {
     ) -> anyhow::Result<()> {
         ensure_remote_binary(host, binary, self.home, &progress).await
     }
+}
+
+/// Run `stop`, then `start` only if the stop succeeded, on a task of their
+/// own. A caller that is dropped (a cancelled connect, a background update
+/// the user disconnected) must not end the pair between the SIGTERM and the
+/// start: the host would be left with no daemon. Only waiting for the result
+/// is cancellable; the task runs on either way.
+async fn restart_detached(
+    host: &str,
+    stop: impl std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
+    start: impl std::future::Future<Output = anyhow::Result<Manifest>> + Send + 'static,
+    progress: &impl Fn(Phase),
+) -> anyhow::Result<Manifest> {
+    let (stopped, on_stop) = tokio::sync::oneshot::channel();
+    let pair = tokio::spawn(async move {
+        stop.await?;
+        let _ = stopped.send(());
+        start.await
+    });
+    if on_stop.await.is_ok() {
+        progress(Phase::Starting);
+    }
+    pair.await.unwrap_or_else(|e| {
+        Err(anyhow::anyhow!(
+            "restarting the daemon on {host} failed: {e}"
+        ))
+    })
 }
 
 /// Find `host`'s daemon and leave `host`'s route pointing at the node it runs
@@ -1529,6 +1669,19 @@ async fn resolve_daemon(
     }
     let manifest = match locate(ops, host, progress, Some(first)).await? {
         Some((m, true)) => {
+            // A dev app can ship a Linux artifact built from another commit.
+            // Check the running inode, since an install can change the path
+            // without changing the daemon. Explicit repair still always runs.
+            if !opts.update_daemon
+                && ops.home() == RemoteHome::Dev
+                && !chimaera_core::builds_match(local_build, m.build.as_deref())
+                && ops
+                    .matches_dev_binary(host, m.pid, opts.binary.as_deref())
+                    .await
+            {
+                tracing::info!("daemon on {host} (pid {}) matches the dev artifact", m.pid);
+                return Ok((m, false, None));
+            }
             // Only pay for the session-count round trip when it can change
             // the decision (build mismatch, or an explicit update request).
             let sessions = if opts.update_daemon
@@ -1565,24 +1718,59 @@ async fn resolve_daemon(
                     let bin = ops
                         .resolve_local_binary(host, opts.binary.as_deref(), progress)
                         .await?;
-                    ops.deploy_binary(host, &bin, progress).await?;
-                    ops.stop_remote(host, m.pid).await?;
-                    progress(Phase::Starting);
-                    let started = ops.start_remote(host).await?;
+                    // An automatic update that was deferred already installed
+                    // this build; only the running daemon is old. Every later
+                    // idle moment must not copy tens of megabytes to a shared
+                    // login node again. An explicit update always copies.
+                    if opts.update_daemon || !ops.installed_binary_matches(host, &bin).await {
+                        ops.deploy_binary(host, &bin, progress).await?;
+                    } else {
+                        tracing::info!(
+                            "{host} already has this build installed; not copying it again"
+                        );
+                    }
+                    // A transfer can take minutes. Work started during it
+                    // must survive an automatic update. A recount that could
+                    // not run (a link that dropped during a long copy) is as
+                    // unknown as one the daemon did not answer: keep the
+                    // running daemon and connect to it.
+                    if !opts.update_daemon {
+                        let current = match ops.remote_sessions_count(host, &m).await {
+                            Ok(current) => current,
+                            Err(e) => {
+                                tracing::warn!("could not recount the sessions on {host}: {e:#}");
+                                None
+                            }
+                        };
+                        if current != Some(0) {
+                            tracing::info!("deferring restart on {host}: no longer known idle");
+                            return Ok((m, true, current));
+                        }
+                    }
+                    let started = ops.restart_remote(host, m.pid, progress).await?;
                     // A stop whose exit went unconfirmed (a link blip during
                     // the wait) leaves the old daemon serving: the new one
                     // refuses to start beside it and the wait hands back the
                     // OLD manifest. That is a working daemon, so connect to
                     // it — but as outdated, never as a completed update.
-                    if started.pid == m.pid
-                        || !chimaera_core::builds_match(local_build, started.build.as_deref())
-                    {
+                    if started.pid == m.pid {
                         tracing::warn!(
                             "daemon on {host} was not replaced — the previous build (pid {}) is still serving; connecting to it as outdated",
                             started.pid
                         );
                         outdated = true;
                         live_sessions = sessions;
+                    } else if !chimaera_core::builds_match(local_build, started.build.as_deref()) {
+                        tracing::warn!(
+                            "replaced daemon on {host} (pid {} to {}), now running build {} after deployment, this app is build {local_build}",
+                            m.pid, started.pid, started.build.as_deref().unwrap_or("pre-build-id")
+                        );
+                        // Release binaries are published together. Dev clients
+                        // deliberately support a separately built Linux file.
+                        if ops.home() == RemoteHome::Real || started.build.is_none() {
+                            outdated = true;
+                            live_sessions = sessions;
+                        }
                     }
                     started
                 }
@@ -1617,7 +1805,12 @@ async fn resolve_daemon(
             // An installed binary of another release that could not be
             // replaced (see `ensure_remote_binary`), or an explicit
             // `--binary`, serves fine — but not as our build.
-            if !chimaera_core::builds_match(local_build, started.build.as_deref()) {
+            if !chimaera_core::builds_match(local_build, started.build.as_deref())
+                && !(ops.home() == RemoteHome::Dev
+                    && ops
+                        .matches_dev_binary(host, started.pid, opts.binary.as_deref())
+                        .await)
+            {
                 tracing::warn!(
                     "the daemon started on {host} is build {}, not ours ({local_build}); connecting to it as outdated",
                     started.build.as_deref().unwrap_or("pre-build-id")
@@ -1650,6 +1843,7 @@ pub async fn connect(
         home: RemoteHome::current(),
         not_cluster: opts.not_cluster,
     };
+    raise_transport(host, &opts, &progress).await?;
     let (manifest, outdated, live_sessions) = resolve_daemon(&ops, host, &opts, &progress).await?;
     // Where `locate` left the alias: the forward must end on the daemon's
     // node, the only one whose loopback it listens on.
@@ -1660,12 +1854,9 @@ pub async fn connect(
     let tunnel = open_proven_tunnel(host, local_port, manifest.port, &manifest.token).await;
     let (child, mux_delegated) = match tunnel {
         Ok(tunnel) => tunnel,
-        // The availability probe binds on OUR side, but under the WSL
-        // transport ssh's -L binds inside the distro — a different port
-        // namespace — so the first pick can collide with an in-distro
-        // listener the probe cannot see. A stale mux forward can also accept
-        // locally without reaching this daemon. One retry on a fresh
-        // OS-assigned port covers both; an EXPLICITLY requested port stays a
+        // A stale mux forward can accept locally without reaching this
+        // daemon, and the availability probe can race another bind. One
+        // retry on a fresh OS-assigned port covers both; an EXPLICITLY requested port stays a
         // hard error, and so is anything but a forward failure (a refused
         // sign-in would fail the same way on any port).
         Err(e) if opts.local_port.is_none() && e.downcast_ref::<TunnelPhaseError>().is_some() => {
@@ -1698,6 +1889,47 @@ pub async fn connect(
         route,
         child,
     })
+}
+
+/// Over the relay transport, raise `host`'s connection ahead of the first
+/// command: the one place a connect can show the binary being sent to a host
+/// that has none, and send the user's `--binary` rather than a fetched one.
+/// A failed dial ends the connect the way a failed first probe does — a
+/// cancelled prompt and a refused sign-in at once, so nothing dials (and
+/// asks) a second time. Nothing to do over the other transports, whose first
+/// command raises the connection.
+async fn raise_transport(
+    host: &str,
+    opts: &ConnectOpts,
+    progress: &impl Fn(Phase),
+) -> anyhow::Result<()> {
+    if transport::transport_kind(host) != TransportKind::Relay {
+        return Ok(());
+    }
+    progress(Phase::Probing);
+    let stderr = match transport::raise(host, opts.binary.as_deref(), progress).await {
+        Ok(()) => return Ok(()),
+        Err(transport::DialError::Other(e)) => return Err(e),
+        Err(transport::DialError::Ssh(stderr)) => stderr,
+    };
+    let failure = ProbeFailure {
+        status: "255".to_string(),
+        stderr,
+    };
+    if failure.cancelled() {
+        bail!("{ASKPASS_CANCELLED}");
+    }
+    if let Some(why) = failure.fatal(host) {
+        bail!(why);
+    }
+    if route_of(host) == Route::Alias {
+        bail!("could not reach {host}: {failure}");
+    }
+    // A learned node route that gave no answer: the decision phase starts
+    // over along the alias, as it does when a probe along it fails.
+    tracing::info!("{host}: no answer along the learned route ({failure}); probing afresh");
+    set_route(host, Route::Alias);
+    Ok(())
 }
 
 /// Find `host`'s daemon under `home` and route every later ssh call for
@@ -1897,7 +2129,19 @@ impl ProbeFailure {
 /// further exec fails the same way, and a refused password is asked for
 /// again on each. Matched on OpenSSH's own client messages, stable across
 /// releases. Never a reason to touch `known_hosts`: that is the user's call.
+/// A refused public-key sign-in on Windows says why, when this machine's
+/// agents explain it ([`publickey_hint`]).
 fn fatal_ssh_failure(host: &str, stderr: &str) -> Option<String> {
+    fatal_ssh_failure_with(host, stderr, publickey_hint)
+}
+
+/// [`fatal_ssh_failure`] with the public-key hint as a seam: tests pass
+/// their own instead of reading this machine's agents.
+fn fatal_ssh_failure_with(
+    host: &str,
+    stderr: &str,
+    publickey_hint: impl FnOnce(&str) -> Option<String>,
+) -> Option<String> {
     let has = |marker: &str| stderr.contains(marker);
     if has("Host key verification failed") || has("REMOTE HOST IDENTIFICATION HAS CHANGED") {
         return Some(format!(
@@ -1914,20 +2158,50 @@ fn fatal_ssh_failure(host: &str, stderr: &str) -> Option<String> {
     }
     // OpenSSH's own form only — `Permission denied (publickey,password).`:
     // a remote tool's "Permission denied (os error 13)" is not a sign-in.
-    let denied = stderr.lines().map(str::trim).find(|l| {
-        l.split_once("Permission denied (")
-            .and_then(|(_, rest)| rest.split_once(')'))
-            .is_some_and(|(methods, _)| {
-                !methods.is_empty()
-                    && methods.bytes().all(|b| {
-                        b.is_ascii_lowercase() || b.is_ascii_digit() || b"-,@.".contains(&b)
-                    })
-            })
+    let (denied, methods) = stderr.lines().map(str::trim).find_map(|l| {
+        let (_, rest) = l.split_once("Permission denied (")?;
+        let (methods, _) = rest.split_once(')')?;
+        (!methods.is_empty()
+            && methods
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-,@.".contains(&b)))
+        .then_some((l, methods))
     })?;
-    Some(format!(
+    let mut why = format!(
         "{host} refused the sign-in ({}). Check the user, key or password ssh uses for it.",
         denied.trim_end_matches('.')
-    ))
+    );
+    if methods.split(',').any(|m| m == "publickey") {
+        if let Some(hint) = publickey_hint(host) {
+            why.push('\n');
+            why.push_str(&hint);
+        }
+    }
+    Some(why)
+}
+
+/// Why `host` may have refused a public key, from this machine's agents:
+/// Windows only, where the `ssh-agent` service is off by default and ssh
+/// never reads Pageant on its own. Elsewhere the agent is the user's setup
+/// and the plain refusal stands.
+fn publickey_hint(host: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        let agent = HOST_IDENTITY_AGENT
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(host)
+            .cloned();
+        // A pipe listing and a registry read, from callers that are mostly
+        // async tasks.
+        let agents = transport::blocking(|| key_agent::detect(agent));
+        key_agent::publickey_hint(&agents)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = host;
+        None
+    }
 }
 
 impl std::fmt::Display for ProbeFailure {
@@ -1981,7 +2255,7 @@ async fn probe_run(host: &str, home: RemoteHome, detect: bool) -> anyhow::Result
     let cmd = sh_wrap(&script);
     // SSH_ONESHOT_SECS, not shorter: the first call to a host raises the
     // ControlMaster and may sit in an askpass password/Duo prompt.
-    let output = output_bounded(ssh_cmd(host).arg(cmd), SSH_ONESHOT_SECS, "ssh").await?;
+    let output = transport::exec(host, transport::ExecSpec::new(&cmd)).await?;
     if !output.status.success() {
         return Ok(ProbeRun::Failed(ProbeFailure {
             status: output.status.to_string(),
@@ -2227,24 +2501,19 @@ pub async fn remote_sessions_count(
     // daemon token. (`-H @-` would be neater but needs curl >= 7.55;
     // `--config -` works on cluster-vintage curls too.)
     let cmd = format!(
-        "curl -fsS -m 5 --config - http://127.0.0.1:{}/api/v1/sessions",
+        "curl -fsS -m 5 --config - 'http://127.0.0.1:{}/api/v1/sessions?for_update=true'",
         manifest.port
     );
-    let mut command = ssh_cmd(host);
-    command
-        .arg(cmd)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    let mut child = command.spawn().context("failed to run ssh")?;
-    if let Some(mut stdin) = child.stdin.take() {
-        use tokio::io::AsyncWriteExt;
-        let line = format!("header = \"Authorization: Bearer {}\"\n", manifest.token);
-        stdin.write_all(line.as_bytes()).await.ok();
-        // Dropping stdin sends EOF, which ends the config for curl.
-    }
-    let output = collect_child_bounded(child, SSH_ONESHOT_SECS, "ssh session count").await?;
+    // The command's stdin closes after the line, which ends the config for
+    // curl.
+    let line = format!("header = \"Authorization: Bearer {}\"\n", manifest.token);
+    let output = transport::exec(
+        host,
+        transport::ExecSpec::new(&cmd)
+            .stdin(line.as_bytes())
+            .what("ssh session count"),
+    )
+    .await?;
     if !output.status.success() {
         tracing::debug!(
             "session count on {host} unavailable: {}",
@@ -2262,17 +2531,9 @@ pub async fn remote_sessions_count(
 /// `None` for anything that is not the expected JSON array.
 pub fn count_alive_sessions(payload: &str) -> Option<usize> {
     let value: serde_json::Value = serde_json::from_str(payload.trim()).ok()?;
-    Some(
-        value
-            .as_array()?
-            .iter()
-            .filter(|s| {
-                s.get("alive")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false)
-            })
-            .count(),
-    )
+    value.as_array()?.iter().try_fold(0, |count, row| {
+        Some(count + usize::from(row.get("alive")?.as_bool()?))
+    })
 }
 
 /// Gracefully stop the daemon on `host`: SIGTERM, then ONE remote exec waits
@@ -2292,7 +2553,7 @@ pub async fn stop_remote(host: &str, pid: u32) -> anyhow::Result<()> {
     // STOP_SIGNAL_FAILED_EXIT (stderr says why), NO_SLEEP_EXIT; anything
     // else is ssh's own (255 on a dropped link) = unconfirmed.
     let cmd = sh_wrap(&stop_script(pid, STOP_WAIT_TICKS));
-    let output = output_bounded(ssh_cmd(host).arg(cmd), SSH_ONESHOT_SECS, "ssh").await?;
+    let output = transport::exec(host, transport::ExecSpec::new(&cmd)).await?;
     if output.status.success() {
         return Ok(());
     }
@@ -2311,11 +2572,12 @@ pub async fn stop_remote(host: &str, pid: u32) -> anyhow::Result<()> {
     // SIGTERM was dispatched, then ssh itself ended (255: the link dropped
     // mid-wait). One non-interactive re-check: `kill -0` exits 1 once the
     // pid is gone.
-    let mut check = mux_prologue(host, &route_of(host));
-    check
-        .arg(host)
-        .arg(sh_wrap(&format!("kill -0 {pid} 2>/dev/null")));
-    match output_bounded(&mut check, 30, "ssh kill -0").await {
+    let check = sh_wrap(&format!("kill -0 {pid} 2>/dev/null"));
+    let check = transport::ExecSpec::new(&check)
+        .batch()
+        .secs(30)
+        .what("ssh kill -0");
+    match transport::exec(host, check).await {
         Ok(out) if out.status.success() => bail!(still_running_error(host, pid)),
         Ok(out) if out.status.code() == Some(1) => Ok(()),
         other => {
@@ -2369,7 +2631,7 @@ fn stop_script(pid: u32, ticks: u32) -> String {
 
 /// `uname -sm` on the host, lowercased: e.g. `("linux", "x86_64")`.
 pub async fn remote_target(host: &str) -> anyhow::Result<(String, String)> {
-    let output = output_bounded(ssh_cmd(host).arg("uname -sm"), SSH_ONESHOT_SECS, "ssh").await?;
+    let output = transport::exec(host, transport::ExecSpec::new("uname -sm")).await?;
     if !output.status.success() {
         bail!(
             "could not detect the OS/arch of {host}: {}",
@@ -2546,8 +2808,8 @@ fn download_cache_path(triple: &str, version: &str) -> PathBuf {
 /// [`resolve_release_asset`] for version-vs-latest selection), caching it under
 /// [`download_cache_path`] keyed by the resolved version. This is the end-user
 /// auto-install path — the app ships no repo and no `just dist` stash. Public
-/// for the Windows shell, which provisions a WSL distro exactly the way
-/// `connect` provisions a remote host: same assets, same cache, same verify.
+/// for the native shell, which provisions a host exactly the way `connect`
+/// provisions a remote one: same assets, same cache, same verify.
 ///
 /// Downloads with the system `curl` (kept dependency-free, like every other
 /// ssh/scp/curl shell-out here) and verifies the bytes against the release's
@@ -2656,6 +2918,19 @@ async fn sha256_file(file: &Path) -> anyhow::Result<String> {
         .collect())
 }
 
+/// A missing /proc or checksum tool leaves the usual build comparison in force.
+async fn matches_dev_binary(host: &str, pid: u32, binary: Option<&Path>) -> anyhow::Result<bool> {
+    let path = resolve_local_binary(host, binary, RemoteHome::Dev, &|_| {}).await?;
+    let expected = sha256_file(&path).await?;
+    let cmd = sh_wrap(&format!("sha256sum < /proc/{pid}/exe"));
+    let output = transport::exec(host, transport::ExecSpec::new(&cmd)).await?;
+    Ok(output.status.success()
+        && String::from_utf8_lossy(&output.stdout)
+            .split_whitespace()
+            .next()
+            == Some(&expected))
+}
+
 /// Resolve the LOCAL binary to deploy to a host of the target inferred from
 /// `host`: an explicit `binary`, else a developer's `just dist` stash, else
 /// auto-fetched from our release. Touches only the local machine (bar a
@@ -2682,7 +2957,26 @@ async fn resolve_local_binary(
         return Ok(p.to_path_buf());
     }
     let (os, arch) = remote_target(host).await?;
-    let name = dist_name(&os, &arch);
+    resolve_binary_for(host, &os, &arch, None, home, progress).await
+}
+
+/// [`resolve_local_binary`] for a host whose target is already known (the
+/// relay's bootstrap reports it before any command can run there).
+async fn resolve_binary_for(
+    host: &str,
+    os: &str,
+    arch: &str,
+    binary: Option<&Path>,
+    home: RemoteHome,
+    progress: &impl Fn(Phase),
+) -> anyhow::Result<PathBuf> {
+    if let Some(p) = binary {
+        if !p.is_file() {
+            bail!("binary {} does not exist", p.display());
+        }
+        return Ok(p.to_path_buf());
+    }
+    let name = dist_name(os, arch);
     if home == RemoteHome::Dev {
         // A dev connect deploys YOUR build: the (possibly isolated) dist dir
         // first, then the real `~/.chimaera/dist` stash `just dist` writes to.
@@ -2690,7 +2984,8 @@ async fn resolve_local_binary(
         if candidate.is_file() {
             return Ok(candidate);
         }
-        if let Some(stash) = dirs::home_dir().map(|h| h.join(".chimaera").join("dist").join(&name))
+        if let Some(stash) =
+            chimaera_core::paths::home_dir().map(|h| h.join(".chimaera").join("dist").join(&name))
         {
             if stash.is_file() {
                 return Ok(stash);
@@ -2713,18 +3008,16 @@ async fn resolve_local_binary(
     // piles another daemon onto the host. Testing your own build against a
     // host is what the dev connect is for; `--binary` stays as the explicit
     // override.
-    fetch_release_binary(&os, &arch, progress)
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "chimaera is not installed on {host} ({os}/{arch}) and could not be \
+    fetch_release_binary(os, arch, progress).await.map_err(|e| {
+        anyhow::anyhow!(
+            "chimaera is not installed on {host} ({os}/{arch}) and could not be \
                  fetched automatically: {e}.\n\
                  Provide one with either:\n\
                  \x20 just dist                 (in the chimaera repo: builds musl \
                  binaries into ~/.chimaera/dist)\n\
                  \x20 chimaera connect {host} --binary /path/to/chimaera-built-for-{host}"
-            )
-        })
+        )
+    })
 }
 
 /// Copy `path` to `<home>/bin/chimaera` on the host, staged + renamed so an
@@ -2743,16 +3036,7 @@ async fn deploy_binary(
     });
     tracing::info!("installing {} on {host} ({})", path.display(), home.dir());
     ssh_run(host, &format!("mkdir -p {}", home.bin_dir())).await?;
-    let output = output_bounded(
-        scp_cmd(host)
-            // Under the WSL transport scp itself runs in the distro, so the
-            // "local" side must be spelled as a /mnt path.
-            .arg(local_path_for_scp(path))
-            .arg(format!("{host}:{}", home.scp_staged_bin())),
-        600,
-        "scp",
-    )
-    .await?;
+    let output = transport::upload(host, path, home.scp_staged_bin(), 600).await?;
     if !output.status.success() {
         bail!(
             "scp to {host} failed: {}",
@@ -2763,7 +3047,7 @@ async fn deploy_binary(
         .with_context(|| format!("failed to read {}", path.display()))?
         .len();
     let install = sh_wrap(&install_staged_script(&home.bin_path(), size));
-    let output = output_bounded(ssh_cmd(host).arg(install), SSH_ONESHOT_SECS, "ssh").await?;
+    let output = transport::exec(host, transport::ExecSpec::new(&install)).await?;
     match output.status.code() {
         Some(0) => Ok(()),
         Some(STAGED_BINARY_BROKEN_EXIT) => bail!(
@@ -2808,7 +3092,9 @@ fn install_staged_script(bin: &str, size: u64) -> String {
 /// The DEV home always deploys, even over an existing binary: its whole point
 /// is running THIS build, and with no dev daemon alive there is nothing a
 /// redeploy could disturb — while a stale binary from last week would
-/// otherwise silently start in place of the code under test.
+/// otherwise silently start in place of the code under test. The one copy it
+/// skips is of the very file this connection's relay bootstrap just put
+/// there.
 async fn ensure_remote_binary(
     host: &str,
     binary: Option<&Path>,
@@ -2844,6 +3130,13 @@ async fn ensure_remote_binary(
         }
     }
     let path = resolve_local_binary(host, binary, home, progress).await?;
+    if transport::bootstrap_installed(host, &path, &home.bin_path()) {
+        tracing::info!(
+            "{host} has {} from this connection's start; not copying it again",
+            path.display()
+        );
+        return Ok(());
+    }
     deploy_binary(host, &path, home, progress).await
 }
 
@@ -2876,15 +3169,8 @@ fn installed_binary_action(installed: Option<&str>, ours: &str) -> InstalledBina
 /// `X.Y.Z`), or `None` when it is missing, not executable, or prints
 /// something unrecognizable — all "not usable, redeploy" to the caller.
 async fn remote_binary_version(host: &str, home: RemoteHome) -> anyhow::Result<Option<String>> {
-    let output = output_bounded(
-        ssh_cmd(host).arg(sh_wrap(&format!(
-            "{} --version 2>/dev/null",
-            home.bin_path()
-        ))),
-        SSH_ONESHOT_SECS,
-        "ssh",
-    )
-    .await?;
+    let version = sh_wrap(&format!("{} --version 2>/dev/null", home.bin_path()));
+    let output = transport::exec(host, transport::ExecSpec::new(&version)).await?;
     if !output.status.success() {
         return Ok(None);
     }
@@ -2917,13 +3203,13 @@ async fn start_remote(host: &str, home: RemoteHome, not_cluster: bool) -> anyhow
     // up, 1 at the deadline. The old per-exec poll shrugged off one transient
     // ssh failure; a dropped channel (255) retries the wait once.
     let wait = sh_wrap(&start_wait_script(&home.manifest_path(), START_WAIT_TICKS));
-    let mut output = output_bounded(ssh_cmd(host).arg(&wait), SSH_ONESHOT_SECS, "ssh").await?;
+    let mut output = transport::exec(host, transport::ExecSpec::new(&wait)).await?;
     if output.status.code() == Some(255) {
         tracing::warn!(
             "the start wait on {host} lost its ssh channel ({}); retrying once",
             String::from_utf8_lossy(&output.stderr).trim()
         );
-        output = output_bounded(ssh_cmd(host).arg(&wait), SSH_ONESHOT_SECS, "ssh").await?;
+        output = transport::exec(host, transport::ExecSpec::new(&wait)).await?;
     }
     if output.status.success() {
         return parse_start_wait_output(&String::from_utf8_lossy(&output.stdout)).with_context(
@@ -3028,11 +3314,7 @@ fn pick_local_port(requested: Option<u16>, remote_port: u16) -> anyhow::Result<u
         }
         return Ok(port);
     }
-    // Under the WSL transport the -L bind happens inside the distro, where
-    // the remote port number is often ALREADY taken (the WSL-hosted local
-    // daemon) — and this Windows-side probe can't see that. Skip straight to
-    // an ephemeral pick there; matching the remote port is only a nicety.
-    if wsl_transport().is_none() && loopback_free(remote_port) {
+    if loopback_free(remote_port) {
         return Ok(remote_port);
     }
     ephemeral_port()
@@ -3073,7 +3355,7 @@ fn v6_loopback_free(port: u16) -> bool {
 /// A long-lived ssh child holding (or registering) a `-L` forward, with the
 /// tail of what it wrote to stderr.
 struct Forward {
-    child: Child,
+    child: transport::ForwardChild,
     stderr: StderrTail,
 }
 
@@ -3090,7 +3372,10 @@ fn spawn_forward(mut cmd: Command, what: &str) -> anyhow::Result<Forward> {
         .spawn()
         .map_err(|e| TunnelPhaseError(format!("failed to spawn {what}: {e}")))?;
     let stderr = StderrTail::drain(&mut child);
-    Ok(Forward { child, stderr })
+    Ok(Forward {
+        child: child.into(),
+        stderr,
+    })
 }
 
 /// How much of a forward child's stderr is kept: ssh's own complaint is one
@@ -3102,14 +3387,18 @@ const STDERR_TAIL_BYTES: usize = 4096;
 /// hold it after the child exits).
 struct StderrTail {
     buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    /// Every byte that ever arrived, kept or not (written under `buf`'s lock).
+    seen: std::sync::Arc<std::sync::atomic::AtomicU64>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl StderrTail {
     fn drain(child: &mut Child) -> Self {
         let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let task = child.stderr.take().map(|mut pipe| {
             let buf = std::sync::Arc::clone(&buf);
+            let seen = std::sync::Arc::clone(&seen);
             tokio::spawn(async move {
                 use tokio::io::AsyncReadExt;
                 let mut chunk = [0u8; 1024];
@@ -3118,10 +3407,36 @@ impl StderrTail {
                     buf.extend_from_slice(&chunk[..n]);
                     let over = buf.len().saturating_sub(STDERR_TAIL_BYTES);
                     buf.drain(..over);
+                    seen.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
                 }
             })
         });
-        StderrTail { buf, task }
+        StderrTail { buf, seen, task }
+    }
+
+    /// The tail of a forward that has no process to read stderr from.
+    fn none() -> Self {
+        StderrTail {
+            buf: Default::default(),
+            seen: Default::default(),
+            task: None,
+        }
+    }
+
+    /// Where the stream stands now, for a later [`Self::since`].
+    fn mark(&self) -> u64 {
+        let _buf = self.buf.lock().unwrap_or_else(|p| p.into_inner());
+        self.seen.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// What arrived after `mark`, as far as the tail still holds it: a
+    /// connection's later trouble without the banner its login printed.
+    fn since(&self, mark: u64) -> String {
+        let buf = self.buf.lock().unwrap_or_else(|p| p.into_inner());
+        let seen = self.seen.load(std::sync::atomic::Ordering::Relaxed);
+        let new = usize::try_from(seen.saturating_sub(mark)).unwrap_or(usize::MAX);
+        let start = buf.len().saturating_sub(new);
+        String::from_utf8_lossy(&buf[start..]).into_owned()
     }
 
     /// Everything kept so far, after giving an exited child's last write a
@@ -3141,22 +3456,17 @@ impl StderrTail {
 }
 
 /// The login-host forward to the daemon's port. `BatchMode`: the probe just
-/// raised (or reused) the ControlMaster this rides, so a prompt here means
-/// the master vanished in between — and a prompt the user cancels would only
-/// be retried on a fresh port, asking again. Failing without one sends the
-/// user to Retry, which probes (and prompts) once.
-fn spawn_tunnel(host: &str, route: &Route, local: u16, remote: u16) -> anyhow::Result<Forward> {
-    let mut cmd = ssh_base_via(host, route);
-    // Exit non-zero the instant the local bind fails instead of sitting
-    // idle: a reconnect that reuses a not-quite-released port then fails
-    // in <1s (caught by wait_for_port's early-exit branch) rather than
-    // eating the full 15s timeout before the fresh-port retry.
-    cmd.args(["-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes"])
-        .arg("-N")
-        .arg("-L")
-        .arg(format!("{local}:127.0.0.1:{remote}"))
-        .arg(host);
-    spawn_forward(cmd, "ssh tunnel")
+/// raised (or reused) the connection this rides, so a prompt here means it
+/// vanished in between — and a prompt the user cancels would only be retried
+/// on a fresh port, asking again. Failing without one sends the user to
+/// Retry, which probes (and prompts) once.
+async fn spawn_tunnel(
+    host: &str,
+    route: &Route,
+    local: u16,
+    remote: u16,
+) -> anyhow::Result<Forward> {
+    transport::forward(host, route, local, "127.0.0.1", remote, true, "ssh tunnel").await
 }
 
 /// Bring up one login-host forward and prove the intended daemon answers
@@ -3169,9 +3479,9 @@ async fn open_proven_tunnel(
     local: u16,
     remote: u16,
     token: &str,
-) -> anyhow::Result<(Child, bool)> {
+) -> anyhow::Result<(transport::ForwardChild, bool)> {
     let route = route_of(host);
-    let forward = spawn_tunnel(host, &route, local, remote)?;
+    let forward = spawn_tunnel(host, &route, local, remote).await?;
     let spec = format!("{local}:127.0.0.1:{remote}");
     prove_forward(host, &route, local, &spec, forward, token, 15, 15).await
 }
@@ -3193,7 +3503,7 @@ async fn prove_forward(
     token: &str,
     wait_secs: u64,
     prove_secs: u64,
-) -> anyhow::Result<(Child, bool)> {
+) -> anyhow::Result<(transport::ForwardChild, bool)> {
     let mux_observed = match wait_for_port(local, &mut forward.child, wait_secs).await {
         Ok(mux) => mux,
         Err(error) => {
@@ -3238,7 +3548,7 @@ async fn abandon_forward(
     host: &str,
     route: &Route,
     spec: &str,
-    mut child: Child,
+    mut child: transport::ForwardChild,
     cancel_master: bool,
 ) {
     let _ = child.start_kill();
@@ -3248,7 +3558,7 @@ async fn abandon_forward(
     }
 }
 
-fn forward_delegated(observed: bool, child: &mut Child) -> bool {
+fn forward_delegated(observed: bool, child: &mut transport::ForwardChild) -> bool {
     observed
         || child
             .try_wait()
@@ -3261,7 +3571,11 @@ fn forward_delegated(observed: bool, child: &mut Child) -> bool {
 /// Returns true if the forward was delegated to an ssh ControlMaster: the mux
 /// client registers the forward with the master and exits 0 immediately, so a
 /// zero exit here is success, not failure.
-async fn wait_for_port(port: u16, tunnel: &mut Child, secs: u64) -> anyhow::Result<bool> {
+async fn wait_for_port(
+    port: u16,
+    tunnel: &mut transport::ForwardChild,
+    secs: u64,
+) -> anyhow::Result<bool> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
     let mut mux_delegated = false;
     loop {
@@ -3311,7 +3625,7 @@ fn ssh_failure_line(stderr: &[u8], status: &std::process::ExitStatus) -> String 
 
 /// Run a remote command, failing loudly if it does not exit 0.
 async fn ssh_run(host: &str, cmd: &str) -> anyhow::Result<()> {
-    let output = output_bounded(ssh_cmd(host).arg(cmd), SSH_ONESHOT_SECS, "ssh").await?;
+    let output = transport::exec(host, transport::ExecSpec::new(cmd)).await?;
     if !output.status.success() {
         bail!(
             "ssh {host} {cmd:?} failed: {}",
@@ -3335,6 +3649,11 @@ async fn ssh_run(host: &str, cmd: &str) -> anyhow::Result<()> {
 //     the login master (`-W`), for clusters whose compute nodes the login node
 //     can't reach on a high port but that adopt ssh into the user's job.
 //   neither — "can't reach compute nodes from here"; the job keeps running.
+//
+// Over the relay transport the login connection is the relay's, and both
+// rungs ride it as `tcp` streams: Direct to `node:port`, SshAdopt's first leg
+// to the node's sshd (`transport::node_forward`). The relay process that is
+// already on the login node dials the node; nothing more is started there.
 
 /// Which rung of the node-tunnel ladder carried the connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3366,7 +3685,7 @@ pub struct ComputeTunnel {
     /// The login alias's [`Route`] when the tunnel opened — which master
     /// holds `master_forward`.
     route: Route,
-    child: Child,
+    child: transport::ForwardChild,
 }
 
 impl ComputeTunnel {
@@ -3416,13 +3735,30 @@ fn master_proxy_command(host: &str, pin: Option<&str>) -> String {
             .iter()
             .map(|opt| format!("\"{}\"", opt.replace('%', "%%"))),
     );
-    // The alias is user input that reaches a shell: single-quoted, with `%`
-    // doubled for the outer ssh's own token expansion.
-    words.push(format!(
-        "-W %h:%p '{}'",
-        host.replace('%', "%%").replace('\'', r"'\''")
-    ));
+    words.push(format!("-W %h:%p {}", quote_alias_for_proxy(host)));
     words.join(" ")
+}
+
+/// The alias is user input that reaches a shell: single-quoted for `sh`, with
+/// `%` doubled for the outer ssh's own token expansion.
+#[cfg(not(windows))]
+fn quote_alias_for_proxy(host: &str) -> String {
+    format!("'{}'", host.replace('%', "%%").replace('\'', r"'\''"))
+}
+
+/// Windows ssh hands ProxyCommand to `cmd.exe`, which has no single quotes
+/// and no way to escape its metacharacters inside double quotes (`%`, `^`,
+/// `&`, `|`, `<`, `>`, `!`). An alias containing any of them gets a command
+/// that fails at once, so the rung reads as unavailable rather than running
+/// attacker-shaped text. (Without a ControlMaster the inner ssh dials its
+/// own connection, so this rung re-authenticates; it works, just slowly.)
+#[cfg(windows)]
+fn quote_alias_for_proxy(host: &str) -> String {
+    if host.contains(['"', '%', '^', '&', '|', '<', '>', '!', '\r', '\n']) {
+        "chimaera-invalid-alias".to_string()
+    } else {
+        format!("\"{host}\"")
+    }
 }
 
 /// [`master_proxy_command`] over whichever master the login alias's `route`
@@ -3441,10 +3777,23 @@ fn node_proxy_command(host: &str, route: &Route) -> String {
 /// fast instead of prompting (a rung probe must never hang on interactive
 /// auth — a cluster that needs it reads as "rung unavailable" for now).
 fn node_ssh_base(host: &str, route: &Route) -> Command {
+    let mut c = node_leg(host);
+    c.arg("-o")
+        .arg(format!("ProxyCommand={}", node_proxy_command(host, route)));
+    c
+}
+
+/// What every node leg's ssh carries, whatever its first leg is (a `-W`
+/// ProxyCommand over the master here, a relay-carried hop in
+/// `transport::relay_node_ssh`): its own connection, no prompt, the host-key
+/// policy, the MAC option and the liveness bounds. A new option for the node
+/// leg goes here, once, for both transports.
+pub(crate) fn node_leg(host: &str) -> Command {
     let mut c = transport_command("ssh");
     c.env(ASKPASS_ALIAS_ENV, host);
     c.args(["-o", "ControlPath=none", "-o", "BatchMode=yes"]);
     c.args(host_key_opts(host));
+    c.args(mac_opts(host));
     c.args([
         "-o",
         "ConnectTimeout=15",
@@ -3452,9 +3801,7 @@ fn node_ssh_base(host: &str, route: &Route) -> Command {
         "ServerAliveInterval=15",
         "-o",
         "ServerAliveCountMax=3",
-        "-o",
     ]);
-    c.arg(format!("ProxyCommand={}", node_proxy_command(host, route)));
     c
 }
 
@@ -3477,36 +3824,23 @@ async fn node_target(host: &str, node: &str) -> String {
     }
 }
 
-fn spawn_node_tunnel(
-    host: &str,
-    route: &Route,
-    node_target: &str,
-    local: u16,
-    remote: u16,
-) -> anyhow::Result<Forward> {
-    let mut cmd = node_ssh_base(host, route);
-    cmd.args(["-o", "ExitOnForwardFailure=yes"])
-        .arg("-N")
-        .arg("-L")
-        .arg(format!("{local}:127.0.0.1:{remote}"))
-        .arg(node_target);
-    spawn_forward(cmd, "node ssh tunnel")
-}
-
-fn spawn_direct_node_tunnel(
+async fn spawn_direct_node_tunnel(
     host: &str,
     route: &Route,
     node: &str,
     local: u16,
     remote: u16,
 ) -> anyhow::Result<Forward> {
-    let mut cmd = ssh_base_via(host, route);
-    cmd.args(["-o", "ExitOnForwardFailure=yes"])
-        .arg("-N")
-        .arg("-L")
-        .arg(format!("{local}:{node}:{remote}"))
-        .arg(host);
-    spawn_forward(cmd, "direct node tunnel")
+    transport::forward(
+        host,
+        route,
+        local,
+        node,
+        remote,
+        false,
+        "direct node tunnel",
+    )
+    .await
 }
 
 /// Build the tunnel to a workspace job's daemon: the direct forward, then
@@ -3555,7 +3889,7 @@ pub async fn connect_compute_node(
     // it delegated (`prove_forward`), or the master keeps the local listener.
     let local = pick_local_port(None, port)?;
     let spec = format!("{local}:{node}:{port}");
-    match spawn_direct_node_tunnel(host, &route, node, local, port) {
+    match spawn_direct_node_tunnel(host, &route, node, local, port).await {
         Ok(forward) => {
             match prove_forward(host, &route, local, &spec, forward, token, 15, 15).await {
                 Ok((child, _)) => {
@@ -3571,7 +3905,7 @@ pub async fn connect_compute_node(
     // SshAdopt — laptop ssh end-to-end to the node.
     let target = node_target(host, node).await;
     let local = pick_local_port(None, port)?;
-    match spawn_node_tunnel(host, &route, &target, local, port) {
+    match transport::node_forward(host, &route, node, &target, local, port).await {
         Ok(mut forward) => match wait_for_port(local, &mut forward.child, 15).await {
             Ok(mux) => {
                 if tunnel_proven(local, token, 10, mux, &mut forward.child)
@@ -3614,7 +3948,7 @@ async fn tunnel_proven(
     token: &str,
     deadline_secs: u64,
     mux: bool,
-    child: &mut Child,
+    child: &mut transport::ForwardChild,
 ) -> Option<bool> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(deadline_secs);
     loop {
@@ -3639,6 +3973,24 @@ async fn tunnel_proven(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The only test that sets the process-wide value: a name nothing else
+    /// reads, so the other tests' children are unaffected.
+    #[test]
+    fn every_ssh_and_scp_child_gets_the_child_env() {
+        let key = std::ffi::OsString::from("CHIMAERA_TEST_SSH_CHILD_ENV");
+        assert!(set_ssh_child_env(vec![(key.clone(), "on".into())]));
+        assert!(!set_ssh_child_env(Vec::new()), "set once");
+        for program in ["ssh", "scp"] {
+            let cmd = transport_command(program);
+            let got = cmd
+                .as_std()
+                .get_envs()
+                .find(|(k, _)| *k == key.as_os_str())
+                .and_then(|(_, v)| v);
+            assert_eq!(got, Some(std::ffi::OsStr::new("on")), "{program}");
+        }
+    }
 
     #[test]
     fn a_tunnel_port_is_never_one_held_on_ipv6_loopback() {
@@ -3854,6 +4206,82 @@ mod tests {
             .args(["-c", &sh_wrap(script)])
             .output()
             .expect("spawn shell")
+    }
+
+    /// The relay's bootstrap is the one command line a relay connection
+    /// hands the account's login shell, so it runs under each of them too
+    /// (tcsh and fish read none of its syntax and reach it only through
+    /// `sh_wrap`), behind a profile that prints first: a banner, and a line
+    /// with no newline of its own. The marked lines are found past both,
+    /// and the bytes after them are left for the relay.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn relay_bootstrap_runs_under_every_login_shell_behind_a_noisy_profile() {
+        use relay::bootstrap::{self, Step};
+        use tokio::io::AsyncReadExt;
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-relay-shells-{}",
+            std::process::id()
+        ));
+        // A stand-in chimaera: answers the probe, and as the "relay" echoes
+        // one line of its stdin.
+        let fake = format!(
+            "#!/bin/sh\nif [ \"$2\" = --probe ]; then echo '{}'; exit 0; fi\n\
+             IFS= read -r line; echo \"relay got:$line\"\n",
+            bootstrap::probe_line()
+        );
+        // The relay's line goes in only after `ready`, as the client sends it.
+        let run = |shell: &str, line: &str, binary: &[u8], relay: &[u8]| -> Vec<u8> {
+            let mut cmd = std::process::Command::new(shell);
+            cmd.args(["-c", line]);
+            bootstrap::run_like_the_client(cmd, binary, relay)
+        };
+        for shell in login_shells() {
+            let _ = std::fs::remove_dir_all(&dir);
+            let bin = dir.join("bin").join("chimaera");
+            // What sshd hands the login shell, after what its profile says.
+            let line = format!(
+                "echo 'Welcome to login.example.edu'; printf 'quota 3 of 9 used'; {}",
+                sh_wrap(&bootstrap::script(bin.to_str().unwrap()))
+            );
+
+            // Nothing installed: it asks, takes the binary from stdin, and
+            // installs it as the binary itself.
+            let mut stdin = format!("{}\n", fake.len()).into_bytes();
+            stdin.extend_from_slice(fake.as_bytes());
+            let out = run(shell, &line, &stdin, b"first\n");
+            let said = String::from_utf8_lossy(&out).into_owned();
+            let mut reader = tokio::io::BufReader::new(&out[..]);
+            assert!(
+                matches!(
+                    bootstrap::next_step(&mut reader).await,
+                    Ok(Step::Need { beside: false, .. })
+                ),
+                "{shell}: {said}"
+            );
+            assert_eq!(
+                bootstrap::next_step(&mut reader).await,
+                Ok(Step::Ready),
+                "{shell}: {said}"
+            );
+            let mut rest = String::new();
+            reader.read_to_string(&mut rest).await.unwrap();
+            assert_eq!(rest, "relay got:first\n", "{shell}: {said}");
+            assert_eq!(std::fs::read_to_string(&bin).unwrap(), fake, "{shell}");
+
+            // Installed: it is run as it is, and nothing is asked for.
+            let out = run(shell, &line, b"", b"second\n");
+            let said = String::from_utf8_lossy(&out).into_owned();
+            let mut reader = tokio::io::BufReader::new(&out[..]);
+            assert_eq!(
+                bootstrap::next_step(&mut reader).await,
+                Ok(Step::Ready),
+                "{shell}: {said}"
+            );
+            let mut rest = String::new();
+            reader.read_to_string(&mut rest).await.unwrap();
+            assert_eq!(rest, "relay got:second\n", "{shell}: {said}");
+        }
     }
 
     /// `sh_wrap`'s quoting is the one form every login shell reads the same:
@@ -4243,6 +4671,7 @@ mod tests {
     /// unix-socket path limit: the socket falls back to a short /tmp dir keyed
     /// by the home, still ending in `/cm` (so `…/cm/%C` holds), and distinct
     /// homes never collide (a dev master never rides the real app's).
+    #[cfg(unix)]
     #[test]
     fn control_dir_stays_under_sun_path_for_a_deep_home() {
         use std::path::Path;
@@ -4287,33 +4716,150 @@ mod tests {
         );
     }
 
-    /// The WSL transport's path vocabulary, pure halves only (the global
-    /// transport switch is never flipped in tests — other tests exercise the
-    /// direct-ssh path concurrently).
+    #[cfg(windows)]
     #[test]
-    fn wsl_transport_path_spelling() {
-        // scp's "local" side runs in the distro: drive-letter absolutes
-        // become /mnt paths, spaces survive, non-drive paths pass through.
+    fn windows_ssh_opts_never_multiplex() {
+        let opts = ssh_opts("cluster");
         assert_eq!(
-            windows_path_as_wsl(r"C:\Users\First Last\bin\chimaera.exe"),
-            "/mnt/c/Users/First Last/bin/chimaera.exe"
+            &opts[..4],
+            ["-o", "ControlMaster=no", "-o", "ControlPath=none"]
         );
-        assert_eq!(windows_path_as_wsl(r"D:\x"), "/mnt/d/x");
-        // \\?\-verbatim paths (current_exe / canonicalize can produce them).
-        assert_eq!(
-            windows_path_as_wsl(r"\\?\C:\Users\x\chimaera.exe"),
-            "/mnt/c/Users/x/chimaera.exe"
+        assert!(
+            !opts
+                .iter()
+                .any(|o| o.contains("ControlPersist") || o.contains("ControlMaster=auto")),
+            "{opts:?}"
         );
-        // UNC passes through — callers must treat that as unreachable.
-        assert_eq!(windows_path_as_wsl(r"\\server\share\f"), "//server/share/f");
-        assert_eq!(windows_path_as_wsl("/already/unixy"), "/already/unixy");
-        // The in-distro master socket: same ~/.chimaera/cm shape an
-        // in-distro connect uses, comfortably under the sun_path cap.
-        let cp = wsl_control_path("/home/someuser");
-        assert_eq!(cp, "/home/someuser/.chimaera/cm/%C");
-        assert!(cp.len() <= 100);
+        assert_eq!(control_path(), "none");
     }
 
+    /// What OpenSSH_for_Windows 9.5p2 offers by default, as its `ssh -G`
+    /// prints it.
+    const DEFAULT_MACS: &str = "umac-64-etm@openssh.com,umac-128-etm@openssh.com,\
+        hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com,umac-64@openssh.com,\
+        umac-128@openssh.com,hmac-sha2-256,hmac-sha2-512";
+
+    #[test]
+    fn the_mac_option_drops_only_what_the_windows_client_gets_wrong() {
+        // Not learned: out of ssh's default list.
+        assert_eq!(
+            mac_option(None).as_deref(),
+            Some("MACs=-umac-128-etm@openssh.com,umac-128@openssh.com")
+        );
+        // Learned: the same list, in the same order, without the two.
+        assert_eq!(
+            mac_option(Some(DEFAULT_MACS)).as_deref(),
+            Some(
+                "MACs=umac-64-etm@openssh.com,hmac-sha2-256-etm@openssh.com,\
+                 hmac-sha2-512-etm@openssh.com,umac-64@openssh.com,hmac-sha2-256,hmac-sha2-512"
+            )
+        );
+        // The user's own list: kept when it is already clear of them …
+        assert_eq!(
+            mac_option(Some("hmac-sha2-512,hmac-sha2-256-etm@openssh.com")),
+            None
+        );
+        // … trimmed, order kept, when it is not …
+        assert_eq!(
+            mac_option(Some("umac-128@openssh.com, hmac-sha2-512,hmac-sha2-256")).as_deref(),
+            Some("MACs=hmac-sha2-512,hmac-sha2-256")
+        );
+        // … and left alone when nothing else is in it.
+        assert_eq!(mac_option(Some("umac-128-etm@openssh.com")), None);
+        assert_eq!(mac_option(Some("")), None);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn only_windows_gets_a_mac_option() {
+        assert!(mac_opts("never-learned.example.edu").is_empty());
+        assert!(!ssh_opts("never-learned.example.edu")
+            .iter()
+            .any(|opt| opt.starts_with("MACs")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn every_windows_ssh_carries_the_mac_option() {
+        let args = |command: &Command| -> Vec<String> {
+            command
+                .as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+        let follows_o = |argv: &[String], option: &str| {
+            argv.windows(2)
+                .any(|pair| pair[0] == "-o" && pair[1] == option)
+        };
+        let removed = "MACs=-umac-128-etm@openssh.com,umac-128@openssh.com";
+        let host = "never-learned-macs.example.edu";
+        assert!(follows_o(&ssh_opts(host), removed), "{:?}", ssh_opts(host));
+        assert!(follows_o(&args(&ssh_base(host)), removed));
+        assert!(follows_o(&args(&scp_cmd(host)), removed));
+        assert!(follows_o(&interactive_ssh_argv(host), removed));
+        assert!(follows_o(
+            &args(&node_ssh_base(host, &Route::Alias)),
+            removed
+        ));
+        // The relay rung's node ssh: the same node leg, another first leg.
+        assert!(follows_o(
+            &args(&transport::relay_node_ssh(
+                host,
+                40000,
+                "node1",
+                "40001:127.0.0.1:40002",
+                "user@node1"
+            )),
+            removed
+        ));
+        // The inner ssh of a ProxyCommand is one more client.
+        assert!(
+            master_proxy_command(host, None).contains(&format!("\"{removed}\"")),
+            "{}",
+            master_proxy_command(host, None)
+        );
+
+        // Learned from `ssh -G`: the host's own list, minus the two.
+        let learned = "learned-macs.example.edu";
+        HOST_MACS
+            .lock()
+            .unwrap()
+            .insert(learned.to_string(), DEFAULT_MACS.to_string());
+        let opts = ssh_opts(learned);
+        let option = opts
+            .iter()
+            .find(|opt| opt.starts_with("MACs="))
+            .expect("a MACs option");
+        assert!(option.starts_with("MACs=umac-64-etm@openssh.com,hmac-sha2-256-etm"));
+        assert!(!option.contains("umac-128"), "{option}");
+
+        // A list of the user's that is already clear: not a word from us.
+        let own = "own-macs.example.edu";
+        HOST_MACS
+            .lock()
+            .unwrap()
+            .insert(own.to_string(), "hmac-sha2-512".to_string());
+        assert!(!ssh_opts(own).iter().any(|opt| opt.starts_with("MACs")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_proxy_command_quotes_for_cmd() {
+        let proxy = master_proxy_command("pool", None);
+        assert!(proxy.ends_with(r#"-W %h:%p "pool""#), "{proxy}");
+        // cmd.exe metacharacters cannot be escaped: the rung fails closed.
+        assert!(master_proxy_command("a&b", None).ends_with("-W %h:%p chimaera-invalid-alias"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_mux_control_operations_find_nothing() {
+        assert!(!clear_wedged_master_via("cluster", &Route::Alias, 1).await);
+        cancel_master_forward("cluster", &Route::Alias, "1:127.0.0.1:2").await;
+    }
+
+    #[cfg(unix)]
     #[test]
     fn ssh_opts_multiplex_and_accept_new_hosts() {
         let opts = ssh_opts("cluster");
@@ -4351,7 +4897,7 @@ mod tests {
                 .map(|value| value.to_string_lossy().into_owned())
         }
 
-        assert_eq!(alias(&ssh_cmd("cluster")), Some("cluster".into()));
+        assert_eq!(alias(&ssh_base("cluster")), Some("cluster".into()));
         assert_eq!(alias(&scp_cmd("remote-2")), Some("remote-2".into()));
         assert_eq!(
             alias(&node_ssh_base("login.example.edu", &Route::Alias)),
@@ -4494,6 +5040,7 @@ mod tests {
         });
         let mut exited = Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
         exited.wait().await.unwrap();
+        let mut exited = transport::ForwardChild::from(exited);
 
         assert_eq!(
             tunnel_proven(port, "token", 1, false, &mut exited).await,
@@ -4666,8 +5213,7 @@ mod tests {
                 r#"[
                     {"id": "a", "alive": true},
                     {"id": "b", "alive": false},
-                    {"id": "c", "alive": true},
-                    {"id": "d"}
+                    {"id": "c", "alive": true}
                 ]"#
             ),
             Some(2)
@@ -4675,6 +5221,7 @@ mod tests {
         // Not the sessions payload => unknown, never zero.
         assert_eq!(count_alive_sessions(""), None);
         assert_eq!(count_alive_sessions("unauthorized"), None);
+        assert_eq!(count_alive_sessions(r#"[{"id":"d"}]"#), None);
         assert_eq!(count_alive_sessions(r#"{"error": "no"}"#), None);
     }
 
@@ -4721,6 +5268,9 @@ mod tests {
     /// with the route it ran along — and returns canned outcomes: no ssh, no
     /// host, no real binary.
     struct FakeOps {
+        home: RemoteHome,
+        matches_binary: bool,
+        busy_after_upload: bool,
         log: RefCell<Vec<(Call, Route)>>,
         route: RefCell<Route>,
         probe_manifest: Option<Manifest>,
@@ -4737,11 +5287,19 @@ mod tests {
         scheduler: Scheduler,
         /// `deploy_binary` fails (a full quota, a link drop mid-scp).
         deploy_fails: bool,
+        /// The host's installed binary is the one being deployed; a
+        /// successful `deploy_binary` makes it so.
+        installed: std::cell::Cell<bool>,
+        /// The recount after an upload cannot run (the link dropped).
+        recount_fails: bool,
     }
 
     impl FakeOps {
         fn base() -> Self {
             FakeOps {
+                home: RemoteHome::Real,
+                matches_binary: false,
+                busy_after_upload: false,
                 log: RefCell::new(Vec::new()),
                 route: RefCell::new(Route::Alias),
                 probe_manifest: None,
@@ -4753,6 +5311,8 @@ mod tests {
                 local: vec![CLUSTER_ADDR],
                 scheduler: Scheduler::None,
                 deploy_fails: false,
+                installed: std::cell::Cell::new(false),
+                recount_fails: false,
             }
         }
         fn record(&self, c: Call) {
@@ -4768,6 +5328,12 @@ mod tests {
     }
 
     impl RemoteOps for FakeOps {
+        fn home(&self) -> RemoteHome {
+            self.home
+        }
+        async fn matches_dev_binary(&self, _: &str, _: u32, _: Option<&Path>) -> bool {
+            self.matches_binary
+        }
         fn route(&self, _host: &str) -> Route {
             self.route.borrow().clone()
         }
@@ -4799,6 +5365,14 @@ mod tests {
             _manifest: &Manifest,
         ) -> anyhow::Result<Option<usize>> {
             self.record(Call::RemoteSessionsCount);
+            let after_upload = self.calls().contains(&Call::DeployBinary);
+            anyhow::ensure!(
+                !(self.recount_fails && after_upload),
+                "ssh session count: connection closed"
+            );
+            if self.busy_after_upload && after_upload {
+                return Ok(Some(1));
+            }
             Ok(self.sessions)
         }
         async fn resolve_local_binary(
@@ -4814,9 +5388,8 @@ mod tests {
             );
             Ok(self.resolved_bin.clone())
         }
-        async fn stop_remote(&self, _host: &str, _pid: u32) -> anyhow::Result<()> {
-            self.record(Call::StopRemote);
-            Ok(())
+        async fn installed_binary_matches(&self, _host: &str, _path: &Path) -> bool {
+            self.installed.get()
         }
         async fn deploy_binary(
             &self,
@@ -4826,11 +5399,22 @@ mod tests {
         ) -> anyhow::Result<()> {
             self.record(Call::DeployBinary);
             anyhow::ensure!(!self.deploy_fails, "scp failed: disk quota exceeded");
+            self.installed.set(true);
             Ok(())
         }
         async fn start_remote(&self, _host: &str) -> anyhow::Result<Manifest> {
             self.record(Call::StartRemote);
             Ok(self.start_manifest.clone())
+        }
+        async fn restart_remote(
+            &self,
+            _host: &str,
+            _pid: u32,
+            progress: &impl Fn(Phase),
+        ) -> anyhow::Result<Manifest> {
+            self.record(Call::StopRemote);
+            progress(Phase::Starting);
+            self.start_remote("host").await
         }
         async fn ensure_remote_binary(
             &self,
@@ -5052,6 +5636,7 @@ mod tests {
                 Call::RemoteSessionsCount,
                 Call::ResolveLocalBinary,
                 Call::DeployBinary,
+                Call::RemoteSessionsCount,
                 Call::StopRemote,
                 Call::StartRemote,
             ],
@@ -5088,6 +5673,179 @@ mod tests {
             ]
         );
         assert_eq!(phases, vec!["probing", "updating", "starting"]);
+    }
+
+    #[tokio::test]
+    async fn work_started_during_upload_defers_the_restart() {
+        let fake = FakeOps {
+            alive: true,
+            sessions: Some(0),
+            busy_after_upload: true,
+            probe_manifest: Some(fake_manifest(None, 42)),
+            ..FakeOps::base()
+        };
+        let ((m, stale, live), _) = run_resolve(&fake, false).await;
+        assert_eq!(m.pid, 42);
+        assert!(stale);
+        assert_eq!(live, Some(1));
+        assert!(!fake.calls().contains(&Call::StopRemote));
+    }
+
+    /// After a deferral the host already holds this build: the next idle
+    /// round copies nothing and still replaces the old daemon.
+    #[tokio::test]
+    async fn a_deferred_update_does_not_upload_the_same_build_again() {
+        let first = FakeOps {
+            alive: true,
+            sessions: Some(0),
+            busy_after_upload: true,
+            probe_manifest: Some(fake_manifest(None, 42)),
+            ..FakeOps::base()
+        };
+        let ((m, stale, _), _) = run_resolve(&first, false).await;
+        assert_eq!((m.pid, stale), (42, true));
+        assert!(first.installed.get(), "the first round installed the build");
+
+        let next = FakeOps {
+            alive: true,
+            sessions: Some(0),
+            probe_manifest: Some(fake_manifest(None, 42)),
+            installed: std::cell::Cell::new(first.installed.get()),
+            ..FakeOps::base()
+        };
+        let ((m, stale, _), phases) = run_resolve(&next, false).await;
+        assert_eq!(m.pid, 999, "the idle host is restarted on the new build");
+        assert!(!stale);
+        assert_eq!(
+            next.calls(),
+            vec![
+                Call::RemoteProbe,
+                Call::RemoteSessionsCount,
+                Call::ResolveLocalBinary,
+                Call::RemoteSessionsCount,
+                Call::StopRemote,
+                Call::StartRemote,
+            ],
+            "no upload"
+        );
+        assert_eq!(phases, vec!["probing", "updating", "starting"]);
+
+        // An explicit update copies regardless.
+        let forced = FakeOps {
+            alive: true,
+            sessions: Some(0),
+            probe_manifest: Some(fake_manifest(None, 42)),
+            installed: std::cell::Cell::new(true),
+            ..FakeOps::base()
+        };
+        run_resolve(&forced, true).await;
+        assert!(forced.calls().contains(&Call::DeployBinary));
+    }
+
+    /// A recount that cannot run after a long upload keeps the running
+    /// daemon and connects to it as outdated, instead of failing the connect.
+    #[tokio::test]
+    async fn a_failed_recount_after_the_upload_defers_the_restart() {
+        let fake = FakeOps {
+            alive: true,
+            sessions: Some(0),
+            recount_fails: true,
+            probe_manifest: Some(fake_manifest(None, 42)),
+            ..FakeOps::base()
+        };
+        let ((m, stale, live), _) = run_resolve(&fake, false).await;
+        assert_eq!(m.pid, 42);
+        assert!(stale);
+        assert_eq!(live, None);
+        assert!(!fake.calls().contains(&Call::StopRemote));
+    }
+
+    /// A caller dropped after the stop began still gets the daemon started:
+    /// the pair runs on its own task.
+    #[tokio::test]
+    async fn a_restart_finishes_when_its_caller_is_dropped() {
+        let (go, wait) = tokio::sync::oneshot::channel::<()>();
+        let (done, started) = tokio::sync::oneshot::channel::<()>();
+        let starting = std::cell::Cell::new(false);
+        let progress = |p: Phase| starting.set(matches!(p, Phase::Starting));
+        let restart = restart_detached(
+            "host",
+            async { anyhow::Ok(()) },
+            async move {
+                wait.await.ok();
+                let _ = done.send(());
+                anyhow::Ok(fake_manifest(None, 7))
+            },
+            &progress,
+        );
+        // Dropped while the start waits: a cancelled connect.
+        let dropped = tokio::time::timeout(Duration::from_millis(200), restart).await;
+        assert!(dropped.is_err(), "the start was still waiting");
+        assert!(starting.get(), "the stop had finished");
+        go.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), started)
+            .await
+            .expect("the start ran after its caller was dropped")
+            .unwrap();
+    }
+
+    /// A stop that fails starts nothing, and says why.
+    #[tokio::test]
+    async fn a_failed_stop_starts_nothing() {
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = ran.clone();
+        let out = restart_detached(
+            "host",
+            async { Err::<(), _>(anyhow::anyhow!("the daemon is still running")) },
+            async move {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                anyhow::Ok(fake_manifest(None, 7))
+            },
+            &|_| panic!("no phase after a failed stop"),
+        )
+        .await;
+        assert!(out.unwrap_err().to_string().contains("still running"));
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn replacement_and_build_parity_are_separate() {
+        for (home, pid, outdated) in [
+            (RemoteHome::Dev, 43, false),
+            (RemoteHome::Dev, 42, true),
+            (RemoteHome::Real, 43, true),
+        ] {
+            let fake = FakeOps {
+                home,
+                alive: true,
+                sessions: Some(3),
+                probe_manifest: Some(fake_manifest(Some("old.1"), 42)),
+                start_manifest: fake_manifest(Some("ci-merge.2"), pid),
+                ..FakeOps::base()
+            };
+            let ((started, stale, live), _) = run_resolve(&fake, true).await;
+            assert_eq!(started.pid, pid);
+            assert_eq!(stale, outdated);
+            assert_eq!(live, outdated.then_some(3));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_matching_linux_artifact_survives_dev_reconnect_but_not_forced_repair() {
+        let fake = FakeOps {
+            home: RemoteHome::Dev,
+            alive: true,
+            sessions: Some(0),
+            matches_binary: true,
+            probe_manifest: Some(fake_manifest(Some("ci-merge.2"), 42)),
+            ..FakeOps::base()
+        };
+        let ((m, stale, _), _) = run_resolve(&fake, false).await;
+        assert_eq!(m.pid, 42);
+        assert!(!stale);
+        assert_eq!(fake.calls(), vec![Call::RemoteProbe]);
+        let ((m, _, _), _) = run_resolve(&fake, true).await;
+        assert_ne!(m.pid, 42);
     }
 
     /// Update whose stop went unconfirmed: the start-wait hands back the OLD
@@ -5323,6 +6081,7 @@ mod tests {
                 (Call::RemoteSessionsCount, ln01.clone()),
                 (Call::ResolveLocalBinary, ln01.clone()),
                 (Call::DeployBinary, ln01.clone()),
+                (Call::RemoteSessionsCount, ln01.clone()),
                 (Call::StopRemote, ln01.clone()),
                 (Call::StartRemote, ln01),
             ]
@@ -5744,6 +6503,7 @@ mod tests {
     /// The route's ssh options: a node route overrides only `HostName`; the
     /// via-alias route adds a `-W` first leg over the alias's own master,
     /// with its `%` escaped for the outer ssh's expansion.
+    #[cfg(unix)]
     #[test]
     fn route_options_pin_the_node() {
         assert!(route_opts("pool", &Route::Alias).is_empty());
@@ -5903,9 +6663,10 @@ mod tests {
     fn fatal_ssh_failures_are_named_plainly() {
         let host_key = fatal_ssh_failure("cluster", "Host key verification failed.").unwrap();
         assert!(host_key.contains("cluster's host key"), "{host_key}");
-        let denied = fatal_ssh_failure(
+        let denied = fatal_ssh_failure_with(
             "cluster",
             "Welcome!\nu@cluster: Permission denied (publickey).\n",
+            |_| None,
         )
         .unwrap();
         assert_eq!(
@@ -5924,6 +6685,44 @@ mod tests {
         ] {
             assert_eq!(fatal_ssh_failure("cluster", not_fatal), None, "{not_fatal}");
         }
+    }
+
+    /// A public key among the refused methods gets the machine's hint on a
+    /// line of its own; any other refusal, or no hint, leaves the plain one.
+    #[test]
+    fn a_refused_public_key_carries_the_agent_hint() {
+        let hint = |host: &str| Some(format!("hint for {host}"));
+        for stderr in [
+            "u@cluster: Permission denied (publickey).",
+            "u@cluster: Permission denied (publickey,password).",
+            "u@cluster: Permission denied (gssapi-with-mic,publickey,keyboard-interactive).",
+        ] {
+            let why = fatal_ssh_failure_with("cluster", stderr, hint).unwrap();
+            let (plain, extra) = why.split_once('\n').expect(&why);
+            assert!(plain.starts_with("cluster refused the sign-in ("), "{why}");
+            assert!(plain.ends_with("ssh uses for it."), "{why}");
+            assert_eq!(extra, "hint for cluster", "{why}");
+        }
+        for stderr in [
+            "u@cluster: Permission denied (password).",
+            "u@cluster: Permission denied (gssapi-with-mic,keyboard-interactive).",
+            "u@cluster: Permission denied (publickey-hostbound-v00@openssh.com).",
+        ] {
+            let why = fatal_ssh_failure_with("cluster", stderr, |_| panic!("hint read")).unwrap();
+            assert!(!why.contains('\n'), "{why}");
+        }
+        let why = fatal_ssh_failure_with(
+            "cluster",
+            "u@cluster: Permission denied (publickey).",
+            |_| None,
+        )
+        .unwrap();
+        assert!(!why.contains('\n'), "{why}");
+        // Not a refusal: the hint is never read.
+        let host_key =
+            fatal_ssh_failure_with("cluster", "Host key verification failed.", |_| panic!())
+                .unwrap();
+        assert!(host_key.contains("host key"), "{host_key}");
     }
 
     /// The update uploads the new binary while the old daemon still serves
@@ -5966,6 +6765,18 @@ mod tests {
         assert_eq!(manifest.pid, 999);
         assert!(outdated, "a mismatched daemon is never reported as current");
         assert_eq!(live, None);
+    }
+
+    #[tokio::test]
+    async fn a_fresh_dev_start_accepts_the_selected_artifact() {
+        let fake = FakeOps {
+            home: RemoteHome::Dev,
+            matches_binary: true,
+            start_manifest: fake_manifest(Some("separate.1"), 999),
+            ..FakeOps::base()
+        };
+        let ((_, outdated, _), _) = run_resolve(&fake, false).await;
+        assert!(!outdated);
     }
 
     #[test]
@@ -6041,6 +6852,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn interactive_and_node_proxy_commands_ride_the_right_master() {
         let argv = interactive_ssh_argv("login.example.edu");
@@ -6085,7 +6897,7 @@ mod tests {
             |args: Vec<String>| args.iter().any(|a| a.starts_with("StrictHostKeyChecking"));
         let fake = FakeSsh::install(
             "strict",
-            r#"case "$*" in *strict.example.edu*) printf 'user jane\nstricthostkeychecking true\n';; *) printf 'stricthostkeychecking ask\n';; esac"#,
+            r#"case "$*" in *strict.example.edu*) printf 'user jane\nstricthostkeychecking true\nmacs hmac-sha2-512,umac-128@openssh.com\n';; *) printf 'stricthostkeychecking ask\n';; esac"#,
         );
         learn_ssh_config("strict.example.edu").await;
         learn_ssh_config("tofu.example.edu").await;
@@ -6097,6 +6909,16 @@ mod tests {
             fake.calls()
         );
         assert!(!has_tofu(ssh_opts("strict.example.edu")));
+        // The same pass learns the MACs list (only Windows acts on it).
+        assert_eq!(
+            HOST_MACS
+                .lock()
+                .unwrap()
+                .get("strict.example.edu")
+                .map(String::as_str),
+            Some("hmac-sha2-512,umac-128@openssh.com")
+        );
+        assert!(!HOST_MACS.lock().unwrap().contains_key("tofu.example.edu"));
         let node = node_ssh_base("strict.example.edu", &Route::Alias);
         assert!(!has_tofu(
             node.as_std()
@@ -6463,8 +7285,9 @@ mod tests {
         let spec = format!("{local}:node01:9999");
         {
             let fake = FakeSsh::install("cancel-delegated", "exit 0");
-            let forward =
-                spawn_direct_node_tunnel(host, &Route::Alias, "node01", local, 9999).unwrap();
+            let forward = spawn_direct_node_tunnel(host, &Route::Alias, "node01", local, 9999)
+                .await
+                .unwrap();
             assert!(
                 prove_forward(host, &Route::Alias, local, &spec, forward, "t", 1, 1)
                     .await
@@ -6485,8 +7308,9 @@ mod tests {
         }
         {
             let fake = FakeSsh::install("cancel-failed", "exit 255");
-            let forward =
-                spawn_direct_node_tunnel(host, &Route::Alias, "node01", local, 9999).unwrap();
+            let forward = spawn_direct_node_tunnel(host, &Route::Alias, "node01", local, 9999)
+                .await
+                .unwrap();
             assert!(
                 prove_forward(host, &Route::Alias, local, &spec, forward, "t", 1, 1)
                     .await

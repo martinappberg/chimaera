@@ -92,6 +92,81 @@ describe("paths", () => {
     expect(stemOf("/ws/QC report.v2.md")).toBe("QC report.v2");
     expect(stemOf("/ws/a:b.md")).toBe("a-b");
   });
+
+  it("keeps a Windows drive or share root", () => {
+    expect(relPath("C:/ws/docs", "C:/ws/data/x.csv")).toBe("../data/x.csv");
+    expect(isInside("C:/ws/a", "C:/ws")).toBe(true);
+    expect(isInside("C:/wsx/a", "C:/ws")).toBe(false);
+    expect(isInside("C:/x", "C:/")).toBe(true);
+    expect(isInside("D:/x", "C:/")).toBe(false);
+    expect(commonDir(["C:/ws/docs", "C:/ws/data"])).toBe("C:/ws");
+    expect(commonDir(["C:/a", "C:/b"])).toBe("C:/");
+    expect(commonDir(["//srv/share/a/b", "//srv/share/a/c"])).toBe("//srv/share/a");
+    expect(stemOf("C:/ws/report.md")).toBe("report");
+  });
+
+  it("roots the archive in a name Windows accepts", () => {
+    const plan = planBundle("/ws/nul.tar.md", "/ws", []);
+    expect(plan.doc).toBe("nul-document.tar/nul-file.tar.md");
+  });
+
+  it("renames device-named entries and the links that name them", () => {
+    const src = "![a](con.png) [b](docs/aux/x.css) [c](/ws/nul/p.png#z) [d](ok.png)";
+    const ts = docTargets(src);
+    const f = (i: number, written: string, real: string): FoundTarget => ({
+      target: ts[i],
+      written,
+      fragment: localTarget(ts[i].href)?.fragment ?? null,
+      real,
+      kind: "file",
+      size: 1,
+    });
+    const plan = planBundle("/ws/nul.md", "/ws", [
+      f(0, "con.png", "/ws/con.png"),
+      f(1, "docs/aux/x.css", "/ws/docs/aux/x.css"),
+      f(2, "/ws/nul/p.png#z", "/ws/nul/p.png"),
+      f(3, "ok.png", "/ws/ok.png"),
+    ]);
+    expect(plan.doc).toBe("nul-document/nul-file.md");
+    expect(plan.files.map((x) => x.entry)).toEqual([
+      "nul-document/con-file.png",
+      "nul-document/docs/aux-file/x.css",
+      "nul-document/nul-file/p.png",
+      "nul-document/ok.png",
+    ]);
+    expect(applyEdits(src, plan.rewrites)).toBe("![a](con-file.png) [b](docs/aux-file/x.css) [c](nul-file/p.png#z) [d](ok.png)");
+  });
+
+  it("never lets two renamed entries share a path", () => {
+    const ts = docTargets("![a](con.png) ![b](con-file.png)");
+    const plan = planBundle("/ws/r.md", "/ws", [
+      { target: ts[0], written: "con.png", fragment: null, real: "/ws/con.png", kind: "file", size: 1 },
+      { target: ts[1], written: "con-file.png", fragment: null, real: "/ws/con-file.png", kind: "file", size: 1 },
+    ]);
+    const entries = plan.files.map((x) => x.entry);
+    expect(new Set(entries).size).toBe(2);
+    expect(entries[0]).toBe("r/con-file.png");
+  });
+
+  it("names exports Windows accepts", () => {
+    expect(stemOf("/ws/CON.md")).toBe("CON-document");
+    expect(stemOf("/ws/NUL.md")).toBe("NUL-document");
+    expect(stemOf("/ws/nul.tar.md")).toBe("nul-document.tar");
+    expect(stemOf("/ws/con .md")).toBe("con-document");
+    expect(stemOf("/ws/con .tar.md")).toBe("con-document.tar");
+    expect(stemOf("/ws/lpt1.md")).toBe("lpt1-document");
+    expect(stemOf("/ws/COM0.md")).toBe("COM0-document");
+    expect(stemOf("/ws/com\u00b2.md")).toBe("com\u00b2-document");
+    expect(stemOf("/ws/LPT\u00b3.txt")).toBe("LPT\u00b3-document");
+    expect(stemOf("/ws/CONIN$.md")).toBe("CONIN$-document");
+    expect(stemOf("/ws/conout$.tar.gz")).toBe("conout$-document.tar");
+    expect(stemOf("/ws/nul")).toBe("nul-document");
+    for (const kept of ["null.md", "console.md", "com10.md", "com\u00b9\u00b2.md", "conin.md", "my.nul.md"]) {
+      expect(stemOf(`/ws/${kept}`)).toBe(kept.replace(/\.md$/, ""));
+    }
+    expect(stemOf("/ws/notes. .md")).toBe("notes");
+    expect(stemOf("/ws/....md")).toBe("document");
+  });
 });
 
 describe("the bundle", () => {
@@ -126,6 +201,23 @@ describe("the bundle", () => {
     ]);
     expect(plan.rewrites).toEqual([]);
     expect(plan.bytes).toBe(30);
+  });
+
+  it("lays out a bundle on a Windows drive", () => {
+    const src = "![p](figs/p.png) and [m](C:/ws/docs/methods.md)";
+    const [p] = docTargets(src);
+    const from = src.indexOf("C:/");
+    const m = target("C:/ws/docs/methods.md", { from, to: from + "C:/ws/docs/methods.md".length });
+    const plan = planBundle("C:/ws/docs/report.md", "C:/ws", [
+      found(p, "figs/p.png", "C:/ws/docs/figs/p.png"),
+      found(m, "C:/ws/docs/methods.md", "C:/ws/docs/methods.md"),
+      found(target("../../out.png", null, "image"), "../../out.png", "C:/out.png"),
+    ]);
+    expect(plan.root).toBe("C:/ws/docs");
+    expect(plan.doc).toBe("report/report.md");
+    expect(plan.files.map((f) => f.entry)).toEqual(["report/figs/p.png", "report/methods.md"]);
+    expect(plan.skipped).toEqual([{ href: "../../out.png", why: "outside" }]);
+    expect(applyEdits(src, plan.rewrites)).toBe("![p](figs/p.png) and [m](methods.md)");
   });
 
   it("rewrites absolute paths to relative ones, fragment kept", () => {

@@ -648,6 +648,9 @@ impl AgentRecord {
     /// a new one appends, and the oldest entries fall off past the cap.
     /// Returns whether the list changed (re-touching the newest is a no-op).
     pub(crate) fn touch_file(&mut self, path: &str) -> bool {
+        // Hooks on Windows report native paths; the list is wire data.
+        #[cfg(windows)]
+        let path = &chimaera_core::paths::wire_path_windows(path);
         if self.files_touched.last().is_some_and(|last| last == path) {
             return false;
         }
@@ -891,7 +894,7 @@ pub(crate) fn statusline_usage(payload: &serde_json::Value) -> AgentUsage {
 /// and no `Stop` (neither is wired in `agents::HOOK_EVENTS` today; this keeps
 /// wiring them from bringing the stuck "running" back). `Interrupt` is the
 /// turn end of a stopped turn, which fires no `Stop` or `StopFailure`
-/// (claude 2.1.341, Pass 76): a person's Stop is not a failure, so it reads
+/// (claude 2.1.341, Pass 85): a person's Stop is not a failure, so it reads
 /// `Finished`, as a chat's interrupted `TurnAborted` does.
 pub(crate) fn map_event(event: &str, payload: &serde_json::Value) -> Option<AgentState> {
     match event {
@@ -1033,7 +1036,7 @@ mod tests {
         assert_eq!(map_event("PreToolUse", &empty), Some(AgentState::Running));
         assert_eq!(map_event("Stop", &empty), Some(AgentState::Finished));
         // The payloads live 2.1.341 posts for a terminal's Esc and a deny
-        // that stops the turn: every reason is a turn over (Pass 76).
+        // that stops the turn: every reason is a turn over (Pass 85).
         for reason in ["stop", "permission_denied", "rewind"] {
             let interrupt = json!({"hook_event_name": "Interrupt", "source": "user",
                 "reason": reason, "via": "terminal", "prompt_id": "p-1"});

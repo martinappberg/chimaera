@@ -24,6 +24,8 @@ use flate2::read::{GzDecoder, MultiGzDecoder};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use chimaera_core::paths::wire_path;
+
 use crate::AppState;
 
 mod row_index;
@@ -98,30 +100,27 @@ const MAX_TICKETS: usize = 4096;
 /// requests remain asynchronous, so terminals/chat/health stay responsive.
 pub(crate) static FILESYSTEM_WORK: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
 
-/// The daemon user's home directory (`$HOME`).
+/// The daemon user's home directory (`$HOME`; Windows: the profile folder).
 fn home_dir() -> anyhow::Result<PathBuf> {
-    match std::env::var_os("HOME") {
-        Some(home) if !home.is_empty() => Ok(PathBuf::from(home)),
-        _ => anyhow::bail!("HOME is not set"),
-    }
+    chimaera_core::paths::home_dir().context("HOME is not set")
 }
 
 /// Expand a leading `~` to the user's home directory; other paths pass through.
 pub(crate) fn expand_tilde(raw: &str) -> anyhow::Result<PathBuf> {
-    if raw == "~" {
-        return home_dir();
+    if !chimaera_core::paths::is_tilde(raw) {
+        return Ok(PathBuf::from(raw));
     }
-    if let Some(rest) = raw.strip_prefix("~/") {
-        return Ok(home_dir()?.join(rest));
-    }
-    Ok(PathBuf::from(raw))
+    Ok(chimaera_core::paths::expand_tilde_with(
+        raw,
+        Some(&home_dir()?),
+    ))
 }
 
 /// Expand `~` and canonicalize; the error carries the pre-canonical path so
 /// "$path: No such file or directory" reads naturally.
 fn canonical(raw: &str) -> anyhow::Result<PathBuf> {
     let expanded = expand_tilde(raw)?;
-    std::fs::canonicalize(&expanded).with_context(|| expanded.display().to_string())
+    chimaera_core::paths::canonicalize(&expanded).with_context(|| expanded.display().to_string())
 }
 
 /// Resolve `raw` WITHOUT following a final symlink: `~` expanded, the parent
@@ -139,7 +138,8 @@ fn canonical_parent_join(raw: &str) -> anyhow::Result<PathBuf> {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => anyhow::bail!("{} has no parent directory", expanded.display()),
     };
-    let parent = std::fs::canonicalize(parent).with_context(|| parent.display().to_string())?;
+    let parent =
+        chimaera_core::paths::canonicalize(parent).with_context(|| parent.display().to_string())?;
     Ok(parent.join(name))
 }
 
@@ -157,15 +157,22 @@ pub(crate) fn canonical_file(raw: &str) -> anyhow::Result<PathBuf> {
 /// but a FIFO swapped in after that check would park a plain `open` until a
 /// writer shows up — holding a blocking worker and whatever limiter permit
 /// the caller took — and a device (`/dev/zero`) would stream without end.
-/// `O_NONBLOCK` changes nothing for a regular file's reads.
+/// `O_NONBLOCK` changes nothing for a regular file's reads. Windows has no
+/// FIFO in the filesystem namespace and refuses to open a directory as a
+/// file, so a plain open plus the same check covers it.
 pub(crate) fn open_regular(path: &Path) -> std::io::Result<(std::fs::File, std::fs::Metadata)> {
-    use rustix::fs::{Mode, OFlags};
-    let fd = rustix::fs::open(
-        path,
-        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
-        Mode::empty(),
-    )?;
-    let file = std::fs::File::from(fd);
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{Mode, OFlags};
+        let fd = rustix::fs::open(
+            path,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        )?;
+        std::fs::File::from(fd)
+    };
+    #[cfg(windows)]
+    let file = std::fs::File::open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(std::io::Error::new(
@@ -243,6 +250,13 @@ pub(crate) fn mtime_token(meta: &std::fs::Metadata) -> String {
         hasher.update(meta.ctime().to_le_bytes());
         hasher.update(meta.ctime_nsec().to_le_bytes());
     }
+    // No stable file id or change time in std on Windows; creation time
+    // still tells a file replaced by rename from one rewritten in place.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        hasher.update(meta.creation_time().to_le_bytes());
+    }
     let digest = hasher.finalize();
     let mut head = [0u8; 8];
     head.copy_from_slice(&digest[..8]);
@@ -282,7 +296,7 @@ pub(crate) fn bad_request(err: &anyhow::Error) -> Response {
 /// GET /api/v1/fs/home
 pub(crate) async fn home() -> Response {
     match home_dir() {
-        Ok(path) => Json(json!({"path": path.to_string_lossy()})).into_response(),
+        Ok(path) => Json(json!({"path": wire_path(&path)})).into_response(),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": err.to_string()})),
@@ -388,11 +402,42 @@ fn entry_is_dir(entry: &std::fs::DirEntry) -> bool {
     }
 }
 
+/// Whether a listing leaves this entry out unless asked for hidden ones: a
+/// dotted name, and on Windows also what Explorer hides (the hidden
+/// attribute: AppData, the legacy junctions in a home folder that only
+/// answer "access denied", desktop.ini).
+fn is_hidden(name: &str, entry: &std::fs::DirEntry) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        /// `FILE_ATTRIBUTE_HIDDEN` (winnt.h).
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+        // The directory scan already carries the attributes: no extra call.
+        if entry
+            .metadata()
+            .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0)
+        {
+            return true;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = entry;
+    name.starts_with('.')
+}
+
 /// Canonicalize `raw` (after tilde expansion) and list its subdirectories:
-/// directories and symlinks resolving to directories only, dotted names
-/// excluded unless `hidden`, sorted case-insensitively by name, capped at
-/// [`MAX_DIR_ENTRIES`].
+/// directories and symlinks resolving to directories only, hidden ones
+/// ([`is_hidden`]) excluded unless `hidden`, sorted case-insensitively by
+/// name, capped at [`MAX_DIR_ENTRIES`].
 fn list_dirs(raw: &str, hidden: bool) -> anyhow::Result<serde_json::Value> {
+    #[cfg(windows)]
+    if raw == "/" {
+        let dirs: Vec<DirEntry> = drive_roots()
+            .into_iter()
+            .map(|(name, path)| DirEntry { name, path })
+            .collect();
+        return Ok(json!({"path": "/", "parent": null, "dirs": dirs, "truncated": false}));
+    }
     let path = canonical(raw)?;
     if !path.is_dir() {
         anyhow::bail!("{} is not a directory", path.display());
@@ -406,7 +451,7 @@ fn list_dirs(raw: &str, hidden: bool) -> anyhow::Result<serde_json::Value> {
         // Unreadable entries are skipped silently.
         let Ok(entry) = entry else { continue };
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !hidden && name.starts_with('.') {
+        if !hidden && is_hidden(&name, &entry) {
             continue;
         }
         if !entry_is_dir(&entry) {
@@ -414,7 +459,7 @@ fn list_dirs(raw: &str, hidden: bool) -> anyhow::Result<serde_json::Value> {
         }
         dirs.push(DirEntry {
             name,
-            path: entry.path().to_string_lossy().into_owned(),
+            path: wire_path(&entry.path()),
         });
         if dirs.len() > MAX_DIR_ENTRIES {
             dirs.pop();
@@ -430,11 +475,55 @@ fn list_dirs(raw: &str, hidden: bool) -> anyhow::Result<serde_json::Value> {
     });
 
     Ok(json!({
-        "path": path.to_string_lossy(),
-        "parent": path.parent().map(|p| p.to_string_lossy()),
+        "path": wire_path(&path),
+        "parent": wire_parent(&path),
         "dirs": dirs,
         "truncated": truncated,
     }))
+}
+
+/// The wire form of `path`'s parent. On Windows a drive root's parent is
+/// `/`, the listing of every drive (see [`drive_roots`]).
+fn wire_parent(path: &Path) -> Option<String> {
+    #[cfg(windows)]
+    if path.parent().is_none()
+        && matches!(
+            path.components().next(),
+            Some(std::path::Component::Prefix(p))
+                if matches!(p.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_))
+        )
+    {
+        return Some("/".to_string());
+    }
+    path.parent().map(wire_path)
+}
+
+/// Windows' top level: the drives that exist and answer now (an empty
+/// card reader is in the drive mask but not readable), as `("C:", "C:/")`.
+/// A mapped network drive is listed without that probe: on a disconnected
+/// one the stat waits out the SMB timeout, while this listing holds a
+/// filesystem permit. Opening it is the user's own choice.
+#[cfg(windows)]
+fn drive_roots() -> Vec<(String, String)> {
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+    /// `GetDriveTypeW`'s answer for a network drive (`WindowsProgramming`'s
+    /// `DRIVE_REMOTE`, a feature this crate does not otherwise need).
+    const DRIVE_REMOTE: u32 = 4;
+    // SAFETY: no arguments; returns a bitmask of drive letters.
+    let mask = unsafe { GetLogicalDrives() };
+    (0..26u8)
+        .filter(|i| mask & (1 << i) != 0)
+        .map(|i| char::from(b'A' + i))
+        .filter(|letter| {
+            let root = format!("{letter}:\\");
+            let wide = chimaera_core::win::wide(&root);
+            // SAFETY: `wide` is a NUL-terminated root path that outlives the
+            // call. The answer comes from the drive's mapping, not the server.
+            let remote = unsafe { GetDriveTypeW(wide.as_ptr()) } == DRIVE_REMOTE;
+            remote || std::fs::metadata(&root).is_ok_and(|m| m.is_dir())
+        })
+        .map(|letter| (format!("{letter}:"), format!("{letter}:/")))
+        .collect()
 }
 
 /// One entry in a `fs/list` listing.
@@ -488,7 +577,7 @@ pub(crate) async fn list(
 }
 
 /// List all entries of a directory: dirs first then files, each group sorted
-/// case-insensitively; dot entries excluded unless `hidden`; unreadable
+/// case-insensitively; hidden entries ([`is_hidden`]) excluded unless `hidden`; unreadable
 /// entries (including broken symlinks) skipped; capped at [`MAX_DIR_ENTRIES`].
 /// Unlike `list_dirs` this needs each entry's size + mtime, so it stats — the
 /// cap is what bounds that on a huge directory.
@@ -497,6 +586,23 @@ fn list_entries(
     hidden: bool,
     saw_git: &mut Option<PathBuf>,
 ) -> anyhow::Result<serde_json::Value> {
+    #[cfg(windows)]
+    if raw == "/" {
+        let entries: Vec<FsEntry> = drive_roots()
+            .into_iter()
+            .map(|(name, path)| FsEntry {
+                name,
+                path,
+                kind: "dir",
+                size: 0,
+                mtime: 0,
+                symlink: false,
+                target: None,
+                broken: false,
+            })
+            .collect();
+        return Ok(json!({"path": "/", "parent": null, "entries": entries, "truncated": false}));
+    }
     let path = canonical(raw)?;
     if !path.is_dir() {
         anyhow::bail!("{} is not a directory", path.display());
@@ -512,7 +618,7 @@ fn list_entries(
         if name == ".git" {
             *saw_git = Some(path.clone());
         }
-        if !hidden && name.starts_with('.') {
+        if !hidden && is_hidden(&name, &entry) {
             continue;
         }
         let entry_path = entry.path();
@@ -521,7 +627,7 @@ fn list_entries(
         let is_link = entry.file_type().map(|ft| ft.is_symlink()).unwrap_or(false);
         let target = is_link.then(|| {
             std::fs::read_link(&entry_path)
-                .map(|t| t.to_string_lossy().into_owned())
+                .map(|t| wire_path(&t))
                 .unwrap_or_default()
         });
         // metadata() follows symlinks. A dangling symlink stats as an error:
@@ -536,7 +642,7 @@ fn list_entries(
                     .map_or(0, |d| d.as_secs());
                 entries.push(FsEntry {
                     name,
-                    path: entry_path.to_string_lossy().into_owned(),
+                    path: wire_path(&entry_path),
                     kind: "file",
                     size: 0,
                     mtime,
@@ -559,7 +665,7 @@ fn list_entries(
             .map_or(0, |d| d.as_secs());
         entries.push(FsEntry {
             name,
-            path: entry_path.to_string_lossy().into_owned(),
+            path: wire_path(&entry_path),
             kind: if meta.is_dir() { "dir" } else { "file" },
             size: meta.len(),
             mtime,
@@ -581,8 +687,8 @@ fn list_entries(
     });
 
     Ok(json!({
-        "path": path.to_string_lossy(),
-        "parent": path.parent().map(|p| p.to_string_lossy()),
+        "path": wire_path(&path),
+        "parent": wire_parent(&path),
         "entries": entries,
         "truncated": truncated,
     }))
@@ -1117,12 +1223,14 @@ impl Drop for TempFile {
     }
 }
 
-/// Longest file name most filesystems accept (NAME_MAX).
+/// Longest file name most filesystems accept (NAME_MAX; on Windows the
+/// limit is 255 UTF-16 units).
 const MAX_NAME_BYTES: usize = 255;
 
 /// The hidden temp sibling's name: `.{name}.{8 random}.tmp`, with `name`
 /// shortened (at a UTF-8 boundary when it is UTF-8) so the whole stays within
 /// [`MAX_NAME_BYTES`] — a 250-byte file name must still be saveable.
+#[cfg(unix)]
 pub(crate) fn temp_name(name: &std::ffi::OsStr) -> std::ffi::OsString {
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     let nonce = &chimaera_core::generate_token()[..8];
@@ -1142,10 +1250,29 @@ pub(crate) fn temp_name(name: &std::ffi::OsStr) -> std::ffi::OsString {
     std::ffi::OsString::from_vec(out)
 }
 
+/// [`temp_name`] in UTF-16 units, Windows' name limit. A name that isn't
+/// valid Unicode keeps a lossy prefix: the temp is only ever renamed.
+#[cfg(windows)]
+pub(crate) fn temp_name(name: &std::ffi::OsStr) -> std::ffi::OsString {
+    let nonce = &chimaera_core::generate_token()[..8];
+    let budget = MAX_NAME_BYTES - (".".len() + ".".len() + nonce.len() + ".tmp".len());
+    let mut kept = String::new();
+    let mut units = 0;
+    for c in name.to_string_lossy().chars() {
+        units += c.len_utf16();
+        if units > budget {
+            break;
+        }
+        kept.push(c);
+    }
+    format!(".{kept}.{nonce}.tmp").into()
+}
+
 /// Give the temp file the target's owner and group where the kernel allows.
 /// A non-root daemon can never give a file away, but may move it to any group
 /// it belongs to — the shared project directory case — so a refused full
 /// `fchown` retries with the group alone. Failures are expected and ignored.
+#[cfg(unix)]
 pub(crate) fn carry_owner(file: &std::fs::File, target: &std::fs::Metadata) {
     use std::os::unix::fs::MetadataExt;
     let Ok(now) = file.metadata() else { return };
@@ -1167,13 +1294,42 @@ fn sync_dir(dir: &Path) {
     }
 }
 
+/// Bytes free to this user on the filesystem holding `dir` (blocking): an
+/// upload's and a plugin tool unpack's room to land.
+#[cfg(unix)]
+pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
+    let st = rustix::fs::statvfs(dir).ok()?;
+    Some(st.f_bavail.saturating_mul(st.f_frsize))
+}
+
+/// Bytes free to this user (quotas applied) on the volume holding `dir`
+/// (blocking): an upload's and a plugin tool unpack's room to land.
+#[cfg(windows)]
+pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
+    let wide = chimaera_core::win::wide(dir);
+    let mut avail = 0u64;
+    // SAFETY: `wide` is NUL-terminated and outlives the call; the out
+    // pointer is a live u64 and the two optional ones are null.
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut avail,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(avail)
+}
+
 /// Write `bytes` to the file at `raw` under `pre`.
 ///
 /// Normally atomic: a hidden temp sibling (never visible in listings, even
 /// transiently) is created with the target's permission bits (never more
 /// permissive, even before the exact `fchmod`), given its owner/group where
 /// allowed, written, fsynced, and renamed over the target; then the directory
-/// is fsynced. A live symlink is written THROUGH (its target is replaced; the
+/// is fsynced. On Windows an existing target is replaced with `ReplaceFileW`
+/// instead, which keeps its attributes, ACL and alternate data streams
+/// ([`rename_into_place`]); a read-only one is refused. A live symlink is written THROUGH (its target is replaced; the
 /// link stays). Refuses directories, non-regular files, dangling symlinks
 /// (replacing the link with a regular file would silently detach it) and paths
 /// whose parent directory does not exist.
@@ -1181,8 +1337,6 @@ fn sync_dir(dir: &Path) {
 /// A target with other hard links is rewritten in place instead (see
 /// [`write_in_place`]).
 fn write_file(raw: &str, bytes: &[u8], pre: Precondition<'_>) -> anyhow::Result<WriteOutcome> {
-    use std::os::unix::fs::MetadataExt;
-
     let body_hash = sha256_hex(bytes);
     let (target, existing) = resolve_write_target(raw)?;
 
@@ -1191,7 +1345,10 @@ fn write_file(raw: &str, bytes: &[u8], pre: Precondition<'_>) -> anyhow::Result<
         return Ok(outcome);
     }
 
-    if existing.as_ref().is_some_and(|meta| meta.nlink() > 1) {
+    if existing
+        .as_ref()
+        .is_some_and(|meta| hard_linked(&target, meta))
+    {
         return write_in_place(&target, bytes, pre, body_hash);
     }
 
@@ -1227,8 +1384,8 @@ fn resolve_write_target(raw: &str) -> anyhow::Result<(PathBuf, Option<std::fs::M
             anyhow::bail!("{} is not a regular file", expanded.display());
         }
         Ok(meta) => {
-            let path =
-                std::fs::canonicalize(&expanded).with_context(|| expanded.display().to_string())?;
+            let path = chimaera_core::paths::canonicalize(&expanded)
+                .with_context(|| expanded.display().to_string())?;
             (path, Some(meta))
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -1247,8 +1404,8 @@ fn resolve_write_target(raw: &str) -> anyhow::Result<(PathBuf, Option<std::fs::M
                 Some(p) if !p.as_os_str().is_empty() => p,
                 _ => anyhow::bail!("{} has no parent directory", expanded.display()),
             };
-            let parent =
-                std::fs::canonicalize(parent).with_context(|| parent.display().to_string())?;
+            let parent = chimaera_core::paths::canonicalize(parent)
+                .with_context(|| parent.display().to_string())?;
             if !parent.is_dir() {
                 anyhow::bail!("{} is not a directory", parent.display());
             }
@@ -1270,8 +1427,11 @@ fn create_temp(
     target: &Path,
     existing: Option<&std::fs::Metadata>,
 ) -> anyhow::Result<(std::fs::File, TempFile)> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
+    // Windows won't rename over a read-only file; say so before writing.
+    #[cfg(windows)]
+    if existing.is_some_and(|meta| meta.permissions().readonly()) {
+        anyhow::bail!("{} is read-only", target.display());
+    }
     let parent = target
         .parent()
         .with_context(|| format!("{} has no parent directory", target.display()))?;
@@ -1279,14 +1439,18 @@ fn create_temp(
         .file_name()
         .with_context(|| format!("{} has no file name", target.display()))?;
     let tmp = parent.join(temp_name(name));
-    let mode = existing.map_or(0o666, |meta| meta.permissions().mode() & 0o7777);
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(existing.map_or(0o666, |meta| meta.permissions().mode() & 0o7777));
+    }
+    let file = options
         .open(&tmp)
         .with_context(|| format!("failed to create {}", tmp.display()))?;
     let guard = TempFile(Some(tmp.clone()));
+    #[cfg(unix)]
     if let Some(meta) = existing {
         // Owner first: a successful chown clears setuid/setgid bits, which
         // the exact chmod below then restores. The open's mode was filtered by
@@ -1300,16 +1464,180 @@ fn create_temp(
     Ok((file, guard))
 }
 
+/// Whether the file at `path` (its metadata `meta`) has other hard links,
+/// which renaming a temp over one name would split it from. Windows metadata
+/// carries no link count, so there the file is opened and its handle asked
+/// ([`file_hard_linked`]); a file that cannot be opened counts as having one
+/// name, and its save renames.
+pub(crate) fn hard_linked(path: &Path, meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = path;
+        meta.nlink() > 1
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        std::fs::File::open(path)
+            .and_then(|file| file_hard_linked(&file))
+            .unwrap_or(false)
+    }
+}
+
+/// Whether the open `file` has other hard links: a planted link may name a
+/// file outside the folder it was found in, and renaming over one name
+/// splits it from the others. Unlike [`hard_linked`] this holds on Windows
+/// too, where the count comes from the handle.
+pub(crate) fn file_hard_linked(file: &std::fs::File) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(file.metadata()?.nlink() > 1)
+    }
+    #[cfg(windows)]
+    {
+        Ok(handle_info(file)?.nNumberOfLinks > 1)
+    }
+}
+
+/// What Windows keeps about an open file beyond `Metadata`: its link count,
+/// and its volume serial and file index, which together name the file the
+/// way a device and inode do on Unix.
+#[cfg(windows)]
+pub(crate) fn handle_info(
+    file: &std::fs::File,
+) -> std::io::Result<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    // SAFETY: the handle is the open file's for the whole call, and `info`
+    // is a plain-data out parameter the call fills.
+    unsafe {
+        let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+        if GetFileInformationByHandle(file.as_raw_handle(), &mut info) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(info)
+    }
+}
+
+#[cfg(test)]
+mod hard_link_tests {
+    #[test]
+    fn an_open_file_with_a_second_name_is_hard_linked() {
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-hardlink-{}-{}",
+            std::process::id(),
+            crate::timeline::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let one = dir.join("one.txt");
+        std::fs::write(&one, b"x").unwrap();
+        let file = std::fs::File::open(&one).unwrap();
+        assert!(!super::file_hard_linked(&file).unwrap(), "one name");
+        std::fs::hard_link(&one, dir.join("two.txt")).unwrap();
+        assert!(
+            super::file_hard_linked(&file).unwrap(),
+            "the same open handle, now with two names"
+        );
+        let reopened = std::fs::File::open(dir.join("two.txt")).unwrap();
+        assert!(super::file_hard_linked(&reopened).unwrap());
+        drop((file, reopened));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod replace_tests {
+    use super::{write_file, Precondition, WriteOutcome};
+
+    /// A save keeps what the saved file was besides its bytes: a hidden
+    /// attribute, an alternate data stream (a download's Zone.Identifier,
+    /// say). A read-only file is refused and stays as it was. A new file is
+    /// still created.
+    #[test]
+    fn a_save_keeps_the_files_attributes_and_streams() {
+        use std::io::Write;
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        const HIDDEN: u32 = 0x2;
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-replace-save-{}-{}",
+            std::process::id(),
+            crate::timeline::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("notes.txt");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .attributes(HIDDEN)
+            .open(&path)
+            .unwrap()
+            .write_all(b"old")
+            .unwrap();
+        let stream = dir.join("notes.txt:meta");
+        std::fs::write(&stream, "stream data").unwrap();
+        assert_ne!(
+            std::fs::metadata(&path).unwrap().file_attributes() & HIDDEN,
+            0
+        );
+
+        let raw = path.to_string_lossy().into_owned();
+        let outcome = write_file(&raw, b"new", Precondition::None).unwrap();
+        assert!(matches!(outcome, WriteOutcome::Written { wrote: true, .. }));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        assert_ne!(
+            std::fs::metadata(&path).unwrap().file_attributes() & HIDDEN,
+            0,
+            "still hidden"
+        );
+        assert_eq!(std::fs::read_to_string(&stream).unwrap(), "stream data");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .filter(|n| n != "notes.txt")
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+
+        let locked = dir.join("locked.txt");
+        std::fs::write(&locked, "kept").unwrap();
+        let mut perms = std::fs::metadata(&locked).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&locked, perms.clone()).unwrap();
+        assert!(write_file(&locked.to_string_lossy(), b"x", Precondition::None).is_err());
+        assert_eq!(std::fs::read_to_string(&locked).unwrap(), "kept");
+        assert!(std::fs::metadata(&locked).unwrap().permissions().readonly());
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        std::fs::set_permissions(&locked, perms).unwrap();
+
+        let fresh = dir.join("fresh.txt");
+        write_file(&fresh.to_string_lossy(), b"made", Precondition::None).unwrap();
+        assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "made");
+    }
+}
+
 /// Rename a written, synced temp over `target`, then fsync the directory so
-/// the rename survives a crash. `hash` is the temp's content hash.
+/// the rename survives a crash. `hash` is the temp's content hash. On
+/// Windows an existing target is replaced in place of the rename
+/// ([`replace_keeping_identity`]).
 fn rename_into_place(
     guard: &mut TempFile,
     target: &Path,
     hash: String,
 ) -> anyhow::Result<WriteOutcome> {
     let tmp = guard.path().to_path_buf();
-    std::fs::rename(&tmp, target)
-        .with_context(|| format!("failed to rename into {}", target.display()))?;
+    #[cfg(windows)]
+    let replaced = replace_keeping_identity(&tmp, target);
+    #[cfg(not(windows))]
+    let replaced = false;
+    if !replaced {
+        std::fs::rename(&tmp, target)
+            .with_context(|| format!("failed to rename into {}", target.display()))?;
+    }
     guard.disarm();
     if let Some(parent) = target.parent() {
         sync_dir(parent);
@@ -1321,6 +1649,49 @@ fn rename_into_place(
         hash,
         wrote: true,
     })
+}
+
+/// Windows: put the written temp in place of an existing `target` with
+/// `ReplaceFileW`, which keeps what a rename of a fresh file would drop:
+/// the target's attributes (hidden, system), its explicit ACL, its
+/// alternate data streams, creation time and object id. The content and
+/// the last-write time are the temp's. `false` when it did nothing (a new
+/// file, or a filesystem without it, such as FAT or some shares): the
+/// caller renames as on Unix. On failure both files keep their names
+/// (no backup file is asked for), so the rename that follows is safe.
+#[cfg(windows)]
+fn replace_keeping_identity(tmp: &Path, target: &Path) -> bool {
+    use chimaera_core::win::wide;
+    use windows_sys::Win32::Storage::FileSystem::{
+        ReplaceFileW, REPLACEFILE_IGNORE_ACL_ERRORS, REPLACEFILE_IGNORE_MERGE_ERRORS,
+        REPLACEFILE_WRITE_THROUGH,
+    };
+    if !std::fs::symlink_metadata(target).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let (replaced, replacement) = (wide(target), wide(tmp));
+    // SAFETY: both names are NUL-terminated UTF-16 that outlive the call;
+    // the backup name and the two reserved pointers are null as documented.
+    let ok = unsafe {
+        ReplaceFileW(
+            replaced.as_ptr(),
+            replacement.as_ptr(),
+            std::ptr::null(),
+            REPLACEFILE_WRITE_THROUGH
+                | REPLACEFILE_IGNORE_MERGE_ERRORS
+                | REPLACEFILE_IGNORE_ACL_ERRORS,
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    } != 0;
+    if !ok {
+        tracing::debug!(
+            path = %target.display(),
+            err = %std::io::Error::last_os_error(),
+            "ReplaceFileW failed; renaming instead"
+        );
+    }
+    ok
 }
 
 /// Rewrite a hard-linked file in place. Renaming a temp over one name would
@@ -1658,8 +2029,7 @@ pub(crate) async fn stream_file(
 /// same cost (a reader can see a torn file mid-copy). The temp is gone after
 /// either.
 fn commit_temp(mut guard: TempFile, target: &Path, hash: String) -> anyhow::Result<WriteOutcome> {
-    use std::os::unix::fs::MetadataExt;
-    if !std::fs::metadata(target).is_ok_and(|meta| meta.nlink() > 1) {
+    if !std::fs::metadata(target).is_ok_and(|meta| hard_linked(target, &meta)) {
         return rename_into_place(&mut guard, target, hash);
     }
     let ctx = || format!("failed to write {} in place", target.display());
@@ -1815,6 +2185,7 @@ mod write_tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn temp_names_fit_name_max_without_splitting_characters() {
         use std::os::unix::ffi::OsStrExt;
@@ -1831,6 +2202,116 @@ mod write_tests {
         let name = temp_name(std::ffi::OsStr::new(&long));
         assert!(name.as_bytes().len() <= MAX_NAME_BYTES);
         assert!(name.to_str().is_some(), "split a character: {name:?}");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    fn temp(label: &str) -> PathBuf {
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-fs-win-{label}-{}-{}",
+            std::process::id(),
+            &chimaera_core::generate_token()[..8]
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn open_regular_refuses_a_directory() {
+        let dir = temp("regular");
+        std::fs::write(dir.join("f.txt"), b"x").unwrap();
+        assert!(open_regular(&dir).is_err());
+        let (_, meta) = open_regular(&dir.join("f.txt")).unwrap();
+        assert!(meta.is_file());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn listings_answer_wire_paths() {
+        // Canonical: the temp folder may be spelled with 8.3 short names.
+        let dir = chimaera_core::paths::canonicalize(&temp("wire")).unwrap();
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("f.txt"), b"x").unwrap();
+        let raw = dir.to_string_lossy().replace('/', "\\");
+        for body in [
+            list_dirs(&raw, false).unwrap(),
+            list_entries(&raw, false, &mut None).unwrap(),
+        ] {
+            let text = body.to_string();
+            assert!(!text.contains("\\\\"), "a backslash on the wire: {text}");
+            assert!(
+                !text.contains("//?/"),
+                "a verbatim prefix on the wire: {text}"
+            );
+            let path = body["path"].as_str().unwrap();
+            assert!(
+                path.as_bytes()[0].is_ascii_uppercase() && &path[1..3] == ":/",
+                "{path}"
+            );
+            assert_eq!(body["parent"], json!(wire_path(dir.parent().unwrap())));
+        }
+        let listed = list_entries(&raw, false, &mut None).unwrap();
+        let sub = listed["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "sub")
+            .unwrap();
+        assert_eq!(sub["path"], json!(format!("{}/sub", wire_path(&dir))));
+        assert_eq!(sub["kind"], "dir");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn slash_lists_the_drives_and_a_drive_root_goes_up_to_it() {
+        let top = list_dirs("/", false).unwrap();
+        assert_eq!(top["path"], "/");
+        assert!(top["parent"].is_null());
+        let dirs = top["dirs"].as_array().unwrap();
+        assert!(
+            dirs.iter().any(|d| d["name"] == "C:" && d["path"] == "C:/"),
+            "{top}"
+        );
+        let files = list_entries("/", false, &mut None).unwrap();
+        assert!(files["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["path"] == "C:/" && e["kind"] == "dir"));
+        for raw in ["C:/", "c:\\"] {
+            let root = list_dirs(raw, false).unwrap();
+            assert_eq!(root["path"], "C:/", "{raw}");
+            assert_eq!(root["parent"], "/", "{raw}");
+        }
+    }
+
+    #[test]
+    fn a_save_replaces_the_file_and_leaves_no_temp() {
+        let dir = temp("save");
+        let file = dir.join("notes.md");
+        std::fs::write(&file, b"old").unwrap();
+        let raw = wire_path(&file);
+        write_file(&raw, b"new", Precondition::None).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        write_file(
+            &wire_path(&dir.join("fresh.md")),
+            b"made",
+            Precondition::None,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(dir.join("fresh.md")).unwrap(), b"made");
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        let long = "é".repeat(250);
+        let name = temp_name(std::ffi::OsStr::new(&long));
+        assert!(name.to_str().unwrap().encode_utf16().count() <= MAX_NAME_BYTES);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 
@@ -4052,13 +4533,13 @@ fn suffix_candidate(candidate: &str) -> Option<&str> {
 /// Canonicalize (resolving symlinks and `..`, and proving existence) and
 /// classify; anything unresolvable is `None`, never an error.
 fn resolve_entry(path: &Path) -> Option<(PathBuf, &'static str)> {
-    let resolved = std::fs::canonicalize(path).ok()?;
+    let resolved = chimaera_core::paths::canonicalize(path).ok()?;
     let kind = if resolved.is_dir() { "dir" } else { "file" };
     Some((resolved, kind))
 }
 
 fn entry_json(path: &Path, kind: &str) -> serde_json::Value {
-    json!({"path": path.to_string_lossy(), "kind": kind})
+    json!({"path": wire_path(path), "kind": kind})
 }
 
 /// The direct rungs of the ladder: an absolute or `~` candidate as-is; else
@@ -4069,14 +4550,20 @@ fn resolve_direct(
     bases: &[PathBuf],
     strict: bool,
 ) -> Option<(PathBuf, &'static str)> {
+    let touch = |path: &Path| {
+        // Candidates come from text a terminal, a document or an agent
+        // wrote; on Windows a stat of a UNC path signs in to its server.
+        if chimaera_core::paths::may_touch(path, bases) {
+            resolve_entry(path)
+        } else {
+            None
+        }
+    };
     let expanded = expand_tilde(candidate).ok()?;
     if expanded.is_absolute() {
-        return resolve_entry(&expanded);
+        return touch(&expanded);
     }
-    if let Some(hit) = bases
-        .iter()
-        .find_map(|base| resolve_entry(&base.join(&expanded)))
-    {
+    if let Some(hit) = bases.iter().find_map(|base| touch(&base.join(&expanded))) {
         return Some(hit);
     }
     if strict {
@@ -4086,9 +4573,7 @@ fn resolve_direct(
         .strip_prefix("a/")
         .or_else(|| candidate.strip_prefix("b/"))
         .filter(|rest| !rest.is_empty())?;
-    bases
-        .iter()
-        .find_map(|base| resolve_entry(&base.join(rest)))
+    bases.iter().find_map(|base| touch(&base.join(rest)))
 }
 
 /// What the workspace index says about one candidate.
@@ -4288,12 +4773,12 @@ pub(crate) async fn mkdir(Json(body): Json<MkdirRequest>) -> Response {
             .with_context(|| format!("{}: failed to create directory", expanded.display()))?;
         // Canonicalize what we just made so the caller opens the resolved path
         // (symlinks/`..` collapsed), matching create_workspace's own view.
-        let path =
-            std::fs::canonicalize(&expanded).with_context(|| expanded.display().to_string())?;
+        let path = chimaera_core::paths::canonicalize(&expanded)
+            .with_context(|| expanded.display().to_string())?;
         if !path.is_dir() {
             anyhow::bail!("{} is not a directory", path.display());
         }
-        Ok(json!({ "path": path.to_string_lossy() }))
+        Ok(json!({ "path": wire_path(&path) }))
     };
     match tokio::task::spawn_blocking(work).await {
         Ok(Ok(body)) => Json(body).into_response(),
@@ -4408,11 +4893,9 @@ pub(crate) async fn create(
                 }
             },
         }
-        let path =
-            std::fs::canonicalize(&expanded).with_context(|| expanded.display().to_string())?;
-        Ok(MutateOutcome::Done(
-            json!({ "path": path.to_string_lossy() }),
-        ))
+        let path = chimaera_core::paths::canonicalize(&expanded)
+            .with_context(|| expanded.display().to_string())?;
+        Ok(MutateOutcome::Done(json!({ "path": wire_path(&path) })))
     };
     run_mutation(&state, work, &[&raw]).await
 }
@@ -4445,8 +4928,9 @@ pub(crate) async fn rename(
             // canonicalize sees through case-insensitive filesystems: when the
             // "existing" target is the source itself, this is a case-only
             // rename (foo.txt -> Foo.txt) and must proceed.
-            let same = std::fs::canonicalize(&to)
-                .is_ok_and(|resolved| std::fs::canonicalize(&from).is_ok_and(|f| f == resolved));
+            let same = chimaera_core::paths::canonicalize(&to).is_ok_and(|resolved| {
+                chimaera_core::paths::canonicalize(&from).is_ok_and(|f| f == resolved)
+            });
             if !same {
                 return Ok(MutateOutcome::Conflict(format!(
                     "{} already exists",
@@ -4473,7 +4957,7 @@ pub(crate) async fn rename(
         }
         // Return the parent-resolved path as-is: canonicalizing now would
         // resolve a renamed symlink to its target.
-        Ok(MutateOutcome::Done(json!({ "path": to.to_string_lossy() })))
+        Ok(MutateOutcome::Done(json!({ "path": wire_path(&to) })))
     };
     run_mutation(&state, work, &[&raw_from, &raw_to]).await
 }
@@ -4495,16 +4979,23 @@ pub(crate) async fn delete(
     let raw = body.path.clone();
     let work = move || -> anyhow::Result<MutateOutcome> {
         let target = canonical_parent_join(&body.path)?;
-        let home = home_dir()
-            .and_then(|h| std::fs::canonicalize(&h).with_context(|| h.display().to_string()));
-        if home.is_ok_and(|h| h == target) {
-            anyhow::bail!("refusing to delete your home directory");
-        }
         let meta = std::fs::symlink_metadata(&target)
             .with_context(|| format!("{}: No such file or directory", target.display()))?;
+        let home = home_dir().and_then(|h| {
+            chimaera_core::paths::canonicalize(&h).with_context(|| h.display().to_string())
+        });
+        if home.is_ok_and(|h| names_home(&target, &meta, &h)) {
+            anyhow::bail!("refusing to delete your home directory");
+        }
         if meta.is_dir() {
             std::fs::remove_dir_all(&target)
                 .with_context(|| format!("{}: failed to delete directory", target.display()))?;
+        } else if is_directory_link(&meta) {
+            // Windows refuses to unlink a directory junction or directory
+            // symlink as a file ("Access is denied"); it removes one as an
+            // empty directory, the link alone, its target untouched.
+            std::fs::remove_dir(&target)
+                .with_context(|| format!("{}: failed to delete", target.display()))?;
         } else {
             // Regular files AND symlinks (remove_file unlinks the link itself).
             std::fs::remove_file(&target)
@@ -4513,6 +5004,34 @@ pub(crate) async fn delete(
         Ok(MutateOutcome::Done(serde_json::Value::Null))
     };
     run_mutation(&state, work, &[&raw]).await
+}
+
+/// Whether deleting `target` (its parent canonical, its last component as
+/// typed; `meta` its `symlink_metadata`) would delete `home` (canonical).
+/// The name as typed is not proof: on Windows `c:/users/ME` and
+/// `C:/Users/Me.` are the real home too, so the target itself is
+/// canonicalized, unless it is a link (deleting one leaves what it points at
+/// alone).
+fn names_home(target: &Path, meta: &std::fs::Metadata, home: &Path) -> bool {
+    target == home
+        || (!meta.file_type().is_symlink()
+            && chimaera_core::paths::canonicalize(target).is_ok_and(|t| t == home))
+}
+
+/// Whether a `symlink_metadata` names a link Windows made as a directory: a
+/// junction or a directory symlink, dangling or not. Unix links are files to
+/// `unlink`, so this is never true there.
+fn is_directory_link(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        meta.file_type().is_symlink_dir()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
 }
 
 /// Hard ceiling on entries a single copy/move walk may touch — the same
@@ -4565,11 +5084,125 @@ fn unique_dest(to: &Path) -> PathBuf {
     to.to_path_buf() // give up after 10k — the copy then fails loudly
 }
 
+/// Why a link could not be recreated as a link.
+#[derive(Debug)]
+enum LinkError {
+    /// The OS refused for lack of privilege: on Windows a symbolic link needs
+    /// an administrator or Developer Mode. The copy carries on without it.
+    /// Unix never answers it outside the tests that simulate it.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Refused,
+    /// Any other failure, which fails the copy as every other entry would.
+    Io(std::io::Error),
+}
+
+/// Makes the link `to` pointing at `target` (the source link's own text,
+/// relative or absolute); `dir` says the source was a directory link, which
+/// Windows records as a different kind.
+type MakeLink<'a> = &'a dyn Fn(&Path, &Path, bool) -> Result<(), LinkError>;
+
+/// The OS's own link creation. Unix never answers [`LinkError::Refused`], so
+/// a link there is copied as a link or the copy fails, as before.
+fn make_link(target: &Path, to: &Path, dir: bool) -> Result<(), LinkError> {
+    #[cfg(unix)]
+    {
+        let _ = dir;
+        std::os::unix::fs::symlink(target, to).map_err(LinkError::Io)
+    }
+    // std asks for the unprivileged create Developer Mode allows; without it
+    // or an administrator the answer is ERROR_PRIVILEGE_NOT_HELD.
+    #[cfg(windows)]
+    {
+        const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+        let made = if dir {
+            std::os::windows::fs::symlink_dir(target, to)
+        } else {
+            std::os::windows::fs::symlink_file(target, to)
+        };
+        made.map_err(|err| {
+            if err.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) {
+                LinkError::Refused
+            } else {
+                LinkError::Io(err)
+            }
+        })
+    }
+}
+
+/// How many paths of each kind a copy report names; the counts stay exact.
+const COPY_REPORT_NAMES: usize = 20;
+
+/// Links a copy could not recreate as links (only when the OS refused to make
+/// one): those whose target's contents stand in their place, and those left
+/// out. Paths are relative to the copied item.
+#[derive(Debug, Default, Serialize)]
+struct LinkReport {
+    copied_targets: usize,
+    skipped: usize,
+    copied_target_paths: Vec<String>,
+    skipped_paths: Vec<String>,
+}
+
+impl LinkReport {
+    fn is_empty(&self) -> bool {
+        self.copied_targets == 0 && self.skipped == 0
+    }
+
+    fn note(&mut self, root: &Path, from: &Path, copied_target: bool) {
+        let rel = from.strip_prefix(root).unwrap_or(from);
+        let name = if rel.as_os_str().is_empty() {
+            from.file_name().map(Path::new).unwrap_or(from)
+        } else {
+            rel
+        };
+        let name = chimaera_core::paths::wire_path(name);
+        let (count, names) = if copied_target {
+            (&mut self.copied_targets, &mut self.copied_target_paths)
+        } else {
+            (&mut self.skipped, &mut self.skipped_paths)
+        };
+        *count += 1;
+        if names.len() < COPY_REPORT_NAMES {
+            names.push(name);
+        }
+    }
+
+    /// The copy/move response: the new path, and `links` only when a link
+    /// could not be recreated, so an ordinary copy answers as it always did.
+    fn response(&self, to: &Path) -> serde_json::Value {
+        let mut body = json!({ "path": wire_path(to) });
+        if !self.is_empty() {
+            body["links"] = json!(self);
+        }
+        body
+    }
+}
+
 /// Recursively copy `src` to `dst` (which must not yet exist). Symlinks are
 /// recreated as links, never followed (matching the download zip walk); files
 /// stream through `std::io::copy` (bounded internal buffer — never `read` the
 /// whole file into RAM); `entries` counts against [`MAX_COPY_ENTRIES`].
-fn copy_recursive(src: &Path, dst: &Path, entries: &mut usize) -> anyhow::Result<()> {
+///
+/// Where the OS refuses to make a symbolic link (Windows without Developer
+/// Mode or an administrator), the link's target is copied in its place: a
+/// file always; a directory only when it lies inside the copied tree and does
+/// not hold the link (so the copy neither leaves the tree nor loops). Any
+/// other link is left out. Both are recorded in the returned report, so the
+/// caller can say so instead of answering a plain success.
+fn copy_recursive(src: &Path, dst: &Path, entries: &mut usize) -> anyhow::Result<LinkReport> {
+    copy_recursive_with(src, dst, entries, &make_link)
+}
+
+fn copy_recursive_with(
+    src: &Path,
+    dst: &Path,
+    entries: &mut usize,
+    link: MakeLink<'_>,
+) -> anyhow::Result<LinkReport> {
+    let mut report = LinkReport::default();
+    // The tree a directory link's target must stay inside; resolved lazily,
+    // since only a refused link needs it.
+    let mut tree: Option<Option<PathBuf>> = None;
     let mut stack = vec![(src.to_path_buf(), dst.to_path_buf())];
     while let Some((from, to)) = stack.pop() {
         *entries += 1;
@@ -4578,11 +5211,57 @@ fn copy_recursive(src: &Path, dst: &Path, entries: &mut usize) -> anyhow::Result
         }
         let meta = std::fs::symlink_metadata(&from)
             .with_context(|| format!("{}: cannot read", from.display()))?;
+        let mut descend = meta.is_dir();
         if meta.file_type().is_symlink() {
-            let link = std::fs::read_link(&from)?;
-            std::os::unix::fs::symlink(&link, &to)
-                .with_context(|| format!("{}: failed to recreate symlink", to.display()))?;
-        } else if meta.is_dir() {
+            // A junction is recreated as one: no privilege needed.
+            #[cfg(windows)]
+            if junction::exists(&from).unwrap_or(false) {
+                let target = junction::get_target(&from)?;
+                junction::create(&target, &to)
+                    .with_context(|| format!("{}: failed to recreate junction", to.display()))?;
+                continue;
+            }
+            let target = match std::fs::read_link(&from) {
+                Ok(target) => target,
+                // Another name-surrogate reparse point (a WSL link, say) that
+                // std can't read: say it was left out.
+                #[cfg(windows)]
+                Err(_) => {
+                    report.note(src, &from, false);
+                    continue;
+                }
+                #[cfg(not(windows))]
+                Err(err) => {
+                    return Err(anyhow::Error::new(err)
+                        .context(format!("{}: cannot read link", from.display())));
+                }
+            };
+            match link(&target, &to, is_directory_link(&meta)) {
+                Ok(()) => continue,
+                Err(LinkError::Io(err)) => {
+                    return Err(anyhow::Error::new(err)
+                        .context(format!("{}: failed to recreate symlink", to.display())));
+                }
+                Err(LinkError::Refused) => {}
+            }
+            let tree = tree
+                .get_or_insert_with(|| chimaera_core::paths::canonicalize(src).ok())
+                .as_deref();
+            match std::fs::metadata(&from) {
+                Ok(resolved) if resolved.is_file() => {}
+                Ok(resolved) if resolved.is_dir() && dir_link_stays_inside(&from, tree) => {
+                    descend = true;
+                }
+                // Dangling, a directory outside the tree, or something that is
+                // neither file nor directory.
+                _ => {
+                    report.note(src, &from, false);
+                    continue;
+                }
+            }
+            report.note(src, &from, true);
+        }
+        if descend {
             std::fs::create_dir(&to)
                 .with_context(|| format!("{}: failed to create directory", to.display()))?;
             for entry in std::fs::read_dir(&from)
@@ -4600,7 +5279,24 @@ fn copy_recursive(src: &Path, dst: &Path, entries: &mut usize) -> anyhow::Result
                 .with_context(|| format!("{} → {}: copy failed", from.display(), to.display()))?;
         }
     }
-    Ok(())
+    Ok(report)
+}
+
+/// A directory link whose target may be copied in its place: the target lies
+/// inside `tree` (the canonical copied item), and the folder holding the link
+/// is not inside the target, which would copy the link again forever.
+fn dir_link_stays_inside(link: &Path, tree: Option<&Path>) -> bool {
+    let Some(tree) = tree else { return false };
+    let Ok(target) = chimaera_core::paths::canonicalize(link) else {
+        return false;
+    };
+    let Some(holder) = link
+        .parent()
+        .and_then(|p| chimaera_core::paths::canonicalize(p).ok())
+    else {
+        return false;
+    };
+    is_within(&target, tree) && !is_within(&holder, &target)
 }
 
 /// `child` is `ancestor` itself or lies beneath it (both already canonical) —
@@ -4635,8 +5331,9 @@ pub(crate) async fn copy(
         // Guard against copying a directory into its own subtree (the canonical
         // source vs the canonical destination PARENT — `to` itself doesn't
         // exist yet).
-        if let (Ok(src_c), Some(parent)) = (std::fs::canonicalize(&from), to.parent()) {
-            if let Ok(dst_parent_c) = std::fs::canonicalize(parent) {
+        if let (Ok(src_c), Some(parent)) = (chimaera_core::paths::canonicalize(&from), to.parent())
+        {
+            if let Ok(dst_parent_c) = chimaera_core::paths::canonicalize(parent) {
                 if is_within(&dst_parent_c, &src_c) {
                     anyhow::bail!("cannot copy a directory into itself");
                 }
@@ -4654,14 +5351,221 @@ pub(crate) async fn copy(
             }
         }
         let mut entries = 0usize;
-        if let Err(err) = copy_recursive(&from, &to, &mut entries) {
-            // Leave no half-copy behind on failure.
-            let _ = std::fs::remove_dir_all(&to).or_else(|_| std::fs::remove_file(&to));
-            return Err(err);
-        }
-        Ok(MutateOutcome::Done(json!({ "path": to.to_string_lossy() })))
+        let report = match copy_recursive(&from, &to, &mut entries) {
+            Ok(report) => report,
+            Err(err) => {
+                // Leave no half-copy behind on failure.
+                remove_partial_copy(&to);
+                return Err(err);
+            }
+        };
+        Ok(MutateOutcome::Done(report.response(&to)))
     };
     run_mutation(&state, work, &[&raw_from, &raw_to]).await
+}
+
+/// Remove what a failed copy left at `to`, never following a link: Windows
+/// removes a directory link as a directory, Unix as a file.
+fn remove_partial_copy(to: &Path) {
+    let _ = std::fs::remove_dir_all(to)
+        .or_else(|_| std::fs::remove_dir(to))
+        .or_else(|_| std::fs::remove_file(to));
+}
+
+#[cfg(test)]
+mod copy_link_tests {
+    use super::*;
+
+    /// A link-maker that answers as Windows does without Developer Mode or an
+    /// administrator, on every platform.
+    fn refuse(_: &Path, _: &Path, _: bool) -> Result<(), LinkError> {
+        Err(LinkError::Refused)
+    }
+
+    /// Make the fixture link `at` → `target`; None where this process may not
+    /// make symbolic links (Windows without the privilege), so the test skips.
+    fn link(target: &str, at: &Path, dir: bool) -> Option<()> {
+        #[cfg(unix)]
+        let made = {
+            let _ = dir;
+            std::os::unix::fs::symlink(target, at)
+        };
+        #[cfg(windows)]
+        let made = if dir {
+            std::os::windows::fs::symlink_dir(target, at)
+        } else {
+            std::os::windows::fs::symlink_file(target, at)
+        };
+        match made {
+            Ok(()) => Some(()),
+            #[cfg(windows)]
+            Err(err) if err.raw_os_error() == Some(1314) => {
+                eprintln!("skipped: this process can't make symbolic links");
+                None
+            }
+            Err(err) => panic!("{}: {err}", at.display()),
+        }
+    }
+
+    /// `src/` holding a file, a folder, and links of every kind the fallback
+    /// tells apart: a file link, a directory link inside the tree, one
+    /// outside it, one that holds itself, and a dangling one.
+    fn fixture(label: &str) -> Option<(PathBuf, PathBuf)> {
+        let root = chimaera_core::test_support::temp_path(format!(
+            "chimaera-copy-links-{label}-{}-{}",
+            std::process::id(),
+            &chimaera_core::generate_token()[..6]
+        ));
+        let src = root.join("src");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::create_dir_all(root.join("outside")).unwrap();
+        std::fs::write(src.join("file.txt"), "f").unwrap();
+        std::fs::write(src.join("sub").join("inner.txt"), "i").unwrap();
+        std::fs::write(root.join("outside").join("secret.txt"), "s").unwrap();
+        link("file.txt", &src.join("file_link"), false)?;
+        link("sub", &src.join("dir_in"), true)?;
+        link(
+            &format!("..{}outside", std::path::MAIN_SEPARATOR),
+            &src.join("dir_out"),
+            true,
+        )?;
+        link(".", &src.join("sub").join("loop"), true)?;
+        link("nope.txt", &src.join("dangling"), false)?;
+        Some((root, src))
+    }
+
+    /// The names as the wire carries them, sorted: never a backslash.
+    fn sorted(mut names: Vec<String>) -> Vec<String> {
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_refused_link_copies_its_target_inside_the_tree_and_reports_the_rest() {
+        let Some((root, src)) = fixture("refused") else {
+            return;
+        };
+        let dst = root.join("dst");
+        let mut entries = 0;
+        let report = copy_recursive_with(&src, &dst, &mut entries, &refuse).unwrap();
+
+        // A file link becomes the file; a directory link inside the tree
+        // becomes a real folder holding the target's contents.
+        let file_link = std::fs::symlink_metadata(dst.join("file_link")).unwrap();
+        assert!(file_link.is_file());
+        assert_eq!(std::fs::read_to_string(dst.join("file_link")).unwrap(), "f");
+        assert!(std::fs::symlink_metadata(dst.join("dir_in"))
+            .unwrap()
+            .is_dir());
+        assert_eq!(
+            std::fs::read_to_string(dst.join("dir_in").join("inner.txt")).unwrap(),
+            "i"
+        );
+        // Outside the tree, holding itself, or dangling: left out, and said.
+        for gone in ["dir_out", "dangling", "sub/loop", "dir_in/loop"] {
+            assert!(
+                std::fs::symlink_metadata(dst.join(gone)).is_err(),
+                "{gone} should be left out"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(dst.join("sub").join("inner.txt")).unwrap(),
+            "i"
+        );
+        assert_eq!(report.copied_targets, 2);
+        assert_eq!(
+            sorted(report.copied_target_paths.clone()),
+            ["dir_in", "file_link"]
+        );
+        assert_eq!(report.skipped, 4);
+        assert_eq!(
+            sorted(report.skipped_paths.clone()),
+            ["dangling", "dir_in/loop", "dir_out", "sub/loop"]
+        );
+
+        let body = report.response(&dst);
+        assert_eq!(body["links"]["skipped"], 4);
+        assert_eq!(body["path"], wire_path(&dst));
+    }
+
+    #[test]
+    fn a_copied_link_alone_becomes_its_target_when_refused() {
+        let Some((root, src)) = fixture("alone") else {
+            return;
+        };
+        let dst = root.join("dir_in copy");
+        let mut entries = 0;
+        let report = copy_recursive_with(&src.join("dir_in"), &dst, &mut entries, &refuse).unwrap();
+        assert_eq!(std::fs::read_to_string(dst.join("inner.txt")).unwrap(), "i");
+        assert_eq!(report.copied_target_paths, ["dir_in"]);
+        // Its self-holding link is still left out: no copy forever.
+        assert_eq!(sorted(report.skipped_paths), ["loop"]);
+    }
+
+    #[test]
+    fn links_the_os_makes_are_copied_as_links_with_nothing_to_report() {
+        let Some((root, src)) = fixture("allowed") else {
+            return;
+        };
+        let dst = root.join("dst");
+        let mut entries = 0;
+        let report = copy_recursive(&src, &dst, &mut entries).unwrap();
+        assert!(report.is_empty());
+        for kept in ["file_link", "dir_in", "dir_out", "dangling", "sub/loop"] {
+            let meta = std::fs::symlink_metadata(dst.join(kept)).unwrap();
+            assert!(meta.file_type().is_symlink(), "{kept} should stay a link");
+        }
+        assert_eq!(
+            std::fs::read_link(dst.join("file_link")).unwrap(),
+            Path::new("file.txt")
+        );
+        // No `links` on the wire for an ordinary copy.
+        assert!(report.response(&dst).get("links").is_none());
+    }
+
+    #[test]
+    fn any_other_link_failure_fails_the_copy() {
+        let Some((root, src)) = fixture("broken") else {
+            return;
+        };
+        let fail =
+            |_: &Path, _: &Path, _: bool| Err(LinkError::Io(std::io::Error::other("disk on fire")));
+        let mut entries = 0;
+        let err = copy_recursive_with(&src, &root.join("dst"), &mut entries, &fail).unwrap_err();
+        assert!(format!("{err:#}").contains("disk on fire"), "{err:#}");
+    }
+
+    #[test]
+    fn the_report_names_at_most_its_cap_but_counts_every_link() {
+        let mut report = LinkReport::default();
+        let root = Path::new("r");
+        for n in 0..COPY_REPORT_NAMES + 5 {
+            report.note(root, &root.join(format!("l{n}")), false);
+        }
+        assert_eq!(report.skipped, COPY_REPORT_NAMES + 5);
+        assert_eq!(report.skipped_paths.len(), COPY_REPORT_NAMES);
+    }
+
+    /// A junction needs no privilege, so it is recreated as one even where
+    /// symbolic links are refused.
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_is_recreated_where_symlinks_are_refused() {
+        let root = chimaera_core::test_support::temp_path(format!(
+            "chimaera-copy-links-junction-{}-{}",
+            std::process::id(),
+            &chimaera_core::generate_token()[..6]
+        ));
+        let src = root.join("src");
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+        junction::create(root.join("target"), src.join("j")).unwrap();
+        let dst = root.join("dst");
+        let mut entries = 0;
+        let report = copy_recursive_with(&src, &dst, &mut entries, &refuse).unwrap();
+        assert!(report.is_empty());
+        assert!(junction::exists(dst.join("j")).unwrap());
+    }
 }
 
 #[derive(Deserialize)]
@@ -4685,22 +5589,25 @@ pub(crate) async fn move_(
         if std::fs::symlink_metadata(&from).is_err() {
             anyhow::bail!("{}: No such file or directory", from.display());
         }
-        let home = home_dir()
-            .and_then(|h| std::fs::canonicalize(&h).with_context(|| h.display().to_string()));
-        if home.is_ok_and(|h| std::fs::canonicalize(&from).is_ok_and(|f| f == h)) {
+        let home = home_dir().and_then(|h| {
+            chimaera_core::paths::canonicalize(&h).with_context(|| h.display().to_string())
+        });
+        if home.is_ok_and(|h| chimaera_core::paths::canonicalize(&from).is_ok_and(|f| f == h)) {
             anyhow::bail!("refusing to move your home directory");
         }
         let to = canonical_parent_join(&body.to)?;
-        if let (Ok(src_c), Some(parent)) = (std::fs::canonicalize(&from), to.parent()) {
-            if let Ok(dst_parent_c) = std::fs::canonicalize(parent) {
+        if let (Ok(src_c), Some(parent)) = (chimaera_core::paths::canonicalize(&from), to.parent())
+        {
+            if let Ok(dst_parent_c) = chimaera_core::paths::canonicalize(parent) {
                 if is_within(&dst_parent_c, &src_c) {
                     anyhow::bail!("cannot move a directory into itself");
                 }
             }
         }
         if std::fs::symlink_metadata(&to).is_ok() {
-            let same = std::fs::canonicalize(&to)
-                .is_ok_and(|resolved| std::fs::canonicalize(&from).is_ok_and(|f| f == resolved));
+            let same = chimaera_core::paths::canonicalize(&to).is_ok_and(|resolved| {
+                chimaera_core::paths::canonicalize(&from).is_ok_and(|f| f == resolved)
+            });
             if !same {
                 return Ok(MutateOutcome::Conflict(format!(
                     "{} already exists",
@@ -4708,20 +5615,36 @@ pub(crate) async fn move_(
                 )));
             }
         }
+        let mut report = LinkReport::default();
         match std::fs::rename(&from, &to) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::CrossesDevices => {
                 // Copy across the boundary, then unlink the source — but only
                 // once the copy has fully succeeded (never lose data on a
-                // partial copy).
+                // partial copy, nor a link the copy had to leave out).
                 let mut entries = 0usize;
-                if let Err(err) = copy_recursive(&from, &to, &mut entries) {
-                    let _ = std::fs::remove_dir_all(&to).or_else(|_| std::fs::remove_file(&to));
-                    return Err(err);
+                report = match copy_recursive(&from, &to, &mut entries) {
+                    Ok(report) => report,
+                    Err(err) => {
+                        remove_partial_copy(&to);
+                        return Err(err);
+                    }
+                };
+                if report.skipped > 0 {
+                    remove_partial_copy(&to);
+                    anyhow::bail!(
+                        "nothing moved: {} link(s) can't be recreated on the other drive ({})",
+                        report.skipped,
+                        report.skipped_paths.join(", ")
+                    );
                 }
                 let src_meta = std::fs::symlink_metadata(&from)?;
                 if src_meta.is_dir() {
                     std::fs::remove_dir_all(&from).with_context(|| {
+                        format!("{}: copied but failed to remove", from.display())
+                    })?;
+                } else if is_directory_link(&src_meta) {
+                    std::fs::remove_dir(&from).with_context(|| {
                         format!("{}: copied but failed to remove", from.display())
                     })?;
                 } else {
@@ -4738,7 +5661,7 @@ pub(crate) async fn move_(
                 )));
             }
         }
-        Ok(MutateOutcome::Done(json!({ "path": to.to_string_lossy() })))
+        Ok(MutateOutcome::Done(report.response(&to)))
     };
     run_mutation(&state, work, &[&raw_from, &raw_to]).await
 }
@@ -4861,6 +5784,41 @@ impl TicketStore {
     pub(crate) fn expire(&mut self, ticket: &str) {
         if let Some(t) = self.tickets.get_mut(ticket) {
             t.expires = Instant::now() - Duration::from_secs(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod names_home_tests {
+    use super::*;
+
+    /// `fs/delete` knows the home under any spelling that reaches it, and
+    /// still lets a link to it go (deleting a link leaves the home alone).
+    #[test]
+    fn the_home_is_known_under_any_spelling_but_a_link_to_it_is_not() {
+        let dir = chimaera_core::test_support::temp_path("chimaera-names-home");
+        std::fs::create_dir_all(dir.join("Me")).unwrap();
+        std::fs::create_dir_all(dir.join("other")).unwrap();
+        let home = chimaera_core::paths::canonicalize(&dir.join("Me")).unwrap();
+        let meta = |p: &Path| std::fs::symlink_metadata(p).unwrap();
+        assert!(names_home(&home, &meta(&home), &home));
+        let other = dir.join("other");
+        assert!(!names_home(&other, &meta(&other), &home));
+        #[cfg(windows)]
+        {
+            for spelled in ["ME", "me", "Me.", "Me "] {
+                let target = dir.join(spelled);
+                assert!(names_home(&target, &meta(&target), &home), "{spelled}");
+            }
+            let link = dir.join("link");
+            junction::create(&home, &link).unwrap();
+            assert!(!names_home(&link, &meta(&link), &home));
+        }
+        #[cfg(unix)]
+        {
+            let link = dir.join("link");
+            std::os::unix::fs::symlink(&home, &link).unwrap();
+            assert!(!names_home(&link, &meta(&link), &home));
         }
     }
 }
@@ -5349,22 +6307,9 @@ pub(crate) fn open_asset(
     dir: &Path,
     relative: &Path,
 ) -> std::io::Result<(std::fs::File, std::fs::Metadata)> {
-    let root = std::fs::File::from(rustix::fs::open(
-        dir,
-        rustix::fs::OFlags::RDONLY
-            | rustix::fs::OFlags::DIRECTORY
-            | rustix::fs::OFlags::NOFOLLOW
-            | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
-    )?);
-    let file = crate::download::open_beneath(
-        &root,
-        relative,
-        rustix::fs::OFlags::RDONLY
-            | rustix::fs::OFlags::NOFOLLOW
-            | rustix::fs::OFlags::CLOEXEC
-            | rustix::fs::OFlags::NONBLOCK,
-    )?;
+    use crate::download::Beneath;
+    let root = crate::download::open_nofollow(dir, Beneath::Dir)?;
+    let file = crate::download::open_beneath(&root, relative, Beneath::Any)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(std::io::Error::new(

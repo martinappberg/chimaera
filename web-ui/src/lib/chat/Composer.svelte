@@ -1,7 +1,8 @@
 <script lang="ts">
   import { tick, untrack, type Snippet } from "svelte";
   import { paneTabHasKeyboardFocus } from "../shared/tabNavigation";
-  import { fsQuickOpen, parentName, type QuickOpenEntry } from "../previews/files";
+  import { fsQuickOpen, type QuickOpenEntry } from "../previews/files";
+  import { parentName } from "../shared/paths";
   import FileIcon from "../shared/FileIcon.svelte";
   import FolderIcon from "../shared/FolderIcon.svelte";
   import { composeAgentPathReference } from "../shared/reference";

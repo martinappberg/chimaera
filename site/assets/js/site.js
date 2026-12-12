@@ -205,9 +205,9 @@
         }
         if (note) {
           var wsz = sizeOf("-setup.exe");
-          // Honest label: the Windows engine runs in WSL2 and is beta.
+          // The Windows app is native.
           note.textContent =
-            "x64 · installer" + (wsz ? " · " + wsz : "") + " · beta (runs in WSL2)";
+            "x64 · installer" + (wsz ? " · " + wsz : "") + " · native";
         }
       } else if (isLinux && appimage) {
         setHref("dl-app", appimage);

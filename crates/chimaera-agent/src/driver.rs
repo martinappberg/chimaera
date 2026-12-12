@@ -250,8 +250,8 @@ pub struct DriverIo {
     pub native_ui_events: broadcast::Sender<Arc<NativeUiEvent>>,
     /// Ephemeral reads of driver-held state (a subagent's conversation).
     pub queries: mpsc::Receiver<DriverQuery>,
-    /// The child's pid once it is spawned (0 before): the id of the process
-    /// group a stop signals, so the host can see what a stop would end.
+    /// The child's pid once it is spawned (0 before): the root of the tree
+    /// a stop ends, so the host can see what a stop would end.
     pub pid: Arc<std::sync::atomic::AtomicU32>,
 }
 
@@ -408,6 +408,16 @@ pub trait Driver: Send {
         Vec::new()
     }
 
+    /// Windows: whether the agent's own Ctrl+Break handler stops it the way
+    /// SIGTERM does on Unix, so a stop chimaera initiates sends the break
+    /// before closing stdin (`ChildGuard::terminate`). Only an agent probed
+    /// to exit cleanly on it says yes: one with no handler is ended at once
+    /// by Windows' default (`STATUS_CONTROL_C_EXIT`), where a closed stdin
+    /// alone lets it exit on its own. Unix ignores it; SIGTERM always goes.
+    fn stops_on_ctrl_break(&self) -> bool {
+        false
+    }
+
     /// Prove the wire works, build the mapper, and return any post-`Init`
     /// steps. An `Err` reports a startup failure. The harness applies the
     /// handshake timeout around this, so it may block on stream reads without
@@ -419,6 +429,23 @@ pub trait Driver: Send {
         spec: &'a SpawnSpec,
         progress: &'a mpsc::Sender<AgentEvent>,
     ) -> impl Future<Output = std::result::Result<Handshake<Self::Mapper>, String>> + Send + 'a;
+}
+
+/// Why a startup ran out of time, in words that say how far it got: an agent
+/// that never wrote a line was still starting its own process (agy's first
+/// start was measured past a minute while the machine's CPUs were
+/// saturated), one that had answered was still opening the conversation.
+/// Starts with "no handshake within" (the daemon's tests match it).
+pub(crate) fn handshake_timeout_reason(within: Duration, frames: u64) -> String {
+    let progress = if frames == 0 {
+        "the agent had not answered yet, so it was still starting"
+    } else {
+        "the agent had answered but was still opening the conversation"
+    };
+    format!(
+        "no handshake within {within:?}: {progress}. A busy computer can slow an agent's \
+         start this much; retry the chat."
+    )
 }
 
 /// Phases are adapter-owned static labels, never raw hook output or paths.
@@ -602,7 +629,8 @@ pub async fn run_driver<D: Driver>(driver: D, spec: SpawnSpec, mut io: DriverIo)
             };
         }
     };
-    let (mut sink, mut stream, guard) = child.split();
+    let (mut sink, mut stream, mut guard) = child.split();
+    guard.stop_with_ctrl_break(driver.stops_on_ctrl_break());
 
     startup_progress(&io.events, "Waiting for agent initialization…").await;
 
@@ -611,7 +639,7 @@ pub async fn run_driver<D: Driver>(driver: D, spec: SpawnSpec, mut io: DriverIo)
     let handshake = tokio::select! {
         biased;
         _ = io.kill.changed() => {
-            guard.terminate();
+            guard.terminate().await;
             drop(sink);
             let status = guard.shutdown(KILL_GRACE).await;
             let _ = io.events.send(AgentEvent::Exited { status }).await;
@@ -644,7 +672,7 @@ pub async fn run_driver<D: Driver>(driver: D, spec: SpawnSpec, mut io: DriverIo)
             };
         }
         Err(_) => {
-            let reason = format!("no handshake within {:?}", spec.handshake_timeout);
+            let reason = handshake_timeout_reason(spec.handshake_timeout, stream.frames_read());
             let (status, tail) = guard.shutdown_with_stderr(Duration::ZERO).await;
             report_startup_failure(
                 &io,
@@ -812,14 +840,21 @@ pub async fn run_driver<D: Driver>(driver: D, spec: SpawnSpec, mut io: DriverIo)
     // a bare stdin close leaves it running (see `ChildGuard::terminate`). A
     // child that closed its own output is already on its way out and keeps
     // its own exit status for the at-birth classification below.
+    let stopping = tokio::time::Instant::now();
     if !matches!(exit, DriverExit::Clean(_)) {
-        guard.terminate();
+        guard.terminate().await;
     }
     // Close stdin (the polite shutdown both protocols honor) so a child blocked
     // on read wakes, then reap with a bounded wait. A normally-exiting child
     // returns its real status at once; a lingerer is SIGKILLed after the grace.
     drop(sink);
     let (status, stderr_tail) = guard.shutdown_with_stderr(KILL_GRACE).await;
+    tracing::debug!(
+        agent = driver.kind(),
+        ms = stopping.elapsed().as_millis() as u64,
+        ?status,
+        "agent process reaped"
+    );
     // Exit-at-birth reclassification: a bare "Clean" here would conflate
     // end-of-life with failure-at-birth and discard the stderr diagnostic
     // that HandshakeFailed preserves. A genuine 0 exit is respected.
@@ -855,7 +890,20 @@ pub async fn run_driver<D: Driver>(driver: D, spec: SpawnSpec, mut io: DriverIo)
 
 #[cfg(test)]
 mod tests {
-    use super::version_matches_pin;
+    use super::{handshake_timeout_reason, version_matches_pin};
+    use std::time::Duration;
+
+    #[test]
+    fn a_startup_timeout_says_how_far_the_agent_got() {
+        let silent = handshake_timeout_reason(Duration::from_secs(180), 0);
+        assert!(silent.starts_with("no handshake within 180s: "), "{silent}");
+        assert!(silent.contains("still starting"), "{silent}");
+        let answered = handshake_timeout_reason(Duration::from_secs(60), 2);
+        assert!(
+            answered.contains("still opening the conversation"),
+            "{answered}"
+        );
+    }
 
     #[test]
     fn version_pin_matches_whole_tokens_only() {

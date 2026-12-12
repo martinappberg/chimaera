@@ -7,6 +7,10 @@ and thinking, tool cards, permission and question prompts, inline artifacts, mod
 controls, and lossless reconnect. Claude/Codex can toggle the same session identity between chat
 and the TUI (see [view switch, rewind, and branch](#view-switch-rewind-and-branch)).
 
+A new chat and an agent terminal share the same [managed agent update](agents.md#managed-runtimes--install--update--theming-shims)
+check. Downloads run in the background. An update leaves the current process running and
+takes effect on the next launch.
+
 **Where it lives (shared):** UI `web-ui/src/lib/chat/` (`ChatView.svelte`, `Composer.svelte`,
 `ChatHeader.svelte`, `Markdown.svelte`, `ToolGroup`/`ToolCallCard`, `PermissionCard`,
 `QuestionCard`, `RewindDialog`, `ForkDialog`, `McpPanel`, `UsagePanel`, `store.svelte.ts`, `chatWs.ts`,
@@ -67,6 +71,11 @@ Implementation: `claude.rs`, `journal.rs`, `chat.rs::resolve_start_settings`, an
 `web-ui/src/lib/shared/toolbarPopover.ts`.
 
 ## Agents and available controls
+
+A chat between turns can still have a watcher, scheduled work or a pending question.
+[Remote updates](remote-connect.md) use the chat sleep checks before restarting its daemon.
+When an unfinished command needs a Unix process check, a missing agent or an incomplete
+process list keeps the chat awake.
 
 Claude Code, Codex, Antigravity (Gemini models), Grok Build and Cursor CLI share the transcript,
 composer, permissions, queue and replay core. Session `capabilities` and `catalog` events
@@ -206,7 +215,7 @@ providers' native boundaries are verified. See [integration design](../agent-gui
   ordinary text.
   Codex's cwd-scoped `skills/list` inventory becomes bounded `/skill-name` rows, listed again
   when Codex announces `skills/changed` (its plugin skills finish loading after start), so a
-  slow start no longer leaves them out (PROTOCOL.md Pass 76). Sending prose
+  slow start no longer leaves them out (PROTOCOL.md Pass 85). Sending prose
   containing an exact skill token preserves the visible text and adds Codex's native
   `{type:"skill", name, path}` input block; Claude continues to execute its advertised commands as
   text. Skill invocations are de-duplicated and capped at eight per send.
@@ -290,7 +299,10 @@ providers' native boundaries are verified. See [integration design](../agent-gui
 ## Header controls
 
 - **Model / effort / mode / thinking / ultracode pickers.** Model, permission mode, and
-  effort are direct header selectors (also `/model`, `/effort`, `/mode`). Thinking and
+  effort are direct header selectors (also `/model`, `/effort`, `/mode`). On a Windows daemon the
+  mode menu tags each mode whose commands run without a sandbox ("no sandbox") and adds a line
+  under the modes, with Codex's Set up where its sandbox isn't set up; a Codex chat also shows a
+  one-line notice above the composer then ([agents](agents.md#command-sandboxes-on-windows)). Thinking and
   ultracode live in **Chat options** (the ellipsis), with **Sign in to {agent}…**. The header is one 30px row at wide
   widths, or two fixed rows below 480px: session/status above, selectors below. Long labels
   truncate with their full value in the tooltip and accessible name. Usage-limit warnings
@@ -306,18 +318,26 @@ providers' native boundaries are verified. See [integration design](../agent-gui
   Below 480px each pill is its mark alone (the dot, and a browser pane's globe) and the count
   loses its word (`ChatHeader.svelte`'s `context` snippet, filled by
   `layout/Pane.svelte`). Pickers open at the
-  current choice; the effort selector keeps its connected faster-to-smarter scale. Arrow keys
+  current choice. The effort selector sizes each step to its label and stacks the choices
+  in windows up to 420 pixels wide. Arrow keys
   and Home/End move focus, Enter selects, and Escape returns
   focus to the trigger. The agent's *live* catalog (claude `initialize.models` / codex
   `model/list`) beats the daemon's curated list — and once any chat of that agent has handshaked,
-  `GET /api/v1/agents` serves that live catalog for launch-time choices too (fallback: `fable`,
-  `opus`, `sonnet`, `haiku`; `gpt-6.2-sol`, `gpt-6.1-sol`, `gpt-5.6-sol`). Claude's bracketed ids (`opus[1m]`,
+  `GET /api/v1/agents` serves that live catalog for launch-time choices too.
+  Before then, the [launcher](agents.md) offers Claude family aliases and a short
+  Codex list based on the host's CLI version. Claude's bracketed ids (`opus[1m]`,
   `claude-fable-5-1[1m]`) are accepted everywhere a model id is. The permission-mode chip is
-  seeded at the handshake from `initialize.current_permission_mode` (2.1.259). Effort is per-model (codex falls back to the
-  `minimal…xhigh` ladder; **`xhigh` is never relabeled** — canonical vocabulary is sacred).
+  seeded at the handshake from `initialize.current_permission_mode` (2.1.259). Effort choices
+  come from each model's catalog entry. The picker keeps native names such as `xhigh`
+  and shows `persistent` only when the model advertises it.
   Codex exposes Read only / Auto / Auto review / Full access / Plan; every switch sends a complete
   settings tuple so a prior reviewer, sandbox, approval policy, or collaboration mode cannot stay
-  invisibly active. Every chat agent offers a consistent **Full access** no-prompt mode (#527):
+  invisibly active. Antigravity's own modes are the ones agy lists. On `agy acp` that includes Auto
+  only where agy's terminal sandbox runs (Linux, macOS, and Windows 11 24H2/25H2 with the
+  August 2026 update or later, see [Windows sandboxes](agents.md#command-sandboxes-on-windows)). On Windows
+  Server or an older Windows, agy offers Default, Accept edits and Plan; both Default and Accept
+  edits ask before each shell command (PROTOCOL.md Pass 78). Every chat agent offers a consistent
+  **Full access** no-prompt mode (#527):
   Claude unlocks `bypassPermissions` via `--allow-dangerously-skip-permissions` and switches on the
   wire with no relaunch; Antigravity (`agy acp`, shown beside `Auto`) relaunches in place with
   `--dangerously-skip-permissions` and resumes the same conversation (between turns if mid-turn);
@@ -333,6 +353,13 @@ providers' native boundaries are verified. See [integration design](../agent-gui
   the account and is not offered.
   New and resumed Codex chats default to **Auto review** at thread open — workspace writes remain
   sandboxed and escalation remains on-request, while `auto_review` assesses approval requests.
+  **On Windows the sandbox needs a one-time setup**, which Settings → Agents runs (readiness
+  on the Codex row, a consented administrator setup; see
+  [Windows sandboxes](agents.md#command-sandboxes-on-windows)). Codex 0.174.0's app-server answers
+  `windowsSandbox/readiness` with `notConfigured` until `windowsSandbox/setupStart` has run. Without
+  it, in an Auto review chat every shell command, a read included, goes to the reviewer first
+  ("approved · risk low") and then runs as the user, unsandboxed. So until the setup has run,
+  Auto review on Windows means "each command reviewed", not "writes confined to the workspace".
   The header reflects that state from the first `Init`; `/mode auto-review` switches it explicitly,
   and the common `/model auto-review` slip is recovered as a mode switch with a corrective notice.
   The model chosen when a Codex chat is created rides `thread/start` (and resume), rather than
@@ -506,7 +533,9 @@ unused week reads 0%); an
   absolute path it names; the daemon resolves an absolute path inside the workspace or outside
   it. The parser is the terminal's (`shared/fileRef.ts`: `:12`, `:12:3`, `#L12-L20`,
   `@mentions` and claude's quoted `@"raw data/qc report.tsv"` — one link, spaces and all —
-  `a/`/`b/` diff sides, `…/` tails, `file://`, wrappers and punctuation, Unicode), and
+  `a/`/`b/` diff sides, `…/` tails, `file://`, wrappers and punctuation, Unicode; a native
+  Windows path an agent writes, `C:\repo\x.rs:12` or `src\x.rs`, reads as its wire form
+  `C:/repo/x.rs`, while `\n` or a doubled `\\` stays text: `nativeWindowsPath`), and
   the candidates resolve against the session's live cwd, its spawn cwd and the workspace root,
   then the workspace index (unique basename or path suffix). Click opens the file at the line, or
   at a locator's spot (`paper.pdf#page=3&xywh=…`, `de.tsv#row=5-9`, `demo.mp4#t=30`);
@@ -627,7 +656,8 @@ unused week reads 0%); an
   at every visual wrap point. Blockquotes render as a quiet accent-washed quote card, distinct
   from code chrome.
 - **Run a shell block.** A settled fence a shell reads (```` ```bash ````, `sh`, `zsh`, `console`,
-  `shell-session`, `sbatch`, …) also carries a ▶ **run in terminal** button beside Copy. A click
+  `shell-session`, `sbatch`, …; on a Windows host also `powershell`, `pwsh`, `ps1`, `cmd`, `bat`)
+  also carries a ▶ **run in terminal** button beside Copy. A click
   types the block into the chat's terminal and presses Enter (details on the
   [terminals](terminals.md#commands-typed-in-from-a-chat) page). A transcript-style block (lines
   starting `$ `, and always a `console`-family fence) runs only those lines, prompt removed, with
@@ -636,7 +666,15 @@ unused week reads 0%); an
   dropped, tabs become spaces, and a block with bidi controls gets no button (what it shows is not
   what it would run). The payload is the block as rendered, read at click time, like Copy; only a
   button the app made runs anything, never one an agent's raw HTML forged. Nothing runs without the
-  click, and a block still streaming has no button (`chat/runCommand.ts`; App's `runOnce`).
+  click, and a block still streaming has no button. The buttons follow the terminal a Run is
+  expected to type into: when it changes (the chat's terminal ends, another shell starts), a
+  `powershell` or `cmd` block gains or loses its button at once. That is a guess, so the
+  click checks again against the terminal that actually receives the text, just before typing
+  (`chat/runFit.ts`): a PowerShell block runs only in PowerShell and a cmd block only in cmd.exe
+  (an unknown shell is refused); every other shell block (`bash`, `zsh`, `sh`, `console`, `sbatch`)
+  runs anywhere, since agents on Windows write simple commands as `bash` blocks.
+  A refused run types nothing and says so once, e.g. "This is a PowerShell command and the
+  terminal runs Git Bash. Nothing was run." (`chat/runCommand.ts` `deliverRun`; App's `runOnce`).
 - **Quote part of a reply back to the agent.** Select any text in the transcript — a sentence of a
   reply, a few table rows, a line of tool output — and only a small round comment icon ("Reply to
   this") appears just under the selection's end, where the eye is
@@ -933,7 +971,7 @@ unused week reads 0%); an
   session grant (`_meta.persist` lists "session") gets the same "Allow for this session" for that
   one tool (another tool of the same server still asks), kept for the chat's session like a
   command allowed for the session, also across a sleep and wake; Codex's "always" (it writes `config.toml`) is
-  never offered (PROTOCOL.md Pass 76). The card captures focus on arrival —
+  never offered (PROTOCOL.md Pass 85). The card captures focus on arrival —
   unless you are typing (a draft in the composer, a terminal or editor in another pane), so a
   keystroke meant for those never answers a prompt (`promptFocus.ts`; question cards too);
   Enter = allow once, Esc = deny (or closes the feedback row first when it's open), and the two
@@ -1384,8 +1422,10 @@ unused week reads 0%); an
   Grok shows a notice. If an ACP runtime reports it cannot accept the MCP registration,
   Chimaera can retry the session request once with its own server omitted. See
   [the MCP server](linked-terminals.md#the-mcp-server).
-- **Startup watchdog** (`driver.rs`, `chat.rs`): all providers have 60 seconds for login-shell
-  setup, workspace startup hooks, MCP discovery and protocol initialization. Once initialized,
+- **Startup watchdog** (`driver.rs`, `chat.rs`): providers have 60 seconds (Antigravity 180:
+  agy 1.5.25 stalls for minutes when the host's CPUs are saturated, PROTOCOL Pass 76) for login-shell
+  setup, workspace startup hooks, MCP discovery and protocol initialization; a timeout says whether
+  the agent had answered at all or was still opening the conversation. Once initialized,
   leaving a chat idle does not expire it. Failed launches stay visible with their diagnostic and
   recovery recipe, even before the first prompt. Missing Linux library versions get a plain-language
   explanation alongside expandable startup details; reinstalling the same incompatible package
@@ -1527,6 +1567,14 @@ other process that must outlive the agent's command, and a scheduler job for
 cluster work. The tray continues to reflect Claude's actual task lifecycle;
 closing a view keeps the agent running, while stopping/restarting the agent ends
 its process-owned background work.
+
+Stopping an agent (closing a chat, a view switch, a rewind, the daemon's exit)
+asks it to stop first. On Unix that is SIGTERM. On Windows, Claude gets
+Ctrl+Break in its own hidden console (`Driver::stops_on_ctrl_break`), which it
+handles the same way: it ends its background shells and exits 0, in 0.4–0.7 s
+live (Pass 80), without waiting out the 3 s grace for the Job Object to end it.
+Codex and the ACP agents get no break, since a break kills Codex outright; they
+exit on the stdin close within tens of milliseconds.
 
 ## Intent — human-authored ground truth
 

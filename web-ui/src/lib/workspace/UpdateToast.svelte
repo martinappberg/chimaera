@@ -18,6 +18,7 @@
   to have this toast.
 -->
 <script lang="ts">
+  import ConfirmDialog from "../shared/ConfirmDialog.svelte";
   import type { UpdateNotice } from "./update.svelte";
   import {
     checkForUpdates,
@@ -70,7 +71,7 @@
       case "daemon-local":
         return "daemon is older than this app";
       case "daemon-remote":
-        return `daemon on ${notice.alias} is outdated`;
+        return `Update Chimaera on ${notice.alias}?`;
       case "daemon-job":
         return `daemon in job ${notice.job.jobId} is outdated`;
       case "checking":
@@ -87,11 +88,11 @@
   const body = $derived.by(() => {
     switch (notice.kind) {
       case "app":
-        return "One click updates the app and daemon. Windows, tabs and sessions come back where they were; running terminal programs restart.";
+        return "Windows and supported chats reopen. Local shells restart and interactive Slurm allocations can end. Connected hosts update automatically when idle.";
       case "daemon-local":
         return "Restart the daemon into this app's build. Layouts and sessions come back; running terminal programs restart.";
       case "daemon-remote":
-        return "Reconnect and update it. Layouts and sessions there come back; running terminal programs restart.";
+        return "Chimaera will update automatically when this host is idle. Restarting now can stop commands and background tasks. Supported chats reopen and shells start fresh.";
       case "daemon-job":
         if (queued) return "The new job is queued. This window moves to it when it starts.";
         if (restarted) return "Updated. This window reloads into it.";
@@ -120,8 +121,6 @@
         return isRemoteHost() ? null : "update now";
       case "daemon-local":
         return "update daemon";
-      case "daemon-remote":
-        return `update ${notice.alias}`;
       case "daemon-job":
         if (queued || restarted) return null;
         return newJob ? "continue in a new job" : "update in this job";
@@ -150,7 +149,9 @@
           await updateLocalDaemon();
           break;
         case "daemon-remote":
-          await connectHost(notice.alias, true);
+          if ((await connectHost(notice.alias, true)).outdated) {
+            error = "The previous build is still running. You can keep working and try again later.";
+          }
           break;
         case "daemon-job":
           queued = await updateInJob(notice.alias, updateState.scope, notice.job);
@@ -178,6 +179,21 @@
   const releaseUrl = $derived(notice.kind === "release" ? notice.url : null);
 </script>
 
+{#if notice.kind === "daemon-remote"}
+  <ConfirmDialog
+    {title}
+    {body}
+    {busy}
+    {error}
+    cancelLabel="Keep working"
+    confirmLabel={busy ? "Restarting…" : "Restart and update"}
+    onCancel={() => {
+      updateState.remoteDeferred = true;
+      dismissAnswer();
+    }}
+    onConfirm={() => void run()}
+  />
+{:else}
 <div
   class="update-toast"
   data-kind={notice.kind}
@@ -231,6 +247,7 @@
     {/if}
   </div>
 </div>
+{/if}
 
 <style>
   .update-toast {

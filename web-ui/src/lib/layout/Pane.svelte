@@ -493,7 +493,8 @@
             ctrl.revealWorktreeSession(forked.id, forked.workspace_id)}
           onOpenSubagent={(agentId: string, title: string, newSplit: boolean) =>
             ctrl.openSubagentFrom(node.id, s.id, agentId, title, newSplit)}
-          onRunCommand={(command: string) => ctrl.runCommandFrom(node.id, s.id, command)}
+          onRunCommand={(command: string, lang: string) => ctrl.runCommandFrom(node.id, s.id, command, lang)}
+          runShell={() => ctrl.runShellFor(s.id)}
           onStartThread={(first: Parameters<LayoutCtrl["startThreadFrom"]>[1]) => ctrl.startThreadFrom(s.id, first)}
           onOpenThread={(origin: string) => ctrl.openByOrigin(origin)}
           headerContext={active && (linkChips.length > 0 || changed > 0) ? chatContext : undefined}
@@ -595,7 +596,8 @@
           visible={active}
           onOpenFile={(p: string) => ctrl.openFileFrom(node.id, p, false)}
           onOpenPath={(p: string, k: "file" | "dir") => ctrl.openPathFrom(node.id, p, k, false)}
-          onRunCommand={(command: string) => ctrl.runCommandFrom(node.id, parent.id, command)}
+          onRunCommand={(command: string, lang: string) => ctrl.runCommandFrom(node.id, parent.id, command, lang)}
+          runShell={() => ctrl.runShellFor(parent.id)}
         />
       {:else if viewErrors.chat}
         {@render loadFailure("chat", "chat view")}
@@ -727,7 +729,7 @@
      the pane clips its descendants (overflow: clip), so a ring inside it
      would have to overlap the outermost content pixels. Layout-transparent —
      it takes over the pane's flex-child contract and the pane fills it. -->
-<div class="pane-shell">
+<div class="pane-shell" class:title-row={ctrl.titleBarRole(node.id) !== null}>
 <section
   class="pane"
   data-pane-id={node.id}
@@ -993,6 +995,21 @@
     overflow: clip;
     transition: border-color 0.12s ease;
     outline: none;
+  }
+
+  /* A pane in the Windows title bar row (windowChrome.ts) reaches the
+     window's top edge: its tab bar is part of the row, so the card has no
+     top border or top corners there. */
+  .pane-shell.title-row .pane {
+    border-top: none;
+    border-top-left-radius: 0;
+    border-top-right-radius: 0;
+  }
+  .pane-shell.title-row .exec-ring {
+    top: 0;
+    border-top: none;
+    border-top-left-radius: 0;
+    border-top-right-radius: 0;
   }
 
   /* The focused pane is unmistakable: hairline accent instead of the edge.

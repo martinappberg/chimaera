@@ -5,6 +5,7 @@
  * skillsModel.test.ts.
  */
 import { agentName, type AgentId, type Skill, type SkillSource, type SkillsReport } from "./store";
+import { joinPath } from "../shared/paths";
 
 export type SkillGroupKey = "project" | "plugin" | "user" | "account" | `builtin-${string}`;
 
@@ -177,7 +178,7 @@ export function skillFiles(skill: Skill): { file: string; agents: AgentId[] }[] 
   const out: { file: string; agents: AgentId[] }[] = [];
   for (const [agent, p] of Object.entries(skill.paths)) {
     if (!p) continue;
-    const file = p.endsWith("SKILL.md") ? p : `${p.replace(/\/$/, "")}/SKILL.md`;
+    const file = p.endsWith("SKILL.md") ? p : joinPath(p, "SKILL.md");
     const seen = out.find((f) => f.file === file);
     if (seen === undefined) out.push({ file, agents: [agent] });
     else seen.agents.push(agent);

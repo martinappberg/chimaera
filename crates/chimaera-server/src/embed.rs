@@ -159,11 +159,21 @@ fn target_path(raw: &str) -> Option<String> {
         .strip_prefix('<')
         .and_then(|inner| inner.strip_suffix('>'))
         .unwrap_or(t);
+    // Windows' verbatim and NT spellings (`\\?\UNC\srv\…`, `\??\UNC\…`, and
+    // `\?\UNC\…`, which markdown's own escapes make of the first; the UI
+    // sends them `%5C`-escaped) name nothing a document embeds, and the `?`
+    // cut below would leave `\\` or `\`: this drive's root.
+    if cfg!(windows) {
+        let head = percent_decode(t);
+        if head.starts_with(['\\', '/']) && head.trim_start_matches(['\\', '/']).starts_with('?') {
+            return None;
+        }
+    }
     let t = t.split_once('#').map_or(t, |(path, _)| path);
     let t = t.split_once('?').map_or(t, |(path, _)| path);
-    let t = if let Some(rest) = strip_file_scheme(t) {
+    let t = if let Some(rest) = file_url_local(t) {
         rest
-    } else if has_scheme(t) || t.starts_with("//") {
+    } else if (has_scheme(t) && !(cfg!(windows) && is_drive_path(t))) || t.starts_with("//") {
         return None;
     } else {
         t
@@ -187,6 +197,22 @@ pub(crate) fn strip_file_scheme(t: &str) -> Option<&str> {
             .strip_prefix("localhost")
             .filter(|p| p.starts_with('/')),
     }
+}
+
+/// The local path a `file:` URL names, still percent-encoded: `/abs`, and on
+/// Windows `file:///C:/x` → `C:/x`. `None` for anything else.
+pub(crate) fn file_url_local(t: &str) -> Option<&str> {
+    let rest = strip_file_scheme(t)?;
+    Some(match rest.strip_prefix('/') {
+        Some(drive) if cfg!(windows) && is_drive_path(drive) => drive,
+        _ => rest,
+    })
+}
+
+/// `C:/x` or `C:\x`: on Windows a path, not a one-letter URL scheme.
+fn is_drive_path(t: &str) -> bool {
+    let b = t.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\')
 }
 
 /// A URL scheme (`https:`, `data:`, `mailto:`) leads the target.
@@ -225,21 +251,68 @@ pub(crate) fn percent_decode(s: &str) -> String {
 /// Canonicalize the first place `target` names: as-is when absolute (or
 /// `~`), else joined onto each base in order; a root-relative `/x` that
 /// misses is tried under the workspace root.
+///
+/// Every lookup passes [`chimaera_core::paths::may_touch`] first: a document or
+/// an agent reply names the target, and the renderers ask as soon as it is
+/// shown, so on Windows a share on a server neither the bases nor the
+/// workspace stand on (`\\srv\s\x`, `file:////srv/s/x`, `\\srv@80\…`) is
+/// `missing` without being looked at: a look would sign in to that server.
 fn resolve(target: &str, bases: &[PathBuf], root: Option<&Path>) -> Option<PathBuf> {
+    let mut near = bases.to_vec();
+    near.extend(root.map(Path::to_path_buf));
+    let look = |path: PathBuf| -> Option<PathBuf> {
+        if !chimaera_core::paths::may_touch(&path, &near) {
+            return None;
+        }
+        lookup(&path)
+    };
     let expanded = crate::fs::expand_tilde(target).ok()?;
+    // Windows: `/x` has no drive, so it is not absolute; a document means it
+    // root-relative all the same. Tried under the root, else on each base's
+    // drive as before.
+    #[cfg(windows)]
+    if !expanded.is_absolute() && target.starts_with('/') {
+        let under_root = target.trim_start_matches('/');
+        if let Some(hit) = root
+            .filter(|_| !under_root.is_empty())
+            .and_then(|root| look(root.join(under_root)))
+        {
+            return Some(hit);
+        }
+    }
     if expanded.is_absolute() {
-        if let Ok(hit) = std::fs::canonicalize(&expanded) {
+        if let Some(hit) = look(expanded) {
             return Some(hit);
         }
         let under_root = target.strip_prefix('/')?.trim_start_matches('/');
         if under_root.is_empty() {
             return None;
         }
-        return std::fs::canonicalize(root?.join(under_root)).ok();
+        return look(root?.join(under_root));
     }
-    bases
-        .iter()
-        .find_map(|base| std::fs::canonicalize(base.join(&expanded)).ok())
+    bases.iter().find_map(|base| look(base.join(&expanded)))
+}
+
+/// The one filesystem lookup [`resolve`] makes.
+fn lookup(path: &Path) -> Option<PathBuf> {
+    #[cfg(test)]
+    if DRY_LOOKUPS.with_borrow_mut(|dry| {
+        dry.as_mut()
+            .map(|seen| seen.push(path.to_path_buf()))
+            .is_some()
+    }) {
+        return None;
+    }
+    chimaera_core::paths::canonicalize(path).ok()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// While `Some`, [`lookup`] records each path and touches nothing: a test
+    /// sees what would have been looked up, a share included, without
+    /// dialing it.
+    static DRY_LOOKUPS: std::cell::RefCell<Option<Vec<PathBuf>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// The answer for one resolved path; `None` for anything that is neither a
@@ -254,7 +327,7 @@ fn describe(state: &AppState, path: &Path) -> Option<serde_json::Value> {
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
     if meta.is_dir() {
         return Some(json!({
-            "path": path.to_string_lossy(),
+            "path": chimaera_core::paths::wire_path(path),
             "kind": "dir",
             "size": 0,
             "version": version,
@@ -271,7 +344,7 @@ fn describe(state: &AppState, path: &Path) -> Option<serde_json::Value> {
         .unwrap_or_default();
     let mime = mime_guess::from_path(path).first_or_octet_stream();
     let mut info = json!({
-        "path": path.to_string_lossy(),
+        "path": chimaera_core::paths::wire_path(path),
         "kind": "file",
         "size": meta.len(),
         "version": version,
@@ -628,6 +701,175 @@ mod tests {
         b.extend_from_slice(&h.to_be_bytes());
         b.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
         b
+    }
+
+    /// A drive path names a file on Windows; elsewhere `C:` reads as a URL
+    /// scheme, as it always has.
+    #[test]
+    fn drive_paths_are_paths_on_windows() {
+        let windows = cfg!(windows);
+        assert_eq!(
+            target_path("C:/data/plot%20a.png"),
+            windows.then(|| "C:/data/plot a.png".to_string())
+        );
+        assert_eq!(
+            target_path("file:///C:/data/plot.png").as_deref(),
+            Some(if windows {
+                "C:/data/plot.png"
+            } else {
+                "/C:/data/plot.png"
+            })
+        );
+        assert_eq!(target_path("https://example.com/x.png"), None);
+    }
+
+    /// The paths resolving `target` would look up, in wire form, with the
+    /// filesystem replaced by a recorder (nothing is touched, no share is
+    /// dialed). The answer is always a miss, since nothing is there.
+    fn attempted(target: &str, bases: &[&str], root: Option<&str>) -> Vec<String> {
+        DRY_LOOKUPS.with_borrow_mut(|dry| *dry = Some(Vec::new()));
+        let bases: Vec<PathBuf> = bases.iter().map(PathBuf::from).collect();
+        let hit = target_path(target).and_then(|path| resolve(&path, &bases, root.map(Path::new)));
+        let seen = DRY_LOOKUPS
+            .with_borrow_mut(Option::take)
+            .unwrap_or_default();
+        assert_eq!(hit, None, "{target}");
+        seen.iter()
+            .map(|p| chimaera_core::paths::wire_path(p))
+            .collect()
+    }
+
+    /// Every spelling of another machine's share a document or an agent can
+    /// write. On Windows a lookup of one signs in to that server (SMB/NTLM,
+    /// or WebDAV for `host@80`), and the renderers resolve as soon as the
+    /// text is shown.
+    #[cfg(windows)]
+    const NETWORK_SPELLINGS: &[&str] = &[
+        r"\\evil.example\s\a.png",
+        "%5C%5Cevil.example%5Cs%5Ca.png",
+        "%5c%5cevil.example%5cs%5ca.png",
+        "file:////evil.example/s/a.png",
+        "file:///%5C%5Cevil.example%5Cs%5Ca.png",
+        "file://localhost//evil.example/s/a.png",
+        "/%2Fevil.example/s/a.png",
+        "%2F%2Fevil.example/s/a.png",
+        r"<\\evil.example\s\a.png>",
+        r"\\evil.example@80\s\a.png",
+        r"\\evil.example@SSL@443\DavWWWRoot\a.png",
+        r"\\?\UNC\evil.example\s\a.png",
+        r"\?\UNC\evil.example\s\a.png",
+        "//?/UNC/evil.example/s/a.png",
+        r"\??\UNC\evil.example\s\a.png",
+        r"\\.\UNC\evil.example\s\a.png",
+        r"/\evil.example\s\a.png",
+    ];
+
+    #[cfg(windows)]
+    #[test]
+    fn no_spelling_of_another_machines_share_is_looked_up() {
+        // Verbatim and NT spellings name nothing (cut at `?`, they would be
+        // the drive's root).
+        for target in [
+            r"\\?\UNC\evil.example\s\a.png",
+            r"\?\UNC\evil.example\s\a.png",
+            "%5C?%5CUNC%5Cevil.example%5Cs%5Ca.png",
+            "%5C%5C?%5CUNC%5Cevil.example%5Cs%5Ca.png",
+            r"\??\UNC\evil.example\s\a.png",
+            "//?/C:/a.png",
+        ] {
+            assert_eq!(target_path(target), None, "{target}");
+        }
+        for target in NETWORK_SPELLINGS {
+            // Only local lookups remain: the root-relative reading under the
+            // workspace root, or a base join.
+            let seen = attempted(target, &["C:/w/docs"], Some("C:/w"));
+            assert!(
+                seen.iter().all(|p| p.starts_with("C:/")),
+                "{target} reached {seen:?}"
+            );
+        }
+        // Nor when the request's own folders are on a different server, or
+        // on the same server spelled as WebDAV.
+        for target in [r"\\evil.example\s\a.png", "file:////evil.example/s/a.png"] {
+            assert_eq!(
+                attempted(target, &["//fs.example/proj"], None),
+                [] as [String; 0]
+            );
+        }
+        assert_eq!(
+            attempted(r"\\fs.example@80\proj\a.png", &["//fs.example/proj"], None),
+            [] as [String; 0]
+        );
+    }
+
+    /// A workspace that really lives on a share keeps its embeds: the share
+    /// the document's folder, a base or the workspace root stands on may be
+    /// looked up, under any spelling, and so may this machine's own.
+    #[cfg(windows)]
+    #[test]
+    fn a_workspace_on_a_share_still_resolves_its_own_files() {
+        let on_share = "//fs.example/proj/figs/a.png";
+        for (target, bases, root) in [
+            ("figs/a.png", vec!["//fs.example/proj"], None),
+            (
+                "/%2Ffs.example/proj/figs/a.png",
+                vec!["C:/w"],
+                Some("//fs.example/proj"),
+            ),
+            (
+                r"\\FS.example\proj\figs\a.png",
+                vec!["//fs.example/proj/docs"],
+                None,
+            ),
+            (
+                "file:////fs.example/proj/figs/a.png",
+                vec!["//fs.example/other"],
+                None,
+            ),
+            ("/figs/a.png", vec!["C:/w"], Some("//fs.example/proj")),
+        ] {
+            assert!(
+                attempted(target, &bases, root)
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(on_share)),
+                "{target} with {bases:?} / {root:?}"
+            );
+        }
+        assert_eq!(
+            attempted(r"\\localhost\C$\x\a.png", &["C:/w"], None),
+            ["//localhost/C$/x/a.png"]
+        );
+        // WSL's server only from a base on it (a lookup can boot a distro).
+        assert_eq!(
+            attempted(r"\\wsl.localhost\Ubuntu\home\a.png", &["C:/w"], None),
+            [] as [String; 0]
+        );
+        assert!(attempted(
+            r"\\wsl.localhost\Ubuntu\home\a.png",
+            &["//wsl.localhost/Ubuntu/w"],
+            None
+        )
+        .iter()
+        .any(|p| p == "//wsl.localhost/Ubuntu/home/a.png"));
+    }
+
+    /// Off Windows nothing changes: a backslash is a file-name byte, and
+    /// `//host/x` is a local absolute path (an NFS automount, say).
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_lookups_are_unchanged() {
+        assert_eq!(
+            attempted(r"\\evil.example\s\a.png", &["/w"], None),
+            [r"/w/\\evil.example\s\a.png"]
+        );
+        assert_eq!(
+            attempted("file:////evil.example/s/a.png", &["/w"], Some("/r")),
+            ["//evil.example/s/a.png", "/r/evil.example/s/a.png"]
+        );
+        assert_eq!(
+            attempted("/%2Fevil.example/s/a.png", &["/w"], None),
+            ["//evil.example/s/a.png"]
+        );
     }
 
     #[test]

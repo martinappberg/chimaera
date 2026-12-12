@@ -17,14 +17,27 @@
  */
 
 import { copyPayload } from "../shared/copyDecor";
+import type { ShellFlavor } from "../shared/shell";
+import { runFit } from "./runFit";
 
 /** The context key under which a chat hands its Markdown the run action. */
 export const runCommandKey = Symbol("chimaera.runCommand");
 
-export type RunCommand = (command: string) => void;
+/** Run `command`, a block whose fence language is `lang`: the language
+ *  travels with it so the destination terminal's shell is checked against
+ *  it before anything is typed (`runFit.ts`). */
+export type RunCommand = (command: string, lang: string) => void;
 
-/** Fence names a shell reads: the block is commands, not a script to save. */
-const SHELL_FENCES = new Set(["bash", "sh", "shell", "zsh", "ksh", "fish", "sbatch", "slurm"]);
+/** The shell a chat's Run types into, as the daemon names it on the
+ *  terminal's row (`shared/shell.ts`); null when not known. */
+export type RunShell = ShellFlavor | null;
+
+/** What a chat hands its Markdown under `runCommandKey`: the action, and
+ *  which shell it is expected to type into (read when a block settles). */
+export interface RunTarget {
+  run: RunCommand;
+  shell: () => RunShell;
+}
 
 /** Fence names for a terminal transcript: only the `$ ` lines are commands,
  *  so a block of these with no prompt is output and runs nothing. */
@@ -37,9 +50,50 @@ export function fenceLanguage(pre: Element): string {
   return "";
 }
 
-export function isShellFence(lang: string): boolean {
-  const l = lang.toLowerCase();
-  return SHELL_FENCES.has(l) || TRANSCRIPT_FENCES.has(l);
+/** Whether a `lang` block gets a Run button where Run is expected to type
+ *  into `shell`: the same rule the destination is checked by (`runFit`). */
+export function isShellFence(lang: string, shell: RunShell = null): boolean {
+  return runFit(lang, shell).ok;
+}
+
+/**
+ * Type a queued run into the terminal that receives it, or refuse it. `shell`
+ * is that terminal's flavor, read immediately before typing; an incompatible
+ * pair sends nothing at all and `refuse` gets one plain message. A reused
+ * prompt's line is cleared first (`lineClear`). True when text was sent.
+ */
+export function deliverRun(run: {
+  lang: string;
+  input: string;
+  shell: RunShell;
+  windows: boolean;
+  reuse: boolean;
+  send: (text: string) => void;
+  refuse: (message: string) => void;
+}): boolean {
+  if (run.input === "") return false;
+  const fit = runFit(run.lang, run.shell, run.windows);
+  if (!fit.ok) {
+    run.refuse(fit.message);
+    return false;
+  }
+  run.send(run.reuse ? `${lineClear(run.shell)}${run.input}` : run.input);
+  return true;
+}
+
+/**
+ * What empties a reused prompt's line before a run, so the command never
+ * runs glued to something half-typed. POSIX shells take Ctrl-U (bash, Git
+ * Bash's included, zsh and fish, emacs and vi insert modes alike), and so do
+ * the other readline-style editors an unknown shell is likely to have.
+ * PSReadLine's default Windows edit mode binds no Ctrl-U (it inserts it, and
+ * `abc` + a run ran as `abcecho …`), so PowerShell gets End then Ctrl+Home:
+ * to the end of the line, then delete back to its start (PSReadLine's
+ * BackwardDeleteLine; cmd.exe reads Ctrl+Home the same way). Readline binds
+ * no Ctrl+Home, so bash would type its tail (`;5H`) instead.
+ */
+export function lineClear(shell: RunShell): string {
+  return shell === "powershell" || shell === "cmd" ? "\x1b[F\x1b[1;5H" : "\x15";
 }
 
 const PROMPT = /^\s*\$ /;
@@ -110,15 +164,23 @@ export function isRunButton(el: Element): boolean {
 }
 
 /** Add a Run button to every shell fence under `root` that lacks one and
- *  has something to run. APPEND-only inside the pre, like the copy button
- *  (`copyDecor.ts`). */
-export function decorateRunTargets(root: HTMLElement): void {
+ *  has something to run in `shell`, and take back a button of ours from a
+ *  fence that shell does not read (the chat's terminal changed since: a
+ *  `powershell` block must not offer to run in `cmd`). The block's own
+ *  nodes are never touched: a button is appended inside the pre, like the
+ *  copy button (`copyDecor.ts`), and only our own is removed. */
+export function decorateRunTargets(root: HTMLElement, shell: RunShell = null): void {
   for (const pre of root.querySelectorAll("pre")) {
     if (pre.closest(".embed-card") !== null) continue;
-    if ([...pre.querySelectorAll(":scope > button.md-run")].some(isRunButton)) continue;
+    const own = [...pre.querySelectorAll(":scope > button.md-run")].filter(isRunButton);
     const lang = fenceLanguage(pre);
-    if (!isShellFence(lang)) continue;
-    if (commandText(pre.querySelector(":scope > code")?.textContent ?? "", lang) === "") continue;
+    const runs =
+      isShellFence(lang, shell) && commandText(pre.querySelector(":scope > code")?.textContent ?? "", lang) !== "";
+    if (!runs) {
+      for (const btn of own) btn.remove();
+      continue;
+    }
+    if (own.length > 0) continue;
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "md-run";

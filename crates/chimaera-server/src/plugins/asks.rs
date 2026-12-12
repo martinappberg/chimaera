@@ -10,6 +10,19 @@
 //!   that name. A link, not a script: the binary's own folder is executable
 //!   where a runtime dir on a `noexec` tmpfs is not. A binary replaced on
 //!   disk since the daemon started (a self-update) is refused clearly.
+//!   Windows: a symlink needs a privilege there, so it is a hard link (else
+//!   a copy) named `chimaera-plugin-askpass.exe`, of this build's own pinned
+//!   copy when there is one (`agent_hook::hook_exe`): a hard link is the
+//!   file, so a later update can't change what it runs. The name is matched
+//!   in any case, `.exe` or not. The folder gets the owner-only DACL
+//!   (`agents::owner_only`) before anything is placed in it, since whoever
+//!   may write there picks the program that reads the user's answer.
+//!   Nothing scrubs the Windows runtime dir, so the daemon removes its own
+//!   folder when it stops (on every platform) and, at start, the folders of
+//!   daemons whose pid no longer runs (`sweep_stale_at_start`). Windows
+//!   OpenSSH (8.4 and later honour `SSH_ASKPASS_REQUIRE`) runs the helper
+//!   directly with the prompt as its one argument, as the app's own askpass
+//!   relies on too.
 //! - `SSH_ASKPASS_REQUIRE=force` (OpenSSH 8.4+), and, when the login
 //!   environment has no `DISPLAY`, the placeholder `DISPLAY_PLACEHOLDER`:
 //!   OpenSSH before 8.4 asks only with a `DISPLAY` set, and a host under the
@@ -52,8 +65,11 @@
 //! time would hold the ledger's last flush). A cancel (the user's, or any
 //! question that gets no answer) makes the helper end the program that
 //! asked (`SIGTERM` to its parent, only while that is still the process
-//! that started it): OpenSSH reads a failed askpass as an empty password
-//! and asks again, so a cancel can't be said any other way.
+//! that started it; Windows ends the parent at once, only while its pid
+//! still names a process created no later than the helper and at the time
+//! recorded when the helper started, so a recycled pid is never hit):
+//! OpenSSH reads a failed askpass as an empty password and asks again, so
+//! a cancel can't be said any other way.
 //!
 //! OpenSSH's `SSH_ASKPASS_PROMPT`: `confirm` is a yes/no question answered
 //! by the helper's exit status, `none` a notice (touch your key) that needs
@@ -75,6 +91,13 @@ use crate::AppState;
 
 /// The helper's name: `main` runs the helper when invoked by it.
 pub const HELPER_NAME: &str = "chimaera-plugin-askpass";
+/// The helper's file in its folder: Windows runs a file by its `.exe`.
+#[cfg(unix)]
+const HELPER_FILE: &str = HELPER_NAME;
+#[cfg(windows)]
+const HELPER_FILE: &str = "chimaera-plugin-askpass.exe";
+/// A daemon's helper folder in the runtime dir: this, then its pid.
+const DIR_PREFIX: &str = "askpass-";
 pub(crate) const URL_ENV: &str = "CHIMAERA_ASKPASS_URL";
 pub(crate) const KEY_ENV: &str = "CHIMAERA_ASKPASS_KEY";
 /// `DISPLAY` for a job whose environment has none: set so OpenSSH before
@@ -225,13 +248,7 @@ fn key_matches(headers: &HeaderMap, key: &str) -> bool {
     else {
         return false;
     };
-    let want = key.as_bytes();
-    given.len() == want.len()
-        && given
-            .iter()
-            .zip(want)
-            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-            == 0
+    chimaera_core::tokens_equal(given, key.as_bytes())
 }
 
 fn error(status: StatusCode, what: &str) -> Response {
@@ -439,14 +456,24 @@ pub(crate) async fn answer_route(
     Json(json!({"ok": true})).into_response()
 }
 
+/// This daemon's own helper folder in `runtime`.
+fn helper_dir(runtime: &Path) -> PathBuf {
+    runtime.join(format!("{DIR_PREFIX}{}", std::process::id()))
+}
+
 /// The helper's link, in this daemon's own folder of `runtime` (made, or
-/// repointed at this binary).
+/// repointed at this binary). Blocking.
 pub(crate) fn helper_link(runtime: &Path) -> Result<PathBuf, String> {
+    let dir = helper_dir(runtime);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("the askpass helper: {e}"))?;
+    place_helper(&dir)
+}
+
+#[cfg(unix)]
+fn place_helper(dir: &Path) -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("this program's path: {e}"))?;
     usable_exe(&exe)?;
-    let dir = runtime.join(format!("askpass-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).map_err(|e| format!("the askpass helper: {e}"))?;
-    let link = dir.join(HELPER_NAME);
+    let link = dir.join(HELPER_FILE);
     if std::fs::read_link(&link).is_ok_and(|to| to == exe) {
         return Ok(link);
     }
@@ -460,6 +487,99 @@ pub(crate) fn helper_link(runtime: &Path) -> Result<PathBuf, String> {
         format!("the askpass helper: {e}")
     })?;
     Ok(link)
+}
+
+/// Windows: a hard link to this build (its pinned copy, else its own
+/// path), else a copy, placed once per folder for the daemon's life. A file
+/// already at the name that this process did not place (a dead daemon's of
+/// the same pid) is replaced.
+#[cfg(windows)]
+fn place_helper(dir: &Path) -> Result<PathBuf, String> {
+    // Held while placing: two jobs starting at once place one file.
+    static PLACED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    crate::agents::owner_only::protect(dir).map_err(|e| {
+        format!(
+            "the askpass helper's folder {} can't be made private to this user: {e}",
+            dir.display()
+        )
+    })?;
+    let link = dir.join(HELPER_FILE);
+    let mut placed = crate::lock(&PLACED);
+    if placed.contains(&link) && link.is_file() {
+        return Ok(link);
+    }
+    let exe = crate::agent_hook::hook_exe().ok_or("this program's path is unknown")?;
+    usable_exe(exe)?;
+    let tmp = dir.join(format!(
+        ".{HELPER_NAME}.{}.exe",
+        &chimaera_core::generate_token()[..8]
+    ));
+    let made = std::fs::hard_link(exe, &tmp).or_else(|_| {
+        let _ = std::fs::remove_file(&tmp);
+        std::fs::copy(exe, &tmp).map(|_| ())
+    });
+    if let Err(e) = made.and_then(|()| std::fs::rename(&tmp, &link)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("the askpass helper: {e}"));
+    }
+    if !placed.contains(&link) {
+        placed.push(link.clone());
+    }
+    Ok(link)
+}
+
+/// Remove this daemon's helper folder (it stops). Blocking; best effort: a
+/// helper still running keeps its file on Windows, and the next start's
+/// sweep takes it.
+pub(crate) fn remove_own(runtime: &Path) {
+    let dir = helper_dir(runtime);
+    if dir.exists() {
+        if let Err(error) = std::fs::remove_dir_all(&dir) {
+            tracing::debug!(%error, "askpass helper folder left for the next start's sweep");
+        }
+    }
+}
+
+/// Windows, at daemon start: remove the helper folders of daemons that no
+/// longer run (nothing scrubs the Windows runtime dir). Blocking.
+#[cfg(windows)]
+pub(crate) fn sweep_stale_at_start(runtime: &Path) {
+    let removed = sweep_stale(runtime, std::process::id(), chimaera_core::proc::pid_alive);
+    if removed > 0 {
+        tracing::info!(
+            removed,
+            "removed askpass helper folders of daemons that are gone"
+        );
+    }
+}
+
+/// The sweep, with the liveness check given: folders `askpass-<pid>` of a
+/// pid that is not `own` and not alive. A pid that runs again (recycled)
+/// keeps its folder until a later start. How many were removed.
+#[cfg(windows)]
+fn sweep_stale(runtime: &Path, own: u32, alive: impl Fn(u32) -> bool) -> usize {
+    let Ok(entries) = std::fs::read_dir(runtime) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.strip_prefix(DIR_PREFIX))
+            .and_then(|p| p.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        // A link or a file under the name is never followed or removed.
+        if pid == own || alive(pid) || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        if std::fs::remove_dir_all(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// Refuse a binary replaced on disk since the daemon started: Linux names
@@ -499,15 +619,34 @@ pub(crate) fn helper_env(
 }
 
 /// Whether this process was started as the helper (by its link's name).
+/// Windows reads the name from the executable's own path, not the command
+/// line's first word, which the program that started it spells.
 pub fn invoked_as_helper() -> bool {
-    std::env::args_os()
-        .next()
-        .and_then(|a| {
-            Path::new(&a)
-                .file_name()
-                .map(|n| n == std::ffi::OsStr::new(HELPER_NAME))
-        })
-        .unwrap_or(false)
+    #[cfg(unix)]
+    let started_as = std::env::args_os().next().map(PathBuf::from);
+    #[cfg(windows)]
+    let started_as = std::env::current_exe().ok();
+    started_as.is_some_and(|p| is_helper_name(&p))
+}
+
+/// Whether `path` names the helper: exactly on Unix; on Windows in any
+/// case, with or without `.exe`.
+fn is_helper_name(path: &Path) -> bool {
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        name == std::ffi::OsStr::new(HELPER_NAME)
+    }
+    #[cfg(windows)]
+    {
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        let name = name.to_ascii_lowercase();
+        name.strip_suffix(".exe").unwrap_or(&name) == HELPER_NAME
+    }
 }
 
 /// The helper: `chimaera-plugin-askpass "<prompt>"`, as ssh runs it. Hands
@@ -516,9 +655,10 @@ pub fn invoked_as_helper() -> bool {
 /// answer it ends the program that asked (see the module header), but only
 /// when the host started it (its variables are there) and only the process
 /// that started it: a parent that died meanwhile has handed this one to a
-/// subreaper or init, which must never get the signal.
+/// subreaper or init, which must never get the signal (Windows: a pid
+/// recycled since, see [`Parent`]).
 pub fn helper() -> ! {
-    let parent = nix::unistd::getppid();
+    let parent = Parent::now();
     let prompt = std::env::args_os()
         .nth(1)
         .map(|a| a.to_string_lossy().into_owned())
@@ -546,18 +686,71 @@ pub fn helper() -> ! {
         }
         None => {
             eprintln!("authentication cancelled");
-            if may_end_parent(ours, parent, nix::unistd::getppid()) {
-                let _ = nix::sys::signal::kill(parent, nix::sys::signal::SIGTERM);
+            if ours {
+                parent.end();
             }
             std::process::exit(CANCELLED_EXIT);
         }
     }
 }
 
+/// The process that started the helper, as read when it started.
+#[cfg(unix)]
+struct Parent(nix::unistd::Pid);
+
+#[cfg(unix)]
+impl Parent {
+    fn now() -> Parent {
+        Parent(nix::unistd::getppid())
+    }
+
+    /// SIGTERM, while it is still this process's parent.
+    fn end(&self) {
+        if may_end_parent(true, self.0, nix::unistd::getppid()) {
+            let _ = nix::sys::signal::kill(self.0, nix::sys::signal::SIGTERM);
+        }
+    }
+}
+
 /// Whether the helper may end its parent: the host started it (`ours`),
 /// and the parent is still the process it started under, and not init.
+#[cfg(unix)]
 fn may_end_parent(ours: bool, parent: nix::unistd::Pid, now: nix::unistd::Pid) -> bool {
     ours && parent == now && parent.as_raw() > 1
+}
+
+/// The process that started the helper: its pid and creation time (whole
+/// seconds), when it was created no later than the helper. Windows never
+/// re-parents, so a parent that exits leaves its pid free for reuse; the
+/// time is what tells the asker from a process that got its pid since.
+#[cfg(windows)]
+struct Parent(Option<(u32, u64)>);
+
+#[cfg(windows)]
+impl Parent {
+    fn now() -> Parent {
+        let own = chimaera_core::proc::pid_started_at(std::process::id());
+        let parent = chimaera_core::win::parent_of(std::process::id())
+            .map(|pid| (pid, chimaera_core::proc::pid_started_at(pid)));
+        Parent(parent_to_end(parent, own))
+    }
+
+    /// Ended at once (no SIGTERM to ask with), through one handle that
+    /// checks the creation time first.
+    fn end(&self) {
+        if let Some((pid, started)) = self.0 {
+            chimaera_core::proc::kill_pid_started_within(pid, started..=started);
+        }
+    }
+}
+
+/// The parent to end later: one with a known creation time no later than
+/// the helper's own, and never the idle or System process.
+#[cfg(windows)]
+fn parent_to_end(parent: Option<(u32, Option<u64>)>, own: Option<u64>) -> Option<(u32, u64)> {
+    let (pid, started) = parent?;
+    let started = started?;
+    (pid > 4 && started <= own?).then_some((pid, started))
 }
 
 enum HelperReply {
@@ -682,6 +875,7 @@ mod tests {
         assert!(!env.iter().any(|(k, _)| k == "DISPLAY"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_helper_ends_only_the_parent_it_started_under() {
         use nix::unistd::Pid;
@@ -702,6 +896,7 @@ mod tests {
         assert!(usable_exe(&std::env::current_exe().unwrap()).is_ok());
     }
 
+    #[cfg(unix)]
     #[test]
     fn each_daemon_has_its_own_helper_folder() {
         let root = chimaera_core::test_support::temp_path(format!(
@@ -721,5 +916,122 @@ mod tests {
         );
         // Again: the same link, left as it is.
         assert_eq!(helper_link(&root).unwrap(), link);
+        remove_own(&root);
+        assert!(!link.parent().unwrap().exists());
+    }
+
+    /// Windows: a hard link (or copy) of this build named `….exe`, in a
+    /// folder private to this user, placed once, and gone when the daemon
+    /// stops.
+    #[cfg(windows)]
+    #[test]
+    fn each_daemon_has_its_own_helper_file_on_windows() {
+        let root = chimaera_core::test_support::temp_path(format!(
+            "chimaera-askpass-link-{}-{}",
+            std::process::id(),
+            &chimaera_core::generate_token()[..8]
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let link = helper_link(&root).unwrap();
+        assert_eq!(link.file_name().unwrap(), "chimaera-plugin-askpass.exe");
+        let dir = root.join(format!("askpass-{}", std::process::id()));
+        assert_eq!(link.parent().unwrap(), dir);
+        assert!(is_helper_name(&link));
+        let exe = crate::agent_hook::hook_exe().unwrap();
+        assert_eq!(
+            std::fs::metadata(&link).unwrap().len(),
+            std::fs::metadata(exe).unwrap().len()
+        );
+        // The folder is already private: `protect` finds nothing to change.
+        crate::agents::owner_only::protect(&dir).unwrap();
+        let modified = std::fs::metadata(&link).unwrap().modified().unwrap();
+        // Again: the same file, left as it is (no temporary left beside it).
+        assert_eq!(helper_link(&root).unwrap(), link);
+        assert_eq!(
+            std::fs::metadata(&link).unwrap().modified().unwrap(),
+            modified
+        );
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        remove_own(&root);
+        assert!(!dir.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_helper_name_ignores_case_and_the_exe_suffix_on_windows() {
+        for name in [
+            r"C:\run\askpass-1\chimaera-plugin-askpass.exe",
+            r"C:\run\askpass-1\Chimaera-Plugin-Askpass.EXE",
+            "chimaera-plugin-askpass",
+        ] {
+            assert!(is_helper_name(Path::new(name)), "{name}");
+        }
+        for name in [
+            r"C:\Program Files\Chimaera\chimaera.exe",
+            "chimaera-plugin-askpass.exe.old",
+            "chimaera-plugin-askpass.cmd",
+            r"C:\chimaera-plugin-askpass.exe\chimaera.exe",
+        ] {
+            assert!(!is_helper_name(Path::new(name)), "{name}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_sweep_takes_only_gone_daemons_helper_folders() {
+        let root = chimaera_core::test_support::temp_path(format!(
+            "chimaera-askpass-sweep-{}-{}",
+            std::process::id(),
+            &chimaera_core::generate_token()[..8]
+        ));
+        for name in [
+            "askpass-10",
+            "askpass-20",
+            "askpass-30",
+            "askpass-x",
+            "agents",
+        ] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+            std::fs::write(root.join(name).join("f"), b"x").unwrap();
+        }
+        std::fs::write(root.join("askpass-40"), b"a file").unwrap();
+        // 10 is this daemon, 20 still runs, 30 and 40 are gone.
+        let removed = sweep_stale(&root, 10, |pid| pid == 20);
+        assert_eq!(removed, 1);
+        for kept in [
+            "askpass-10",
+            "askpass-20",
+            "askpass-x",
+            "agents",
+            "askpass-40",
+        ] {
+            assert!(root.join(kept).exists(), "{kept}");
+        }
+        assert!(!root.join("askpass-30").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_helper_ends_only_a_parent_created_before_it_on_windows() {
+        assert_eq!(
+            parent_to_end(Some((4242, Some(100))), Some(100)),
+            Some((4242, 100))
+        );
+        assert_eq!(
+            parent_to_end(Some((4242, Some(90))), Some(100)),
+            Some((4242, 90))
+        );
+        // A pid recycled by a process created after the helper: never.
+        assert_eq!(parent_to_end(Some((4242, Some(101))), Some(100)), None);
+        // Unknown times, no parent, the System process: never.
+        assert_eq!(parent_to_end(Some((4242, None)), Some(100)), None);
+        assert_eq!(parent_to_end(Some((4242, Some(90))), None), None);
+        assert_eq!(parent_to_end(None, Some(100)), None);
+        assert_eq!(parent_to_end(Some((4, Some(1))), Some(100)), None);
+        // This test's own parent (cargo) was created before it.
+        let own = chimaera_core::proc::pid_started_at(std::process::id());
+        let parent = chimaera_core::win::parent_of(std::process::id())
+            .map(|p| (p, chimaera_core::proc::pid_started_at(p)));
+        assert!(parent_to_end(parent, own).is_some());
     }
 }

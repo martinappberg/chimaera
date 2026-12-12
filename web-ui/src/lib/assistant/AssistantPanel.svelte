@@ -17,10 +17,13 @@
   import type { Session } from "../workspace/sessions";
   import {
     mastermindPanel,
+    panelOverlays,
+    setMastermindPanelDrag,
     setMastermindPanelWidth,
     PANEL_DEFAULT,
     PANEL_MAX,
     PANEL_MIN,
+    STAGE_MIN,
   } from "../dashboard/mastermindPanelState.svelte";
   import { untrack } from "svelte";
   import { acquireChat, releaseChat } from "../chat/chatPool";
@@ -50,12 +53,9 @@
   }
   let { session, hostWidth, onOpenFile, onOpenPath, onSpinOff, agents, onUseAgent }: Props = $props();
 
-  /** What the panes keep beside a docked pane before it overlays instead. */
-  const STAGE_MIN = 560;
-
-  let dragWidth = $state<number | null>(null);
+  const dragWidth = $derived(mastermindPanel.dragWidth);
   const preferred = $derived(dragWidth ?? mastermindPanel.width);
-  const overlay = $derived(hostWidth > 0 && hostWidth - preferred < STAGE_MIN);
+  const overlay = $derived(panelOverlays(hostWidth, preferred));
   const maxWidth = $derived(
     hostWidth > 0 ? Math.max(PANEL_MIN, Math.min(PANEL_MAX, hostWidth - (overlay ? 48 : STAGE_MIN))) : PANEL_MAX,
   );
@@ -64,7 +64,7 @@
   function onResizeDown(e: PointerEvent): void {
     if (e.button !== 0) return;
     const startW = width;
-    dragWidth = startW;
+    setMastermindPanelDrag(startW);
     startResizeDrag(e, {
       axis: "x",
       initial: startW,
@@ -73,11 +73,11 @@
       cancelRestores: false,
       compute: (x, startX) => Math.min(Math.max(startW + (startX - x), PANEL_MIN), maxWidth),
       apply: (w) => {
-        dragWidth = w;
+        setMastermindPanelDrag(w);
       },
       onEnd: () => {
         if (dragWidth !== null) setMastermindPanelWidth(dragWidth);
-        dragWidth = null;
+        setMastermindPanelDrag(null);
       },
     });
   }
@@ -218,9 +218,12 @@
   });
 </script>
 
+<!-- Over the stage (a window too narrow to dock it), the card is an overlay
+     to a pane view: a native page is drawn above the DOM and would cover it. -->
 <aside
   class="chipanel"
   class:overlay
+  data-overlay={overlay ? "" : undefined}
   class:resizing={dragWidth !== null}
   style:width="{width + (overlay ? 16 : 8)}px"
   aria-label="kai, the workspace assistant"
@@ -298,6 +301,9 @@
     padding: 8px 8px 8px 0;
     background: var(--bg);
     animation: chi-in 0.16s ease-out;
+    /* Its width is always set (the `width` prop), so the header can ask how
+       wide the pane is (App's Windows title-row rules). */
+    container: chi-panel / inline-size;
   }
   .chipanel.overlay {
     position: absolute;
@@ -390,7 +396,15 @@
     color: var(--accent-text);
     margin-right: 5px;
   }
+  /* The one part of the header that gives way: on Windows the header also
+     leaves the window buttons' room (App's `.chipanel` title-row rules), and
+     a large interface font can then squeeze it at the narrowest width; the
+     buttons never shrink. */
   .name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     font-family: var(--name-font);
     font-size: var(--text-sm);
     color: var(--muted);

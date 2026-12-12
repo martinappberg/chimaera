@@ -12,6 +12,10 @@
  * The shapes agents are told to write, and the ones they write anyway:
  *   src/x.rs:12   src/x.rs:12:3   src/x.rs:12-20   src/x.ts(12,3)
  *   src/x.rs#L12  src/x.rs#L12-L20  src/x.rs#L12C3  file:///abs/x.rs
+ *   C:/proj/x.rs:12  file:///C:/proj/x.rs (a Windows host's wire form: a
+ *   single letter and `:/` at the start is a drive, not a line suffix)
+ *   C:\proj\x.rs:12  src\x.rs (a native Windows path an agent wrote: read
+ *   as its wire form, `nativeWindowsPath`)
  *   paper.pdf#page=3&xywh=72,90,200,120  data.csv#row=5-9  demo.mp4#t=12,20
  *   (a locator: `locator.ts` parses it into the spot the viewer reveals)
  *   @src/x.ts (a Claude mention)  @"raw data/qc report.tsv" (Claude's quoted
@@ -30,6 +34,7 @@
  */
 
 import { isLocatorKey, parseLocator } from "./locator";
+import { isAbsolute } from "./paths";
 import type { Locator, Reveal } from "./reveal";
 
 /** A parsed reference. Lines and columns are 1-based. */
@@ -62,6 +67,16 @@ export interface FileRefOptions {
    *  `justfile`). The terminal's per-line hover path only: prose is never
    *  mass-validated on the daemon (it runs on shared login nodes). */
   bare?: boolean;
+  /** Read a native Windows path (`C:\x.rs`, `src\x.rs`) as its wire form
+   *  (`nativeWindowsPath`). On unless false: the terminal turns it off, as it
+   *  knows its host and converts a Windows shell's text itself. */
+  native?: boolean;
+  /** Admit a UNC path in wire form (`//server/share/x.rs`). Off unless true:
+   *  only a Windows host's terminal turns it on, where a shell prints
+   *  `\\server\share\…`; elsewhere `//` opens a comment or a
+   *  protocol-relative URL. The daemon still decides which servers it may
+   *  touch (`chimaera_core::paths::may_touch`). */
+  unc?: boolean;
 }
 
 /** The daemon's per-candidate ceiling, in UTF-8 bytes. */
@@ -86,8 +101,42 @@ const TRAIL = new Set([...".,;:!?…。，、；：！？"]);
 /** `name.ext`: a letter-led extension. Long ones are real (`.safetensors`). */
 const NAME_EXT_RE = /^(.+)\.([\p{L}][\p{L}\p{N}_]{0,15})$/u;
 /** Characters no path candidate carries: controls, globs, shell syntax,
- *  backslashes (Windows paths never resolve on the daemon). */
+ *  backslashes (a Windows host speaks `C:/…`: a native path an agent wrote
+ *  is converted first, `nativeWindowsPath`; the terminal converts its own,
+ *  `terminal/links.ts`). */
 const FORBIDDEN_RE = /[\u0000-\u001f\u007f\\*?"<>|`{}$]/;
+/** A drive-rooted path's prefix (`C:/`): its colon is not a line suffix. */
+const DRIVE_PREFIX_RE = /^[A-Za-z]:\//;
+
+/** `//server/share`: a UNC root in wire form. The server starts with a
+ *  letter or digit, so a device namespace (`//./pipe`, `//?/C:`) never
+ *  qualifies; a trailing `$` is part of a name (`//wsl$/…`, `//srv/C$`). */
+const UNC_ROOT_RE = /^\/\/([\p{L}\p{N}][\p{L}\p{N}._-]*\$?)\/([^/]+?\$?)(?=\/|$)/u;
+
+/** Where the colons that may carry a line suffix begin: past a drive. */
+function colonFrom(path: string): number {
+  return DRIVE_PREFIX_RE.test(path) ? 2 : 0;
+}
+/** `src\x.rs`: backslash-separated names, none empty (a doubled one is an
+ *  escape or a UNC root) and no `/` among them. */
+const NATIVE_RELATIVE_RE = /^[^\\/]+(?:\\[^\\/]+)+$/;
+
+/**
+ * A native Windows path in wire form, index for index: `C:\repo\x.rs:12`
+ * → `C:/repo/x.rs:12`, `src\x.rs` → `src/x.rs`. Agents on a Windows host
+ * write these in prose, but the daemon speaks `C:/…` (`shared/paths.ts`).
+ * Only a drive-rooted path, or names whose last one has an extension, so
+ * `\n`, `a\tb` and a regex stay as written (and fail `FORBIDDEN_RE`).
+ */
+function nativeWindowsPath(p: string): string {
+  if (!p.includes("\\")) return p;
+  if (/^[A-Za-z]:\\/.test(p)) return `${p[0].toUpperCase()}:${p.slice(2).replace(/\\/g, "/")}`;
+  if (!NATIVE_RELATIVE_RE.test(p)) return p;
+  // The last name, without a line suffix or an anchor, carries an extension.
+  const last = p.slice(p.lastIndexOf("\\") + 1).replace(/[:#(].*$/s, "");
+  return NAME_EXT_RE.test(last) ? p.replace(/\\/g, "/") : p;
+}
+
 /** `me@example.com`: an address, not `icon@2x.png`. */
 const EMAIL_RE =
   /^[^@/\s]+@[^@/\s]+\.(?:com|org|net|edu|gov|io|dev|ai|co|uk|de|fr|jp|cn|ch|info|me|app)$/i;
@@ -179,11 +228,20 @@ function count(s: string, ch: string): number {
 }
 
 /** Whether a clean path is worth asking the daemon about. */
-function qualifies(path: string, bare: boolean): boolean {
+function qualifies(path: string, bare: boolean, unc = false): boolean {
   if (path.length === 0 || utf8Bytes(path) > FILE_REF_MAX_BYTES) return false;
   if (!/[\p{L}\p{N}]/u.test(path)) return false;
-  if (FORBIDDEN_RE.test(path) || path.includes(":")) return false;
-  if (path.startsWith("-") || path.startsWith("//")) return false;
+  if (path.startsWith("//")) {
+    const root = unc ? UNC_ROOT_RE.exec(path) : null;
+    if (root === null) return false;
+    // The `$` closing a server or share name is part of it, not a shell
+    // variable; the rest of the path obeys the usual rules.
+    const rest = path.slice(root[0].length);
+    const names = `${root[1].replace(/\$$/, "")}/${root[2].replace(/\$$/, "")}`;
+    return !FORBIDDEN_RE.test(names + rest) && !(names + rest).includes(":");
+  }
+  if (FORBIDDEN_RE.test(path) || path.includes(":", colonFrom(path))) return false;
+  if (path.startsWith("-")) return false;
   if (path.includes("/")) {
     // Dates and fractions (2024/01/02, 1/2) are not paths.
     return !path.split("/").every((seg) => seg === "" || /^\d+$/.test(seg));
@@ -288,7 +346,7 @@ export function findFileRef(text: string, opts: FileRefOptions = {}): FoundRef |
   let from = s; // where the path text starts in `text`
   let end = e; // where the link ends in `text`
   if (text[from] === "@" && text[from + 1] !== "@") from += 1;
-  let p = text.slice(from, e);
+  let p = opts.native === false ? text.slice(from, e) : nativeWindowsPath(text.slice(from, e));
 
   let url = false;
   if (/^file:/i.test(p)) {
@@ -296,8 +354,10 @@ export function findFileRef(text: string, opts: FileRefOptions = {}): FoundRef |
     if (m === null || m[2] === undefined) return null;
     const host = (m[1] ?? "").toLowerCase();
     if (host !== "" && host !== "localhost") return null;
-    from += p.length - m[2].length;
-    p = m[2];
+    // `file:///C:/x`: the drive path is `C:/x`.
+    const body = /^\/[A-Za-z]:\//.test(m[2]) ? m[2].slice(1) : m[2];
+    from += p.length - body.length;
+    p = body;
     url = true;
   } else if (/^[a-z][a-z0-9+.-]*:\/\//i.test(p)) {
     return null; // another scheme: a web link, never a path
@@ -316,7 +376,7 @@ export function findFileRef(text: string, opts: FileRefOptions = {}): FoundRef |
 
   let ref: FileRef;
   const lines = anchor !== null ? lineAnchor(anchor) : null;
-  const colon = p.indexOf(":");
+  const colon = p.indexOf(":", colonFrom(p));
   if (colon >= 0) {
     const m = LINE_SUFFIX_RE.exec(p.slice(colon));
     // A colon that is not a line suffix: a scheme, `std::fs`, `host:path`.
@@ -361,7 +421,7 @@ export function findFileRef(text: string, opts: FileRefOptions = {}): FoundRef |
     const words = path.split(/\s+/);
     if (words.some((w) => w.length > 1 && w.startsWith("-")) || COMMANDS.has(words[0])) return null;
   }
-  if (!qualifies(path, bare)) return null;
+  if (!qualifies(path, bare, opts.unc === true)) return null;
   ref.path = path;
   if (anchor !== null && lines === null && ref.line === undefined) {
     const at = parseLocator(anchor, path);
@@ -546,23 +606,31 @@ function quotedRef(body: string, bare: boolean): FileRef | null {
  * mention is one reference or none: its words are pieces of one path, never
  * candidates of their own.
  */
-export function extractFileRefs(text: string, opts: { bare?: boolean } = {}): FoundRef[] {
+export function extractFileRefs(
+  text: string,
+  opts: Pick<FileRefOptions, "bare" | "native" | "unc"> = {},
+): FoundRef[] {
   const out: FoundRef[] = [];
   const bare = opts.bare === true;
   let from = 0;
   for (const { start, end, body } of text.includes("@") ? quotedMentions(text) : []) {
-    tokenRefs(text.slice(from, start), from, bare, out);
+    tokenRefs(text.slice(from, start), from, opts, out);
     const ref = quotedRef(body, bare);
     if (ref !== null) out.push({ ref, start, end });
     from = end;
   }
-  tokenRefs(text.slice(from), from, bare, out);
+  tokenRefs(text.slice(from), from, opts, out);
   return out;
 }
 
 /** The whitespace-token pass over `text` (a stretch of a longer string that
  *  starts at `offset`), pushed onto `out` with offsets into that string. */
-function tokenRefs(text: string, offset: number, bare: boolean, out: FoundRef[]): void {
+function tokenRefs(
+  text: string,
+  offset: number,
+  opts: Pick<FileRefOptions, "bare" | "native" | "unc">,
+  out: FoundRef[],
+): void {
   const re = new RegExp(TOKEN_RE.source, TOKEN_RE.flags);
   for (let m = re.exec(text); m !== null; m = re.exec(text)) {
     let token = m[0];
@@ -573,7 +641,7 @@ function tokenRefs(text: string, offset: number, bare: boolean, out: FoundRef[])
       token += rest;
       re.lastIndex += rest.length;
     }
-    const found = findFileRef(token, { bare });
+    const found = findFileRef(token, { bare: opts.bare, native: opts.native, unc: opts.unc });
     if (found === null) continue;
     const start = m.index + found.start;
     const end = m.index + found.end;
@@ -619,14 +687,23 @@ export interface LinkContext {
  * root. Empty when nothing is known.
  */
 export function resolveBases(ctx: LinkContext, path: string): string[] {
-  if (path.startsWith("/") || path.startsWith("~")) {
+  if (path.startsWith("//")) {
+    // A UNC path: the daemon stats one only on a server these directories
+    // stand on (or this machine), so the whole ladder rides along.
+    const out: string[] = [];
+    for (const b of [ctx.cwd, ctx.spawnCwd, ctx.root]) {
+      if (b != null && isAbsolute(b) && !out.includes(b)) out.push(b);
+    }
+    return out.length > 0 ? out : ["/"];
+  }
+  if (isAbsolute(path) || path.startsWith("~")) {
     const any = ctx.cwd ?? ctx.spawnCwd ?? ctx.root ?? "/";
     return [any];
   }
   const dotted = path.startsWith("./") || path.startsWith("../");
   const out: string[] = [];
   for (const b of dotted ? [ctx.cwd, ctx.spawnCwd] : [ctx.cwd, ctx.spawnCwd, ctx.root]) {
-    if (b != null && b.startsWith("/") && !out.includes(b)) out.push(b);
+    if (b != null && isAbsolute(b) && !out.includes(b)) out.push(b);
   }
   return out;
 }

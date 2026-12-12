@@ -34,10 +34,10 @@ use sha2::{Digest, Sha256};
 
 use crate::ndjson::JsonlChild;
 
-/// CLI version these frame shapes were verified against (2026-12-10, the
+/// CLI version these frame shapes were verified against (2026-12-11, the
 /// codex chat-smoke cases through the driver + generated-schema diff from
-/// 0.172.0; PROTOCOL.md Pass 76).
-pub const TESTED_CODEX_VERSION: &str = "0.176.0";
+/// 0.176.0; PROTOCOL.md Pass 88).
+pub const TESTED_CODEX_VERSION: &str = "0.177.3";
 
 /// The collab `wait` row's title. The main-thread fold (`lib.rs`) reads it
 /// as "waiting on a subagent": a steer ends that wait at once (0.162.1, live,
@@ -571,7 +571,7 @@ async fn codex_handshake(
     let result = match await_rpc_result(stream, &mut side, open_id).await {
         // A thread no turn ever ran in has no rollout, so there is nothing
         // to resume (live 0.164.0: -32600 "no rollout found for thread id
-        // …", Pass 75): a chat opened and never used, coming back after a
+        // …", Pass 84): a chat opened and never used, coming back after a
         // sleep or a daemon restart. It starts as the new thread it is.
         Err(err) if resumed && spec.fork_at.is_none() && err.contains("no rollout found") => {
             resumed = false;
@@ -6889,6 +6889,16 @@ impl CodexMapper {
                             params[k] = v.clone();
                         }
                     }
+                    // Clearing the collaboration mode leaves the thread
+                    // announcing `effort: null` (live 0.176.0: every mode
+                    // change, the wake's re-applied mode included, was
+                    // followed by `thread/settings/updated` with a null
+                    // effort), which the driver adopts and the next turn
+                    // then omits. The effort in effect rides the same patch,
+                    // so a mode change never changes the effort.
+                    if let Some(effort) = &self.pending_effort {
+                        params["effort"] = json!(effort);
+                    }
                     self.pending_mode = Some((id, mode_id.clone()));
                     self.pending_rpcs.insert(
                         id,
@@ -7794,7 +7804,7 @@ fn mode_wire_fields(mode_id: &str, model: Option<&str>, effort: Option<&str>) ->
 }
 
 /// The tool name of a codex MCP tool-call elicitation: `_meta.tool_name`
-/// (structured, from Codex's own tool registry; Pass 76), else the message
+/// (structured, from Codex's own tool registry; Pass 85), else the message
 /// parsed against the EXACT pinned shape (Pass 19): `Allow the {server} MCP
 /// server to run tool "{name}"?`, prefix/suffix anchored. Either way the name
 /// must be quote-free `[A-Za-z0-9_-]+` (every real MCP tool name; an injected
@@ -10787,6 +10797,38 @@ mod tests {
     }
 
     #[test]
+    fn switching_away_from_astra_replaces_persistent_with_the_target_default() {
+        let mut m = mapper();
+        m.catalog.models = vec![
+            model_with_efforts("gpt-6.3-astra", &["medium", "persistent"], Some("medium")),
+            model_with_efforts("gpt-6.2-sol", &["low", "medium"], Some("low")),
+        ];
+        m.model = Some("gpt-6.3-astra".into());
+        m.current_mode = "plan".into();
+        let pick = m.on_command(AgentCommand::SetEffort {
+            effort_id: "persistent".into(),
+        });
+        let params = &pick.outbound[0]["params"];
+        assert_eq!(params["effort"], "persistent");
+        assert_eq!(
+            params["collaborationMode"]["settings"]["reasoning_effort"],
+            "persistent"
+        );
+        m.on_frame(&json!({"id":pick.outbound[0]["id"],"result":{}}));
+        assert_eq!(m.pending_effort.as_deref(), Some("persistent"));
+
+        let switch = m.on_command(AgentCommand::SetModel {
+            model_id: "gpt-6.2-sol".into(),
+        });
+        let params = &switch.outbound[0]["params"];
+        assert_eq!(params["effort"], "low");
+        assert_eq!(
+            params["collaborationMode"]["settings"]["reasoning_effort"],
+            "low"
+        );
+    }
+
+    #[test]
     fn remembered_effort_requires_current_catalog_support() {
         let models = vec![model_with_efforts(
             "listed",
@@ -11005,6 +11047,33 @@ mod tests {
                 chosen: true,
             }]
         );
+    }
+
+    /// A mode change carries the effort in effect, so clearing the
+    /// collaboration mode cannot leave the thread at the model's default
+    /// (the handshake re-applies a sleeping chat's mode the same way).
+    #[test]
+    fn mode_change_keeps_the_effort_in_effect() {
+        let mut m = mapper();
+        let bare = m.on_command(AgentCommand::SetMode {
+            mode_id: "auto".into(),
+        });
+        assert!(
+            bare.outbound[0]["params"].get("effort").is_none(),
+            "no effort in effect: none is invented"
+        );
+
+        let mut m = mapper();
+        m.pending_effort = Some("low".into());
+        m.bootstrapping = true;
+        let mode = m.on_command(AgentCommand::SetMode {
+            mode_id: "read-only".into(),
+        });
+        m.bootstrapping = false;
+        let params = &mode.outbound[0]["params"];
+        assert_eq!(params["permissions"], ":read-only");
+        assert_eq!(params["collaborationMode"], Value::Null);
+        assert_eq!(params["effort"], "low");
     }
 
     #[test]
@@ -11610,7 +11679,7 @@ mod tests {
 
     /// "Allow for this session" on an MCP tool call answers with
     /// `_meta.persist: "session"`, the reply live 0.176.0 honours (the next
-    /// call of that tool ran without asking; Pass 76). The frame is the
+    /// call of that tool ran without asking; Pass 85). The frame is the
     /// captured one. Without "session" in `persist` the option is absent.
     #[test]
     fn mcp_elicitation_session_allow_answers_with_persist_meta() {
@@ -12924,7 +12993,7 @@ mod tests {
         assert!(step.outbound.is_empty(), "no deadline, no auto-skip");
     }
 
-    /// Captured live 0.176.0 (Pass 76): a search starts with `query: ""`
+    /// Captured live 0.176.0 (Pass 85): a search starts with `query: ""`
     /// and `action: null` and is named only when it completes, with its
     /// results. The empty query is no query; the completion re-titles the
     /// row and lists the results, bounded.
@@ -12990,7 +13059,7 @@ mod tests {
     }
 
     /// 0.176.0 announces `skills/changed` once plugin skills have loaded
-    /// (Pass 76): the driver lists again, one request at a time, and
+    /// (Pass 85): the driver lists again, one request at a time, and
     /// journals the new catalog as `Catalog` only when it differs.
     #[test]
     fn skills_changed_relists_and_journals_the_catalog() {
@@ -13051,7 +13120,7 @@ mod tests {
     }
 
     /// A scripted app-server for the handshake: answers each request by id
-    /// in the 0.176.0 order captured in Pass 76 (the resume's usage right
+    /// in the 0.176.0 order captured in Pass 85 (the resume's usage right
     /// after its answer; `skills/changed` while `skills/list` is pending).
     const FAKE_APP_SERVER: &str = r#"
 usage='{"method":"thread/tokenUsage/updated","params":{"threadId":"thr-1","turnId":"u-0","tokenUsage":{"total":{"totalTokens":110,"inputTokens":100,"outputTokens":10},"last":{"totalTokens":110,"inputTokens":100,"outputTokens":10},"modelContextWindow":258400}}}'
@@ -15093,6 +15162,7 @@ done
         }
     }
 
+    #[cfg(unix)]
     fn command_item(actions: Value) -> Value {
         json!({
             "type": "commandExecution", "id": "cmd-1",
@@ -15103,6 +15173,8 @@ done
 
     /// Live 0.156.1 `commandActions` shapes: read paths absolute, search
     /// path as typed, listFiles path null for a bare `ls`.
+    // Its POSIX paths are absolute only on Unix (a Windows agent reports `C:\\…`).
+    #[cfg(unix)]
     #[test]
     fn exploration_commands_render_as_read_and_search_rows() {
         let row = |actions: Value| {

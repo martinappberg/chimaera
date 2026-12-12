@@ -13,6 +13,15 @@ async fn submitted_handshake_failure_keeps_chat_for_every_provider() {
     handshake_failure_for_every_provider(true).await;
 }
 
+/// A program that reads stdin to its end and never answers.
+fn swallow_stdin() -> Vec<String> {
+    #[cfg(unix)]
+    let argv = ["/bin/sh", "-c", "cat >/dev/null"];
+    #[cfg(windows)]
+    let argv = ["cmd.exe", "/d", "/c", "sort >nul"];
+    argv.iter().map(|a| a.to_string()).collect()
+}
+
 async fn handshake_failure_for_every_provider(submit: bool) {
     for kind in agents::AgentKind::ALL {
         let state = test_state();
@@ -48,11 +57,7 @@ async fn handshake_failure_for_every_provider(submit: bool) {
                 mode_override: None,
             },
         );
-        let mut spec = chimaera_agent::driver::SpawnSpec::new(
-            id.clone(),
-            vec!["/bin/sh".into(), "-c".into(), "cat >/dev/null".into()],
-            dir,
-        );
+        let mut spec = chimaera_agent::driver::SpawnSpec::new(id.clone(), swallow_stdin(), dir);
         spec.handshake_timeout = std::time::Duration::from_millis(300);
         state
             .chat
@@ -117,7 +122,6 @@ async fn handshake_failure_for_every_provider(submit: bool) {
 /// provider's real spawn path runs a fake that records its environment.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_cursor_chat_spawns_disable_the_browser_login() {
-    use std::os::unix::fs::PermissionsExt;
     let inherited = std::env::var_os("NO_OPEN_BROWSER").is_some();
     for kind in [
         agents::AgentKind::Cursor,
@@ -127,16 +131,12 @@ async fn only_cursor_chat_spawns_disable_the_browser_login() {
         let state = test_state();
         let dir = test_dir(&format!("browser-login-{}", kind.as_str()));
         let env_file = dir.join("env.txt");
-        let fake = dir.join("fake-acp");
-        std::fs::write(
-            &fake,
-            format!(
-                "#!/bin/sh\nenv > '{}.tmp'\nmv '{0}.tmp' '{0}'\nexec cat >/dev/null\n",
-                env_file.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fake = FakeAgent {
+            env_to: Some(env_file.clone()),
+            quiet: true,
+            ..Default::default()
+        }
+        .write(&format!("browser-login-{}-bin", kind.as_str()));
         if kind == agents::AgentKind::Antigravity {
             // Google's chat runtime is a separate executable.
             let (status, body) = request(
@@ -204,6 +204,7 @@ async fn only_cursor_chat_spawns_disable_the_browser_login() {
 /// agy's updater off (it would overwrite Chimaera's install), and must leave
 /// a user's own agy its updater. The real spawn path runs a fake that
 /// records its environment.
+#[cfg(unix)] // a sh stand-in for agy behind a symlink
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agy_cli_chat_switches_off_the_updater_only_for_a_managed_agy() {
     use std::os::unix::fs::PermissionsExt;
@@ -405,6 +406,7 @@ async fn resumed_handshake_failure_keeps_chat_for_every_provider() {
     }
 }
 
+#[cfg(unix)]
 /// An agent updated IN PLACE (same path, new binary) must be noticed by the
 /// next spawn-time detect: the cached version is re-probed from the new
 /// binary without a full re-resolution — the login shell is never consulted,
@@ -450,6 +452,77 @@ async fn detect_reprobes_version_when_binary_changes_in_place() {
     assert!(cached.mtime.is_some_and(|m| m != std::time::UNIX_EPOCH));
 }
 
+/// On Windows detection answers a managed agent's own executable (the
+/// pointer file `bin/<agent>` is not runnable), so the cached hit is not in
+/// the managed bin folder. It must still be served while the pointer names
+/// it: a hit that never matched cost a re-resolution and a `--version` run
+/// of a 300 MB program on every spawn and every catalog read. An update moves
+/// the pointer, and then the hit is stale though its file is still there.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_managed_hit_is_served_until_the_pointer_moves() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let state = test_state();
+    let kind = agents::AgentKind::Codex;
+    let package = |name: &str| {
+        let exe = state
+            .managed_root
+            .join("codex")
+            .join(name)
+            .join("bin")
+            .join("codex.exe");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        // Not a program: a version probe of it answers nothing, harmlessly.
+        std::fs::write(&exe, name).unwrap();
+        exe
+    };
+    let old = package("1.0.0");
+    let new = package("1.0.1");
+    runtimes::activation::point(&state.managed_root, "codex", "../codex/1.0.0/bin/codex.exe")
+        .unwrap();
+
+    let looked = Arc::new(AtomicUsize::new(0));
+    let detect = || {
+        let looked = looked.clone();
+        launcher::detect_with_resolver(&state, kind, false, false, move |managed, _| async move {
+            looked.fetch_add(1, Ordering::SeqCst);
+            launcher::managed_fallback("codex", &managed)
+                .ok_or_else(|| launcher::Unresolved::from("no managed codex".to_string()))
+        })
+    };
+
+    // The first look resolves through the pointer and caches what it found.
+    let first = detect().await;
+    assert_eq!(first.path.as_ref().unwrap(), &old);
+    assert!(first.managed);
+    assert_eq!(looked.load(Ordering::SeqCst), 1);
+    lock(&state.agent_bins).get_mut(&kind).unwrap().version = Some("cached".into());
+
+    // Every later look is the cached hit: nothing is resolved or started.
+    for _ in 0..3 {
+        let hit = detect().await;
+        assert_eq!(hit.path.as_ref().unwrap(), &old);
+        assert_eq!(hit.version.as_deref(), Some("cached"));
+    }
+    assert_eq!(looked.load(Ordering::SeqCst), 1);
+
+    // An update: the pointer names the new package, the old one still stands
+    // (a session may be running it). The hit is stale.
+    runtimes::activation::point(&state.managed_root, "codex", "../codex/1.0.1/bin/codex.exe")
+        .unwrap();
+    let after = detect().await;
+    assert!(old.is_file());
+    assert_eq!(after.path.as_ref().unwrap(), &new);
+    assert_eq!(looked.load(Ordering::SeqCst), 2);
+    assert_ne!(after.version.as_deref(), Some("cached"));
+
+    // A hit outside what the pointer names is never served as managed.
+    lock(&state.agent_bins).get_mut(&kind).unwrap().path = Ok(old.clone());
+    assert_eq!(detect().await.path.unwrap(), new);
+    assert_eq!(looked.load(Ordering::SeqCst), 3);
+}
+
 #[tokio::test]
 async fn create_agent_without_claude_is_409_with_hint() {
     let state = test_state();
@@ -476,6 +549,122 @@ async fn create_agent_without_claude_is_409_with_hint() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert!(body["error"].as_str().unwrap().contains("claude not found"));
+}
+
+#[tokio::test]
+async fn managed_launch_respects_both_switches_and_coalesces_chat_and_terminal() {
+    use agents::AgentKind::Claude;
+    let state = test_state();
+    let ws = make_workspace(&state, "managed-launch").await;
+    let root = &state.managed_root;
+    // The fake agent, as a managed package that `bin/claude` names (a link
+    // on Unix, a pointer file on Windows, whose shim reads its `.shim`
+    // beside it).
+    let fake = write_fake_claude("auto-update");
+    let package = root.join("claude/2.1.200/bin");
+    std::fs::create_dir_all(&package).unwrap();
+    for file in std::fs::read_dir(fake.parent().unwrap()).unwrap() {
+        let file = file.unwrap().path();
+        if file.is_file() {
+            std::fs::copy(&file, package.join(file.file_name().unwrap())).unwrap();
+        }
+    }
+    let exe = std::path::Path::new("bin").join(runtimes::activation::exe_name("claude"));
+    runtimes::activation::point(
+        root,
+        "claude",
+        &runtimes::activation::target(Claude, "2.1.200", &exe),
+    )
+    .unwrap();
+    let bin = runtimes::activation::resolve(&root.join("bin"), "claude").unwrap();
+    preset_agent(&state, Claude, Ok(bin), Some("2.1.200 (Claude Code)"));
+    // A failed probe can retain an ostensibly newer version for display.
+    // It must never authorize an automatic installation.
+    lock(&state.agent_updates).insert(
+        Claude,
+        agent_updates::AgentLatest {
+            version: "2.1.201".into(),
+            checked_at: update::unix_now(),
+            error: Some("offline".into()),
+        },
+    );
+    let mut detection = lock(&state.agent_bins)[&Claude].clone();
+    for key in ["update.autoCheck", "agents.autoUpdate"] {
+        lock(&state.settings)
+            .put([(key.to_owned(), false.into())].into_iter().collect())
+            .unwrap();
+        agent_updates::after_launch(&state, Claude, &ws, &detection);
+        assert!(lock(&state.agent_update_attempts).is_empty());
+    }
+    lock(&state.settings).put(Default::default()).unwrap();
+    detection.explicit = true;
+    agent_updates::after_launch(&state, Claude, &ws, &detection);
+    detection.explicit = false;
+    detection.managed = false;
+    agent_updates::after_launch(&state, Claude, &ws, &detection);
+    assert!(lock(&state.agent_update_attempts).is_empty());
+
+    for ui in ["chat", "term"] {
+        lock(&state.agent_update_attempts).clear();
+        let (status, session) = request(
+            &state,
+            Method::POST,
+            "/api/v1/sessions",
+            Some(serde_json::json!({"workspace_id": ws, "kind": "agent", "ui": ui})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{session}");
+        let reserved = lock(&state.agent_update_attempts)[&Claude];
+        let managed = lock(&state.agent_bins)[&Claude].clone();
+        agent_updates::after_launch(&state, Claude, &ws, &managed);
+        assert_eq!(lock(&state.agent_update_attempts)[&Claude], reserved);
+        let id = session["id"].as_str().unwrap();
+        request(
+            &state,
+            Method::DELETE,
+            &format!("/api/v1/sessions/{id}"),
+            None,
+        )
+        .await;
+    }
+    // A restored terminal (it carries its old id) is not a launch: it
+    // reserves no attempt and starts no update.
+    lock(&state.agent_update_attempts).clear();
+    let workspace = lock(&state.workspaces).get(&ws).unwrap();
+    let restored = agents::fresh_session_id();
+    let spec = crate::spawn::SpawnSpec {
+        shell: None,
+        workspace,
+        id: Some(restored.clone()),
+        name: None,
+        cwd: None,
+        cols: None,
+        rows: None,
+        theme: "dark".to_string(),
+        title_hint: None,
+        prelude: None,
+        kind: crate::spawn::SpawnKind::Agent {
+            kind: Claude,
+            model: None,
+            resume: None,
+        },
+        started_by: crate::history::StartedBy::You,
+        lineage: crate::agent_state::Lineage::default(),
+    };
+    assert!(crate::spawn::spawn_session(&state, spec).await.is_ok());
+    assert!(lock(&state.agent_update_attempts).is_empty());
+    request(
+        &state,
+        Method::DELETE,
+        &format!("/api/v1/sessions/{restored}"),
+        None,
+    )
+    .await;
+    assert!(state.agent_setup.get(Claude).is_none());
+    assert_eq!(
+        lock(&state.agent_updates)[&Claude].error.as_deref(),
+        Some("offline")
+    );
 }
 
 #[tokio::test]
@@ -610,18 +799,15 @@ async fn claude_mcp_retry_preserves_the_failed_chat_and_its_resume_handle() {
     )
     .unwrap();
 
-    let bin = write_fake_claude("claude-mcp-retry-bin");
-    let handshake = std::fs::read_to_string(&bin).unwrap();
-    std::fs::write(
-        &bin,
-        format!(
-            "#!/bin/sh\nfor arg do\n  if [ \"$arg\" = --mcp-config ]; then\n    \
-             printf '%s\\n' 'You cannot dynamically configure MCP servers when an enterprise MCP config is present' >&2\n    \
-             exit 1\n  fi\ndone\n{}",
-            handshake.strip_prefix("#!/bin/sh\n").unwrap()
-        ),
-    )
-    .unwrap();
+    let bin = FakeAgent {
+        refuse_arg: Some((
+            "--mcp-config".into(),
+            "You cannot dynamically configure MCP servers when an enterprise MCP config is present"
+                .into(),
+        )),
+        ..Default::default()
+    }
+    .write("claude-mcp-retry-bin");
     preset_agent(
         &state,
         agents::AgentKind::Claude,
@@ -677,8 +863,67 @@ async fn claude_mcp_retry_preserves_the_failed_chat_and_its_resume_handle() {
     assert!(recipes[id].mcp_config.is_none());
 }
 
-/// A session's runtime files (settings, MCP config, hook and statusline
-/// scripts, the key's header) go when its identity ends, and not before.
+/// An agent watch retires only the record it was started for. A successor
+/// under the same id (a parked Mastermind woken: a fresh record, a watch of
+/// its own) whose driver has not registered yet is left alone, and the old
+/// watch ends. Before, the old watch's next poll found no process under the
+/// id and retired the successor, which then failed its spawn ("retired
+/// before spawn") and stayed dormant with the Mastermind on: the flake in
+/// `quick_mastermind_switches_converge_and_keep_the_entry`.
+#[tokio::test]
+async fn an_agent_watch_never_retires_a_successors_record() {
+    let state = test_state();
+    let record = |key: &str| agents::AgentRecord::new(key.into(), agents::AgentKind::Claude);
+    let (id, gone) = ("s-watch-successor", "s-watch-ended");
+    for sid in [id, gone] {
+        lock(&state.agents).insert(sid.into(), record(&format!("{sid}-old")));
+        agents::spawn_agent_watch(state.clone(), sid.into(), history::StartedBy::You);
+    }
+    // No PTY and no chat under either id. `id` has a successor's record.
+    lock(&state.agents).insert(id.into(), record("new"));
+    tokio::time::sleep(agents::poll_interval() * 4).await;
+    assert_eq!(
+        lock(&state.agents)
+            .get(id)
+            .map(|r| r.key.clone())
+            .as_deref(),
+        Some("new")
+    );
+    // A watch whose own record is still there retires it, as before.
+    assert!(!lock(&state.agents).contains_key(gone));
+}
+
+/// The watch's death path keeps a successor's state as well as its record.
+/// A successor's record can land after the poll's own check and before its
+/// liveness read: the old watch then reached the death path, and dropped the
+/// successor's messages and told plugins it had ended before the locked key
+/// check spared the record.
+#[tokio::test]
+async fn an_agent_watch_never_ends_a_successors_state() {
+    let state = test_state();
+    let record = |key: &str| agents::AgentRecord::new(key.into(), agents::AgentKind::Claude);
+    // What the session keeps in comms: a spent post allowance is forgotten
+    // with the session, so a refused post means the state is still there.
+    let spend = |sid: &str| while comms::take_post_slot(&state, sid).is_ok() {};
+
+    let id = "s-end-successor";
+    lock(&state.agents).insert(id.into(), record("new"));
+    spend(id);
+    agents::end_watched(&state, id, Some("old"), None, None);
+    assert!(comms::take_post_slot(&state, id).is_err());
+    assert!(lock(&state.agents).contains_key(id));
+
+    // The watch's own record ends as before, state and record.
+    let own = "s-end-own";
+    lock(&state.agents).insert(own.into(), record("old"));
+    spend(own);
+    agents::end_watched(&state, own, Some("old"), None, None);
+    assert!(comms::take_post_slot(&state, own).is_ok());
+    assert!(!lock(&state.agents).contains_key(own));
+}
+
+/// A session's runtime files (settings, MCP config, the key's header) go
+/// when its identity ends, and not before.
 #[tokio::test]
 async fn ended_session_removes_its_runtime_files() {
     let state = test_state();
@@ -706,7 +951,6 @@ async fn ended_session_removes_its_runtime_files() {
     for want in [
         agents::settings_path(&runtime, &id),
         agents::mcp_config_path(&runtime, &id),
-        agents::hook_script_path(&runtime, &id),
         agents::statusline_header_path(&runtime, &id),
     ] {
         assert!(written.contains(&want), "{} not written", want.display());
@@ -780,7 +1024,6 @@ async fn a_view_switch_keeps_the_runtime_files() {
     let kept = [
         agents::settings_path(&runtime, &id),
         agents::mcp_config_path(&runtime, &id),
-        agents::hook_script_path(&runtime, &id),
         agents::statusline_header_path(&runtime, &id),
     ];
     assert!(kept.iter().all(|p| p.exists()), "written at spawn");
@@ -834,6 +1077,7 @@ async fn a_failed_spawn_removes_its_runtime_files() {
     let workspace = lock(&state.workspaces).get(&ws_id).unwrap();
     let taken = inject_silent_agent(&state, "k");
     let spec = crate::spawn::SpawnSpec {
+        shell: None,
         workspace,
         id: Some(taken.clone()),
         name: None,
@@ -931,10 +1175,13 @@ async fn agents_endpoint_lists_catalog_with_installed_and_missing() {
     assert_eq!(claude["latest_version"], "2.1.207");
     assert_eq!(claude["latest_checked_at"], 1_000);
     assert_eq!(claude["update_available"], true);
+    // Windows rows carry the vendor's PowerShell command, for a user who
+    // would rather install it themself.
+    let posix = cfg!(unix);
     assert!(claude["install"]["command"]
         .as_str()
         .unwrap()
-        .starts_with("curl "));
+        .starts_with(if posix { "curl " } else { "irm " }));
     assert!(claude["install"]["url"]
         .as_str()
         .unwrap()
@@ -985,7 +1232,11 @@ async fn agents_endpoint_lists_catalog_with_installed_and_missing() {
     assert_eq!(cursor["models"], serde_json::json!([]));
     assert_eq!(
         cursor["install"]["command"],
-        "curl https://cursor.com/install -fsS | bash"
+        if posix {
+            "curl https://cursor.com/install -fsS | bash"
+        } else {
+            "irm 'https://cursor.com/install?win32=true' | iex"
+        }
     );
 }
 
@@ -1040,336 +1291,162 @@ async fn agent_launcher_endpoints_without_token_are_401() {
     }
 }
 
-/// POST /api/v1/agents/{id}/install: the pinned contract — 404 unknown
-/// agent id, 404 unknown workspace, 400 for gemini (no phase-1 managed
-/// install), and the session mechanics (ordinary kind-"shell" session
-/// with streaming output, one install per agent = 409, watcher cleanup)
-/// driven with a stub script so the test never hits the network.
+/// Installing and updating are `POST /agents/{id}/setup`'s, a bounded job
+/// that runs the daemon's own installer on every platform. Its gates,
+/// which never reach the network: 404 unknown agent or workspace, 400 for
+/// the retired Gemini (no managed installer), 400 for an update of a copy
+/// that is not Chimaera's. The terminal-session verbs that used to install
+/// (`POST /agents/{id}/install` and `/update`) are gone; DELETE still
+/// uninstalls.
 #[tokio::test]
-async fn install_endpoint_contract_and_session_mechanics() {
+async fn setup_route_gates_and_the_retired_terminal_install_verbs() {
     let state = test_state();
     let ws_id = make_workspace(&state, "install-root").await;
+    let setup = |agent: &str, workspace: &str, action: &str| {
+        let (state, uri) = (state.clone(), format!("/api/v1/agents/{agent}/setup"));
+        let body = serde_json::json!({
+            "workspace_id": workspace, "action": action, "request_id": "req-0001",
+        });
+        async move { request(&state, Method::POST, &uri, Some(body)).await }
+    };
 
-    let (status, body) = request(
-        &state,
-        Method::POST,
-        "/api/v1/agents/nope/install",
-        Some(serde_json::json!({"workspace_id": ws_id})),
-    )
-    .await;
+    let (status, body) = setup("nope", &ws_id, "install").await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-
-    let (status, _) = request(
-        &state,
-        Method::POST,
-        "/api/v1/agents/codex/install",
-        Some(serde_json::json!({"workspace_id": "w-00000000"})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-
-    let (status, body) = request(
-        &state,
-        Method::POST,
-        "/api/v1/agents/gemini/install",
-        Some(serde_json::json!({"workspace_id": ws_id})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert!(
-        body["error"]
-            .as_str()
-            .unwrap()
-            .contains("Choose Antigravity"),
-        "{body}"
-    );
-
-    // Stubbed install session: streams like any pane, shows up as a
-    // pinned-name shell in the workspace, and blocks a second install.
-    let workspace = lock(&state.workspaces).get(&ws_id).unwrap();
-    let sid = runtimes::start_install(
-        &state,
-        agents::AgentKind::Codex,
-        &workspace,
-        "install",
-        "echo stub-install-output; sleep 30".to_string(),
-    )
-    .await
-    .expect("stub install spawned");
-    let entry = session_entry(&state, &sid).await;
-    assert_eq!(entry["kind"], "shell");
-    assert_eq!(entry["display_name"], "install codex");
-    assert_eq!(entry["renamed"], true);
-    assert_eq!(entry["workspace_id"].as_str().unwrap(), ws_id);
-
-    // Installer output streams into the ordinary pane pipeline.
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        let att = state.sessions.attach(&sid).expect("attach install pane");
-        if String::from_utf8_lossy(&att.snapshot).contains("stub-install-output") {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "install output never reached the pane"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-
-    // Same agent again while running: 409. Another agent: fine.
-    let err = runtimes::start_install(
-        &state,
-        agents::AgentKind::Codex,
-        &workspace,
-        "install",
-        "echo second".to_string(),
-    )
-    .await
-    .expect_err("second install must conflict");
-    assert_eq!(err.status(), StatusCode::CONFLICT);
-    let other = runtimes::start_install(
-        &state,
-        agents::AgentKind::Antigravity,
-        &workspace,
-        "install",
-        "echo other; sleep 30".to_string(),
-    )
-    .await
-    .expect("other agent installs in parallel");
-
-    // Kill the codex install; the watcher re-detects and clears the
-    // slot, so a fresh install may start.
-    state.sessions.kill(&sid).unwrap();
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
-    while lock(&state.installs).contains_key(&agents::AgentKind::Codex) {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "install watcher never cleared the slot"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    let again = runtimes::start_install(
-        &state,
-        agents::AgentKind::Codex,
-        &workspace,
-        "install",
-        "echo again; sleep 30".to_string(),
-    )
-    .await
-    .expect("slot free after the session ended");
-    state.sessions.kill(&again).ok();
-    state.sessions.kill(&other).ok();
-}
-
-#[tokio::test]
-async fn installer_result_survives_the_terminal_disappearing() {
-    let state = test_state();
-    let ws = make_workspace(&state, "install-result").await;
-    let workspace = lock(&state.workspaces).get(&ws).unwrap();
-    for code in [0, 7] {
-        let sid = runtimes::start_install(
-            &state,
-            agents::AgentKind::Grok,
-            &workspace,
-            "install",
-            format!("sleep 0.1; exit {code}"),
-        )
-        .await
-        .unwrap();
-        let status = runtimes::installation_status(&state, agents::AgentKind::Grok).unwrap();
-        assert_eq!(status["session_id"], sid);
-        assert_eq!(status["running"], true);
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
-        loop {
-            let status = runtimes::installation_status(&state, agents::AgentKind::Grok).unwrap();
-            if status["running"] == false {
-                assert!(state.sessions.get(&sid).is_none());
-                assert_eq!(status["session_id"], sid);
-                assert_eq!(status["exit_status"], code);
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "installer result never settled"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        }
-        let (_, list) = request(&state, Method::GET, "/api/v1/agents", None).await;
-        let row = list
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|a| a["id"] == "grok")
-            .unwrap();
-        assert_eq!(row["installation"]["exit_status"], code);
-    }
-}
-
-/// POST /api/v1/agents/{id}/update: managed-only. 404 unknown agent /
-/// unknown workspace; 400 when nothing is installed; 400 when the resolved
-/// binary is the user's own (chimaera never touches a binary it doesn't
-/// own). Session mechanics ride the same `start_install` slot as installs —
-/// driven with a stub script so the test never hits the network; the pane
-/// name says "update", and a running update 409s BOTH endpoints.
-#[tokio::test]
-async fn update_endpoint_is_managed_only_and_shares_the_install_slot() {
-    let state = test_state();
-    let ws_id = make_workspace(&state, "update-root").await;
-
-    let (status, body) = request(
-        &state,
-        Method::POST,
-        "/api/v1/agents/nope/update",
-        Some(serde_json::json!({"workspace_id": ws_id})),
-    )
-    .await;
+    let (status, body) = setup("codex", "w-00000000", "install").await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-
-    // Nothing installed → 400 pointing at install.
-    preset_agent(
-        &state,
-        agents::AgentKind::Codex,
-        Err("not found".to_string()),
-        None,
-    );
-    let (status, body) = request(
-        &state,
-        Method::POST,
-        "/api/v1/agents/codex/update",
-        Some(serde_json::json!({"workspace_id": ws_id})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, body) = setup("gemini", &ws_id, "install").await;
     assert!(
-        body["error"].as_str().unwrap().contains("not installed"),
-        "{body}"
+        status == StatusCode::BAD_REQUEST || status == StatusCode::NOT_FOUND,
+        "{status} {body}"
     );
 
-    // The user's own binary → 400 naming whose it is.
+    // The user's own binary is never updated or reinstalled.
     preset_agent(
         &state,
         agents::AgentKind::Codex,
         Ok(PathBuf::from("/usr/local/bin/codex")),
         Some("codex-cli 0.144.1"),
     );
-    let (status, body) = request(
-        &state,
-        Method::POST,
-        "/api/v1/agents/codex/update",
-        Some(serde_json::json!({"workspace_id": ws_id})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert!(
-        body["error"].as_str().unwrap().contains("your own install"),
-        "{body}"
-    );
+    for action in ["update", "reinstall"] {
+        let (status, body) = setup("codex", &ws_id, action).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("its own copy"),
+            "{body}"
+        );
+    }
+    assert!(state.sessions.list().is_empty(), "an install is no session");
 
-    // A managed binary passes the gate; an unknown workspace still 404s.
-    let managed_bin = runtimes::managed_bin_dir(&state.managed_root).join("codex");
+    // No catalog row offers a terminal install any more.
+    let (_, list) = request(&state, Method::GET, "/api/v1/agents", None).await;
+    for row in list.as_array().unwrap() {
+        assert!(row.get("installation").is_none(), "{row}");
+        assert_eq!(row["managed_install"], row["id"] != "gemini", "{row}");
+    }
+
+    for (uri, expected) in [
+        (
+            "/api/v1/agents/codex/install",
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        ("/api/v1/agents/codex/update", StatusCode::NOT_FOUND),
+    ] {
+        let (status, body) = request(
+            &state,
+            Method::POST,
+            uri,
+            Some(serde_json::json!({"workspace_id": ws_id})),
+        )
+        .await;
+        assert_eq!(status, expected, "{uri}: {body}");
+    }
+}
+
+/// Settings opened from Home has no workspace: setup and sign-in then target
+/// the host this daemon runs on. An absent or null `workspace_id` passes the
+/// workspace gate: setup stops at the next gate (the user's own copy), never
+/// at "no such workspace", and a sign-in starts with a null `workspace_id`
+/// on its record. A named workspace that is gone still answers 404, and auth
+/// still applies.
+#[tokio::test]
+async fn setup_and_sign_in_need_no_workspace() {
+    let state = test_state();
     preset_agent(
         &state,
         agents::AgentKind::Codex,
-        Ok(managed_bin),
+        Ok(PathBuf::from("/usr/local/bin/codex")),
         Some("codex-cli 0.144.1"),
     );
-    let (status, _) = request(
+    for body in [
+        serde_json::json!({"action": "update", "request_id": "req-home-1"}),
+        serde_json::json!({"workspace_id": null, "action": "update", "request_id": "req-home-2"}),
+    ] {
+        let (status, body) = request(
+            &state,
+            Method::POST,
+            "/api/v1/agents/codex/setup",
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("its own copy"),
+            "{body}"
+        );
+    }
+
+    // A preset path that does not exist: the login fails to start without
+    // ever reaching an agent CLI on the test host.
+    let missing = test_dir("signin-no-workspace").join("claude");
+    preset_agent(
+        &state,
+        agents::AgentKind::Claude,
+        Ok(missing),
+        Some("9.9.9 (Claude Code)"),
+    );
+    let (status, body) = request(
         &state,
         Method::POST,
-        "/api/v1/agents/codex/update",
-        Some(serde_json::json!({"workspace_id": "w-00000000"})),
+        "/api/v1/agents/claude/sign-in",
+        Some(serde_json::json!({"workspace_id": "w-00000000", "request_id": "r-home-0"})),
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-
-    // The session mechanics, stubbed (the endpoint's OK path would run the
-    // real network-bound script; live verification covers it): the pane is
-    // named for what it does, and the one-per-agent slot 409s both verbs.
-    let workspace = lock(&state.workspaces).get(&ws_id).unwrap();
-    let sid = runtimes::start_install(
-        &state,
-        agents::AgentKind::Codex,
-        &workspace,
-        "update",
-        "echo stub-update; sleep 30".to_string(),
-    )
-    .await
-    .expect("stub update spawned");
-    let entry = session_entry(&state, &sid).await;
-    assert_eq!(entry["kind"], "shell");
-    assert_eq!(entry["display_name"], "update codex");
-    let (status, _) = request(
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, started) = request(
         &state,
         Method::POST,
-        "/api/v1/agents/codex/update",
-        Some(serde_json::json!({"workspace_id": ws_id})),
+        "/api/v1/agents/claude/sign-in",
+        Some(serde_json::json!({"request_id": "r-home-1"})),
     )
     .await;
-    assert_eq!(status, StatusCode::CONFLICT, "update blocks update");
-    let (status, _) = request(
+    assert_eq!(status, StatusCode::OK, "{started}");
+    assert_eq!(started["id"], "r-home-1");
+    assert!(started["workspace_id"].is_null(), "{started}");
+    let _ = request(
         &state,
-        Method::POST,
-        "/api/v1/agents/codex/install",
-        Some(serde_json::json!({"workspace_id": ws_id})),
+        Method::DELETE,
+        "/api/v1/agents/claude/sign-in/r-home-1",
+        None,
     )
     .await;
-    assert_eq!(status, StatusCode::CONFLICT, "update blocks install");
-    state.sessions.kill(&sid).ok();
-}
 
-/// A same-agent POST racing the spawn window must 409, not overwrite:
-/// the reservation is inserted before `SessionManager::spawn` registers
-/// the session, so a fresh reservation with no visible session is still
-/// busy; only one past the grace window is reclaimable.
-#[tokio::test]
-async fn install_reservation_blocks_the_spawn_registration_race() {
-    let state = test_state();
-    let ws_id = make_workspace(&state, "install-race").await;
-    let workspace = lock(&state.workspaces).get(&ws_id).unwrap();
-
-    // A fresh reservation whose session is not yet registered — the
-    // exact in-spawn window.
-    lock(&state.installs).insert(
-        agents::AgentKind::Codex,
-        ("s-notyet00".to_string(), std::time::Instant::now()),
-    );
-    let err = runtimes::start_install(
-        &state,
-        agents::AgentKind::Codex,
-        &workspace,
-        "install",
-        "echo racer".to_string(),
-    )
-    .await
-    .expect_err("a fresh reservation must read as busy");
-    assert_eq!(err.status(), StatusCode::CONFLICT);
-
-    // The same dead reservation past the grace window: stale, reclaimed.
-    lock(&state.installs).insert(
-        agents::AgentKind::Codex,
-        (
-            "s-notyet00".to_string(),
-            std::time::Instant::now()
-                - (runtimes::INSTALL_RESERVATION_GRACE + std::time::Duration::from_secs(1)),
-        ),
-    );
-    let sid = runtimes::start_install(
-        &state,
-        agents::AgentKind::Codex,
-        &workspace,
-        "install",
-        "echo reclaimed; sleep 30".to_string(),
-    )
-    .await
-    .expect("a stale reservation is reclaimable");
-    assert_eq!(
-        lock(&state.installs)
-            .get(&agents::AgentKind::Codex)
-            .map(|(s, _)| s.clone()),
-        Some(sid.clone()),
-        "the reclaim installed its own reservation"
-    );
-    state.sessions.kill(&sid).ok();
+    for uri in [
+        "/api/v1/agents/codex/setup",
+        "/api/v1/agents/claude/sign-in",
+    ] {
+        let res = app(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(uri)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"action":"install","request_id":"r-0"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{uri}");
+    }
 }
 
 /// The scheme theme fills the gap in the generated claude settings —
@@ -1499,7 +1576,8 @@ async fn agents_rows_flag_managed_installs() {
             .clone()
     };
 
-    // The user's own claude: installed, not managed.
+    // The user's own claude: installed, not managed. Every platform,
+    // Windows included, offers the managed install.
     let claude = row("claude");
     assert_eq!(claude["installed"], true);
     assert!(!claude.as_object().unwrap().contains_key("managed"));
@@ -1537,17 +1615,14 @@ async fn agents_rows_flag_managed_installs() {
 /// life in the same journal — and a chat of another agent is left alone.
 #[tokio::test]
 async fn a_landed_sign_in_relaunches_the_chats_that_waited_on_it() {
-    use std::os::unix::fs::PermissionsExt;
     let state = test_state();
     let ws = make_workspace(&state, "signin-relaunch").await;
     // Signed out: the fake refuses at startup with claude's own words.
-    let bin = test_dir("signin-relaunch-bin").join("claude");
-    std::fs::write(
-        &bin,
-        "#!/bin/sh\nprintf '%s\\n' 'Not logged in · Please run /login' >&2\nexit 1\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let bin = FakeAgent {
+        fail_with: Some("Not logged in · Please run /login".into()),
+        ..Default::default()
+    }
+    .write("signin-relaunch-bin");
     preset_agent(
         &state,
         agents::AgentKind::Claude,
@@ -1579,7 +1654,7 @@ async fn a_landed_sign_in_relaunches_the_chats_that_waited_on_it() {
     .expect("the startup failure settles and is read as a sign-in one");
 
     // The login lands: the same executable now answers the handshake.
-    std::fs::copy(write_fake_claude("signin-relaunch-ok"), &bin).unwrap();
+    FakeAgent::default().rewrite(&bin);
     assert_eq!(
         chat::relaunch_after_sign_in(state.clone(), agents::AgentKind::Claude).await,
         1
@@ -1876,6 +1951,7 @@ async fn a_landed_sign_in_relaunches_a_chat_stalled_at_its_limit() {
         .all(|e| !matches!(e.ev, AgentEvent::ModeSwitch { .. })));
 }
 
+#[cfg(unix)]
 /// The sign-in routes' happy path against a scripted CLI: start answers
 /// running, the page shows up, a repeated start joins, cancel ends it, and
 /// the catalog row names the operation throughout.
@@ -2069,6 +2145,7 @@ fn a_shim_rebuild_keeps_every_found_executable() {
     assert!(lock(&state.agent_bins).contains_key(&agents::AgentKind::Claude));
 }
 
+#[cfg(unix)]
 /// A detection miss is served for a short window, to the catalog read only:
 /// a spawn probes, a refresh probes, a hit is never shadowed, and a refresh
 /// whose probe misses keeps a hit that still validates.
@@ -2173,12 +2250,7 @@ async fn a_changed_agent_path_and_an_extensions_recheck_forget_cached_misses() {
 #[tokio::test]
 async fn create_codex_agent_is_plain_tui_with_agent_kind() {
     let state = test_state();
-    preset_agent(
-        &state,
-        agents::AgentKind::Codex,
-        Ok(PathBuf::from("/bin/echo")),
-        None,
-    );
+    preset_agent(&state, agents::AgentKind::Codex, Ok(quick_exit_bin()), None);
     let root = test_dir("codex-spawn");
     let (_, ws) = request(
         &state,
@@ -2217,6 +2289,7 @@ async fn create_codex_agent_is_plain_tui_with_agent_kind() {
 /// session settings; its statusLine names the conversation, and once it has
 /// one, and chat runs `agy acp` (from AGY_CLI_CHAT_MIN), the row offers the
 /// switch to chat. The fake agy records its argv.
+#[cfg(unix)] // a sh stand-in for agy
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agy_terminal_resumes_by_id_and_switches_once_its_conversation_is_known() {
     use std::os::unix::fs::PermissionsExt;
@@ -2369,15 +2442,10 @@ async fn create_agent_validates_agent_model_and_resume() {
     preset_agent(
         &state,
         agents::AgentKind::Claude,
-        Ok(PathBuf::from("/bin/echo")),
+        Ok(quick_exit_bin()),
         None,
     );
-    preset_agent(
-        &state,
-        agents::AgentKind::Codex,
-        Ok(PathBuf::from("/bin/echo")),
-        None,
-    );
+    preset_agent(&state, agents::AgentKind::Codex, Ok(quick_exit_bin()), None);
     let root = test_dir("agent-validate");
     let (_, ws) = request(
         &state,
@@ -2654,7 +2722,7 @@ async fn agent_events_state_transitions() {
         ),
         (serde_json::json!({"hook_event_name": "Stop"}), "finished"),
         // Esc in a terminal (captured, claude 2.1.341): the stopped turn
-        // fires `Interrupt` and no `Stop` (Pass 76).
+        // fires `Interrupt` and no `Stop` (Pass 85).
         (
             serde_json::json!({"hook_event_name": "UserPromptSubmit", "prompt": "go"}),
             "running",
@@ -3034,6 +3102,7 @@ async fn agent_first_prompt_is_provisional_display_name() {
     let state = test_state();
     // No shell underneath: a shell's title would outrank the prompt.
     let id = inject_silent_agent(&state, "k");
+    silent_agent_settled(&state, &id).await;
 
     // No hook data yet: the generic agent name.
     assert_eq!(session_entry(&state, &id).await["display_name"], "claude");
@@ -3273,18 +3342,203 @@ async fn real_claude_agent_session() {
     assert_eq!(status, StatusCode::NO_CONTENT);
 }
 
+/// Writes `name` in `dir`, last changed `days` ago.
+fn runtime_file(dir: &std::path::Path, name: &str, days: u64) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, "x").unwrap();
+    age_file(&path, days * 24 * 60 * 60);
+    path
+}
+
+/// The sweep's name table covers every file a session has
+/// (`session_file_paths`), with the Unix script names on every platform.
+#[test]
+fn every_runtime_file_names_its_session() {
+    let runtime = test_dir("runtime-names");
+    let sid = agents::fresh_session_id();
+    for path in agents::session_file_paths(&runtime, &sid) {
+        let name = path.file_name().unwrap().to_str().unwrap();
+        assert_eq!(
+            agents::runtime_file_session(name),
+            Some(sid.as_str()),
+            "{name}"
+        );
+    }
+    for suffix in ["statusline.sh", "hook.sh"] {
+        let name = format!("{sid}-{suffix}");
+        assert_eq!(agents::runtime_file_session(&name), Some(sid.as_str()));
+    }
+    // No released daemon wrote a PowerShell script per session.
+    for suffix in ["statusline.ps1", "hook.ps1"] {
+        let name = format!("{sid}-{suffix}");
+        assert_eq!(agents::runtime_file_session(&name), None);
+    }
+    assert_eq!(agents::runtime_file_session("notes.txt"), None);
+    assert_eq!(agents::runtime_file_session("-settings.json"), None);
+}
+
+/// A session's runtime files go as one set, once all of them are stale;
+/// nothing else in the folder is touched.
+#[test]
+fn stale_runtime_files_go_by_session() {
+    let dir = test_dir("runtime-sweep");
+    let max_age = agents::STALE_RUNTIME_FILE_AGE;
+    let stale = [
+        "s-old-settings.json",
+        "s-old-mcp.json",
+        "s-old-statusline.user",
+        "s-old-statusline.hdr",
+        "s-old-statusline.stamp",
+    ]
+    .map(|name| runtime_file(&dir, name, 4));
+    // A refreshed settings file keeps its session's older statusline: a
+    // respawn would reuse the settings and find no script.
+    let refreshed = [
+        runtime_file(&dir, "s-live-settings.json", 0),
+        runtime_file(&dir, "s-live-statusline.sh", 4),
+        runtime_file(&dir, "s-live-statusline.hdr", 4),
+    ];
+    let foreign = runtime_file(&dir, "notes.txt", 4);
+    let folder = dir.join("s-dir-settings.json");
+    std::fs::create_dir(&folder).unwrap();
+
+    let now = std::time::SystemTime::now();
+    assert_eq!(
+        agents::sweep_stale_runtime_files(&dir, max_age, now),
+        stale.len()
+    );
+    assert!(stale.iter().all(|path| !path.exists()));
+    assert!(refreshed.iter().all(|path| path.exists()));
+
+    // Days later that set is stale too; the others still stay.
+    let later = now + max_age * 2;
+    assert_eq!(
+        agents::sweep_stale_runtime_files(&dir, max_age, later),
+        refreshed.len()
+    );
+    assert!(refreshed.iter().all(|path| !path.exists()));
+    assert!(foreign.exists());
+    assert!(folder.is_dir());
+    assert_eq!(
+        agents::sweep_stale_runtime_files(&dir.join("absent"), max_age, later),
+        0
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The daemon sweeps at start only where no OS scrub does it: on Windows.
+/// On Unix the runtime dir stays the OS's to clear.
+#[tokio::test]
+async fn startup_sweep_runs_on_windows_only() {
+    let runtime = test_dir("runtime-sweep-start");
+    let path = agents::settings_path(&runtime, &agents::fresh_session_id());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "{}").unwrap();
+    age_file(&path, agents::STALE_RUNTIME_FILE_AGE.as_secs() + 3600);
+    let swept = runtime.clone();
+    agents::sweep_runtime_files_at_start(move || swept).await;
+    assert_eq!(path.exists(), cfg!(unix));
+    std::fs::remove_dir_all(&runtime).ok();
+}
+
+/// A file another process holds open without delete sharing can't be
+/// removed on Windows: the sweep takes the rest of its set and leaves that
+/// one for the next start.
+#[cfg(windows)]
+#[test]
+fn a_held_runtime_file_waits_for_the_next_sweep() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = test_dir("runtime-sweep-held");
+    let max_age = agents::STALE_RUNTIME_FILE_AGE;
+    let settings = runtime_file(&dir, "s-held-settings.json", 4);
+    let script = runtime_file(&dir, "s-held-statusline.hdr", 4);
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&script)
+        .unwrap();
+    let now = std::time::SystemTime::now();
+    assert_eq!(agents::sweep_stale_runtime_files(&dir, max_age, now), 1);
+    assert!(!settings.exists());
+    assert!(script.exists());
+    drop(held);
+    assert_eq!(agents::sweep_stale_runtime_files(&dir, max_age, now), 1);
+    assert!(!script.exists());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// The process-wide runtime dir is the developer's real one, shared with a
 /// running daemon: a test's state must never resolve to it.
 #[tokio::test]
 async fn a_test_state_has_a_runtime_dir_of_its_own() {
-    use std::os::unix::fs::PermissionsExt;
     let data = test_dir("data");
     let state = test_state_with_data_dir(0, data.clone());
     let runtime = state.runtime_dir();
     assert_eq!(runtime, data.join("run"));
-    let mode = std::fs::metadata(&runtime).unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o700, "private, like the real one");
+    // Mode bits are Unix's; on Windows the agents folder's own DACL is the
+    // privacy (`agents::owner_only`).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&runtime).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "private, like the real one");
+    }
     assert!(agents::settings_path(&runtime, "s-own").starts_with(&data));
+}
+
+/// Settings → Agents and the chat's mode picker read each agent's command
+/// sandbox here. Off Windows nothing is reported (the agents' sandboxes are
+/// built in); on Windows every chat agent has a row, and only Codex has a
+/// setup the app can run.
+#[tokio::test]
+async fn agent_sandbox_report_is_windows_only_and_authed() {
+    let state = test_state();
+    let res = app(state.clone())
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/agents/sandbox")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+    let (status, report) = request(&state, Method::GET, "/api/v1/agents/sandbox", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(report["os"], std::env::consts::OS);
+    let rows = report["agents"].as_array().unwrap();
+    if cfg!(windows) {
+        let ids: Vec<&str> = rows.iter().map(|r| r["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["claude", "codex", "agy", "cursor"]);
+        assert_eq!(rows[0]["state"], "not_offered");
+        assert_eq!(rows[3]["state"], "not_offered");
+        // The registry always names this Windows.
+        assert!(report["os_name"].is_string());
+        assert!(["on", "unavailable"].contains(&rows[2]["state"].as_str().unwrap()));
+    } else {
+        assert!(rows.is_empty());
+    }
+
+    let (status, _) = request(
+        &state,
+        Method::POST,
+        "/api/v1/agents/claude/sandbox/setup",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    if !cfg!(windows) {
+        let (status, _) = request(
+            &state,
+            Method::POST,
+            "/api/v1/agents/codex/sandbox/setup",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
 }
 
 /// Selecting a normal mode while a mid-turn launch-gated Full access relaunch
@@ -3451,6 +3705,34 @@ async fn a_sleeping_chat_stays_open_wakes_on_a_message_and_closes() {
     let (s, i) = (state.clone(), id.clone());
     settle("the handshake", Box::new(move || s.chat.busy(&i).is_none())).await;
 
+    // A pending approval card and a turn each keep it awake, in their own words.
+    let set_state = |to: crate::agent_state::AgentState| {
+        lock(&state.agents).get_mut(&id).expect("record").state = to;
+    };
+    set_state(crate::agent_state::AgentState::NeedsPermission);
+    let probe = "/api/v1/sessions?for_update=true";
+    let (status, blocked) = request(&state, Method::GET, probe, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(blocked[0]["id"], id);
+    assert_eq!(
+        chat::sleep::sleep(&state, &id).await,
+        Err("it is waiting for an answer".to_string())
+    );
+    set_state(crate::agent_state::AgentState::Running);
+    let (_, blocked) = request(&state, Method::GET, probe, None).await;
+    assert_eq!(blocked[0]["id"], id);
+    assert_eq!(
+        chat::sleep::sleep(&state, &id).await,
+        Err("it is working".to_string())
+    );
+    set_state(crate::agent_state::AgentState::Finished);
+    #[cfg(unix)]
+    {
+        let (_, idle) = request(&state, Method::GET, probe, None).await;
+        assert_eq!(idle, serde_json::json!([]));
+    }
+    assert!(state.chat.get(&id).is_some_and(|c| c.has_process()));
+
     let sleep_path = format!("/api/v1/sessions/{id}/sleep");
     let (status, body) = request(&state, Method::POST, &sleep_path, None).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
@@ -3458,8 +3740,13 @@ async fn a_sleeping_chat_stays_open_wakes_on_a_message_and_closes() {
     settle("the sleep", Box::new(move || s.chat.is_asleep(&i))).await;
     let info = state.chat.get(&id).expect("still a chat");
     assert!(info.alive && info.asleep);
+    let (_, idle) = request(&state, Method::GET, probe, None).await;
+    assert_eq!(idle, serde_json::json!([]));
     assert!(lock(&state.agents).contains_key(&id), "its identity stays");
     assert!(lock(&state.chat_recipes).contains_key(&id));
+    // Nothing runs from the agent's package while it sleeps: the spawn's
+    // lease is let go, and the wake takes its own.
+    assert!(!crate::runtime_retention::in_use(&state, &id));
     let (_, sessions) = request(&state, Method::GET, "/api/v1/sessions", None).await;
     let listed = sessions["sessions"]
         .as_array()
@@ -3469,9 +3756,22 @@ async fn a_sleeping_chat_stays_open_wakes_on_a_message_and_closes() {
         .expect("still in the roster");
     assert_eq!(listed["asleep"], true);
     assert_eq!(listed["alive"], true);
-    // Already asleep: said, not repeated.
+    // Already asleep: a repeat Sleep succeeds quietly and changes nothing.
+    let journal_len = state.chat.attach(&id, 0).expect("attach").replay.len();
     let (status, body) = request(&state, Method::POST, &sleep_path, None).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert!(state.chat.is_asleep(&id));
+    assert_eq!(
+        state.chat.attach(&id, 0).expect("attach").replay.len(),
+        journal_len,
+        "no second asleep event"
+    );
+    // Also while it is being woken: the update probe counts that chat as
+    // busy, a Sleep still has nothing to do.
+    lock(&state.chat_waking).insert(id.clone());
+    assert_eq!(chat::sleep::sleep(&state, &id).await, Ok(()));
+    assert!(chat::sleep::can_sleep(&state, &id).await.is_err());
+    lock(&state.chat_waking).remove(&id);
 
     // Any sender's message starts the process again.
     state
@@ -3509,6 +3809,7 @@ async fn a_sleeping_chat_stays_open_wakes_on_a_message_and_closes() {
     .await;
     let info = state.chat.get(&id).expect("the same chat");
     assert!(info.has_process());
+    assert!(crate::runtime_retention::in_use(&state, &id));
     assert!(
         !state
             .chat
@@ -3554,4 +3855,182 @@ async fn a_sleeping_chat_stays_open_wakes_on_a_message_and_closes() {
     assert!(!lock(&state.agents).contains_key(&second));
     assert!(!lock(&state.chat_recipes).contains_key(&second));
     state.chat.kill(&id);
+}
+
+/// A ledger entry for a chat the previous daemon held, `asleep` as it was.
+fn asleep_chat_entry(
+    id: &str,
+    workspace_id: &str,
+    cwd: &std::path::Path,
+    kind: agents::AgentKind,
+    resume: &str,
+    transcript: Option<std::path::PathBuf>,
+    asleep: bool,
+) -> ledger::LedgerEntry {
+    ledger::LedgerEntry {
+        id: id.to_string(),
+        workspace_id: workspace_id.to_string(),
+        cwd: cwd.to_path_buf(),
+        pinned_name: None,
+        cols: 120,
+        rows: 40,
+        theme: "dark".to_string(),
+        created_at: 0,
+        shell: None,
+        agent: Some(ledger::LedgerAgent {
+            kind,
+            resume: Some(resume.to_string()),
+            transcript,
+            title: "slept by hand".to_string(),
+            ui: chimaera_agent::model::SessionUi::Chat,
+            model: None,
+            carryover: Some(Default::default()),
+            lineage: Default::default(),
+            asleep,
+        }),
+    }
+}
+
+/// A chat of an agent that sleeps only when asked (Cursor everywhere,
+/// Antigravity on Windows), asleep at the stop, comes back asleep: no agent
+/// process starts, its row says `asleep`, and the next ledger keeps it so.
+#[tokio::test]
+async fn a_chat_slept_by_hand_comes_back_asleep_after_a_restart() {
+    let state = test_state();
+    let ws = make_workspace(&state, "asleep-restart").await;
+    let root = lock(&state.workspaces).get(&ws).unwrap().root;
+    // Never started: a start would fail on this stand-in and end the chat.
+    preset_agent(
+        &state,
+        agents::AgentKind::Cursor,
+        Ok(write_fake_claude("asleep-restart-bin")),
+        Some("9.9.9-fake"),
+    );
+    let boot = ledger::BootLedger {
+        sessions: vec![asleep_chat_entry(
+            "s-slept",
+            &ws,
+            &root,
+            agents::AgentKind::Cursor,
+            "cursor-conv-1",
+            None,
+            true,
+        )],
+        links: std::collections::HashMap::new(),
+        written_at: 0,
+    };
+    state.restored.send_replace(false);
+    ledger::consume_boot(&state, boot).await;
+
+    let info = state.chat.get("s-slept").expect("restored");
+    assert!(info.alive && info.asleep && !info.has_process());
+    assert!(state.chat.is_asleep("s-slept"));
+    assert_eq!(
+        state.chat.process_group("s-slept"),
+        None,
+        "no agent process"
+    );
+    assert!(
+        lock(&state.chat_recipes).contains_key("s-slept"),
+        "it can wake"
+    );
+    let (_, sessions) = request(&state, Method::GET, "/api/v1/sessions", None).await;
+    let row = sessions["sessions"]
+        .as_array()
+        .or(sessions.as_array())
+        .and_then(|rows| rows.iter().find(|r| r["id"] == "s-slept"))
+        .cloned()
+        .expect("in the roster");
+    assert_eq!(row["asleep"], true);
+    assert_eq!(row["alive"], true);
+    let (entries, _) = ledger::snapshot(&state);
+    let entry = entries
+        .iter()
+        .find(|e| e.id == "s-slept")
+        .expect("ledgered");
+    assert!(
+        entry.agent.as_ref().unwrap().asleep,
+        "asleep at the next stop too"
+    );
+    state.chat.kill("s-slept");
+}
+
+/// With `agents.sleepAfterMinutes` at 0 nothing sleeps by itself, but a
+/// chat that was asleep at the stop still comes back asleep, and the first
+/// message wakes it as it wakes a swept one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sleeping_chat_stays_asleep_across_a_restart_with_sleeping_off() {
+    use chimaera_agent::model::{AgentCommand, AgentEvent, ContentBlock};
+    let state = test_state();
+    let ws = make_workspace(&state, "asleep-restart-off").await;
+    let root = lock(&state.workspaces).get(&ws).unwrap().root;
+    let (status, body) = request(
+        &state,
+        Method::PUT,
+        "/api/v1/settings",
+        Some(serde_json::json!({"agents.sleepAfterMinutes": 0})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert!(lock(&state.settings).sleep_after().is_none());
+    preset_agent(
+        &state,
+        agents::AgentKind::Claude,
+        Ok(write_fake_claude("asleep-restart-off-bin")),
+        Some("9.9.9-fake"),
+    );
+    // Claude resumes only a conversation whose transcript is on disk.
+    let transcripts = test_dir("asleep-restart-off-transcripts");
+    let conv = "0193a1b2-0000-7000-8000-00000000a51e";
+    let transcript = transcripts.join(format!("{conv}.jsonl"));
+    std::fs::write(&transcript, "{}\n").unwrap();
+    let boot = ledger::BootLedger {
+        sessions: vec![asleep_chat_entry(
+            "s-slept-off",
+            &ws,
+            &root,
+            agents::AgentKind::Claude,
+            conv,
+            Some(transcript),
+            true,
+        )],
+        links: std::collections::HashMap::new(),
+        written_at: 0,
+    };
+    state.restored.send_replace(false);
+    ledger::consume_boot(&state, boot).await;
+    let info = state.chat.get("s-slept-off").expect("restored");
+    assert!(info.alive && info.asleep && !info.has_process());
+
+    state
+        .chat
+        .command_as(
+            "s-slept-off",
+            AgentCommand::Send {
+                blocks: vec![ContentBlock::Text {
+                    text: "are you there".into(),
+                }],
+            },
+            None,
+        )
+        .await
+        .expect("a sleeping chat takes the message");
+    let s = state.clone();
+    tokio::time::timeout(std::time::Duration::from_secs(20), async move {
+        loop {
+            let woke = s.chat.get("s-slept-off").is_some_and(|c| c.has_process())
+                && s.chat.attach("s-slept-off", 0).is_ok_and(|att| {
+                    att.replay
+                        .iter()
+                        .any(|e| matches!(e.ev, AgentEvent::Init { .. }))
+                });
+            if woke {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the first message wakes it");
+    state.chat.kill("s-slept-off");
 }

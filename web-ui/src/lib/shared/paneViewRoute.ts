@@ -32,11 +32,11 @@ export function routeNativeView(id: string, fn: (ev: NativeViewEvent) => void): 
 
 /**
  * Whether pane views are worth trying here: the macOS app (the shell builds
- * them on WKWebView). The Linux and Windows apps go straight to the iframe
- * instead of paying a failing call per page.
+ * them on WKWebView) and the Windows app (on WebView2). The Linux app goes
+ * straight to the iframe instead of paying a failing call per page.
  */
 export function paneViewsPossible(): boolean {
-  return isNativeShell() && /Mac/.test(navigator.userAgent);
+  return isNativeShell() && /Mac|Windows/.test(navigator.userAgent);
 }
 
 /** The window asks the page view in pane `paneId` to zoom (⌘+/⌘−, the

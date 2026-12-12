@@ -10,6 +10,24 @@ use crate::{app, AppState, ServerConfig};
 
 /// Bind on 127.0.0.1, write the manifest, and serve until SIGINT/SIGTERM.
 pub async fn run(cfg: ServerConfig) -> anyhow::Result<()> {
+    // Read before anything installs a SIGHUP handler of its own (tokio's
+    // replaces the disposition) or starts a child that would inherit it.
+    #[cfg(unix)]
+    let sighup_ignored = sighup_ignored();
+    // A daemon started from a PowerShell 7 terminal inherits 7's module
+    // path, under which Windows PowerShell can't load its own modules (the
+    // terminals, the prelude capture, agents' commands). Before anything is
+    // started: each PowerShell then builds its own from the registry. The
+    // registry follower never puts it back (only what changes there), and a
+    // prelude capture carries no value PowerShell sets for itself.
+    #[cfg(windows)]
+    if chimaera_core::win::drop_powershell7_module_path() {
+        tracing::info!("left out PowerShell 7's module path, which Windows PowerShell can't use");
+    }
+    // This process's own path, resolved before an update can replace the
+    // file under us (`agent_hook::live_exe`); the build's pinned copy that
+    // sessions' hooks run is started below, past the one-daemon refusal.
+    crate::agent_hook::live_exe();
     // A cluster workspace job: its data dir is the workspace's folder on the
     // shared filesystem, and the lease file there keeps it open in one job
     // at a time. A previous job of the same workspace may still be shutting
@@ -158,6 +176,46 @@ pub async fn run(cfg: ServerConfig) -> anyhow::Result<()> {
         state.legacy_managed_root = Some(std::mem::replace(&mut state.managed_root, managed_root));
     }
     let state = Arc::new(state);
+    // A sign-out, restart or shutdown runs the graceful stop below, and the
+    // session waits for it until this is dropped as `run` returns.
+    #[cfg(windows)]
+    let _session_end = crate::session_end::watch(&state);
+
+    // Past the one-daemon refusal, no live daemon's sessions own the agents
+    // runtime files; Windows clears the stale ones here, since its OS never
+    // does. Before the ledger restores anything: a restored session then
+    // writes its files anew instead of losing them mid-sweep.
+    crate::agents::sweep_runtime_files_at_start(state.runtime_dir_later()).await;
+    // Plugin jobs' askpass helper folders of daemons that are gone, for the
+    // same reason; before any job of this daemon can ask.
+    #[cfg(windows)]
+    {
+        let runtime = state.runtime_dir_later();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::plugins::asks::sweep_stale_at_start(&runtime())
+        })
+        .await;
+    }
+    // Sessions' status line and SessionStart command run this build's own
+    // copy under the builds folder, so replacing the shared binary under
+    // them (another app's connect, a downgrade) can't break them. Placed and
+    // checked in the background (the check starts the copy, which a virus
+    // scanner or a cold shared home can hold for seconds), never before the
+    // daemon serves. The restore of the last daemon's sessions waits for the
+    // first attempt, bounded (`pin::first_outcome`); a session started by
+    // hand meanwhile names the daemon's own path.
+    crate::agent_hook::pin::start();
+    // A variable the user sets in Windows settings while the daemon runs
+    // reaches the sessions it starts after.
+    #[cfg(windows)]
+    crate::environment::registry::start();
+    // The same for headless browser profiles a dying browser kept Windows
+    // from removing; before anything can launch this daemon's browser.
+    state
+        .browsers
+        .chromium
+        .sweep_stale_profiles_at_start()
+        .await;
 
     // A cluster workspace job registers the workspace it was started for
     // (under the cluster's id) before anything — the ledger's resurrection
@@ -256,7 +314,19 @@ pub async fn run(cfg: ServerConfig) -> anyhow::Result<()> {
         .with_graceful_shutdown({
             let state = state.clone();
             async move {
-                shutdown_signal(state).await;
+                shutdown_signal(
+                    state,
+                    #[cfg(unix)]
+                    sighup_ignored,
+                )
+                .await;
+                // A prelude capture runs on a blocking task: the graceful
+                // drain waits for the spawn request awaiting it, and the
+                // runtime's shutdown for the task, each up to its 30 s
+                // budget. End every capture as the stop begins; a spawn
+                // waiting on one goes on without its prelude.
+                #[cfg(windows)]
+                crate::environment::end_captures();
                 let _ = stop_tx.send(true);
             }
         })
@@ -281,9 +351,14 @@ pub async fn run(cfg: ServerConfig) -> anyhow::Result<()> {
     // A relay child (`ssh -N -L`) outlives its parent unless killed — never
     // strand one on a login node.
     proxy::shutdown_relays(&state);
-    // Same for a headless Chromium the agent browser launched (its whole
-    // process group).
-    state.browsers.chromium.shutdown();
+    // Same for a headless Chromium the agent browser launched: its process
+    // group on Unix, its Job Object on Windows (which also dies with this
+    // process, however it exits). Its profile's removal retries for up to a
+    // second on Windows; wait for it off the reactor, or the exit cuts it
+    // short. A profile it still misses goes at the next start's sweep.
+    if let Some(rm) = state.browsers.chromium.shutdown() {
+        let _ = tokio::task::spawn_blocking(move || rm.join()).await;
+    }
 
     // Dead-but-visible chats (a ProtocolError entry the ChatManager keeps in
     // the registry with alive=false) are excluded from the snapshot above, so
@@ -321,6 +396,12 @@ pub async fn run(cfg: ServerConfig) -> anyhow::Result<()> {
     // Plugins' programs end with the daemon, their whole process groups (a
     // build is started again on the next save; nothing resumes it).
     state.plugin_platform.jobs.kill_all();
+    // Their askpass helper goes with them (Windows: nothing else removes it).
+    {
+        let runtime = state.runtime_dir_later();
+        let _ =
+            tokio::task::spawn_blocking(move || crate::plugins::asks::remove_own(&runtime())).await;
+    }
 
     // The refresher runs until here so a long stop tail never lets the
     // record age; it is fully stopped before the final write, which takes the
@@ -342,6 +423,14 @@ pub async fn run(cfg: ServerConfig) -> anyhow::Result<()> {
         })
         .await;
     }
+
+    // Terminals end with this process, as their PTYs' hangup ends them on
+    // Unix; on Windows that is their consoles closing, and a program with
+    // windows started from one (an editor, a browser) lives on instead of
+    // going with the terminal's kill-on-close job. Last of the session work:
+    // the ledger and handoff above already record them for the next start,
+    // and nothing writes either again (`stopping` is set).
+    state.sessions.hang_up_all_for_exit();
 
     // Only our own record: on a home shared across nodes a daemon on another
     // node may own the file by now, and unlinking it would hide that live
@@ -620,8 +709,8 @@ fn pid_alive(pid: u32) -> bool {
 }
 
 #[cfg(not(unix))]
-fn pid_alive(_pid: u32) -> bool {
-    true
+fn pid_alive(pid: u32) -> bool {
+    chimaera_core::proc::pid_alive(pid)
 }
 
 /// What is provable about `holder` without the scheduler: `Some(false)` for
@@ -1080,9 +1169,52 @@ async fn rebind(port: u16, routable: bool) -> Option<TcpListener> {
     None
 }
 
-/// Resolve when SIGINT (ctrl-c) or SIGTERM is received, or when an in-band
-/// `POST /shutdown` signals `state.shutdown`.
-async fn shutdown_signal(state: Arc<AppState>) {
+/// POST /api/v1/stop — stop the daemon the way SIGTERM does: no session is
+/// ended, so the graceful path's final ledger flush and restart handoff
+/// carry them to the next start. The in-band stop for hosts without SIGTERM
+/// (Windows); `POST /shutdown` is the one that ends every session first.
+/// The signal trips just after the reply leaves, so the caller reads it
+/// before the listener closes.
+pub(crate) async fn stop(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    tracing::info!("in-band stop requested; sessions carry over to the next start");
+    tokio::spawn(async move {
+        tokio::time::sleep(STOP_REPLY_GRACE).await;
+        state.shutdown.notify_one();
+    });
+    axum::Json(serde_json::json!({ "stopping": true })).into_response()
+}
+
+/// Whether this process's SIGHUP disposition is "ignore": inherited through
+/// `exec` from `--daemonize` or `nohup`. Read without changing it (a null
+/// new action), so no thread or child ever sees a disposition this process
+/// did not choose; call it before this process installs a SIGHUP handler of
+/// its own (tokio's replaces the disposition). Unreadable counts as ignored:
+/// the daemon then stays up on a hangup, as it would under `nohup`.
+#[cfg(unix)]
+fn sighup_ignored() -> bool {
+    use nix::libc;
+    let mut old = std::mem::MaybeUninit::<libc::sigaction>::zeroed();
+    // SAFETY: a null new action only reads the current one into `old`,
+    // which outlives the call.
+    if unsafe { libc::sigaction(libc::SIGHUP, std::ptr::null(), old.as_mut_ptr()) } != 0 {
+        return true;
+    }
+    // SAFETY: the call succeeded, so it filled `old` (zeroed before).
+    let old = unsafe { old.assume_init() };
+    old.sa_sigaction == libc::SIG_IGN
+}
+
+/// How long `stop` lets its reply flush before the graceful drain begins.
+const STOP_REPLY_GRACE: Duration = Duration::from_millis(200);
+
+/// Resolve when SIGINT (ctrl-c), SIGTERM or (unless it was ignored at start)
+/// SIGHUP is received (Windows: the end of the session or of the daemon's
+/// console, through `session_end`), or when an in-band `POST /shutdown` or
+/// `POST /stop` signals `state.shutdown`.
+async fn shutdown_signal(state: Arc<AppState>, #[cfg(unix)] sighup_ignored: bool) {
     let ctrl_c = async {
         if let Err(err) = tokio::signal::ctrl_c().await {
             tracing::error!(%err, "failed to install ctrl-c handler");
@@ -1103,12 +1235,40 @@ async fn shutdown_signal(state: Arc<AppState>) {
         }
     };
 
+    // A `chimaera serve` in the foreground of a terminal gets SIGHUP when the
+    // terminal closes (or its ssh session drops), and so does a workspace
+    // daemon whose job-host's session hangs up: the same graceful stop as
+    // SIGTERM, instead of the default disposition ending the process with no
+    // ledger flush or handoff. A daemon that started with SIGHUP ignored
+    // (`--daemonize` ignores it before detaching, as `nohup` does) keeps
+    // ignoring it: sshd hangs up on a remote start the moment it returns.
+    #[cfg(unix)]
+    let hangup = async {
+        if sighup_ignored {
+            std::future::pending::<()>().await;
+        }
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(err) => {
+                tracing::error!(%err, "failed to install SIGHUP handler");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let hangup = std::future::pending::<()>();
+
+    // Windows: a console's close, a sign-out or a shutdown reach the daemon
+    // through `session_end`, which pulls `state.shutdown` like `POST /stop`.
     #[cfg(not(unix))]
     let terminate = std::future::pending::<()>();
 
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
+        _ = hangup => {},
         _ = state.shutdown.notified() => {},
     }
     tracing::info!("shutdown signal received");
@@ -1122,6 +1282,112 @@ async fn shutdown_signal(state: Arc<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `POST /stop` answers, trips the graceful-shutdown signal, and ends
+    /// no session: the graceful path hands them to the next start.
+    #[tokio::test]
+    async fn stop_route_signals_shutdown_and_keeps_sessions() {
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-stop-route-{}-{}",
+            std::process::id(),
+            chimaera_core::generate_token()
+        ));
+        let state = Arc::new(AppState::new(
+            "test-token".into(),
+            "testhost".into(),
+            4242,
+            0,
+            dir.join("data"),
+            dir.join("data/config"),
+        ));
+        let cwd = dir.join("cwd");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let session = state
+            .sessions
+            .spawn(chimaera_pty::SpawnOpts {
+                cwd,
+                name: None,
+                cols: 80,
+                rows: 24,
+                command: if cfg!(windows) {
+                    None
+                } else {
+                    Some(vec!["sleep".into(), "600".into()])
+                },
+                id: None,
+                env: Vec::new(),
+                env_remove: Vec::new(),
+                scrollback: None,
+            })
+            .expect("spawn session");
+
+        let res = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(axum::http::Method::POST)
+                    .uri("/api/v1/stop")
+                    .header(axum::http::header::AUTHORIZATION, "Bearer test-token")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), axum::http::StatusCode::OK);
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body, serde_json::json!({ "stopping": true }));
+
+        tokio::time::timeout(Duration::from_secs(5), state.shutdown.notified())
+            .await
+            .expect("the stop route trips the graceful shutdown");
+        let info = state
+            .sessions
+            .get(&session.id)
+            .expect("session still registered");
+        assert!(info.alive, "the stop route must end no session");
+
+        state.sessions.kill_all();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Unauthenticated, the stop route is refused like every `/api/v1` route.
+    #[tokio::test]
+    async fn stop_route_requires_the_bearer_token() {
+        use tower::ServiceExt;
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-stop-auth-{}-{}",
+            std::process::id(),
+            chimaera_core::generate_token()
+        ));
+        let state = Arc::new(AppState::new(
+            "test-token".into(),
+            "testhost".into(),
+            4242,
+            0,
+            dir.join("data"),
+            dir.join("data/config"),
+        ));
+        let res = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(axum::http::Method::POST)
+                    .uri("/api/v1/stop")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), axum::http::StatusCode::UNAUTHORIZED);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), state.shutdown.notified())
+                .await
+                .is_err(),
+            "a refused stop must not signal shutdown"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     /// When the handoff port stays busy through `rebind`, the fallback must
     /// bind an OS-assigned port and report `reused=false` — NOT retry the busy
@@ -1257,6 +1523,9 @@ mod tests {
 
     /// A previous job that is still live is waited out — squeue asked at
     /// most once per floor — and taken over once Slurm says it ended.
+    // The stand-in squeue is a /bin/sh script, and these need its answers
+    // (unanswered, the wait holds by design).
+    #[cfg(unix)]
     #[tokio::test]
     async fn lease_wait_holds_until_the_previous_job_ends() {
         let dir = lease_dir("ends");
@@ -1318,11 +1587,9 @@ mod tests {
 
     /// The arguments every holder question carries: this user's jobs only,
     /// with the name that proves the job one of ours.
+    #[cfg(unix)]
     fn own_asks(job: &str) -> String {
-        #[cfg(unix)]
         let user = format!("-u {} ", nix::unistd::Uid::effective().as_raw());
-        #[cfg(not(unix))]
-        let user = String::new();
         format!("-h {user}-j {job} -o %T|%j")
     }
 
@@ -1428,49 +1695,59 @@ mod tests {
 
         // Many contenders taking over one dead holder, round after round
         // (each round's winner is the next round's dead holder): exactly one
-        // winner every time, and nothing left beside the lease.
-        let mut dead = new;
-        for round in 0..50 {
-            let start = Arc::new(std::sync::Barrier::new(8));
-            let runs: Vec<_> = (0..8)
-                .map(|i| {
-                    let (path, start, dead) = (path.clone(), start.clone(), dead.clone());
-                    std::thread::spawn(move || {
-                        let own = holder(
-                            &format!("{}", 1000 + round * 8 + i),
-                            &format!("r{round}t{i}"),
-                        );
-                        start.wait();
-                        let outcome = acquire_lease(&path, &own, |h| (*h == dead).then_some(false));
-                        (own, outcome.unwrap())
+        // winner every time, and nothing left beside the lease. Unix only:
+        // the lease guards cluster workspaces, which run on Linux, and
+        // Windows answers an open of a record another contender is deleting
+        // with "access denied" (delete pending) rather than not-found.
+        #[cfg(unix)]
+        let dead = {
+            let mut dead = new;
+            for round in 0..50 {
+                let start = Arc::new(std::sync::Barrier::new(8));
+                let runs: Vec<_> = (0..8)
+                    .map(|i| {
+                        let (path, start, dead) = (path.clone(), start.clone(), dead.clone());
+                        std::thread::spawn(move || {
+                            let own = holder(
+                                &format!("{}", 1000 + round * 8 + i),
+                                &format!("r{round}t{i}"),
+                            );
+                            start.wait();
+                            let outcome =
+                                acquire_lease(&path, &own, |h| (*h == dead).then_some(false));
+                            (own, outcome.unwrap())
+                        })
                     })
-                })
-                .collect();
-            let results: Vec<_> = runs.into_iter().map(|r| r.join().unwrap()).collect();
-            let winners: Vec<&LeaseHolder> = results
-                .iter()
-                .filter(|(_, o)| matches!(o, LeaseOutcome::Acquired { .. }))
-                .map(|(own, _)| own)
-                .collect();
-            assert_eq!(winners.len(), 1, "round {round}: {results:?}");
-            assert_eq!(
-                lease_holder(&path).as_ref(),
-                Some(winners[0]),
-                "round {round}"
-            );
-            assert!(results.iter().all(|(_, o)| matches!(
-                o,
-                LeaseOutcome::Acquired { .. } | LeaseOutcome::Held(Some(_))
-            )));
-            let left: Vec<String> = std::fs::read_dir(&dir)
-                .unwrap()
-                .filter_map(|e| e.ok())
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .filter(|n| n != LEASE_FILE)
-                .collect();
-            assert!(left.is_empty(), "round {round}: {left:?}");
-            dead = winners[0].clone();
-        }
+                    .collect();
+                let results: Vec<_> = runs.into_iter().map(|r| r.join().unwrap()).collect();
+                let winners: Vec<&LeaseHolder> = results
+                    .iter()
+                    .filter(|(_, o)| matches!(o, LeaseOutcome::Acquired { .. }))
+                    .map(|(own, _)| own)
+                    .collect();
+                assert_eq!(winners.len(), 1, "round {round}: {results:?}");
+                assert_eq!(
+                    lease_holder(&path).as_ref(),
+                    Some(winners[0]),
+                    "round {round}"
+                );
+                assert!(results.iter().all(|(_, o)| matches!(
+                    o,
+                    LeaseOutcome::Acquired { .. } | LeaseOutcome::Held(Some(_))
+                )));
+                let left: Vec<String> = std::fs::read_dir(&dir)
+                    .unwrap()
+                    .filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| n != LEASE_FILE)
+                    .collect();
+                assert!(left.is_empty(), "round {round}: {left:?}");
+                dead = winners[0].clone();
+            }
+            dead
+        };
+        #[cfg(not(unix))]
+        let dead = new;
 
         // A takeover its claimant never finished: waited on while that
         // claimant may be live, cleared once it is proven gone.
@@ -1522,6 +1799,9 @@ mod tests {
 
     /// The async wait: a live holder is waited out (asked about at most once
     /// per floor, as this user's chimaera job), then taken over.
+    // The stand-in squeue is a /bin/sh script, and these need its answers
+    // (unanswered, the wait holds by design).
+    #[cfg(unix)]
     #[tokio::test]
     async fn lease_acquire_wait_takes_over_once_slurm_says_the_holder_ended() {
         let dir = lease_dir("acquire-wait");

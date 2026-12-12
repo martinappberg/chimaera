@@ -34,7 +34,7 @@
    */
   import FileIcon from "../shared/FileIcon.svelte";
   import { isMissing, rawUrl, resolveFile, type TargetResult } from "../shared/embed/embed";
-  import { basename } from "../previews/files";
+  import { basename } from "../shared/paths";
   import { fileHandle } from "../shared/fileHandle";
   import { attachmentSrc, tileBox, type ImageAttachment } from "./images";
 

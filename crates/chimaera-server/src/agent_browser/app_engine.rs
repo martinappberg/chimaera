@@ -1,4 +1,5 @@
-//! The app engine: pages that are pane views in a connected macOS app window
+//! The app engine: pages that are pane views in a connected app window (macOS
+//! or Windows)
 //! (CONTRACTS §2, §3). Each [`Action`] becomes one `browser_request` on that
 //! window's `/ws/events` socket (`channel`); the window forwards it to the
 //! shell (`native_view_show` / `_drive` / `_nav` / `_close`) and replies.

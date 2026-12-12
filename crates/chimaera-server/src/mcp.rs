@@ -963,8 +963,9 @@ fn base_tool_defs() -> Vec<Value> {
         json!({
             "name": "list_terminals",
             "description": "List the terminal sessions linked to this agent: name, id, \
-                            working directory, shell state (ready/running), and the most \
-                            recent command. Linked terminals are the only ones reachable.",
+                            shell state (ready/running), the program in front (its shell, \
+                            or ssh), working directory, and the most recent command. \
+                            Linked terminals are the only ones reachable.",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
         }),
         json!({
@@ -977,7 +978,8 @@ fn base_tool_defs() -> Vec<Value> {
                             shell and shares it with you: read it first when you haven't \
                             yet (read_terminal), run one thing at a time, keep commands \
                             short-running, and start long jobs with the shell's own \
-                            facilities (sbatch, nohup ... &) or a larger timeout_ms.",
+                            facilities (sbatch, nohup ... &, Start-Process) or a larger \
+                            timeout_ms.",
             "inputSchema": {
                 "type": "object",
                 "required": ["terminal", "command"],
@@ -988,7 +990,9 @@ fn base_tool_defs() -> Vec<Value> {
                     },
                     "command": {
                         "type": "string",
-                        "description": "Single-line shell command (join steps with ';' or '&&')",
+                        "description": "Single-line command in the terminal's own shell, \
+                                        as list_terminals names it (join steps with ';', \
+                                        or '&' in cmd; Windows PowerShell 5 has no '&&')",
                     },
                     "timeout_ms": {
                         "type": "integer",
@@ -2554,6 +2558,11 @@ async fn show(
     }
     let frame = if let Some(raw) = path {
         let full = workspace.root.join(raw);
+        // Windows: text naming a device or another machine's share is never
+        // looked up (a lookup there signs in to it).
+        if !chimaera_core::paths::may_touch(&full, std::slice::from_ref(&workspace.root)) {
+            return tool_error(format!("no file in this workspace at {raw}"));
+        }
         let (probe, root) = (full.clone(), workspace.root.clone());
         // The assistant reads untrusted text (a selection, a file) and acts
         // without asking, so it only ever puts the workspace's own files on
@@ -2562,8 +2571,8 @@ async fn show(
         let exists = tokio::time::timeout(
             SHOW_STAT_BUDGET,
             tokio::task::spawn_blocking(move || {
-                let real = probe.canonicalize().ok()?;
-                let root = root.canonicalize().ok()?;
+                let real = chimaera_core::paths::canonicalize(&probe).ok()?;
+                let root = chimaera_core::paths::canonicalize(&root).ok()?;
                 Some(real.is_file() && real.starts_with(root))
             }),
         )
@@ -2581,7 +2590,7 @@ async fn show(
         crate::ws::frames::assistant_show(
             agent_id,
             &workspace.id,
-            Some(&full.to_string_lossy()),
+            Some(&chimaera_core::paths::wire_path(&full)),
             line,
             None,
         )
@@ -2736,7 +2745,7 @@ async fn workspace_status(
         .collect();
     tool_text(
         json!({
-            "workspace": {"name": workspace.name, "root": workspace.root},
+            "workspace": {"name": workspace.name, "root": chimaera_core::paths::wire_path(&workspace.root)},
             "git": git,
             "sessions": sessions,
             "links": links,
@@ -3423,7 +3432,7 @@ async fn spawn_agent(
             "on branch {} in {} worktree {}",
             p.branch,
             if p.reused { "its existing" } else { "a new" },
-            p.path.display()
+            chimaera_core::paths::wire_path(&p.path)
         ),
         None => "at the workspace root".to_string(),
     };
@@ -3501,6 +3510,7 @@ async fn spawn_terminal(
         "mastermind act: spawn_terminal");
     let workspace_id = workspace.id.clone();
     let spec = crate::spawn::SpawnSpec {
+        shell: None,
         workspace,
         id: None,
         name,
@@ -3702,9 +3712,20 @@ fn list_terminals_blocking(state: &AppState, scope: &[String]) -> String {
             .get(id)
             .map(|s| format!(" · agent exec {}", json!(s).as_str().unwrap_or("?")))
             .unwrap_or_default();
+        // The program in front tells the agent which syntax its command
+        // needs: the shell itself while idle (powershell, cmd, zsh), or what
+        // forwards the keystrokes (ssh).
+        let program = crate::naming::foreground_pid(state, id)
+            .and_then(crate::naming::comm_name)
+            .map(|comm| format!(" · in {comm}"))
+            .unwrap_or_default();
+        let cwd = crate::lock(&state.current_cwds)
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| info.cwd.clone());
         out.push_str(&format!(
-            "'{name}' [{id}] — {phase}{stage} · cwd {}\n",
-            info.cwd.display()
+            "'{name}' [{id}] — {phase}{stage}{program} · cwd {}\n",
+            chimaera_core::paths::wire_path(&cwd)
         ));
         if let Some(last) = marks.and_then(|m| m.journal(1).pop()) {
             let cmd = last.command.as_deref().unwrap_or("(unknown command)");

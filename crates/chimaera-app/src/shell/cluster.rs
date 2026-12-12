@@ -63,8 +63,8 @@ pub(crate) struct ClusterLive {
     /// one (srun starts it), yet its windows are keyed by it — so once it
     /// leaves the queue, only this still knows which windows were its.
     slurm_ids: HashMap<String, String>,
-    /// This build's binary is on the cluster (checked once per run).
-    binary_ok: bool,
+    /// Folder browsing and job launch share one staged executable per host.
+    binary: std::sync::Arc<ClusterBinary>,
     /// The background watcher is running.
     watching: bool,
 }
@@ -182,6 +182,7 @@ fn toast(alias: &str, jid: &str, kind: &str, title: String, job_name: &str, body
     crate::notify::post(crate::notify::Toast {
         // Not a `chimaera` route id: a click just brings the app forward.
         id: format!("cluster-{alias}-{jid}-{kind}"),
+        #[cfg(target_os = "macos")]
         thread: format!("cluster/{alias}"),
         title,
         subtitle: job_name.to_string(),
@@ -770,21 +771,54 @@ pub(super) async fn cluster_list_dir(
 ) -> Result<chimaera_core::cluster::DirListing, String> {
     super::require_target(window.app_handle(), window.label(), Some(&alias))?;
     ensure_cluster(&app, &alias).await?;
-    ensure_binary(&app, &alias).await?;
+    ensure_binary(&app, &alias, false).await?;
     cluster::list_dir(&alias, home(), &path).await.map_err(err)
 }
 
-/// Put this build's binary on the cluster (a checksum compare, a copy only
-/// when it differs) once per run — the progress rides the host row like a
-/// connect's.
-async fn ensure_binary(app: &AppHandle, alias: &str) -> Result<(), String> {
-    {
-        let shell = app.state::<Shell>();
-        let clusters = lock(&shell.clusters);
-        if clusters.get(alias).is_some_and(|c| c.binary_ok) {
+#[derive(Default)]
+struct ClusterBinary {
+    ready: tokio::sync::Mutex<bool>,
+}
+
+impl ClusterBinary {
+    /// A picker can request the next directory while the first is still
+    /// copying. Keep the lock through verification and rename: executing
+    /// chimaera.new while another upload writes it fails with ETXTBSY.
+    async fn ensure(
+        &self,
+        recheck: bool,
+        install: impl std::future::Future<Output = Result<(), String>>,
+    ) -> Result<(), String> {
+        let mut ready = self.ready.lock().await;
+        if *ready && !recheck {
             return Ok(());
         }
+        *ready = false;
+        install.await?;
+        *ready = true;
+        Ok(())
     }
+}
+
+pub(super) async fn ensure_binary(
+    app: &AppHandle,
+    alias: &str,
+    recheck: bool,
+) -> Result<(), String> {
+    let shell = app.state::<Shell>();
+    let binary = lock(&shell.clusters)
+        .entry(alias.to_string())
+        .or_default()
+        .binary
+        .clone();
+    // Boxed: the copy's future would otherwise sit, twice over, inside every
+    // future that browses a folder or starts a job.
+    binary
+        .ensure(recheck, Box::pin(install_binary(app, alias)))
+        .await
+}
+
+async fn install_binary(app: &AppHandle, alias: &str) -> Result<(), String> {
     let entry = {
         let alias = alias.to_string();
         with_hosts(move |hosts| Ok(hosts.get(&alias))).await?
@@ -818,13 +852,7 @@ async fn ensure_binary(app: &AppHandle, alias: &str) -> Result<(), String> {
             json!({ "alias": alias, "phase": "done" }),
         );
     }
-    installed.map_err(err)?;
-    let shell = app.state::<Shell>();
-    lock(&shell.clusters)
-        .entry(alias.to_string())
-        .or_default()
-        .binary_ok = true;
-    Ok(())
+    installed.map_err(err)
 }
 
 /// Submit a job (or hold it in the foreground) and translate the outcome for
@@ -846,7 +874,7 @@ async fn submit_job(
     spec.validate()?;
     let (config, _) = cluster::read_config(alias, home()).await.map_err(err)?;
     let facts = cluster::facts(alias, false).await.map_err(err)?;
-    ensure_binary(app, alias).await?;
+    ensure_binary(app, alias, false).await?;
     let req = JobStart {
         name,
         spec: &spec,
@@ -903,6 +931,7 @@ async fn submit_job(
         StartOutcome::Attached { job, job_name } => {
             let child =
                 cluster::spawn_attached(alias, home(), &job, &spec, &job_name, facts.gpu_flag)
+                    .await
                     .map_err(err)?;
             hold_attached(app, alias, &job, child);
             json!({ "kind": "attached", "job": job })
@@ -950,19 +979,24 @@ fn settle_unclear_start(
 /// until the user stops it). Dropping the child — app quit included — ends
 /// the job.
 /// An attached job's hold: its ssh (`srun` in the foreground on the login
-/// node). `stop` ends it from a running app; at quit, its pid does.
+/// node). `stop` ends it from a running app; at quit, its pid does. Over the
+/// relay transport the job is a stream on the host's one connection and has
+/// no pid of its own: at quit that connection is closed instead.
 pub(crate) struct Attached {
     stop: tokio::sync::oneshot::Sender<()>,
     pid: Option<u32>,
+    /// A stream on the host's relay connection: closing it ends the job.
+    on_relay: bool,
 }
 
-fn hold_attached(app: &AppHandle, alias: &str, jid: &str, mut child: tokio::process::Child) {
+fn hold_attached(app: &AppHandle, alias: &str, jid: &str, mut child: chimaera_remote::RemoteChild) {
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let shell = app.state::<Shell>();
     let key = (alias.to_string(), jid.to_string());
     let held = Attached {
         stop: tx,
         pid: child.id(),
+        on_relay: child.rides_relay_connection(),
     };
     if let Some(old) = lock(&shell.attached_jobs).insert(key.clone(), held) {
         let _ = old.stop.send(());
@@ -1674,10 +1708,7 @@ async fn restart_in_job(
     // Asked for, so checked again: another app or a CLI deploy may have
     // replaced the cluster's binary since this run's check. Before anything
     // closes, so a failed install leaves it running as it was.
-    if let Some(c) = lock(&shell.clusters).get_mut(alias) {
-        c.binary_ok = false;
-    }
-    ensure_binary(app, alias).await?;
+    ensure_binary(app, alias, true).await?;
     // Taken as opening while it restarts: a cluster read in between must not
     // tell its window it closed (that latches the page as ended).
     lock(&shell.clusters)
@@ -1895,50 +1926,7 @@ fn local_api(
     path: &str,
     body: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let url = format!("http://127.0.0.1:{port}{path}");
-    let agent = crate::http::agent();
-    let auth = format!("Bearer {token}");
-    let timeout = Some(Duration::from_secs(20));
-    let sent = match method {
-        "POST" => agent
-            .post(&url)
-            .header("Authorization", &auth)
-            .config()
-            .timeout_global(timeout)
-            .http_status_as_error(false)
-            .build()
-            .send_json(body),
-        "GET" | "DELETE" => {
-            let request = if method == "GET" {
-                agent.get(&url)
-            } else {
-                agent.delete(&url)
-            };
-            request
-                .header("Authorization", &auth)
-                .config()
-                .timeout_global(timeout)
-                .http_status_as_error(false)
-                .build()
-                .call()
-        }
-        _ => return Err(format!("unsupported method {method}")),
-    };
-    let mut response = sent.map_err(|e| format!("the local daemon didn't answer: {e}"))?;
-    let status = response.status();
-    let text = response
-        .body_mut()
-        .read_to_string()
-        .map_err(|e| format!("the local daemon's answer was unreadable: {e}"))?;
-    let v: serde_json::Value = serde_json::from_str(&text).unwrap_or(json!({}));
-    if !status.is_success() {
-        return Err(v
-            .get("error")
-            .and_then(|e| e.as_str())
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("the local daemon answered HTTP {}", status.as_u16())));
-    }
-    Ok(v)
+    super::daemon_api(port, token, method, path, body, Duration::from_secs(20))
 }
 
 /// Where the login-node terminals' hidden workspace is rooted: an empty
@@ -1959,7 +1947,7 @@ fn terminals_workspace(port: u16, token: &str) -> Result<String, String> {
         token,
         "POST",
         "/api/v1/workspaces",
-        json!({ "root": dir.to_string_lossy(), "hidden": true }),
+        json!({ "root": chimaera_core::paths::wire_path(&dir), "hidden": true }),
     )?;
     v.get("id")
         .and_then(|i| i.as_str())
@@ -1987,17 +1975,10 @@ pub(super) async fn cluster_open_terminal(
         let local = lock(&state.local);
         (local.port, local.token.clone())
     };
-    let argv = chimaera_remote::interactive_ssh_argv(&alias);
-    let prelude = format!(
-        "exec {}",
-        argv.iter()
-            .map(|a| chimaera_core::slurm::sh_quote(a))
-            .collect::<Vec<_>>()
-            .join(" ")
-    );
     let name = format!("{alias} · login node");
+    let session = terminal_session(&terminal_argv(&alias).await?, &name);
     let (ws, session) = {
-        let (token, name) = (token.clone(), name.clone());
+        let token = token.clone();
         tokio::task::spawn_blocking(move || {
             let ws = terminals_workspace(port, &token)?;
             let v = local_api(
@@ -2005,7 +1986,7 @@ pub(super) async fn cluster_open_terminal(
                 &token,
                 "POST",
                 "/api/v1/sessions",
-                json!({ "workspace_id": ws, "kind": "shell", "name": name, "prelude": prelude }),
+                with_workspace(session, &ws),
             )?;
             let session = v
                 .get("id")
@@ -2082,14 +2063,25 @@ pub(crate) fn terminal_window_closed(app: &AppHandle, stable_id: &str, quitting:
 /// the job with it.
 pub(crate) fn end_attached_jobs(app: &AppHandle) {
     let shell = app.state::<Shell>();
-    let held: Vec<Attached> = lock(&shell.attached_jobs).drain().map(|(_, a)| a).collect();
-    for a in held {
+    let held: Vec<((String, String), Attached)> = lock(&shell.attached_jobs).drain().collect();
+    for ((alias, _), a) in held {
+        // A job held over the relay: closing the host's connection makes
+        // the relay hang the job up, as ending its ssh does below.
+        if a.on_relay {
+            chimaera_remote::transport::disconnect(&alias);
+        }
         #[cfg(unix)]
         if let Some(pid) = a.pid.and_then(|p| i32::try_from(p).ok()) {
             let _ = nix::sys::signal::kill(
                 nix::unistd::Pid::from_raw(pid),
                 nix::sys::signal::Signal::SIGTERM,
             );
+        }
+        // No signal reaches a console-less child on Windows; ending ssh
+        // still hangs up the remote session.
+        #[cfg(windows)]
+        if let Some(pid) = a.pid {
+            chimaera_core::proc::kill_pid(pid);
         }
         let _ = a.stop.send(());
     }
@@ -2112,6 +2104,96 @@ pub(crate) fn end_all_terminals(app: &AppHandle) {
     for session in sessions {
         end_terminal_session(port, token.clone(), session);
     }
+}
+
+/// The program a login-node terminal runs. Over the relay transport (always
+/// on Windows) it is this app's own terminal bridge, carried by the host's
+/// relay connection, so it asks for no sign-in of its own
+/// (`chimaera_remote::terminal_bridge`). Otherwise, or when the host's
+/// chimaera predates terminals, it is `ssh -t <alias>`: over a ControlMaster
+/// that rides the master and asks nothing either; over Direct it is a login
+/// of its own, its prompts in the terminal.
+async fn terminal_argv(alias: &str) -> Result<Vec<String>, String> {
+    use chimaera_remote::{terminal_bridge, transport, TransportKind};
+    let ssh = || chimaera_remote::interactive_ssh_argv(alias);
+    if chimaera_remote::transport_kind(alias) != TransportKind::Relay {
+        return Ok(ssh());
+    }
+    // Raises the connection when there is none: the one sign-in, in the
+    // app's askpass window, that every later terminal rides.
+    if !transport::relay_has_terminals(alias).await.map_err(err)? {
+        tracing::info!(
+            "the relay on {alias} predates terminals; its login-node terminal signs in itself"
+        );
+        return Ok(ssh());
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let Some(mut argv) = bridge_argv(&exe) else {
+        tracing::warn!(
+            "the app's path {} cannot be run through cmd.exe; the login-node terminal signs in itself",
+            exe.display()
+        );
+        return Ok(ssh());
+    };
+    let host = alias.to_string();
+    let ticket = terminal_bridge::serve(move |size| async move {
+        transport::terminal(&host, size)
+            .await
+            .map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(|e| format!("could not open the terminal: {e}"))?;
+    argv.extend(ticket.args());
+    Ok(argv)
+}
+
+/// How a session starts the bridge, `exe` being this app: the exe itself on
+/// macOS and Linux. On Windows the release build is a GUI-subsystem exe,
+/// which gets no console when the daemon starts it on a ConPTY; `cmd.exe`
+/// does, waits for it, and the bridge attaches to cmd's console. `cmd /c`
+/// keeps the quotes around a program path with spaces only when that path
+/// holds none of `&<>()@^|` (and expands `%` and, with delayed expansion,
+/// `!`), so such a path gets `None`: the caller falls back to ssh.
+fn bridge_argv(exe: &std::path::Path) -> Option<Vec<String>> {
+    let exe = exe.to_str()?.to_string();
+    if !cfg!(windows) {
+        return Some(vec![exe]);
+    }
+    if exe.contains(['&', '<', '>', '(', ')', '@', '^', '|', '%', '!', '"']) {
+        return None;
+    }
+    #[cfg(windows)]
+    let cmd = chimaera_core::win::system_dir()
+        .join("cmd.exe")
+        .to_str()
+        .map_or_else(|| "cmd.exe".to_string(), str::to_string);
+    #[cfg(not(windows))]
+    let cmd = "cmd.exe".to_string();
+    Some(vec![cmd, "/d".into(), "/c".into(), exe])
+}
+
+/// The session a login-node terminal asks the local daemon for: `argv` (an
+/// ssh, or the terminal bridge) in a terminal, named `name`. On Unix the user's shell starts
+/// first and its last startup line replaces it with the ssh, so the ssh has
+/// what their profile sets (an agent's socket, a PATH). Windows sessions
+/// source no startup text, so there the ssh is the session's own program.
+fn terminal_session(argv: &[String], name: &str) -> serde_json::Value {
+    if cfg!(windows) {
+        return json!({ "kind": "shell", "name": name, "argv": argv });
+    }
+    let prelude = format!(
+        "exec {}",
+        argv.iter()
+            .map(|a| chimaera_core::slurm::sh_quote(a))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    json!({ "kind": "shell", "name": name, "prelude": prelude })
+}
+
+fn with_workspace(mut session: serde_json::Value, ws: &str) -> serde_json::Value {
+    session["workspace_id"] = json!(ws);
+    session
 }
 
 /// At launch, end login-node terminal sessions a crash or force quit left
@@ -2151,6 +2233,82 @@ pub(crate) fn sweep_terminals(port: u16, token: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn overlapping_browses_install_once_and_a_failed_update_allows_retry() {
+        let binary = ClusterBinary::default();
+        let copies = std::cell::Cell::new(0);
+        let copy = || async {
+            copies.set(copies.get() + 1);
+            tokio::task::yield_now().await;
+            Ok(())
+        };
+        let (first, second) =
+            tokio::join!(binary.ensure(false, copy()), binary.ensure(false, copy()));
+        first.unwrap();
+        second.unwrap();
+        assert_eq!(copies.get(), 1);
+
+        let failed = binary
+            .ensure(true, async { Err("copy failed".into()) })
+            .await;
+        assert_eq!(failed.unwrap_err(), "copy failed");
+        binary.ensure(false, copy()).await.unwrap();
+        assert_eq!(copies.get(), 2);
+    }
+
+    /// The bridge is this exe; on Windows through `cmd.exe /c`, and only for
+    /// a path `cmd` keeps whole.
+    #[test]
+    fn a_terminal_bridge_runs_this_exe_and_through_cmd_on_windows() {
+        let plain = std::path::Path::new(if cfg!(windows) {
+            r"C:\Users\A User\AppData\Local\chimaera\chimaera.exe"
+        } else {
+            "/Applications/chimaera.app/Contents/MacOS/chimaera"
+        });
+        let argv = bridge_argv(plain).unwrap();
+        assert_eq!(argv.last().unwrap(), plain.to_str().unwrap());
+        if cfg!(windows) {
+            assert!(
+                argv[0].to_ascii_lowercase().ends_with("cmd.exe"),
+                "{argv:?}"
+            );
+            assert_eq!(&argv[1..3], ["/d", "/c"]);
+            for odd in [
+                r"C:\Program Files (x86)\chimaera\chimaera.exe",
+                r"C:\Users\R&D\chimaera.exe",
+                r"C:\Users\50%\chimaera.exe",
+            ] {
+                assert_eq!(bridge_argv(std::path::Path::new(odd)), None, "{odd}");
+            }
+        } else {
+            assert_eq!(argv.len(), 1);
+        }
+    }
+
+    /// Windows sessions source no startup text, so a terminal's ssh must be
+    /// the session's program there; elsewhere the user's shell becomes it.
+    #[test]
+    fn a_login_node_terminal_runs_ssh_on_every_platform() {
+        let argv = vec!["ssh".to_string(), "-t".to_string(), "it's".to_string()];
+        let session = with_workspace(terminal_session(&argv, "a · login node"), "w-1");
+        assert_eq!(session["workspace_id"], "w-1");
+        assert_eq!(session["kind"], "shell");
+        assert_eq!(session["name"], "a · login node");
+        if cfg!(windows) {
+            assert_eq!(session["argv"], json!(["ssh", "-t", "it's"]));
+            assert!(session.get("prelude").is_none());
+        } else {
+            let prelude = session["prelude"].as_str().unwrap();
+            assert!(prelude.starts_with("exec "), "{prelude}");
+            assert!(prelude.contains("-t"), "{prelude}");
+            assert!(
+                !prelude.contains(" it's"),
+                "the words are quoted: {prelude}"
+            );
+            assert!(session.get("argv").is_none());
+        }
+    }
 
     #[test]
     fn an_unclear_start_never_reads_as_a_failure_to_retry_blindly() {

@@ -73,6 +73,7 @@
     safeDecodeUri,
     type FileChunk,
   } from "./files";
+  import { basename } from "../shared/paths";
   import { retain, release, type FileEntry } from "./fileStore.svelte";
   import { openBuffer, releaseBuffer } from "./buffers.svelte";
   import { clearSelection, setSelection } from "../shared/reference";
@@ -192,7 +193,7 @@
   // the reading body AND the live editor, so the two views read identically.
   const bodyFont = $derived(fontSize ?? getSetting("editor.markdownFontSize"));
   /** The reading pane's accessible name: the file, not a generic word. */
-  const fileLabel = $derived(path.split("/").filter(Boolean).pop() ?? path);
+  const fileLabel = $derived(basename(path) || path);
   const bodyLineHeight = $derived(getSetting("editor.markdownLineHeight"));
 
   type Mode = MdMode;

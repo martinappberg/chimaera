@@ -26,9 +26,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use crate::{
     agents::AgentKind,
     lock,
-    operation::{
-        self, strip_controls, CancelRefused, Exit, OutputEnd, Phase, Progress as _, Run, Stdin,
-    },
+    operation::{self, strip_controls, CancelRefused, Exit, Phase, Progress as _, Run, Stdin},
     AppState,
 };
 
@@ -258,6 +256,9 @@ fn parse_probe(kind: AgentKind, success: bool, stdout: &str, stderr: &str) -> Op
 /// [`CLI_START`]. No marker means the CLI never ran (the login shell failed
 /// first), which answers nothing.
 fn cli_part(text: &str) -> &str {
+    if cfg!(windows) {
+        return text;
+    }
     text.find(CLI_START)
         .map_or("", |at| &text[at + CLI_START.len()..])
 }
@@ -285,10 +286,14 @@ async fn run_probe(state: &Arc<AppState>, kind: AgentKind, bin: &Path) -> Option
     let mut command = vec![bin.to_string_lossy().into_owned()];
     command.extend(argv.iter().map(|a| a.to_string()));
     let argv = crate::launcher::wrap_login_shell(&crate::launcher::login_shell(), marked(command));
-    let mut cmd = crate::agent_probe::base_command(&argv, None, prelude.path());
-    cmd.process_group(0);
+    let mut cmd = crate::agent_probe::base_command(&argv, None, Some(&prelude));
+    crate::agent_probe::own_tree(&mut cmd);
     let mut child = cmd.spawn().ok()?;
-    let pid = nix::unistd::Pid::from_raw(child.id()? as i32);
+    // Dropping it never kills: only the deadline below does, while the
+    // leader is unreaped.
+    let tree = chimaera_core::proc::TreePolicy::default()
+        .take(child.id()?)
+        .ok()?;
     let stdout = child.stdout.take()?;
     let stderr = child.stderr.take()?;
     let work = async {
@@ -301,7 +306,7 @@ async fn run_probe(state: &Arc<AppState>, kind: AgentKind, bin: &Path) -> Option
         Ok(None) => None,
         Err(_) => {
             // The leader is unreaped: the group id is still its own.
-            let _ = nix::sys::signal::killpg(pid, nix::sys::signal::Signal::SIGKILL);
+            tree.kill();
             let _ = child.wait().await;
             None
         }
@@ -419,6 +424,12 @@ pub(crate) fn running(state: &AppState, kind: AgentKind) -> bool {
     snapshot(state, kind).is_some_and(|p| p.running())
 }
 
+/// Whether any sign-in is running: a person is mid-way through it in a
+/// browser, and replacing the daemon would end it (the update probe).
+pub(crate) fn blocks_update(state: &AppState) -> bool {
+    state.agent_auth.operations.any_running()
+}
+
 /// A chat failed to start: re-ask this agent's status so the launcher row
 /// and Settings card say "not signed in" when that is why. Bounded by the
 /// probe timeout; the catalog refreshes on the change bus.
@@ -453,7 +464,8 @@ pub(crate) struct Progress {
     id: String,
     how: How,
     phase: Phase,
-    workspace_id: String,
+    /// The workspace it was asked from; null when asked with none open.
+    workspace_id: Option<String>,
     started_at: u64,
     /// The page to sign in on, once the CLI printed it.
     url: Option<String>,
@@ -481,7 +493,7 @@ pub(crate) struct Progress {
 /// One of the login's pipes. A pipe is ordered, so it splits cleanly at its
 /// own [`CLI_START`]; across the two pipes nothing is ordered, which is why
 /// each is split on its own.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct Pipe {
     /// Before the marker: the login shell's words — never searched for a
     /// page; kept to explain a failure before the CLI ran.
@@ -489,6 +501,16 @@ struct Pipe {
     /// After the marker: the CLI's words, the only text a page or code is
     /// read from. `None` until the marker arrives.
     cli: Option<Vec<u8>>,
+}
+impl Default for Pipe {
+    /// Windows runs the CLI with no shell in front of it ([`marked`]), so its
+    /// pipes are the CLI's from the first byte.
+    fn default() -> Self {
+        Pipe {
+            shell: Vec::new(),
+            cli: cfg!(windows).then(Vec::new),
+        }
+    }
 }
 impl operation::Progress for Progress {
     fn id(&self) -> &str {
@@ -592,7 +614,12 @@ type Operation = operation::Operation<Progress>;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
-    workspace_id: String,
+    /// Absent or null: asked from Home with no workspace open. The login is
+    /// per host (the daemon serving this route); a workspace only lends its
+    /// folder and prelude, which then become the home folder and the host
+    /// prelude, as for a status probe. One that is named must still exist.
+    #[serde(default)]
+    workspace_id: Option<String>,
     request_id: String,
     /// The chat this sign-in was asked from (`/login`): relaunched in place
     /// when the login lands, like a chat that waited on it.
@@ -687,15 +714,28 @@ pub(crate) async fn start(
         }
         return no_store(Json(p).into_response());
     }
-    let Some(workspace) = lock(&state.workspaces).get(&body.workspace_id) else {
-        return operation::error(
-            StatusCode::NOT_FOUND,
-            "Open a workspace on this host first.",
-        );
+    let cwd = match &body.workspace_id {
+        Some(id) => match lock(&state.workspaces).get(id) {
+            Some(workspace) => workspace.root.clone(),
+            None => {
+                return operation::error(
+                    StatusCode::NOT_FOUND,
+                    "That workspace is no longer open on this host.",
+                )
+            }
+        },
+        None => match chimaera_core::paths::home_dir() {
+            Some(home) => home,
+            None => return operation::error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Couldn't find your home folder on this host. Sign in from a workspace instead.",
+            ),
+        },
     };
-    // Never beside an install or update of the same agent: the executable
-    // may be swapped under the login.
-    if crate::agent_setup::summary(&state, kind).is_some_and(|s| s["running"] == true) {
+    // Never beside a person's install or update of the same agent: the
+    // executable may be swapped under the login. A background update stops
+    // for the sign-in instead, once it is registered (`start_operation`).
+    if crate::agent_setup::blocks_sign_in(&state, kind) {
         return operation::error(
             StatusCode::CONFLICT,
             "Finish installing or updating this agent first.",
@@ -726,7 +766,7 @@ pub(crate) async fn start(
                 .collect(),
             stdin: recipe.accepts_code,
             terminal: headless.terminal,
-            cwd: workspace.root.clone(),
+            cwd,
             no_browser: headless.no_browser,
         }
     };
@@ -786,6 +826,7 @@ async fn start_operation(
         Ok(operation) => operation,
         Err(existing) => return Json(existing).into_response(),
     };
+    crate::agent_setup::yield_to_sign_in(&state, kind);
     tokio::spawn(async move {
         let (phase, message) = run_login(&state, &operation, kind, launch).await;
         finish(&operation, phase, &message);
@@ -891,13 +932,13 @@ async fn run_login(
     } = launch;
     // The way a chat runs the CLI: the user's login shell, the host and
     // workspace prelude, the session env — so the login writes to the store
-    // the chats read.
+    // the chats read. No workspace: the host prelude alone.
     let (id, workspace) = op.read(|p| (p.id.clone(), p.workspace_id.clone()));
-    let prelude = crate::agent_probe::ProbePrelude::write(state, Some(&workspace)).await;
+    let prelude = crate::agent_probe::ProbePrelude::write(state, workspace.as_deref()).await;
     let mut env = crate::api::session_env(state, &id, "dark", prelude.path());
     if no_browser {
-        match no_browser_dir(state.runtime_dir()).await {
-            Ok(dir) => env = with_path_prefix(env, &dir),
+        match no_browser_env(env, state.runtime_dir()).await {
+            Ok(quiet) => env = quiet,
             Err(err) => {
                 return (
                     Phase::Failed,
@@ -907,6 +948,7 @@ async fn run_login(
         }
     }
     crate::shell_env::overlay(&mut env).await;
+    prelude.overlay(&mut env);
     let remove = crate::api::spawn_env_remove(&env);
     let argv = crate::launcher::wrap_login_shell(&crate::launcher::login_shell(), marked(argv));
     let mut command = operation::command(&argv, &cwd, env, remove);
@@ -932,7 +974,7 @@ async fn run_login(
             // pipe EOF — a helper the login left behind holding stdout must
             // not turn a success into a ten-minute timeout. Whatever the
             // pipes still hold lands in the output for the failure tail.
-            output: OutputEnd::Grace(Duration::from_millis(300)),
+            output_grace: Duration::from_millis(300),
         })
         .await;
     match exit {
@@ -961,6 +1003,7 @@ async fn run_login(
 /// stderr, then execs it: each pipe splits into the login shell's part and
 /// the CLI's. The marker is printed in two halves so it never appears whole
 /// in an argv a tracing shell (`set -x`) echoes ahead of the real one.
+#[cfg(unix)]
 fn marked(argv: Vec<String>) -> Vec<String> {
     let (head, tail) = CLI_START.split_at(CLI_START.len() / 2);
     let mut cmd = vec![
@@ -975,19 +1018,60 @@ fn marked(argv: Vec<String>) -> Vec<String> {
     cmd
 }
 
-/// A folder whose `open` and `xdg-open` do nothing, for a login that would
-/// open a browser itself (the app opens the page). Under the runtime dir;
-/// rewritten when missing.
+/// Windows runs the CLI without a login shell around it, so everything on
+/// its pipes is the CLI's own: no marker to print or to look for.
+#[cfg(windows)]
+fn marked(argv: Vec<String>) -> Vec<String> {
+    argv
+}
+
+/// `env` for a login that would open a browser itself (the app opens the
+/// page). Unix: a folder whose `open` and `xdg-open` do nothing goes first
+/// on PATH. Windows opens a browser through the shell, not a program on
+/// PATH, so the most that can be done is `BROWSER` naming a no-op script:
+/// a CLI that honors it stays quiet, one that doesn't opens the system
+/// browser as well.
+async fn no_browser_env(
+    env: Vec<(String, String)>,
+    runtime: PathBuf,
+) -> std::io::Result<Vec<(String, String)>> {
+    let dir = no_browser_dir(runtime).await?;
+    #[cfg(unix)]
+    {
+        Ok(with_path_prefix(env, &dir))
+    }
+    #[cfg(windows)]
+    {
+        let mut env = env;
+        env.retain(|(k, _)| !k.eq_ignore_ascii_case("BROWSER"));
+        env.push((
+            "BROWSER".into(),
+            dir.join("no-browser.cmd").display().to_string(),
+        ));
+        Ok(env)
+    }
+}
+
+/// The folder of [`no_browser_env`]'s do-nothing programs. Under the runtime
+/// dir; rewritten when missing.
 async fn no_browser_dir(runtime: PathBuf) -> std::io::Result<PathBuf> {
     let dir = runtime.join("no-browser");
     tokio::task::spawn_blocking(move || {
-        use std::os::unix::fs::PermissionsExt;
         std::fs::create_dir_all(&dir)?;
+        #[cfg(unix)]
         for name in ["open", "xdg-open"] {
+            use std::os::unix::fs::PermissionsExt;
             let path = dir.join(name);
             if !path.exists() {
                 std::fs::write(&path, "#!/bin/sh\nexit 0\n")?;
                 std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+            }
+        }
+        #[cfg(windows)]
+        {
+            let path = dir.join("no-browser.cmd");
+            if !path.exists() {
+                std::fs::write(&path, "@exit /b 0\r\n")?;
             }
         }
         Ok(dir)
@@ -996,15 +1080,23 @@ async fn no_browser_dir(runtime: PathBuf) -> std::io::Result<PathBuf> {
     .map_err(|_| std::io::Error::other("the no-browser folder could not be prepared"))?
 }
 
+/// `PATH`'s separator, for a prefix put before a whole PATH value as is.
+#[cfg(any(unix, test))]
+const PATH_SEPARATOR: char = if cfg!(windows) { ';' } else { ':' };
+
 /// `dir` first on the environment's PATH (the session PATH, else the
 /// daemon's).
+#[cfg(any(unix, test))]
 fn with_path_prefix(mut env: Vec<(String, String)>, dir: &Path) -> Vec<(String, String)> {
     let prefix = dir.display().to_string();
     if let Some(entry) = env.iter_mut().find(|(k, _)| k == "PATH") {
-        entry.1 = format!("{prefix}:{}", entry.1);
+        entry.1 = format!("{prefix}{PATH_SEPARATOR}{}", entry.1);
     } else {
         let inherited = std::env::var("PATH").unwrap_or_default();
-        env.push(("PATH".into(), format!("{prefix}:{inherited}")));
+        env.push((
+            "PATH".into(),
+            format!("{prefix}{PATH_SEPARATOR}{inherited}"),
+        ));
     }
     env
 }
@@ -1198,7 +1290,7 @@ mod tests {
             id: "p".into(),
             how: How::Browser,
             phase: Phase::Running,
-            workspace_id: "w".into(),
+            workspace_id: Some("w".into()),
             started_at: 0,
             url: None,
             code: None,
@@ -1211,6 +1303,27 @@ mod tests {
         }
     }
 
+    /// Windows runs the CLI with no shell in front of it: every byte on its
+    /// pipes is the CLI's, so the page and code are read from the first line.
+    #[cfg(windows)]
+    #[test]
+    fn windows_reads_the_cli_from_its_first_byte() {
+        use operation::{Progress as _, Stream};
+        let mut p = progress(AgentKind::Codex);
+        p.on_output(
+            Stream::Stderr,
+            b"1. Open this link\r\n   https://auth.openai.com/codex/device\r\n\r\n2. Enter this code\r\n   WXYZ-12345\r\n",
+        );
+        assert_eq!(
+            p.url.as_deref(),
+            Some("https://auth.openai.com/codex/device")
+        );
+        assert_eq!(p.code.as_deref(), Some("WXYZ-12345"));
+        assert_eq!(cli_part("{\"loggedIn\": true}"), "{\"loggedIn\": true}");
+    }
+
+    // The login shell's marker exists on Unix only (Windows runs the CLI bare).
+    #[cfg(unix)]
     #[test]
     fn each_pipe_is_read_from_its_own_marker_so_the_login_shell_never_supplies_the_page() {
         use operation::{Progress as _, Stream};
@@ -1253,6 +1366,8 @@ mod tests {
         assert!(failure_tail(&p.failure_text()).contains("No such file"));
     }
 
+    // The login shell's marker exists on Unix only (Windows runs the CLI bare).
+    #[cfg(unix)]
     #[test]
     fn a_page_the_table_doesn_t_know_is_shown_as_the_cli_s_output_never_guessed() {
         use operation::{Progress as _, Stream};
@@ -1279,6 +1394,8 @@ mod tests {
         assert!(p.url.is_some());
     }
 
+    // The login shell's marker exists on Unix only (Windows runs the CLI bare).
+    #[cfg(unix)]
     #[test]
     fn a_status_answer_is_read_from_the_cli_s_part_only() {
         let banner = "Welcome. You are logged in to the cluster.\n{\"motd\": 1}\n";
@@ -1476,7 +1593,7 @@ mod tests {
             vec![("PATH".into(), "/usr/bin".into())],
             Path::new("/x/no-browser"),
         );
-        assert_eq!(env[0].1, "/x/no-browser:/usr/bin");
+        assert_eq!(env[0].1, format!("/x/no-browser{PATH_SEPARATOR}/usr/bin"));
         assert_eq!(with_path_prefix(vec![], Path::new("/x"))[0].0, "PATH");
     }
 
@@ -1488,6 +1605,7 @@ mod tests {
         assert!(failure_tail(&"x".repeat(1000)).chars().count() <= 301);
     }
 
+    // The login stand-ins are shell scripts on Unix, PowerShell on Windows.
     fn state() -> Arc<AppState> {
         let root = chimaera_core::test_support::temp_path(format!(
             "chimaera-auth-{}",
@@ -1504,12 +1622,13 @@ mod tests {
     }
     fn request(id: &str) -> Request {
         Request {
-            workspace_id: "test".into(),
+            workspace_id: Some("test".into()),
             request_id: id.into(),
             session_id: None,
             theme: None,
         }
     }
+    #[cfg(unix)]
     fn script(body: &str, stdin: bool) -> Launch {
         Launch::Browser {
             argv: vec!["/bin/bash".into(), "-c".into(), body.into()],
@@ -1546,6 +1665,7 @@ mod tests {
         })
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_browser_login_shows_its_page_and_code_takes_a_pasted_code_and_never_claims_success_itself(
     ) {
@@ -1638,6 +1758,7 @@ mod tests {
         assert!(String::from_utf8_lossy(&op.snapshot().cli).contains("got PASTED-1"));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn antigravity_s_pasted_code_reaches_it_through_a_terminal() {
         let state = state();
@@ -1698,6 +1819,168 @@ mod tests {
         assert!(!cli.contains("4/0Abc_def\ngot"), "echo is off: {cli}");
     }
 
+    /// A PowerShell login stand-in on a terminal (`Stdin::Terminal`): like
+    /// agy's print mode, a stdin that isn't a terminal ends it.
+    #[cfg(windows)]
+    fn console_script(body: &str) -> Launch {
+        Launch::Browser {
+            argv: vec![
+                "powershell.exe".into(),
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-Command".into(),
+                format!(
+                    "if ([Console]::IsInputRedirected) {{ [Console]::Out.WriteLine('stdin is not a terminal'); exit 4 }}; {body}"
+                ),
+            ],
+            env: vec![],
+            stdin: true,
+            terminal: true,
+            cwd: std::env::temp_dir(),
+            no_browser: false,
+        }
+    }
+
+    /// The verdict's status command: a stand-in that answers nothing
+    /// readable, never the host's real agy.
+    #[cfg(windows)]
+    fn agy_stand_in(state: &AppState) {
+        let stand_in = chimaera_core::test_support::temp_path(format!(
+            "chimaera-auth-agy-{}.cmd",
+            chimaera_core::generate_token()
+        ));
+        std::fs::write(&stand_in, "@exit /b 0\r\n").unwrap();
+        lock(&state.agent_bins).insert(
+            AgentKind::Antigravity,
+            crate::launcher::AgentDetection {
+                path: Ok(stand_in),
+                version: None,
+                managed: false,
+                explicit: false,
+                mtime: None,
+                unchecked: None,
+            },
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn antigravity_s_pasted_code_reaches_it_through_a_console() {
+        let state = state();
+        agy_stand_in(&state);
+        // A page longer than the console is wide, then a blank line (which
+        // a ConPTY draws as a cursor move) and the prompt: the page must
+        // still come out whole, and alone.
+        let page = format!(
+            "https://accounts.google.com/o/oauth2/auth?state={}",
+            "a".repeat(600)
+        );
+        start_operation(
+            state.clone(),
+            AgentKind::Antigravity,
+            request("one"),
+            console_script(&format!(
+                "[Console]::Out.WriteLine('visit {page}'); [Console]::Out.WriteLine(''); [Console]::Out.Write('Enter the code: '); $c = [Console]::In.ReadLine(); [Console]::Out.WriteLine('got the code: ' + ($c -eq '4/0Abc_def')); exit 0"
+            )),
+        )
+        .await;
+        let p = wait_for(&state, AgentKind::Antigravity, |p| p.url.is_some()).await;
+        assert_eq!(p.url.as_deref(), Some(page.as_str()));
+        assert!(p.accepts_code && p.running());
+        let fed = code(
+            State(state.clone()),
+            AxPath(("agy".into(), "one".into())),
+            Json(Code {
+                code: "4/0Abc_def".into(),
+            }),
+        )
+        .await;
+        assert_eq!(fed.status(), StatusCode::OK);
+        let p = wait_for(&state, AgentKind::Antigravity, |p| !p.running()).await;
+        let op = state
+            .agent_auth
+            .operations
+            .get(AgentKind::Antigravity)
+            .unwrap();
+        let raw = String::from_utf8_lossy(&op.snapshot().cli).into_owned();
+        let cli = strip_controls(&raw);
+        // The line printed just before the exit, past the console's close.
+        assert!(cli.contains("got the code: True"), "{cli}");
+        // The console echoed the pasted code; the kept output never has it.
+        assert!(!raw.contains("4/0Abc_def"), "{raw}");
+        // It exited 0, so the status command had the last word.
+        assert_eq!(p.phase, Phase::Failed);
+        assert!(p.message.contains("didn't confirm"), "{}", p.message);
+        assert!(!p.message.contains("4/0Abc_def"), "{}", p.message);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_console_sign_in_s_last_words_reach_the_failure() {
+        let state = state();
+        agy_stand_in(&state);
+        start_operation(
+            state.clone(),
+            AgentKind::Antigravity,
+            request("one"),
+            console_script(
+                "[Console]::Out.WriteLine('working'); \
+                 [Console]::Out.WriteLine('Error: the sign-in service said no'); exit 3",
+            ),
+        )
+        .await;
+        let p = wait_for(&state, AgentKind::Antigravity, |p| !p.running()).await;
+        assert_eq!(p.phase, Phase::Failed);
+        assert!(p.message.contains("said no"), "{}", p.message);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn cancelling_a_console_sign_in_leaves_no_process_behind() {
+        let state = state();
+        agy_stand_in(&state);
+        start_operation(
+            state.clone(),
+            AgentKind::Antigravity,
+            request("one"),
+            console_script(
+                "$p = Start-Process -PassThru -NoNewWindow ping -ArgumentList '-n','120','127.0.0.1'; \
+                 [Console]::Out.WriteLine('pids ' + $PID + ' ' + $p.Id + ' https://accounts.google.com/o/x '); \
+                 [Console]::In.ReadLine()",
+            ),
+        )
+        .await;
+        wait_for(&state, AgentKind::Antigravity, |p| p.url.is_some()).await;
+        let op = state
+            .agent_auth
+            .operations
+            .get(AgentKind::Antigravity)
+            .unwrap();
+        let cli = strip_controls(&String::from_utf8_lossy(&op.snapshot().cli));
+        let pids: Vec<u32> = cli
+            .split("pids ")
+            .nth(1)
+            .unwrap()
+            .split_whitespace()
+            .take(2)
+            .map(|pid| pid.parse().unwrap())
+            .collect();
+        let cancelled = cancel(State(state.clone()), AxPath(("agy".into(), "one".into()))).await;
+        assert_eq!(cancelled.status(), StatusCode::OK);
+        let p = wait_for(&state, AgentKind::Antigravity, |p| !p.running()).await;
+        assert_eq!(p.phase, Phase::Cancelled);
+        // A job's termination lands a moment after it is asked for.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while let Some(pid) = pids
+            .iter()
+            .find(|pid| chimaera_core::proc::pid_alive(**pid))
+        {
+            assert!(Instant::now() < deadline, "{pid} outlived the cancel");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_failed_login_carries_a_short_tail_and_cancel_stops_a_waiting_one() {
         let state = state();

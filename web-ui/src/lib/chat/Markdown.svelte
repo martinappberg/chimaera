@@ -119,7 +119,15 @@
 <script lang="ts">
   import { copyText } from "../shared/clipboard";
   import { copyLabel, copyPayload, decorateCopyTargets } from "../shared/copyDecor";
-  import { decorateRunTargets, isRunButton, runCommandKey, runPayload, type RunCommand } from "./runCommand";
+  import {
+    decorateRunTargets,
+    fenceLanguage,
+    isRunButton,
+    runCommandKey,
+    runPayload,
+    type RunShell,
+    type RunTarget,
+  } from "./runCommand";
   import { markScrollRegions, watchWidth } from "../shared/scrollRegion";
   import { getSetting } from "../settings/store.svelte";
   import { advanceSegments, type SegmenterState } from "./streamSegments";
@@ -153,6 +161,7 @@
   import ProseChip from "./ProseChip.svelte";
   import type { Reveal } from "../shared/reveal";
   import { openPath } from "../shared/openPath";
+  import { isAbsolute } from "../shared/paths";
 
   interface Props {
     text: string;
@@ -195,7 +204,7 @@
 
   /** A chat's "run this block in a terminal" (ChatView's context); absent
    *  everywhere else, so no other surface grows Run buttons. */
-  const runCommand = getContext<RunCommand | undefined>(runCommandKey);
+  const runCommand = getContext<RunTarget | undefined>(runCommandKey);
 
   /** Ids to chips (knowledge entries and any other reference source):
    *  only with a hover registry to hold them, on settled content. */
@@ -277,7 +286,7 @@
       img.before(slot);
       img.classList.add("md-embed-src");
       const resolver = embeds;
-      if (resolver === undefined && !shown.startsWith("/")) {
+      if (resolver === undefined && !isAbsolute(shown)) {
         // Nowhere to resolve a relative path: say what was meant, quietly
         // (a line of text, not a tile).
         if (slide) slides -= 1;
@@ -686,7 +695,8 @@
     const runBtn = target?.closest?.("button.md-run");
     if (runBtn instanceof HTMLElement && runCommand !== undefined && isRunButton(runBtn)) {
       const command = runPayload(runBtn);
-      if (command.length > 0) runCommand(command);
+      const pre = runBtn.closest("pre");
+      if (command.length > 0 && pre !== null) runCommand.run(command, fenceLanguage(pre));
       return;
     }
     const copyBtn = target?.closest?.("button.md-copy");
@@ -1282,6 +1292,7 @@
   // A hidden parked block defers decoration (copy/run/path/table layout reads
   // and embed mounts) until it becomes visible again.
   let lastSettledHtml: string | null = null;
+  let lastRunShell: RunShell | undefined;
   $effect(() => {
     if (streaming) {
       lastSettledHtml = null; // the next settle re-decorates the fresh subtree
@@ -1291,12 +1302,22 @@
     if (!visible) return;
     resetStreamState();
     const current = html; // dep: the canonical parse (lazily computed here)
+    // dep: the shell a Run types into (a terminal opened or ended since).
+    const shell = runCommand?.shell();
     if (el === null) return;
-    if (current === lastSettledHtml) return;
+    if (current === lastSettledHtml) {
+      // Same content, another shell: only the Run buttons follow it.
+      if (shell !== lastRunShell) {
+        lastRunShell = shell;
+        if (shell !== undefined) decorateRunTargets(el, shell);
+      }
+      return;
+    }
     lastSettledHtml = current;
+    lastRunShell = shell;
     decorateCopyTargets(el);
     // Settled only: a block still streaming may be half a command.
-    if (runCommand !== undefined) decorateRunTargets(el);
+    if (shell !== undefined) decorateRunTargets(el, shell);
     stampPaths(el);
     linkRefs(el);
     markTableRegions(el);

@@ -277,6 +277,16 @@ impl SettingsStore {
             .unwrap_or(true)
     }
 
+    // Turning off all background release checks also stops launch-time downloads.
+    pub(crate) fn auto_update_agents(&self) -> bool {
+        self.update_auto_check()
+            && self
+                .map
+                .get("agents.autoUpdate")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true)
+    }
+
     /// Daemon-consumed key: an explicit path to the `git` binary. `None` (unset
     /// or blank) means "resolve git from the login shell, then PATH". Set on HPC
     /// login nodes whose stock `/usr/bin/git` is too old for the git service.
@@ -301,6 +311,14 @@ impl SettingsStore {
     /// means "find a system Chrome/Chromium" (`agent_browser::chromium`).
     pub(crate) fn browser_path(&self) -> Option<String> {
         let s = self.map.get("browser.path")?.as_str()?.trim();
+        (!s.is_empty()).then(|| s.to_string())
+    }
+
+    /// Daemon-consumed key: the shell a new plain terminal starts
+    /// (`terminal.shell`, a path or a name on PATH). `None` (unset or
+    /// blank) means Automatic, the login shell (`terminal_shell`).
+    pub(crate) fn terminal_shell(&self) -> Option<String> {
+        let s = self.map.get("terminal.shell")?.as_str()?.trim();
         (!s.is_empty()).then(|| s.to_string())
     }
 

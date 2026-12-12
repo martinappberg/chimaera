@@ -18,7 +18,9 @@ import type { SyntaxNode } from "@lezer/common";
 import { inlineOf, destinationText, type DocText } from "../mdTable";
 import { isMath } from "../mdMath";
 import { classifyHref, parseFrontmatter } from "../mdDoc";
-import { basename, dirname, resolveDocPath } from "../files";
+import { resolveDocPath } from "../files";
+import { basename, dirname, isAbsolute, isUnder, isWindowsHost, rootOf } from "../../shared/paths";
+import { avoidDeviceName } from "../../shared/fsNames";
 import { bodyText, docText } from "./model";
 import { docParser } from "./parser";
 import { escapeHref, escapeText, hrefFor, wikilinkHref } from "./render";
@@ -151,8 +153,7 @@ export function localTarget(href: string): { path: string; fragment: string | nu
 /** Whether absolute `path` is `dir` or inside it. */
 export function isInside(path: string, dir: string): boolean {
   if (dir === "/") return path.startsWith("/");
-  const d = dir.replace(/\/+$/, "");
-  return path === d || path.startsWith(`${d}/`);
+  return isUnder(path, dir);
 }
 
 function segments(path: string): string[] {
@@ -174,23 +175,36 @@ export function relPath(fromDir: string, to: string): string {
 /** The deepest directory holding every one of `dirs` (absolute). */
 export function commonDir(dirs: readonly string[]): string {
   if (dirs.length === 0) return "/";
-  let common = segments(dirs[0]);
+  // A drive or UNC root (Windows host) stays whole; `/` is just the leading
+  // empty segment. Directories on another root share nothing below it.
+  const root = rootOf(dirs[0]);
+  const drive = isWindowsHost(dirs[0]);
+  const below = (d: string): string[] | null =>
+    !drive ? segments(d) : rootOf(d) === root ? segments(d.slice(root.length)) : null;
+  let common = below(dirs[0]) ?? [];
   for (const d of dirs.slice(1)) {
-    const s = segments(d);
+    const s = below(d) ?? [];
     let i = 0;
     while (i < common.length && i < s.length && common[i] === s[i]) i++;
     common = common.slice(0, i);
   }
-  return `/${common.join("/")}`;
+  return drive ? `${root}${common.join("/")}` : `/${common.join("/")}`;
 }
 
 /** A file name without its last extension, safe as a download or folder
- *  name. */
+ *  name on any OS the browser runs on: no Windows-reserved characters, no
+ *  trailing dot or space, and never a device name (`CON`, `nul`, `COM1` …).
+ *  Windows reads the part before the FIRST dot, so `nul.tar.md` becomes
+ *  `nul-document.tar` (the export adds `.zip`; the archive root is the same). */
 export function stemOf(path: string): string {
   const name = basename(path);
   const dot = name.lastIndexOf(".");
-  const stem = (dot > 0 ? name.slice(0, dot) : name).replace(/[\\/:*?"<>|\u0000-\u001f]+/g, "-").trim();
-  return stem === "" ? "document" : stem;
+  const stem = (dot > 0 ? name.slice(0, dot) : name)
+    .replace(/[\\/:*?"<>|\u0000-\u001f]+/g, "-")
+    .trim()
+    .replace(/[. ]+$/, "");
+  if (stem === "") return "document";
+  return avoidDeviceName(stem, "-document");
 }
 
 // --- the bundle ---------------------------------------------------------------------
@@ -238,6 +252,38 @@ export interface BundleCaps {
 export const BUNDLE_CAPS: BundleCaps = { files: 500, bytes: 100 * 1024 * 1024 };
 
 /**
+ * Names for the archive's entries: every path segment goes through the
+ * device-name rule (Windows opens `con.png` as CON and cannot unpack it),
+ * and two originals never share an archive path (the later one gets `-2`,
+ * `-3` … before its first dot). Renames are per directory, so every file
+ * under a renamed folder follows it.
+ */
+function archiveNamer(root: string): (path: string) => string {
+  const claimed = new Map<string, string>(); // archive path → the original it names
+  const given = new Map<string, string>(); // original path → archive path
+  return (path) => {
+    let original = "";
+    let out = "";
+    for (const seg of segments(relPath(root, path))) {
+      original += `/${seg}`;
+      let archive = given.get(original);
+      if (archive === undefined) {
+        const base = avoidDeviceName(seg, "-file");
+        const dot = base.indexOf(".");
+        const stem = dot < 0 ? base : base.slice(0, dot);
+        const rest = dot < 0 ? "" : base.slice(dot);
+        archive = `${out}/${base}`;
+        for (let n = 2; claimed.has(archive) && claimed.get(archive) !== original; n++) archive = `${out}/${stem}-${n}${rest}`;
+        claimed.set(archive, original);
+        given.set(original, archive);
+      }
+      out = archive;
+    }
+    return out.slice(1);
+  };
+}
+
+/**
  * Lay out a bundle: the document and every file it names that lies inside
  * `boundary` (its workspace), each at the place its link names — beside
  * the document for a relative link (the file's bytes may come from where a
@@ -259,10 +305,10 @@ export function planBundle(
   const docDir = dirname(docPath);
   const skipped: BundlePlan["skipped"] = missing.map((t) => ({ href: t.href, why: "missing" as const }));
   const placed = new Map<string, { real: string; size: number }>();
-  const rewrites: Edit[] = [];
+  const refs: { named: string; span: { from: number; to: number }; fragment: string | null; absolute: boolean }[] = [];
   let bytes = 0;
   for (const f of found) {
-    const absolute = f.written.startsWith("/");
+    const absolute = isAbsolute(f.written);
     const named = f.target.byName || absolute ? f.real : resolveDocPath(docPath, f.written);
     if (named === docPath || f.real === docPath) continue;
     if (!isInside(named, boundary)) {
@@ -281,18 +327,30 @@ export function planBundle(
       placed.set(named, { real: f.real, size: f.size });
       bytes += f.size;
     }
-    if (absolute && f.target.span !== null) {
-      const rel = escapeHref(relPath(docDir, named));
-      rewrites.push({ ...f.target.span, insert: f.fragment === null ? rel : `${rel}#${f.fragment}` });
-    }
+    if (f.target.span !== null) refs.push({ named, span: f.target.span, fragment: f.fragment, absolute });
   }
   const root = commonDir([docDir, ...[...placed.keys()].map(dirname)]);
   const folder = stemOf(docPath);
-  const entry = (p: string): string => `${folder}/${relPath(root, p)}`;
+  const archived = archiveNamer(root);
+  // The document is named first, so a collision renames the other file.
+  const docEntry = `${folder}/${archived(docPath)}`;
+  const entries = new Map([...placed.keys()].map((named) => [named, `${folder}/${archived(named)}`]));
+  // One mapping decides an entry's name and the link that points at it. A
+  // relative link stays as written unless a rename moved its file or the
+  // document; an absolute one is always made relative.
+  const docMoved = docEntry !== `${folder}/${relPath(root, docPath)}`;
+  const rewrites: Edit[] = [];
+  for (const r of refs) {
+    const entry = entries.get(r.named);
+    if (entry === undefined) continue;
+    if (!r.absolute && !docMoved && entry === `${folder}/${relPath(root, r.named)}`) continue;
+    const rel = escapeHref(relPath(dirname(`/${docEntry}`), `/${entry}`));
+    rewrites.push({ ...r.span, insert: r.fragment === null ? rel : `${rel}#${r.fragment}` });
+  }
   return {
     root,
-    doc: entry(docPath),
-    files: [...placed].map(([named, f]) => ({ entry: entry(named), real: f.real, size: f.size })),
+    doc: docEntry,
+    files: [...placed].map(([named, f]) => ({ entry: entries.get(named)!, real: f.real, size: f.size })),
     rewrites,
     skipped,
     bytes,

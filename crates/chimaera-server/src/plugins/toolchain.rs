@@ -13,12 +13,27 @@
 //!   link on the way; refuses absolute paths, `..`, hard links, devices and
 //!   FIFOs; allows a symbolic link only when it is relative and stays inside
 //!   the folder, and never writes through one (`O_EXCL | O_NOFOLLOW`); and
-//!   stops at 4 GiB unpacked or 200,000 entries.
+//!   stops at 4 GiB unpacked or 200,000 entries. On Windows the same walk
+//!   runs on cap-std (junctions refused like links), and a link entry is
+//!   checked but never made: symbolic links need privileges there. An
+//!   archive's own root entry (`./`) is nothing to unpack.
+//! - **An agent's package** (`unpack_package`, called only by
+//!   `runtimes::install`) goes through the same unpacker with the same
+//!   confinement and three allowances a plugin's tool does not get, because
+//!   the vendors' real archives need them: a hard link to a regular file
+//!   this same unpack already wrote lands as a copy of it; a file listed
+//!   twice is replaced by its later entry, only when the earlier one is a
+//!   regular file this unpack wrote; and one member can be taken alone, as
+//!   `tar -x <member>` does. A hard link to anything else still refuses
+//!   the archive.
 //! - **Nothing outside the folder changes**: no PATH edit, no rc file. A
 //!   tool's `bin` joins the PATH of that plugin's jobs only (`jobs`).
 //! - **Layout**: `<data dir>/tools/<plugin>/<tool>/<version>/` behind an
-//!   atomic `current` link; two versions kept. `setup` steps run once after
-//!   unpacking, as jobs of the tool's own programs, before `current` moves.
+//!   atomic `current` link (on Windows a `current` file naming the version,
+//!   renamed into place: a link there needs privileges, and a junction
+//!   can't be swapped atomically); two versions kept. `setup` steps run
+//!   once after unpacking, as jobs of the tool's own programs, before
+//!   `current` moves.
 //! - **Data packs** (0.6, `kind = "data"`): each pack installs into its own
 //!   slot `<plugin>/<tool>+<pack>/` (`+` is never in a tool id, so a slot
 //!   can't be a program tool's folder) through the same download, check and
@@ -49,12 +64,14 @@ use axum::extract::{Path as AxPath, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use rustix::fs::{FileType, Mode, OFlags};
+#[cfg(unix)]
+use rustix::fs::FileType;
 use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
 
 use super::platform::{PackDecl, SetupStep, ToolDecl};
 use super::Manifest;
+use crate::confined::{self, Create, Dir};
 use crate::AppState;
 
 /// An unpacked tool's ceiling: bytes and entries.
@@ -81,6 +98,8 @@ pub(super) const RECORD_MAX: u64 = 64 << 10;
 pub(crate) struct Installs {
     busy: Mutex<HashSet<(String, String)>>,
     progress: Mutex<HashMap<(String, String), Progress>>,
+    /// The start sweep has been started (`sweep_at_start`).
+    swept: std::sync::atomic::AtomicBool,
 }
 
 /// An install's stage (`downloading`, `unpacking`, `setting up`; for a
@@ -153,16 +172,27 @@ fn tools_dir_setting(state: &AppState) -> Option<Result<PathBuf, String>> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)?;
-    Some(expand_dir(&raw, |name| std::env::var(name).ok()))
+    Some(expand_dir(
+        &raw,
+        chimaera_core::paths::home_dir().as_deref(),
+        |name| std::env::var(name).ok(),
+    ))
 }
 
-/// `raw` as an absolute folder: a leading `~`, and `$NAME` or `${NAME}`
-/// anywhere, expanded with `var`.
-fn expand_dir(raw: &str, var: impl Fn(&str) -> Option<String>) -> Result<PathBuf, String> {
+/// `raw` as an absolute folder: a leading `~` expanded to `home` (the
+/// daemon's `paths::home_dir`, as every other `~` path: on Windows the
+/// profile folder, never `HOME`), and `$NAME` or `${NAME}` anywhere,
+/// expanded with `var`.
+fn expand_dir(
+    raw: &str,
+    home: Option<&Path>,
+    var: impl Fn(&str) -> Option<String>,
+) -> Result<PathBuf, String> {
     let mut out = String::new();
     let mut rest = raw;
-    if rest == "~" || rest.starts_with("~/") {
-        out.push_str(&var("HOME").ok_or("HOME isn't set, so ~ can't be expanded")?);
+    if chimaera_core::paths::is_tilde(rest) {
+        let home = home.ok_or("there is no home folder, so ~ can't be expanded")?;
+        out.push_str(&home.to_string_lossy());
         rest = &rest[1..];
     }
     while let Some(at) = rest.find('$') {
@@ -204,11 +234,7 @@ fn unpack_limit(free: Option<u64>) -> u64 {
     })
 }
 
-/// Bytes free to this user on the filesystem holding `dir` (blocking).
-fn free_bytes(dir: &Path) -> Option<u64> {
-    let st = rustix::fs::statvfs(dir).ok()?;
-    Some(st.f_bavail.saturating_mul(st.f_frsize))
-}
+pub(crate) use crate::fs::free_bytes;
 
 fn tool_dir(state: &AppState, plugin: &str, tool: &str) -> PathBuf {
     tools_root(state).join(plugin).join(tool)
@@ -267,13 +293,33 @@ fn read_record(version_dir: &Path) -> Option<Record> {
     parse_record(&text)
 }
 
-/// The installed version's folder and record (blocking).
-fn current(dir: &Path) -> Option<(PathBuf, Record)> {
-    let target = std::fs::read_link(dir.join("current")).ok()?;
-    let name = target.file_name()?.to_str()?.to_string();
-    if name.starts_with('.') || name.contains('/') {
-        return None;
+/// The version `current` names (`confined::Dir::point`: a link on Unix, a
+/// small file on Windows). The tool's own setup programs can write here
+/// too: a plain pointer, capped, or nothing. On Unix only the link target's
+/// last part counts, so a setup's own `ln -sfn "$PWD/1.2.3" current` or
+/// `./1.2.3` still names its version; [`current`] checks that part.
+fn current_name(dir: &Path) -> Option<String> {
+    let dir = Dir::open(dir).ok()?;
+    #[cfg(unix)]
+    {
+        // PATH_MAX: an absolute target may be longer than a name.
+        let target = dir.read_pointer(super::packs::CURRENT, 4096).ok()?;
+        Some(Path::new(&target).file_name()?.to_str()?.to_string())
     }
+    #[cfg(windows)]
+    {
+        dir.read_pointer(super::packs::CURRENT, super::packs::POINTER_MAX)
+            .ok()
+    }
+}
+
+/// The installed version's folder and record (blocking). The name must be
+/// one a manifest could give a version (`packs::version_name`): a pointer a
+/// setup program rewrote to `..\x`, `C:x` or `C:\x` would otherwise lead
+/// `dir.join` out of the tool's folder.
+fn current(dir: &Path) -> Option<(PathBuf, Record)> {
+    let name = current_name(dir)?;
+    let name = super::packs::version_name(name.as_bytes())?;
     let version_dir = dir.join(name);
     let record = read_record(&version_dir)?;
     Some((version_dir, record))
@@ -292,6 +338,40 @@ pub(crate) async fn installed_bin(state: &AppState, plugin: &str, tool: &str) ->
     .await
     .ok()
     .flatten()
+}
+
+/// The file `program` is in a tool's `bin` folder. A manifest names `jq` on
+/// every platform, but Windows runs a file only by its extension: a lone
+/// download is saved as `jq.exe` (`install`), and a Windows archive ships
+/// `jq.exe`. So there the name is tried as written, then with each
+/// `PATHEXT` extension appended unless it already ends in one (also after
+/// a dot that is no such extension, `python3.11` → `python3.11.exe`; never
+/// `jq.exe.exe`). Nothing found, or on Unix: the plain
+/// join, which the caller checks as before.
+pub(crate) async fn tool_program(bin: &Path, program: &str) -> PathBuf {
+    let exe = bin.join(program);
+    #[cfg(windows)]
+    {
+        let found = tokio::task::spawn_blocking({
+            let exe = exe.clone();
+            move || program_file(&exe)
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(found) = found {
+            return found;
+        }
+    }
+    exe
+}
+
+/// `exe`, or `exe` plus a `PATHEXT` extension unless it already ends in one,
+/// whichever is an executable file first (blocking): core's own lookup of a
+/// name with a folder, as a terminal would run it.
+#[cfg(windows)]
+fn program_file(exe: &Path) -> Option<PathBuf> {
+    chimaera_core::paths::find_on_path(exe.to_str()?, None)
 }
 
 /// A slot's install state: whether it is installing, how far, and its
@@ -392,6 +472,12 @@ pub(crate) async fn tool_json(state: &AppState, m: &Manifest, tool: &ToolDecl) -
 /// A path inside an archive as plain components: absolute, `..`, and empty
 /// paths refused.
 fn entry_path(raw: &[u8]) -> Result<PathBuf, String> {
+    entry_rel(raw)?.ok_or_else(|| "an entry with no name".to_string())
+}
+
+/// [`entry_path`], with the archive's own root (`.`, `./`: what `tar -C dir .`
+/// writes first) answered as None instead of refused.
+fn entry_rel(raw: &[u8]) -> Result<Option<PathBuf>, String> {
     let text = std::str::from_utf8(raw).map_err(|_| "an entry's name is not UTF-8".to_string())?;
     if text.starts_with('/') {
         return Err(format!("{text}: an absolute path"));
@@ -399,44 +485,48 @@ fn entry_path(raw: &[u8]) -> Result<PathBuf, String> {
     let mut out = PathBuf::new();
     for part in Path::new(text).components() {
         match part {
+            // NTFS reads `bin:x` as the stream `x` of `bin`, hidden from
+            // listings and sizes, and a name ending in a dot or a space is
+            // one Windows programs can't open: no archive for Windows has
+            // either, and the same archive must unpack to the same tree.
+            #[cfg(windows)]
+            Component::Normal(p)
+                if p.to_str()
+                    .is_some_and(|p| p.contains(':') || p.ends_with('.') || p.ends_with(' ')) =>
+            {
+                return Err(format!("{text}: a name Windows can't hold as written"));
+            }
             Component::Normal(p) => out.push(p),
             Component::CurDir => {}
             Component::ParentDir => return Err(format!("{text}: `..` leaves the folder")),
             _ => return Err(format!("{text}: not a relative path")),
         }
     }
-    if out.as_os_str().is_empty() {
-        return Err("an entry with no name".into());
-    }
-    Ok(out)
+    Ok((!out.as_os_str().is_empty()).then_some(out))
 }
 
-fn dir_flags() -> OFlags {
-    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
-}
-
-/// The folder `rel` names beneath `root`, each component made if missing,
-/// none ever a link.
-fn dir_beneath(root: &File, rel: &Path) -> Result<File, String> {
+/// The folder `rel` names beneath `root`, each component made if missing
+/// (0755 on Unix), none ever a link.
+fn dir_beneath(root: &Dir, rel: &Path) -> Result<Dir, String> {
     let mut dir = root.try_clone().map_err(|e| e.to_string())?;
     for part in rel.components() {
         let Component::Normal(name) = part else {
             return Err(format!("{}: not a plain path", rel.display()));
         };
-        match rustix::fs::mkdirat(&dir, name, Mode::from_raw_mode(0o755)) {
-            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+        match dir.create_dir(name, 0o755) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(format!("{}: {e}", rel.display())),
         }
-        dir = File::from(
-            rustix::fs::openat(&dir, name, dir_flags(), Mode::empty())
-                .map_err(|e| format!("{}: {e} (a link where a folder must be)", rel.display()))?,
-        );
+        dir = dir
+            .open_dir(name)
+            .map_err(|e| format!("{}: {e} (a link where a folder must be)", rel.display()))?;
     }
     Ok(dir)
 }
 
 /// The parent folder of `rel` beneath `root`, and its last name.
-fn parent_beneath(root: &File, rel: &Path) -> Result<(File, std::ffi::OsString), String> {
+fn parent_beneath(root: &Dir, rel: &Path) -> Result<(Dir, std::ffi::OsString), String> {
     let name = rel
         .file_name()
         .ok_or_else(|| format!("{}: no name", rel.display()))?
@@ -474,13 +564,32 @@ struct Budget {
     entries: usize,
     max_bytes: u64,
     max_entries: usize,
-    /// Every link made, checked once the whole tree is there.
+    /// Every link made (on Windows, every link entry, which is checked but
+    /// never made), checked once the whole tree is there.
     links: Vec<PathBuf>,
+    /// Windows: each link entry's target, so a chain is followed through
+    /// the archive's own links as Unix follows the ones on disk.
+    #[cfg(windows)]
+    link_targets: HashMap<PathBuf, String>,
     /// A data pack: no link of any kind, no execute bit, no file over
     /// `max_file`, and no path over `PACK_DEPTH_MAX` components.
     data: bool,
     max_file: u64,
+    /// Asked before every entry and every chunk: true ends the unpack with
+    /// [`UNPACK_STOPPED`] (an agent install the user cancelled).
+    stopped: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// An agent's own package ([`unpack_package`]), unpacked as `tar` would
+    /// where that stays inside the folder: the regular files this unpack has
+    /// made so far, each with the mode it was written with. A hard link to
+    /// one of them is written as a copy, and a second entry of one of their
+    /// names replaces it. None everywhere else: both are refused.
+    made: Option<HashMap<PathBuf, u32>>,
+    /// Unpack this one member and read past every other.
+    only: Option<PathBuf>,
 }
+
+/// The refusal of an unpack that was told to stop.
+pub(crate) const UNPACK_STOPPED: &str = "the unpack was stopped";
 
 impl Budget {
     fn new(max_bytes: u64, max_entries: usize) -> Budget {
@@ -490,12 +599,30 @@ impl Budget {
             max_bytes,
             max_entries,
             links: Vec::new(),
+            #[cfg(windows)]
+            link_targets: HashMap::new(),
             data: false,
             max_file: u64::MAX,
+            stopped: None,
+            made: None,
+            only: None,
+        }
+    }
+
+    /// Whether `rel` is a member this unpack leaves out.
+    fn skips(&self, rel: &Path) -> bool {
+        self.only.as_deref().is_some_and(|only| only != rel)
+    }
+
+    fn running(&self) -> Result<(), String> {
+        match &self.stopped {
+            Some(stopped) if stopped() => Err(UNPACK_STOPPED.into()),
+            _ => Ok(()),
         }
     }
 
     fn entry(&mut self) -> Result<(), String> {
+        self.running()?;
         self.entries += 1;
         if self.entries > self.max_entries {
             return Err(format!("more than {} entries", self.max_entries));
@@ -518,7 +645,7 @@ impl Budget {
 /// Write one regular file (never over an entry already there, never
 /// through a link) with `mode`'s execute bits (none in a data pack).
 fn write_entry(
-    root: &File,
+    root: &Dir,
     rel: &Path,
     mode: u32,
     from: &mut dyn Read,
@@ -530,14 +657,24 @@ fn write_entry(
     } else {
         0o644
     };
-    let fd = rustix::fs::openat(
-        &parent,
-        name.as_os_str(),
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_raw_mode(perms),
-    )
+    let mut file = match parent.create_file(&name, Create::New, perms) {
+        // The later entry of a name wins, as with `tar`: only in an agent's
+        // package, and only over a regular file this same unpack wrote, so
+        // nothing that was there before and no link is ever written over.
+        Err(e)
+            if e.kind() == std::io::ErrorKind::AlreadyExists
+                && budget.made.as_ref().is_some_and(|m| m.contains_key(rel)) =>
+        {
+            parent
+                .remove_file(&name)
+                .and_then(|()| parent.create_file(&name, Create::New, perms))
+        }
+        other => other,
+    }
     .map_err(|e| format!("{}: {e}", rel.display()))?;
-    let mut file = File::from(fd);
+    if let Some(made) = budget.made.as_mut() {
+        made.insert(rel.to_path_buf(), perms);
+    }
     let mut buf = vec![0u8; 64 << 10];
     let mut written: u64 = 0;
     loop {
@@ -547,6 +684,7 @@ fn write_entry(
         if n == 0 {
             break;
         }
+        budget.running()?;
         written += n as u64;
         if written > budget.max_file {
             return Err(format!(
@@ -565,7 +703,36 @@ fn write_entry(
     Ok(())
 }
 
-fn link_entry(root: &File, rel: &Path, target: &str, budget: &mut Budget) -> Result<(), String> {
+/// A hard link. In an agent's package, one whose target is a regular file
+/// this unpack already wrote becomes a copy of it (what `tar` leaves, less
+/// the shared inode), counted against the budget like any file. Anything
+/// else (a target outside the folder, a link, a folder, a name not unpacked
+/// yet), and every hard link outside a package, refuses the archive.
+fn hard_link_entry(
+    root: &Dir,
+    rel: &Path,
+    target: &[u8],
+    budget: &mut Budget,
+) -> Result<(), String> {
+    let shown = String::from_utf8_lossy(target).into_owned();
+    let Some(made) = budget.made.as_ref() else {
+        return Err(format!("{}: a hard link (refused)", rel.display()));
+    };
+    let from = entry_path(target).map_err(|e| format!("{}: a hard link to {e}", rel.display()))?;
+    let Some(&mode) = made.get(&from).filter(|_| from != rel) else {
+        return Err(format!(
+            "{}: a hard link to {shown:?}, which is not a file this archive unpacked before it",
+            rel.display()
+        ));
+    };
+    let (parent, name) = parent_beneath(root, &from)?;
+    let mut source = parent
+        .open_file(&name)
+        .map_err(|e| format!("{}: {e}", from.display()))?;
+    write_entry(root, rel, mode, &mut source, budget)
+}
+
+fn link_entry(root: &Dir, rel: &Path, target: &str, budget: &mut Budget) -> Result<(), String> {
     if budget.data {
         return Err(format!(
             "{}: a link (a data pack holds plain files and folders only)",
@@ -578,10 +745,30 @@ fn link_entry(root: &File, rel: &Path, target: &str, budget: &mut Budget) -> Res
             rel.display()
         ));
     }
-    let (parent, name) = parent_beneath(root, rel)?;
-    rustix::fs::symlinkat(target, &parent, name.as_os_str())
-        .map_err(|e| format!("{}: {e}", rel.display()))?;
-    budget.links.push(rel.to_path_buf());
+    #[cfg(unix)]
+    {
+        let (parent, name) = parent_beneath(root, rel)?;
+        parent
+            .symlink(target, &name)
+            .map_err(|e| format!("{}: {e}", rel.display()))?;
+        budget.links.push(rel.to_path_buf());
+    }
+    // Checked like any link and recorded (a web bundle refuses it, and a
+    // chain through it is judged at the end as on Unix), never made: a
+    // symbolic link needs Developer Mode or an administrator on Windows.
+    #[cfg(windows)]
+    {
+        let _ = root;
+        // A second entry of one name fails on Unix, where the first is there.
+        if budget
+            .link_targets
+            .insert(rel.to_path_buf(), target.to_string())
+            .is_some()
+        {
+            return Err(format!("{}: already in the archive", rel.display()));
+        }
+        budget.links.push(rel.to_path_buf());
+    }
     Ok(())
 }
 
@@ -590,7 +777,28 @@ fn link_entry(root: &File, rel: &Path, target: &str, budget: &mut Budget) -> Res
 /// lexical check at creation can't see a chain: `d/e -> ..` is inside, and
 /// so, read alone, is `f -> d/e/../..`, which lands above the folder. A
 /// missing name is walked as written; more than 40 hops is refused.
+#[cfg(unix)]
 fn resolves_inside(root: &Path, rel: &Path) -> bool {
+    resolves_inside_with(rel, |at| {
+        let here = root.join(at);
+        let meta = std::fs::symlink_metadata(&here).ok()?;
+        meta.file_type()
+            .is_symlink()
+            .then(|| std::fs::read_link(&here).ok())
+    })
+}
+
+/// Windows: the same walk through the archive's own link entries, which
+/// are never made on disk.
+#[cfg(windows)]
+fn resolves_inside(links: &HashMap<PathBuf, String>, rel: &Path) -> bool {
+    resolves_inside_with(rel, |at| links.get(at).map(|t| Some(PathBuf::from(t))))
+}
+
+/// The walk behind [`resolves_inside`]: `target_of(path)` (relative to the
+/// folder) is None when the path is no link, `Some(None)` when it is one
+/// that can't be read, else its target.
+fn resolves_inside_with(rel: &Path, target_of: impl Fn(&Path) -> Option<Option<PathBuf>>) -> bool {
     use std::collections::VecDeque;
     use std::ffi::OsString;
     let mut at: Vec<OsString> = Vec::new();
@@ -610,21 +818,22 @@ fn resolves_inside(root: &Path, rel: &Path) -> bool {
             continue;
         }
         at.push(part);
-        let here: PathBuf = at.iter().fold(root.to_path_buf(), |p, c| p.join(c));
-        let Ok(meta) = std::fs::symlink_metadata(&here) else {
+        let here: PathBuf = at.iter().collect();
+        let Some(target) = target_of(&here) else {
             continue;
         };
-        if !meta.file_type().is_symlink() {
-            continue;
-        }
         hops += 1;
         if hops > 40 {
             return false;
         }
-        let Ok(target) = std::fs::read_link(&here) else {
+        let Some(target) = target else {
             return false;
         };
-        if target.is_absolute() {
+        // A root or a drive (`/x`, `C:x`, `\\host`) is never inside.
+        if target
+            .components()
+            .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+        {
             return false;
         }
         at.pop();
@@ -635,7 +844,7 @@ fn resolves_inside(root: &Path, rel: &Path) -> bool {
     true
 }
 
-fn unpack_tar(reader: impl Read, root: &File, budget: &mut Budget) -> Result<(), String> {
+fn unpack_tar(reader: impl Read, root: &Dir, budget: &mut Budget) -> Result<(), String> {
     let mut archive = tar::Archive::new(reader);
     let entries = archive
         .entries()
@@ -643,9 +852,18 @@ fn unpack_tar(reader: impl Read, root: &File, budget: &mut Budget) -> Result<(),
     for entry in entries {
         let mut entry = entry.map_err(|e| format!("a broken entry: {e}"))?;
         budget.entry()?;
-        let rel = entry_path(&entry.path_bytes())?;
-        budget.path(&rel)?;
         let kind = entry.header().entry_type();
+        let Some(rel) = entry_rel(&entry.path_bytes())? else {
+            // The archive's own root: the folder is already there.
+            if kind == tar::EntryType::Directory {
+                continue;
+            }
+            return Err("an entry with no name".into());
+        };
+        if budget.skips(&rel) {
+            continue;
+        }
+        budget.path(&rel)?;
         match kind {
             tar::EntryType::Directory => {
                 dir_beneath(root, &rel)?;
@@ -662,7 +880,11 @@ fn unpack_tar(reader: impl Read, root: &File, budget: &mut Budget) -> Result<(),
                 link_entry(root, &rel, &target, budget)?;
             }
             tar::EntryType::Link => {
-                return Err(format!("{}: a hard link (refused)", rel.display()));
+                let target = entry
+                    .link_name_bytes()
+                    .map(|t| t.into_owned())
+                    .unwrap_or_default();
+                hard_link_entry(root, &rel, &target, budget)?;
             }
             tar::EntryType::XGlobalHeader | tar::EntryType::XHeader => {}
             other => {
@@ -676,7 +898,7 @@ fn unpack_tar(reader: impl Read, root: &File, budget: &mut Budget) -> Result<(),
     Ok(())
 }
 
-fn unpack_zip(file: File, root: &File, budget: &mut Budget) -> Result<(), String> {
+fn unpack_zip(file: File, root: &Dir, budget: &mut Budget) -> Result<(), String> {
     let mut zip =
         zip::ZipArchive::new(BufReader::new(file)).map_err(|e| format!("not a zip: {e}"))?;
     // The central directory says how many there are: refused before any is
@@ -690,31 +912,59 @@ fn unpack_zip(file: File, root: &File, budget: &mut Budget) -> Result<(), String
             .map_err(|e| format!("a broken entry: {e}"))?;
         budget.entry()?;
         let name = entry.name_raw().to_vec();
-        let rel = entry_path(&name)?;
+        let Some(rel) = entry_rel(&name)? else {
+            if entry.is_dir() {
+                continue;
+            }
+            return Err("an entry with no name".into());
+        };
+        if budget.skips(&rel) {
+            continue;
+        }
         budget.path(&rel)?;
         let mode = entry.unix_mode().unwrap_or(0o644);
-        // zip keeps 16 bits of Unix mode; rustix's `RawMode` is u16 on
-        // macOS and u32 on Linux.
-        let ftype = FileType::from_raw_mode(mode as rustix::fs::RawMode);
+        let (is_link, is_regular) = zip_kind(mode);
         if entry.is_dir() {
             dir_beneath(root, &rel)?;
-        } else if ftype == FileType::Symlink {
+        } else if is_link {
             let mut target = String::new();
             (&mut entry)
                 .take(4096)
                 .read_to_string(&mut target)
                 .map_err(|e| e.to_string())?;
             link_entry(root, &rel, &target, budget)?;
-        } else if ftype == FileType::RegularFile
-            || ftype == FileType::Unknown
-            || mode & 0o170000 == 0
-        {
+        } else if is_regular || mode & 0o170000 == 0 {
             write_entry(root, &rel, mode, &mut entry, budget)?;
         } else {
             return Err(format!("{}: not a file, folder or link", rel.display()));
         }
     }
     Ok(())
+}
+
+/// A zip entry's Unix mode as (a symbolic link, a regular file or a type
+/// this host can't name).
+#[cfg(unix)]
+fn zip_kind(mode: u32) -> (bool, bool) {
+    // zip keeps 16 bits of Unix mode; rustix's `RawMode` is u16 on macOS
+    // and u32 on Linux.
+    let ftype = FileType::from_raw_mode(mode as rustix::fs::RawMode);
+    (
+        ftype == FileType::Symlink,
+        ftype == FileType::RegularFile || ftype == FileType::Unknown,
+    )
+}
+
+#[cfg(windows)]
+fn zip_kind(mode: u32) -> (bool, bool) {
+    // The S_IFMT values every Unix shares (and `FileType::from_raw_mode`
+    // reads); anything else is Unknown there, so a file here.
+    const KNOWN: [u32; 6] = [0o010000, 0o020000, 0o040000, 0o060000, 0o120000, 0o140000];
+    let ftype = mode & 0o170000;
+    (
+        ftype == 0o120000,
+        ftype == 0o100000 || !KNOWN.contains(&ftype),
+    )
 }
 
 /// Unpack a plain tar held in memory into `dest`, which must not exist yet
@@ -727,7 +977,7 @@ pub(crate) fn unpack_tar_bytes(
     max_entries: usize,
 ) -> Result<u64, String> {
     std::fs::create_dir(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
-    let root = File::open(dest).map_err(|e| e.to_string())?;
+    let root = open_unpack_root(dest)?;
     let mut budget = Budget::new(max_bytes, max_entries);
     let unpacked = unpack_tar(std::io::Cursor::new(bytes), &root, &mut budget).and_then(|()| {
         match budget.links.first() {
@@ -738,6 +988,8 @@ pub(crate) fn unpack_tar_bytes(
             None => Ok(budget.bytes),
         }
     });
+    // Windows can't remove a folder while a handle to it is open.
+    drop(root);
     if unpacked.is_err() {
         let _ = std::fs::remove_dir_all(dest);
     }
@@ -761,6 +1013,43 @@ pub(crate) fn unpack(
         name,
         Budget::new(max_bytes, max_entries),
     )
+}
+
+/// Unpack a managed agent's own package (`runtimes::install`, its only
+/// caller) into `dest`, which must not exist yet (blocking). A vendor builds
+/// these with `tar`, for `tar` to unpack, so two things a plugin's tool
+/// archive is refused for are taken here, both still inside the folder:
+///
+/// - a hard link to a regular file this unpack already wrote is written as a
+///   copy of it (a tree that installs `zsh` and `zsh-5.9` as one inode);
+/// - a second entry of a file's name replaces the first, as `tar` does, but
+///   only a regular file this same unpack wrote.
+///
+/// Every confinement rule is the one [`unpack`] has: entries are created
+/// beneath `dest`'s descriptor and never through a link; an absolute path,
+/// `..`, a hard link to anything else, a symbolic link that leaves the
+/// folder, a device, a FIFO and a sparse file refuse the whole archive.
+///
+/// `only` unpacks that one member and reads past every other, whatever it
+/// is (`tar -x <member>`). `stopped` is asked before every entry and every
+/// chunk, and a true answer ends the unpack with [`UNPACK_STOPPED`]. What it
+/// wrote so far stays at `dest` for the caller to remove.
+pub(crate) fn unpack_package(
+    archive: &Path,
+    kind: &str,
+    dest: &Path,
+    max_bytes: u64,
+    max_entries: usize,
+    only: Option<&Path>,
+    stopped: Arc<dyn Fn() -> bool + Send + Sync>,
+) -> Result<u64, String> {
+    let budget = Budget {
+        stopped: Some(stopped),
+        made: Some(HashMap::new()),
+        only: only.map(Path::to_path_buf),
+        ..Budget::new(max_bytes, max_entries)
+    };
+    unpack_with(archive, kind, dest, "", budget)
 }
 
 /// Unpack a data pack's `archive` (`kind`: tar, tar.gz, tar.xz, zip) into
@@ -796,6 +1085,13 @@ pub(crate) fn unpack_data(
     unpacked
 }
 
+/// The folder an unpack writes beneath, opened by its path once.
+fn open_unpack_root(dest: &Path) -> Result<Dir, String> {
+    confined::open_dir_path(dest)
+        .map(Dir::from_file)
+        .map_err(|e| e.to_string())
+}
+
 fn unpack_with(
     archive: &Path,
     kind: &str,
@@ -805,7 +1101,7 @@ fn unpack_with(
 ) -> Result<u64, String> {
     let max_bytes = budget.max_bytes;
     std::fs::create_dir(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
-    let root = File::open(dest).map_err(|e| e.to_string())?;
+    let root = open_unpack_root(dest)?;
     let file = File::open(archive).map_err(|e| e.to_string())?;
     match kind {
         "tar" => unpack_tar(BufReader::new(file), &root, &mut budget)?,
@@ -865,8 +1161,15 @@ fn unpack_with(
 
 /// The links, checked once the whole tree is there; the bytes unpacked.
 fn finish_links(dest: &Path, budget: Budget) -> Result<u64, String> {
+    #[cfg(unix)]
+    let inside = |link: &Path| resolves_inside(dest, link);
+    #[cfg(windows)]
+    let inside = |link: &Path| {
+        let _ = dest;
+        resolves_inside(&budget.link_targets, link)
+    };
     for link in &budget.links {
-        if !resolves_inside(dest, link) {
+        if !inside(link) {
             return Err(format!(
                 "{}: a link that leaves the folder through another link",
                 link.display()
@@ -890,17 +1193,16 @@ const XZ_TAIL_MAX: u64 = 64 << 20;
 /// killed, out of memory) would install half a tool.
 fn unpack_tar_xz_streamed(
     archive: &Path,
-    root: &File,
+    root: &Dir,
     budget: &mut Budget,
 ) -> Option<Result<(), String>> {
-    let mut child = std::process::Command::new("xz")
-        .args(["-dc", "--"])
+    let mut cmd = chimaera_core::proc::command("xz");
+    cmd.args(["-dc", "--"])
         .arg(archive)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(std::process::Stdio::null());
+    let mut child = cmd.spawn().ok()?;
     let mut out = BufReader::new(child.stdout.take()?);
     let result = unpack_tar(&mut out, root, budget).and_then(|()| {
         let tail = std::io::copy(&mut (&mut out).take(XZ_TAIL_MAX + 1), &mut std::io::sink())
@@ -957,21 +1259,14 @@ async fn download(
         super::platform::DOWNLOAD_MAX
     };
     let cap = t.size.min(ceiling);
-    let mut cmd = tokio::process::Command::new("curl");
-    cmd.args(["-fsSL", "-S", "-m", &DOWNLOAD_TIMEOUT_S.to_string()])
-        .args(["--max-filesize", &cap.to_string()]);
-    if !local {
-        cmd.args(["--proto", "=https", "--proto-redir", "=https"]);
-    }
-    cmd.args([
-        "-H",
-        concat!("User-Agent: chimaera/", env!("CARGO_PKG_VERSION")),
-        &url,
-    ])
-    .stdin(std::process::Stdio::null())
-    .stdout(std::process::Stdio::piped())
-    .stderr(std::process::Stdio::piped())
-    .kill_on_drop(true);
+    // The daemon's one curl command line; https for the address and its
+    // redirects (the tests' fake host is the one exception).
+    let schemes = if local {
+        crate::agent_updates::Schemes::Any
+    } else {
+        crate::agent_updates::Schemes::HttpsOnly
+    };
+    let mut cmd = crate::agent_updates::curl_command(&url, &[], cap, DOWNLOAD_TIMEOUT_S, schemes);
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("curl did not start: {e}"))?;
@@ -1027,15 +1322,10 @@ async fn download(
 /// Point `current` at `version` atomically, and keep only the newest two
 /// versions (blocking).
 fn activate(dir: &Path, version: &str) -> Result<(), String> {
-    let tmp = dir.join(format!(
-        ".current-{}",
-        &chimaera_core::generate_token()[..8]
-    ));
-    std::os::unix::fs::symlink(version, &tmp).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, dir.join("current")).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        e.to_string()
-    })?;
+    let tmp = format!(".current-{}", &chimaera_core::generate_token()[..8]);
+    Dir::open(dir)
+        .and_then(|d| d.point(super::packs::CURRENT, &tmp, version))
+        .map_err(|e| e.to_string())?;
     let mut versions: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(dir)
         .map_err(|e| e.to_string())?
         .flatten()
@@ -1111,7 +1401,13 @@ pub(crate) async fn install(
         unpack: &artifact.unpack,
         bin: artifact.bin.as_deref(),
         setup: &tool.setup,
-        single: tool.programs.first().unwrap_or(&tool.id).clone(),
+        single: {
+            let name = tool.programs.first().unwrap_or(&tool.id).clone();
+            // Windows runs a file only by its extension.
+            #[cfg(windows)]
+            let name = format!("{name}.exe");
+            name
+        },
     };
     run_install(state, m, target).await
 }
@@ -1581,6 +1877,21 @@ fn sweep_leftovers(dir: &Path) {
     }
 }
 
+/// `sweep_all_leftovers` off the reactor, once per state: a test builds a
+/// router per request, and a sweep each would hold slots its next request
+/// wants.
+pub(crate) fn sweep_at_start(state: &Arc<AppState>) {
+    let installs = &state.plugin_platform.installs;
+    if installs
+        .swept
+        .swap(true, std::sync::atomic::Ordering::AcqRel)
+    {
+        return;
+    }
+    let state = state.clone();
+    tokio::task::spawn_blocking(move || sweep_all_leftovers(&state));
+}
+
 /// At boot: every tool folder's leftovers, every data pack's versions but
 /// its current one, and removed packs' files, each slot swept holding its
 /// install slot (one that is installing is left alone) (blocking).
@@ -1918,16 +2229,58 @@ mod tests {
         dir
     }
 
+    /// A manifest names `jq` on every platform; on Windows the tool's folder
+    /// holds `jq.exe` (a lone download is saved so, archives ship it so).
+    #[tokio::test]
+    async fn a_tool_program_is_found_by_its_windows_extension() {
+        let bin = temp("program");
+        let on_disk = |name: &str| {
+            if cfg!(windows) {
+                format!("{name}.exe")
+            } else {
+                name.to_string()
+            }
+        };
+        for name in ["jq", "python3.11"] {
+            std::fs::write(bin.join(on_disk(name)), b"x").unwrap();
+            assert_eq!(tool_program(&bin, name).await, bin.join(on_disk(name)));
+        }
+        // A named-alike file Windows wouldn't run never wins over the program.
+        #[cfg(windows)]
+        {
+            std::fs::write(bin.join("jq"), b"x").unwrap();
+            assert_eq!(tool_program(&bin, "jq").await, bin.join("jq.exe"));
+        }
+        // Nothing there: the plain join, which the caller checks as before.
+        assert_eq!(tool_program(&bin, "absent").await, bin.join("absent"));
+    }
+
     /// A tar whose entries are written raw (the builder refuses `..` and
-    /// absolute names, which is the point here).
+    /// absolute names, which is the point here). A link name longer than the
+    /// header's 100 bytes (an absolute path under macOS's long `$TMPDIR`)
+    /// rides a GNU long-link entry ahead of its own, as GNU tar writes it.
     fn tar_of(entries: &[(&str, tar::EntryType, &[u8], &str)]) -> Vec<u8> {
         let mut out = tar::Builder::new(Vec::new());
         for (name, kind, body, link) in entries {
             let mut h = tar::Header::new_old();
+            let short_link = link.len() <= h.as_old().linkname.len();
+            if !short_link {
+                let mut long = tar::Header::new_gnu();
+                let marker = b"././@LongLink";
+                long.as_gnu_mut().unwrap().name[..marker.len()].copy_from_slice(marker);
+                long.set_entry_type(tar::EntryType::GNULongLink);
+                let mut text = link.as_bytes().to_vec();
+                text.push(0);
+                long.set_size(text.len() as u64);
+                long.set_cksum();
+                out.append(&long, &text[..]).unwrap();
+            }
             {
                 let raw = h.as_old_mut();
                 raw.name[..name.len()].copy_from_slice(name.as_bytes());
-                raw.linkname[..link.len()].copy_from_slice(link.as_bytes());
+                if short_link {
+                    raw.linkname[..link.len()].copy_from_slice(link.as_bytes());
+                }
             }
             h.set_entry_type(*kind);
             h.set_mode(0o755);
@@ -1946,6 +2299,7 @@ mod tests {
         unpack(&archive, "tar", &dest, "x", 1 << 20, 100).map(|n| (dest, n))
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_good_archive_unpacks_with_its_inside_links() {
         let bytes = tar_of(&[
@@ -2023,36 +2377,41 @@ mod tests {
         assert!(unpack_xz(cut, "xz-cut").is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_tools_folder_setting_expands_home_and_variables() {
         let var = |name: &str| match name {
-            "HOME" => Some("/home/me".to_string()),
             "SCRATCH" => Some("/scratch/users/me".to_string()),
             _ => None,
         };
+        let home = Some(Path::new("/home/me"));
         assert_eq!(
-            expand_dir("~/tools", var).unwrap(),
+            expand_dir("~/tools", home, var).unwrap(),
             PathBuf::from("/home/me/tools")
         );
+        assert!(expand_dir("~/tools", None, var).is_err());
         assert_eq!(
-            expand_dir("$SCRATCH/chimaera-tools", var).unwrap(),
+            expand_dir("$SCRATCH/chimaera-tools", home, var).unwrap(),
             PathBuf::from("/scratch/users/me/chimaera-tools")
         );
         assert_eq!(
-            expand_dir("${SCRATCH}/t", var).unwrap(),
+            expand_dir("${SCRATCH}/t", home, var).unwrap(),
             PathBuf::from("/scratch/users/me/t")
         );
         assert_eq!(
-            expand_dir("/opt/tools", var).unwrap(),
+            expand_dir("/opt/tools", home, var).unwrap(),
             PathBuf::from("/opt/tools")
         );
-        assert!(expand_dir("$GROUP_HOME/t", var)
+        assert!(expand_dir("$GROUP_HOME/t", home, var)
             .unwrap_err()
             .contains("GROUP_HOME"));
-        assert!(expand_dir("tools", var).unwrap_err().contains("absolute"));
-        assert!(expand_dir("${SCRATCH/t", var).is_err());
+        assert!(expand_dir("tools", home, var)
+            .unwrap_err()
+            .contains("absolute"));
+        assert!(expand_dir("${SCRATCH/t", home, var).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_unfinished_installs_leftovers_go_and_nothing_else() {
         let dir = temp("leftovers");
@@ -2078,6 +2437,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_hostile_archive_corpus_is_refused() {
         let outside = temp("outside");
@@ -2208,6 +2568,7 @@ mod tests {
         unpack(&archive, "zip", &dest, "x", 1 << 20, max_entries).map(|_| dest)
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_hostile_zip_corpus_is_refused() {
         let good = zip_of(&[
@@ -2275,7 +2636,277 @@ mod tests {
             ]);
             let err = unpack_bytes(&cased, "case").unwrap_err();
             assert!(err.contains("exists"), "{err}");
+            // An agent's package replaces a file by its exact name only.
+            let err = unpack_package_bytes(&cased, "case-package", None).unwrap_err();
+            assert!(err.contains("exists"), "{err}");
         }
+    }
+
+    /// `bytes` through [`unpack_package`], as an agent install unpacks.
+    fn unpack_package_bytes(
+        bytes: &[u8],
+        label: &str,
+        only: Option<&str>,
+    ) -> Result<PathBuf, String> {
+        let dir = temp(label);
+        let archive = dir.join("a.tar");
+        std::fs::write(&archive, bytes).unwrap();
+        let dest = dir.join("out");
+        unpack_package(
+            &archive,
+            "tar",
+            &dest,
+            1 << 20,
+            100,
+            only.map(Path::new),
+            Arc::new(|| false),
+        )
+        .map(|_| dest)
+    }
+
+    /// Every name under `dir`, `/`-separated, sorted.
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut pending = vec![dir.to_path_buf()];
+        while let Some(at) = pending.pop() {
+            for entry in std::fs::read_dir(&at).unwrap().flatten() {
+                let path = entry.path();
+                let rel = path.strip_prefix(dir).unwrap();
+                names.push(rel.to_string_lossy().replace('\\', "/"));
+                if entry.file_type().unwrap().is_dir() {
+                    pending.push(path);
+                }
+            }
+        }
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn an_archives_own_root_entry_is_nothing_to_unpack() {
+        // `tar -C dir .` writes the folder itself first, as `./`.
+        for (label, root) in [("root-slash", "./"), ("root-dot", ".")] {
+            let bytes = tar_of(&[
+                (root, tar::EntryType::Directory, b"", ""),
+                ("./bin/", tar::EntryType::Directory, b"", ""),
+                ("./bin/run", tar::EntryType::Regular, b"hi", ""),
+            ]);
+            let (dest, n) = unpack_bytes(&bytes, label).unwrap();
+            assert_eq!(n, 2);
+            assert_eq!(names_in(&dest), ["bin", "bin/run"]);
+            let dest = unpack_package_bytes(&bytes, &format!("{label}-package"), None).unwrap();
+            assert_eq!(std::fs::read(dest.join("bin/run")).unwrap(), b"hi");
+        }
+        // A file with no name is still refused, by every caller.
+        let nameless = tar_of(&[("./", tar::EntryType::Regular, b"x", "")]);
+        for err in [
+            unpack_bytes(&nameless, "nameless").unwrap_err(),
+            unpack_package_bytes(&nameless, "nameless-package", None).unwrap_err(),
+        ] {
+            assert!(err.contains("no name"), "{err}");
+        }
+        let zipped = zip_of(&[("./", b"", 0o755), ("./a", b"x", 0o644)]);
+        let dest = unpack_zip_bytes(&zipped, "root-zip", 10).unwrap();
+        assert_eq!(names_in(&dest), ["a"]);
+    }
+
+    #[test]
+    fn a_package_takes_a_hard_link_to_its_own_file_as_a_copy() {
+        // What a tree with `zsh` and `zsh-5.9` as one inode looks like.
+        let far = format!("{}bin/zsh", "./".repeat(50));
+        assert!(far.len() > 100);
+        let linked = tar_of(&[
+            ("./", tar::EntryType::Directory, b"", ""),
+            ("bin/zsh", tar::EntryType::Regular, b"shell", ""),
+            ("bin/zsh-5.9", tar::EntryType::Link, b"", "bin/zsh"),
+            ("other/again", tar::EntryType::Link, b"", "./bin/zsh-5.9"),
+            // A link name past the header's 100 bytes (a GNU long link).
+            ("other/far", tar::EntryType::Link, b"", far.as_str()),
+        ]);
+        let dest = unpack_package_bytes(&linked, "hardlink", None).unwrap();
+        for copy in ["bin/zsh", "bin/zsh-5.9", "other/again", "other/far"] {
+            assert_eq!(std::fs::read(dest.join(copy)).unwrap(), b"shell", "{copy}");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                let meta = std::fs::metadata(dest.join(copy)).unwrap();
+                assert_ne!(meta.permissions().mode() & 0o111, 0, "{copy}");
+                assert_eq!(meta.nlink(), 1, "{copy}: a copy, not a shared inode");
+            }
+        }
+        // A plugin's tool archive is refused for the very same entry.
+        let err = unpack_bytes(&linked, "hardlink-tool").unwrap_err();
+        assert!(err.contains("hard link"), "{err}");
+
+        // A copy counts against the budget like the file it copies.
+        let big = vec![7u8; 600 << 10];
+        let bomb = tar_of(&[
+            ("big", tar::EntryType::Regular, &big, ""),
+            ("big-2", tar::EntryType::Link, b"", "big"),
+        ]);
+        let err = unpack_package_bytes(&bomb, "hardlink-budget", None).unwrap_err();
+        assert!(err.contains("unpacked"), "{err}");
+
+        // Anything but a file this unpack already wrote is refused.
+        let outside = temp("hardlink-outside");
+        std::fs::write(outside.join("secret"), b"s").unwrap();
+        let absolute = outside.join("secret").to_string_lossy().replace('\\', "/");
+        let long_dotdot = format!("{}secret", "../".repeat(40));
+        assert!(long_dotdot.len() > 100);
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            (
+                "absolute",
+                tar_of(&[("a", tar::EntryType::Link, b"", "/etc/passwd")]),
+            ),
+            (
+                "absolute-here",
+                tar_of(&[("a", tar::EntryType::Link, b"", absolute.as_str())]),
+            ),
+            (
+                "dotdot",
+                tar_of(&[("a", tar::EntryType::Link, b"", "../secret")]),
+            ),
+            (
+                "not-yet",
+                tar_of(&[
+                    ("a", tar::EntryType::Link, b"", "later"),
+                    ("later", tar::EntryType::Regular, b"x", ""),
+                ]),
+            ),
+            (
+                "a-folder",
+                tar_of(&[
+                    ("d/", tar::EntryType::Directory, b"", ""),
+                    ("a", tar::EntryType::Link, b"", "d"),
+                ]),
+            ),
+            (
+                "a-link",
+                tar_of(&[
+                    ("f", tar::EntryType::Regular, b"x", ""),
+                    ("s", tar::EntryType::Symlink, b"", "f"),
+                    ("a", tar::EntryType::Link, b"", "s"),
+                ]),
+            ),
+            (
+                "itself",
+                tar_of(&[
+                    ("f", tar::EntryType::Regular, b"x", ""),
+                    ("f", tar::EntryType::Link, b"", "f"),
+                ]),
+            ),
+            ("nothing", tar_of(&[("a", tar::EntryType::Link, b"", "")])),
+            // Past the old header's 100 bytes: a GNU long-link entry.
+            (
+                "long-dotdot",
+                tar_of(&[("a", tar::EntryType::Link, b"", long_dotdot.as_str())]),
+            ),
+        ];
+        for (label, bytes) in cases {
+            let err = unpack_package_bytes(&bytes, &format!("hardlink-{label}"), None).unwrap_err();
+            assert!(err.contains("hard link"), "{label}: {err}");
+        }
+        assert_eq!(names_in(&outside), ["secret"]);
+    }
+
+    #[test]
+    fn a_package_lets_a_later_entry_replace_only_a_file_it_wrote() {
+        // `tar` keeps the later of two entries of one name.
+        let twice = tar_of(&[
+            ("bin/x", tar::EntryType::Regular, b"one", ""),
+            ("bin/y", tar::EntryType::Link, b"", "bin/x"),
+            ("bin/x", tar::EntryType::Regular, b"second", ""),
+        ]);
+        let dest = unpack_package_bytes(&twice, "replace", None).unwrap();
+        assert_eq!(std::fs::read(dest.join("bin/x")).unwrap(), b"second");
+        // The copy made of the first keeps what it copied.
+        assert_eq!(std::fs::read(dest.join("bin/y")).unwrap(), b"one");
+        assert_eq!(names_in(&dest), ["bin", "bin/x", "bin/y"]);
+
+        // Never over a folder, and never over or through a link.
+        let over_folder = tar_of(&[
+            ("d/", tar::EntryType::Directory, b"", ""),
+            ("d", tar::EntryType::Regular, b"x", ""),
+        ]);
+        assert!(unpack_package_bytes(&over_folder, "replace-folder", None).is_err());
+        #[cfg(unix)]
+        {
+            let outside = temp("replace-outside");
+            std::fs::write(outside.join("victim"), b"kept").unwrap();
+            let over_link = tar_of(&[
+                ("g", tar::EntryType::Regular, b"x", ""),
+                ("f", tar::EntryType::Symlink, b"", "g"),
+                ("f", tar::EntryType::Regular, b"y", ""),
+            ]);
+            let err = unpack_package_bytes(&over_link, "replace-link", None).unwrap_err();
+            assert!(err.contains("exists"), "{err}");
+            assert_eq!(std::fs::read(outside.join("victim")).unwrap(), b"kept");
+        }
+    }
+
+    #[test]
+    fn a_package_still_refuses_what_leaves_the_folder_or_is_no_file() {
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            (
+                "dotdot",
+                tar_of(&[("../evil", tar::EntryType::Regular, b"x", "")]),
+            ),
+            (
+                "absolute",
+                tar_of(&[("/tmp/evil", tar::EntryType::Regular, b"x", "")]),
+            ),
+            (
+                "link-out",
+                tar_of(&[("a", tar::EntryType::Symlink, b"", "../../etc")]),
+            ),
+            (
+                "link-abs",
+                tar_of(&[("a", tar::EntryType::Symlink, b"", "/etc")]),
+            ),
+            ("device", tar_of(&[("dev", tar::EntryType::Char, b"", "")])),
+            ("fifo", tar_of(&[("p", tar::EntryType::Fifo, b"", "")])),
+            (
+                "sparse",
+                tar_of(&[("s", tar::EntryType::GNUSparse, b"", "")]),
+            ),
+        ];
+        for (label, bytes) in cases {
+            assert!(
+                unpack_package_bytes(&bytes, &format!("package-{label}"), None).is_err(),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn one_member_is_unpacked_when_only_it_is_asked_for() {
+        // Antigravity's script ran `tar -x … antigravity`: the rest of the
+        // tarball was never made, so it is never judged either.
+        let bytes = tar_of(&[
+            ("./", tar::EntryType::Directory, b"", ""),
+            ("README", tar::EntryType::Regular, b"read me", ""),
+            ("alias", tar::EntryType::Link, b"", "/etc/passwd"),
+            ("dev", tar::EntryType::Char, b"", ""),
+            ("./antigravity", tar::EntryType::Regular, b"the binary", ""),
+            ("away", tar::EntryType::Symlink, b"", "../../elsewhere"),
+            (
+                "sub/antigravity",
+                tar::EntryType::Regular,
+                b"not this one",
+                "",
+            ),
+        ]);
+        let dest = unpack_package_bytes(&bytes, "only", Some("antigravity")).unwrap();
+        assert_eq!(names_in(&dest), ["antigravity"]);
+        assert_eq!(
+            std::fs::read(dest.join("antigravity")).unwrap(),
+            b"the binary"
+        );
+        // The whole archive, asked for, is refused for what it holds.
+        assert!(unpack_package_bytes(&bytes, "only-all", None).is_err());
+        // A member that is not there leaves an empty folder for the caller.
+        let dest = unpack_package_bytes(&bytes, "only-missing", Some("agy")).unwrap();
+        assert!(names_in(&dest).is_empty());
     }
 
     fn unpack_data_bytes(bytes: &[u8], kind: &str, label: &str) -> Result<PathBuf, String> {
@@ -2290,6 +2921,8 @@ mod tests {
         result
     }
 
+    // Windows files have no execute bits.
+    #[cfg(unix)]
     #[test]
     fn a_data_pack_unpacks_plain_files_without_execute_bits() {
         use std::os::unix::fs::PermissionsExt;
@@ -2417,6 +3050,220 @@ mod tests {
         assert_eq!(unpack_limit(Some(100 << 30)), UNPACKED_MAX);
         assert_eq!(unpack_limit(Some(FREE_AFTER_MIN + (300 << 20))), 300 << 20);
         assert_eq!(unpack_limit(Some(FREE_AFTER_MIN / 2)), 0);
+    }
+
+    /// Windows: the hostile cases that need no link on disk are refused as
+    /// on Unix; a link entry is checked (an outward one refuses the
+    /// archive) but never made; and a junction where a folder must be is
+    /// never walked through.
+    #[cfg(windows)]
+    #[test]
+    fn windows_unpacks_confined_and_never_makes_links() {
+        let bytes = tar_of(&[
+            ("tool/", tar::EntryType::Directory, b"", ""),
+            ("tool/bin/", tar::EntryType::Directory, b"", ""),
+            (
+                "tool/bin/run.cmd",
+                tar::EntryType::Regular,
+                b"@echo hi\r\n",
+                "",
+            ),
+            ("tool/run-link", tar::EntryType::Symlink, b"", "bin/run.cmd"),
+        ]);
+        let (dest, _) = unpack_bytes(&bytes, "win-good").unwrap();
+        assert!(dest.join("tool/bin/run.cmd").is_file());
+        assert!(std::fs::symlink_metadata(dest.join("tool/run-link")).is_err());
+        for (label, bytes, why) in [
+            (
+                "dotdot",
+                tar_of(&[("../evil", tar::EntryType::Regular, b"x", "")]),
+                "`..`",
+            ),
+            (
+                "absolute",
+                tar_of(&[("/tmp/evil", tar::EntryType::Regular, b"x", "")]),
+                "absolute",
+            ),
+            (
+                "drive",
+                tar_of(&[("C:/evil", tar::EntryType::Regular, b"x", "")]),
+                "not a relative path",
+            ),
+            (
+                "backslash-dotdot",
+                tar_of(&[("a\\..\\..\\evil", tar::EntryType::Regular, b"x", "")]),
+                "`..`",
+            ),
+            (
+                "hardlink",
+                tar_of(&[("a", tar::EntryType::Link, b"", "C:/Windows")]),
+                "hard link",
+            ),
+            (
+                "link-out",
+                tar_of(&[("a", tar::EntryType::Symlink, b"", "../../etc")]),
+                "leaves the folder",
+            ),
+            (
+                "link-abs",
+                tar_of(&[("a", tar::EntryType::Symlink, b"", "/etc")]),
+                "leaves the folder",
+            ),
+            (
+                "fifo",
+                tar_of(&[("p", tar::EntryType::Fifo, b"", "")]),
+                "Fifo",
+            ),
+            (
+                "stream",
+                tar_of(&[("bin:x", tar::EntryType::Regular, b"x", "")]),
+                "can't hold",
+            ),
+            (
+                "trailing-dot",
+                tar_of(&[("bin./x", tar::EntryType::Regular, b"x", "")]),
+                "can't hold",
+            ),
+            // Each link is inside read alone; the chain leaves, as Unix
+            // finds by following the links it made.
+            (
+                "link-chain",
+                tar_of(&[
+                    ("d/", tar::EntryType::Directory, b"", ""),
+                    ("d/e", tar::EntryType::Symlink, b"", ".."),
+                    ("f", tar::EntryType::Symlink, b"", "d/e/../.."),
+                ]),
+                "through another link",
+            ),
+            (
+                "link-twice",
+                tar_of(&[
+                    ("a", tar::EntryType::Symlink, b"", "b"),
+                    ("a", tar::EntryType::Symlink, b"", "c"),
+                ]),
+                "already in the archive",
+            ),
+        ] {
+            let err = unpack_bytes(&bytes, label).unwrap_err();
+            assert!(err.contains(why), "{label}: {err}");
+        }
+        // A web bundle refuses a link anywhere, as on Unix.
+        let bundle = tar_of(&[
+            ("index.html", tar::EntryType::Regular, b"<p>", ""),
+            ("alias.html", tar::EntryType::Symlink, b"", "index.html"),
+        ]);
+        let web = temp("win-web").join("bundle");
+        let err = unpack_tar_bytes(&bundle, &web, 1 << 20, 10).unwrap_err();
+        assert!(err.contains("a web bundle holds files"), "{err}");
+        assert!(!web.exists());
+        let zip = zip_of(&[
+            ("bin/tool.cmd", b"@echo hi", 0o100755),
+            ("bin/alias", b"tool.cmd", 0o120777),
+        ]);
+        let out = unpack_zip_bytes(&zip, "win-zip", 100).unwrap();
+        assert!(out.join("bin/tool.cmd").is_file());
+        assert!(std::fs::symlink_metadata(out.join("bin/alias")).is_err());
+
+        // A junction planted where a folder must be.
+        let root = temp("win-junction");
+        let outside = temp("win-junction-outside");
+        junction::create(&outside, root.join("j")).unwrap();
+        let root_fd = Dir::open(&root).unwrap();
+        let err = dir_beneath(&root_fd, Path::new("j/sub")).unwrap_err();
+        assert!(err.contains("a link where a folder must be"), "{err}");
+        let mut body: &[u8] = b"x";
+        let mut budget = Budget::new(1 << 20, 10);
+        assert!(write_entry(&root_fd, Path::new("j/f"), 0o644, &mut body, &mut budget).is_err());
+        assert!(write_entry(&root_fd, Path::new("j"), 0o644, &mut body, &mut budget).is_err());
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_current_is_a_file_naming_the_version() {
+        let dir = temp("win-current");
+        for v in ["1.0.0", "2.0.0"] {
+            std::fs::create_dir_all(dir.join(v)).unwrap();
+            let record = Record {
+                version: v.into(),
+                platform: "windows-x86_64".into(),
+                sha256: String::new(),
+                bytes: 1,
+                bin: Some("bin".into()),
+                installed_ms: 0,
+            };
+            std::fs::write(
+                dir.join(v).join(RECORD),
+                serde_json::to_vec(&record).unwrap(),
+            )
+            .unwrap();
+            activate(&dir, v).unwrap();
+            let (version_dir, rec) = current(&dir).unwrap();
+            assert_eq!(version_dir, dir.join(v));
+            assert_eq!(rec.version, v);
+        }
+        assert!(std::fs::metadata(dir.join("current")).unwrap().is_file());
+        // A path, even to a real version folder with its record, is no name.
+        let absolute = dir.join("2.0.0").display().to_string();
+        let drive_relative = absolute.replacen(":\\", ":", 1);
+        for escape in [
+            "..\\elsewhere",
+            "C:elsewhere",
+            &drive_relative,
+            &absolute,
+            "\\\\host\\share",
+            "current",
+        ] {
+            std::fs::write(dir.join("current"), escape).unwrap();
+            assert!(current(&dir).is_none(), "{escape}");
+        }
+        assert!(free_bytes(&dir).is_some_and(|b| b > 0));
+        // `HOME` (Git Bash often sets it, as `/c/Users/me`) is not the home.
+        let var = |name: &str| (name == "HOME").then(|| "/c/Users/me".to_string());
+        assert_eq!(
+            expand_dir("~/tools", Some(Path::new(r"C:\Users\me")), var).unwrap(),
+            PathBuf::from(r"C:\Users\me/tools")
+        );
+        assert_eq!(
+            expand_dir(r"~\tools", Some(Path::new(r"C:\Users\me")), var).unwrap(),
+            PathBuf::from(r"C:\Users\me\tools")
+        );
+    }
+
+    /// A tool's own setup may point `current` at an absolute or `./` path
+    /// (`ln -sfn "$PWD/1.2.3" current`): the target's last part names the
+    /// version, as it always did; a name no install writes still doesn't.
+    #[cfg(unix)]
+    #[test]
+    fn unix_current_takes_the_last_part_of_a_setups_own_link() {
+        let dir = temp("unix-current");
+        std::fs::create_dir_all(dir.join("1.2.3")).unwrap();
+        let record = Record {
+            version: "1.2.3".into(),
+            platform: "linux-x86_64".into(),
+            sha256: String::new(),
+            bytes: 1,
+            bin: None,
+            installed_ms: 0,
+        };
+        std::fs::write(
+            dir.join("1.2.3").join(RECORD),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        let absolute = dir.join("1.2.3").display().to_string();
+        for target in [absolute.as_str(), "./1.2.3", "1.2.3"] {
+            let _ = std::fs::remove_file(dir.join("current"));
+            std::os::unix::fs::symlink(target, dir.join("current")).unwrap();
+            let (version_dir, rec) = current(&dir).expect(target);
+            assert_eq!(version_dir, dir.join("1.2.3"), "{target}");
+            assert_eq!(rec.version, "1.2.3");
+        }
+        for not in ["..", "/", "./current", "../.hidden"] {
+            let _ = std::fs::remove_file(dir.join("current"));
+            std::os::unix::fs::symlink(not, dir.join("current")).unwrap();
+            assert!(current(&dir).is_none(), "{not}");
+        }
     }
 
     #[test]

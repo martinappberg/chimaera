@@ -64,20 +64,19 @@
 //!   plugin's folder. A tree is removed entry by entry beneath its own
 //!   descriptor, a link in it unlinked and never followed, never across a
 //!   mount, at most `TREE_DEPTH_MAX` folders deep (an unpacked pack is at
-//!   most `toolchain::PACK_DEPTH_MAX`).
+//!   most `toolchain::PACK_DEPTH_MAX`). Windows takes the same steps by
+//!   handle (cap-std, `win::remove_tree`); a mounted volume there is a
+//!   reparse point, removed as the link it is.
 //! - **Never run.** Nothing here executes, hands a path to a job, or mints
 //!   a ticket or route that serves the folder.
 
 use std::collections::{HashMap, VecDeque};
-use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rustix::fd::{AsFd, OwnedFd};
-use rustix::fs::{AtFlags, FileType, Mode, OFlags};
-use rustix::io::Errno;
+use crate::confined::{self, Beneath, Dir};
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 
 pub(crate) const READ_MAX: usize = 8 << 20;
@@ -97,8 +96,10 @@ const ALONE_WAIT: Duration = Duration::from_secs(30);
 /// slot holds a version, `current` and an install's few leftovers; past
 /// this a sweep says so in the log and takes the rest next time).
 const SCAN_MAX: usize = 4096;
-/// Names read from a folder before they are removed and it is read again.
-const REMOVE_BATCH: usize = 256;
+/// The name in a slot that says which version is the pack, and the most
+/// bytes it may hold.
+pub(crate) const CURRENT: &str = "current";
+pub(crate) const POINTER_MAX: usize = 256;
 /// Folders deep a removal goes, one descriptor a level: twice what the
 /// unpacker lets a pack be (`toolchain::PACK_DEPTH_MAX`), so everything an
 /// install made can be removed.
@@ -196,7 +197,8 @@ impl PackReads {
         )
     }
 
-    /// Tests only: how long a read waits, and how long a change does.
+    /// Tests only: how long a read waits, and how long a change does
+    /// (`tests/plugin_packs.rs`).
     #[cfg(test)]
     pub(crate) fn set_waits_for_tests(&self, reader: Duration, alone: Duration) {
         use std::sync::atomic::Ordering::Relaxed;
@@ -363,17 +365,31 @@ struct Target {
     name: String,
 }
 
-fn dir_flags() -> OFlags {
-    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+/// The tools root, a directory (its own path may be a link).
+fn open_root(path: &Path) -> std::io::Result<Dir> {
+    Dir::open(path)
 }
 
-fn file_flags() -> OFlags {
-    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK
+/// What a slot's `current` names (`confined::Dir::point`: a link on Unix,
+/// a small file on Windows, where a link needs privileges).
+fn read_current(slot: &Dir) -> std::io::Result<String> {
+    slot.read_pointer(CURRENT, POINTER_MAX)
+}
+
+/// Why a pack file couldn't be opened, in words.
+fn open_failure(e: &std::io::Error, pack: &str) -> String {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        return format!("no such file in {pack}");
+    }
+    if confined::is_link_refusal(e) {
+        return "a link or a file where a folder must be (links are never followed)".into();
+    }
+    e.to_string()
 }
 
 /// The version a slot's `current` link names, if it is a name an install
 /// writes: one plain component in a version's characters.
-fn version_name(target: &[u8]) -> Option<&str> {
+pub(super) fn version_name(target: &[u8]) -> Option<&str> {
     let name = std::str::from_utf8(target).ok()?;
     let ok = !name.is_empty()
         && name.len() <= 64
@@ -398,32 +414,23 @@ fn read_blocking(t: &Target, rel: &Path, offset: u64, cap: usize) -> Result<Vec<
             t.name
         )
     };
-    let open_dir = |dir: &dyn rustix::fd::AsFd, name: &str| {
-        rustix::fs::openat(dir, name, dir_flags(), Mode::empty()).map_err(|e| {
-            if e == rustix::io::Errno::NOENT {
-                not_installed()
-            } else {
-                not_ours()
-            }
-        })
-    };
-    let root = rustix::fs::open(
-        &t.root,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|_| not_installed())?;
-    let plugin = open_dir(&root, &t.plugin)?;
-    let slot = open_dir(&plugin, &t.slot)?;
-    let target = rustix::fs::readlinkat(&slot, "current", Vec::new()).map_err(|e| {
-        if e == rustix::io::Errno::NOENT {
+    let missing_or_not_ours = |e: std::io::Error| {
+        if e.kind() == std::io::ErrorKind::NotFound {
             not_installed()
         } else {
             not_ours()
         }
-    })?;
+    };
+    let open_dir = |dir: &Dir, name: &str| {
+        dir.open_dir_beneath(Path::new(name))
+            .map_err(missing_or_not_ours)
+    };
+    let root = open_root(&t.root).map_err(|_| not_installed())?;
+    let plugin = open_dir(&root, &t.plugin)?;
+    let slot = open_dir(&plugin, &t.slot)?;
+    let target = read_current(&slot).map_err(missing_or_not_ours)?;
     let version = version_name(target.as_bytes()).ok_or_else(not_ours)?;
-    let version = File::from(open_dir(&slot, version)?);
+    let version = open_dir(&slot, version)?;
     let record = read_record(&version).ok_or_else(not_ours)?;
     if record.platform != super::platform::PLATFORM_ANY
         || !record.sha256.eq_ignore_ascii_case(&t.sha256)
@@ -434,24 +441,15 @@ fn read_blocking(t: &Target, rel: &Path, offset: u64, cap: usize) -> Result<Vec<
             t.name
         ));
     }
-    let io = |e: std::io::Error| {
-        let why = match rustix::io::Errno::from_io_error(&e) {
-            Some(rustix::io::Errno::NOENT) => format!("no such file in {}", t.name),
-            Some(rustix::io::Errno::LOOP) | Some(rustix::io::Errno::NOTDIR) => {
-                "a link or a file where a folder must be (links are never followed)".into()
-            }
-            _ => e.to_string(),
-        };
-        format!("{}: {why}", rel.display())
-    };
-    let mut file = crate::download::open_beneath(&version, rel, file_flags()).map_err(io)?;
+    let io = |e: std::io::Error| format!("{}: {}", rel.display(), open_failure(&e, &t.name));
+    let mut file = version.open_beneath(rel, Beneath::Any).map_err(io)?;
     let meta = file.metadata().map_err(io)?;
     if !meta.is_file() {
         return Err(format!("{}: not a regular file", rel.display()));
     }
     // The unpacker never makes a hard link: one here was planted, and may
     // name a file outside the pack.
-    if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
+    if crate::fs::file_hard_linked(&file).map_err(io)? {
         return Err(format!(
             "{}: a hard link (never read through)",
             rel.display()
@@ -472,10 +470,10 @@ fn read_blocking(t: &Target, rel: &Path, offset: u64, cap: usize) -> Result<Vec<
 
 /// The install record beside a version, opened beneath it (never through a
 /// link) and capped as it is read.
-fn read_record(version: &File) -> Option<super::toolchain::Record> {
-    let file =
-        crate::download::open_beneath(version, Path::new(super::toolchain::RECORD), file_flags())
-            .ok()?;
+fn read_record(version: &Dir) -> Option<super::toolchain::Record> {
+    let file = version
+        .open_beneath(Path::new(super::toolchain::RECORD), Beneath::Any)
+        .ok()?;
     if !file.metadata().ok()?.is_file() {
         return None;
     }
@@ -491,27 +489,27 @@ fn read_record(version: &File) -> Option<super::toolchain::Record> {
 /// A pack's slot by descriptor: the tools folder (the person's setting may
 /// make it a link, the one component followed), then the plugin's folder
 /// and the slot, neither through a link.
-fn open_slot(root: &Path, plugin: &str, slot: &str) -> rustix::io::Result<OwnedFd> {
-    let root = rustix::fs::open(
-        root,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
-    let plugin = rustix::fs::openat(&root, plugin, dir_flags(), Mode::empty())?;
-    rustix::fs::openat(&plugin, slot, dir_flags(), Mode::empty())
+fn open_slot(root: &Path, plugin: &str, slot: &str) -> std::io::Result<Dir> {
+    open_plugin(root, plugin)?.open_dir_beneath(Path::new(slot))
 }
 
-/// Up to `max` names in `dir`, read through a descriptor of its own.
-fn names(dir: &impl AsFd, max: usize) -> rustix::io::Result<Vec<std::ffi::CString>> {
+/// A plugin's tools folder by descriptor, never through a link.
+fn open_plugin(root: &Path, plugin: &str) -> std::io::Result<Dir> {
+    open_root(root)?.open_dir_beneath(Path::new(plugin))
+}
+
+/// Up to `max` names in `dir`, read through a handle of its own (a name
+/// that isn't Unicode is skipped: nothing an install makes is one).
+fn names(dir: &Dir, max: usize) -> std::io::Result<Vec<String>> {
     let mut out = Vec::new();
-    for entry in rustix::fs::Dir::read_from(dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if name.to_bytes() == b"." || name.to_bytes() == b".." {
-            continue;
+    let mut seen = 0;
+    for name in dir.entries()? {
+        let name = name?;
+        seen += 1;
+        if let Ok(name) = name.into_string() {
+            out.push(name);
         }
-        out.push(name.to_owned());
-        if out.len() >= max {
+        if seen >= max {
             break;
         }
     }
@@ -520,17 +518,18 @@ fn names(dir: &impl AsFd, max: usize) -> rustix::io::Result<Vec<std::ffi::CStrin
 
 /// Whether `name` in `slot` is a version of a pack this host installed: a
 /// folder (never a link) with a version's name whose record says a pack.
-fn is_pack_version(slot: &impl AsFd, name: &str) -> bool {
+fn is_pack_version(slot: &Dir, name: &str) -> bool {
     version_name(name.as_bytes()).is_some()
-        && rustix::fs::openat(slot, name, dir_flags(), Mode::empty())
+        && slot
+            .open_dir(name)
             .ok()
-            .and_then(|fd| read_record(&File::from(fd)))
+            .and_then(|version| read_record(&version))
             .is_some_and(|r| r.platform == super::platform::PLATFORM_ANY)
 }
 
-/// The version `slot`'s `current` link names, when it is a pack's.
-fn current_version(slot: &impl AsFd) -> Option<String> {
-    let target = rustix::fs::readlinkat(slot, "current", Vec::new()).ok()?;
+/// The version `slot`'s `current` names, when it is a pack's.
+fn current_version(slot: &Dir) -> Option<String> {
+    let target = read_current(slot).ok()?;
     let name = version_name(target.as_bytes())?;
     is_pack_version(slot, name).then(|| name.to_string())
 }
@@ -540,7 +539,7 @@ fn current_version(slot: &impl AsFd) -> Option<String> {
 /// once, and a stop before it is removed leaves what the next sweep takes.
 /// Only what `is_pack_version` says is one; anything else in the slot is
 /// left as it is. The caller holds the pack alone. Answers the new names.
-fn set_aside_others(slot: &impl AsFd, keep: &str, nonce: &str) -> Vec<String> {
+fn set_aside_others(slot: &Dir, keep: &str, nonce: &str) -> Vec<String> {
     let Ok(found) = names(slot, SCAN_MAX) else {
         return Vec::new();
     };
@@ -552,17 +551,21 @@ fn set_aside_others(slot: &impl AsFd, keep: &str, nonce: &str) -> Vec<String> {
     }
     let mut aside = Vec::new();
     for name in found {
-        let Ok(name) = name.to_str() else { continue };
-        if name == keep || !is_pack_version(slot, name) {
+        if name == keep || !is_pack_version(slot, &name) {
             continue;
         }
         let to = format!("{ASIDE}{nonce}-{}", aside.len());
-        match rustix::fs::renameat(slot, name, slot, &to) {
+        match slot.rename(&name, slot, &to) {
             Ok(()) => aside.push(to),
             Err(err) => tracing::warn!(version = name, %err, "old data pack version not set aside"),
         }
     }
     aside
+}
+
+/// One plain name a set-aside or a removal makes (no separator).
+fn plain(name: &str, prefix: &str) -> bool {
+    name.starts_with(prefix) && !name.contains(['/', '\\'])
 }
 
 /// Make the unpacked folder `staging` (a name in the slot, its record
@@ -584,15 +587,15 @@ pub(crate) fn place(
     version: &str,
     nonce: &str,
 ) -> Result<Vec<String>, String> {
-    let io = |e: Errno| std::io::Error::from(e).to_string();
+    let io = |e: std::io::Error| e.to_string();
     if version_name(version.as_bytes()).is_none() {
         return Err(format!("{version:?} is not a version"));
     }
     let dir = open_slot(root, plugin, slot).map_err(io)?;
     let taken = |name: &str| {
         !matches!(
-            rustix::fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW),
-            Err(Errno::NOENT)
+            dir.stat(name),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
         )
     };
     let name = if taken(version) {
@@ -606,13 +609,9 @@ pub(crate) fn place(
     } else {
         version.to_string()
     };
-    rustix::fs::renameat(&dir, staging, &dir, &name).map_err(io)?;
-    let link = format!(".current-{nonce}");
-    let pointed = rustix::fs::symlinkat(&name, &dir, &link)
-        .and_then(|()| rustix::fs::renameat(&dir, &link, &dir, "current"));
-    if let Err(err) = pointed {
-        let _ = rustix::fs::unlinkat(&dir, &link, AtFlags::empty());
-        let _ = rustix::fs::renameat(&dir, &name, &dir, staging);
+    dir.rename(staging, &dir, &name).map_err(io)?;
+    if let Err(err) = dir.point(CURRENT, format!(".current-{nonce}"), &name) {
+        let _ = dir.rename(&name, &dir, staging);
         return Err(io(err));
     }
     Ok(set_aside_others(&dir, &name, nonce))
@@ -648,24 +647,11 @@ pub(crate) fn remove_aside(root: &Path, plugin: &str, slot: &str, aside: &[Strin
             return;
         }
     };
-    for name in aside {
-        if !name.starts_with(ASIDE) || name.contains('/') {
-            continue;
-        }
-        if let Err(err) = remove_beneath(&dir, name.as_str()) {
+    for name in aside.iter().filter(|n| plain(n, ASIDE)) {
+        if let Err(err) = dir.remove_tree(name, TREE_DEPTH_MAX) {
             tracing::warn!(plugin, slot, name, %err, "old data pack version not removed");
         }
     }
-}
-
-/// A plugin's tools folder by descriptor, never through a link.
-fn open_plugin(root: &Path, plugin: &str) -> rustix::io::Result<OwnedFd> {
-    let root = rustix::fs::open(
-        root,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
-    rustix::fs::openat(&root, plugin, dir_flags(), Mode::empty())
 }
 
 /// A pack stops being installed, every version of it at once: its whole
@@ -674,22 +660,23 @@ fn open_plugin(root: &Path, plugin: &str) -> rustix::io::Result<OwnedFd> {
 /// there is no slot (a link where it would be is not one, and is left). The
 /// caller holds the pack alone and its install slot.
 pub(crate) fn uninstall(root: &Path, plugin: &str, slot: &str) -> Result<Option<String>, String> {
-    let io = |e: Errno| std::io::Error::from(e).to_string();
+    let not_found = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
     let dir = match open_plugin(root, plugin) {
         Ok(dir) => dir,
-        Err(Errno::NOENT) => return Ok(None),
-        Err(err) => return Err(io(err)),
+        Err(err) if not_found(&err) => return Ok(None),
+        Err(err) => return Err(err.to_string()),
     };
-    match rustix::fs::statat(&dir, slot, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::Directory => {}
-        Ok(_) | Err(Errno::NOENT) => return Ok(None),
-        Err(err) => return Err(io(err)),
+    match dir.stat(slot) {
+        Ok(st) if st.kind == confined::Kind::Dir => {}
+        Ok(_) => return Ok(None),
+        Err(err) if not_found(&err) => return Ok(None),
+        Err(err) => return Err(err.to_string()),
     }
     let gone = format!("{GONE}{}", &chimaera_core::generate_token()[..12]);
-    match rustix::fs::renameat(&dir, slot, &dir, &gone) {
+    match dir.rename(slot, &dir, &gone) {
         Ok(()) => Ok(Some(gone)),
-        Err(Errno::NOENT) => Ok(None),
-        Err(err) => Err(io(err)),
+        Err(err) if not_found(&err) => Ok(None),
+        Err(err) => Err(err.to_string()),
     }
 }
 
@@ -697,12 +684,13 @@ pub(crate) fn uninstall(root: &Path, plugin: &str, slot: &str) -> Result<Option<
 /// gate and no install slot needed: nothing leads to the name). A name
 /// that is not one `uninstall` makes is not touched.
 pub(crate) fn remove_gone(root: &Path, plugin: &str, gone: &str) -> Result<(), String> {
-    let io = |e: Errno| std::io::Error::from(e).to_string();
-    if !gone.starts_with(GONE) || gone.contains('/') {
+    if !plain(gone, GONE) {
         return Err(format!("{gone:?} is not a removed pack's folder"));
     }
-    let dir = open_plugin(root, plugin).map_err(io)?;
-    remove_beneath(&dir, gone).map_err(io)
+    let dir = open_plugin(root, plugin).map_err(|e| e.to_string())?;
+    dir.remove_tree(gone, TREE_DEPTH_MAX)
+        .map(drop)
+        .map_err(|e| e.to_string())
 }
 
 /// Removed packs whose files a stop or a failure left in a plugin's
@@ -722,98 +710,38 @@ pub(crate) fn sweep_gone(root: &Path, plugin: &str) {
             "a plugin's tools folder holds more than installs make; only the first entries were looked at"
         );
     }
-    for name in found {
-        let Ok(name) = name.to_str() else { continue };
-        if !name.starts_with(GONE) {
-            continue;
-        }
-        if let Err(err) = remove_beneath(&dir, name) {
+    for name in found.iter().filter(|n| plain(n, GONE)) {
+        if let Err(err) = dir.remove_tree(name, TREE_DEPTH_MAX) {
             tracing::warn!(plugin, name, %err, "removed data pack's files not removed");
         }
     }
 }
 
-/// Remove `name` in `dir` and all beneath it (`remove_tree`), never
-/// leaving `dir`'s filesystem.
-fn remove_beneath(dir: &impl AsFd, name: &str) -> rustix::io::Result<()> {
-    let top = rustix::fs::fstat(dir)?;
-    remove_tree(dir, name, &top, 0).map(|_| ())
-}
-
-/// Remove `name` in `dir` and all beneath it, never through a link: a
-/// folder is opened `O_NOFOLLOW` and emptied by its own descriptor, anything
-/// else (a link included) is unlinked itself. A folder on another device (a
-/// mount) is refused, not entered. Names are read in batches before they
-/// are removed, so removing never disturbs the listing; a batch of which
-/// nothing could be found is an error, not another pass. Whether `name`
-/// was there.
-fn remove_tree<P: rustix::path::Arg + Copy>(
-    dir: &impl AsFd,
-    name: P,
-    top: &rustix::fs::Stat,
-    depth: usize,
-) -> rustix::io::Result<bool> {
-    let stat = match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(stat) => stat,
-        Err(Errno::NOENT) => return Ok(false),
-        Err(err) => return Err(err),
-    };
-    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
-        return match rustix::fs::unlinkat(dir, name, AtFlags::empty()) {
-            Ok(()) => Ok(true),
-            Err(Errno::NOENT) => Ok(false),
-            Err(err) => Err(err),
-        };
-    }
-    if stat.st_dev != top.st_dev {
-        return Err(Errno::XDEV);
-    }
-    if depth >= TREE_DEPTH_MAX {
-        return Err(Errno::NAMETOOLONG);
-    }
-    // Gone meanwhile (a sweep and a removal may meet on one name): done.
-    let gone = |r: rustix::io::Result<()>| match r {
-        Ok(()) => Ok(true),
-        Err(Errno::NOENT) => Ok(false),
-        Err(err) => Err(err),
-    };
-    let sub = match rustix::fs::openat(dir, name, dir_flags(), Mode::empty()) {
-        Ok(sub) => sub,
-        Err(Errno::NOENT) => return Ok(false),
-        Err(err) => return Err(err),
-    };
-    let mut last: Option<Vec<std::ffi::CString>> = None;
-    loop {
-        let batch = match names(&sub, REMOVE_BATCH) {
-            Ok(batch) => batch,
-            // The folder itself went while it was open (Linux says so of a
-            // removed folder's listing): the other remover has it.
-            Err(Errno::NOENT) => return Ok(false),
-            Err(err) => return Err(err),
-        };
-        if batch.is_empty() {
-            break;
-        }
-        let mut removed = false;
-        for entry in &batch {
-            removed |= remove_tree(&sub, entry.as_c_str(), top, depth + 1)?;
-        }
-        // The same names listed again with none of them there to remove:
-        // not a folder this can empty. (Another remover taking them first
-        // changes the listing, and is not this.)
-        if !removed && last.as_ref() == Some(&batch) {
-            return Err(Errno::IO);
-        }
-        last = Some(batch);
-    }
-    gone(rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::confined::REMOVE_BATCH;
 
     const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    /// A link to the folder `target` at `at`: a symbolic link on Unix, a
+    /// junction on Windows (where a symbolic link needs privileges).
+    fn dir_link(target: &Path, at: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, at).unwrap();
+        #[cfg(windows)]
+        junction::create(target, at).unwrap();
+    }
+
+    /// Point a slot's `current` at `target`, as an install writes it on
+    /// this platform (whatever `current` was is replaced).
+    fn set_current(slot: &Path, target: &str) {
+        let _ = std::fs::remove_file(slot.join(CURRENT));
+        Dir::open(slot)
+            .unwrap()
+            .point(CURRENT, ".current-test", target)
+            .unwrap();
+    }
 
     fn temp(label: &str) -> PathBuf {
         let dir = chimaera_core::test_support::temp_path(format!(
@@ -851,7 +779,12 @@ mod tests {
             record("any", SHA),
         )
         .unwrap();
+        // As an install leaves it: a link on Unix, a file naming the
+        // version on Windows.
+        #[cfg(unix)]
         std::os::unix::fs::symlink("1.0.0", slot.join("current")).unwrap();
+        #[cfg(windows)]
+        std::fs::write(slot.join("current"), "1.0.0").unwrap();
         let t = Target {
             root: root.clone(),
             plugin: "demo".into(),
@@ -923,6 +856,8 @@ mod tests {
         );
     }
 
+    /// Every platform: a folder link is a junction on Windows; a link to a
+    /// file needs privileges there, so those cases are Unix's.
     #[test]
     fn a_planted_link_is_refused_at_every_component() {
         let outside = temp("outside");
@@ -944,8 +879,7 @@ mod tests {
             "current".into(),
         ] {
             let (t, slot) = installed("current-out");
-            std::fs::remove_file(slot.join("current")).unwrap();
-            std::os::unix::fs::symlink(&target, slot.join("current")).unwrap();
+            set_current(&slot, &target);
             let err = read_path(&t, "svg/a.svg", 0, 10).unwrap_err();
             assert!(err.contains("not one chimaera made"), "{target}: {err}");
         }
@@ -954,7 +888,7 @@ mod tests {
         // record): never opened through it.
         let (t, slot) = installed("version-link");
         std::fs::remove_dir_all(slot.join("1.0.0")).unwrap();
-        std::os::unix::fs::symlink(outside.join("1.0.0"), slot.join("1.0.0")).unwrap();
+        dir_link(&outside.join("1.0.0"), &slot.join("1.0.0"));
         let err = read_path(&t, "secret", 0, 10).unwrap_err();
         assert!(err.contains("not one chimaera made"), "{err}");
 
@@ -962,19 +896,30 @@ mod tests {
         let (t, slot) = installed("slot-link");
         let moved = slot.with_file_name("elsewhere");
         std::fs::rename(&slot, &moved).unwrap();
-        std::os::unix::fs::symlink(&moved, &slot).unwrap();
+        dir_link(&moved, &slot);
         let err = read_path(&t, "svg/a.svg", 0, 10).unwrap_err();
         assert!(err.contains("not one chimaera made"), "{err}");
 
-        // Links inside the pack: a file, and a folder on the way.
+        // Links inside the pack: a folder on the way, and (Unix) a file.
         let (t, slot) = installed("inside-link");
         let version = slot.join("1.0.0");
-        std::os::unix::fs::symlink(outside.join("secret"), version.join("leak")).unwrap();
-        std::os::unix::fs::symlink(&outside, version.join("dir")).unwrap();
-        std::os::unix::fs::symlink("svg/a.svg", version.join("alias")).unwrap();
-        for path in ["leak", "dir/secret", "alias"] {
+        dir_link(&outside, &version.join("dir"));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.join("secret"), version.join("leak")).unwrap();
+            std::os::unix::fs::symlink("svg/a.svg", version.join("alias")).unwrap();
+        }
+        let file_links = cfg!(unix).then_some(["leak", "alias"]);
+        for path in ["dir/secret", "dir"]
+            .into_iter()
+            .chain(file_links.into_iter().flatten())
+        {
             let err = read_path(&t, path, 0, 10).unwrap_err();
-            assert!(err.contains("never followed"), "{path}: {err}");
+            // Windows words a refused junction in cap-std's terms.
+            assert!(
+                cfg!(windows) || err.contains("never followed"),
+                "{path}: {err}"
+            );
         }
         // A hard link planted inside the pack to a file outside it.
         let (t, slot) = installed("hard-link");
@@ -982,17 +927,118 @@ mod tests {
         let err = read_path(&t, "hard", 0, 10).unwrap_err();
         assert!(err.contains("a hard link"), "{err}");
         // A record that is a link isn't the record.
-        let (t, slot) = installed("record-link");
-        let rec = slot.join("1.0.0").join(super::super::toolchain::RECORD);
-        std::fs::remove_file(&rec).unwrap();
-        std::os::unix::fs::symlink(
+        #[cfg(unix)]
+        {
+            let (t, slot) = installed("record-link");
+            let rec = slot.join("1.0.0").join(super::super::toolchain::RECORD);
+            std::fs::remove_file(&rec).unwrap();
+            std::os::unix::fs::symlink(
+                outside.join("1.0.0").join(super::super::toolchain::RECORD),
+                &rec,
+            )
+            .unwrap();
+            assert!(read_path(&t, "svg/a.svg", 0, 10)
+                .unwrap_err()
+                .contains("not one chimaera made"));
+        }
+    }
+
+    /// Every platform, Windows included (its link count comes from the open
+    /// file's handle): a hard link planted in the pack is never read.
+    #[test]
+    fn a_planted_hard_link_is_never_read() {
+        let outside = temp("hard-outside");
+        std::fs::write(outside.join("secret"), b"secret").unwrap();
+        let (t, slot) = installed("hard-any");
+        std::fs::hard_link(outside.join("secret"), slot.join("1.0.0/hard")).unwrap();
+        let err = read_path(&t, "hard", 0, 10).unwrap_err();
+        assert!(err.contains("a hard link"), "{err}");
+        assert_eq!(read_path(&t, "svg/a.svg", 0, 100).unwrap(), b"<svg/>");
+    }
+
+    /// Windows: junctions need no privilege, so the link cases run here as
+    /// junctions. Reads refuse one at every component; removals take the
+    /// junction itself and never what it points at, and stay in the slot.
+    #[cfg(windows)]
+    #[test]
+    fn windows_never_reads_or_removes_through_a_junction() {
+        let outside = temp("junction-outside");
+        std::fs::create_dir_all(outside.join("deep")).unwrap();
+        std::fs::write(outside.join("deep/keep"), b"x").unwrap();
+        std::fs::create_dir_all(outside.join("1.0.0")).unwrap();
+        std::fs::write(outside.join("1.0.0/secret"), b"secret").unwrap();
+        std::fs::write(
             outside.join("1.0.0").join(super::super::toolchain::RECORD),
-            &rec,
+            record("any", SHA),
         )
         .unwrap();
-        assert!(read_path(&t, "svg/a.svg", 0, 10)
-            .unwrap_err()
-            .contains("not one chimaera made"));
+
+        // The version folder, the slot, and a folder in the pack.
+        let (t, slot) = installed("version-junction");
+        std::fs::remove_dir_all(slot.join("1.0.0")).unwrap();
+        junction::create(outside.join("1.0.0"), slot.join("1.0.0")).unwrap();
+        let err = read_path(&t, "secret", 0, 10).unwrap_err();
+        assert!(err.contains("not one chimaera made"), "{err}");
+        let (t, slot) = installed("slot-junction");
+        let moved = slot.with_file_name("elsewhere");
+        std::fs::rename(&slot, &moved).unwrap();
+        junction::create(&moved, &slot).unwrap();
+        let err = read_path(&t, "svg/a.svg", 0, 10).unwrap_err();
+        assert!(err.contains("not one chimaera made"), "{err}");
+        let (t, slot) = installed("inside-junction");
+        junction::create(outside.join("deep"), slot.join("1.0.0/dir")).unwrap();
+        assert!(read_path(&t, "dir/keep", 0, 10).is_err());
+        assert!(read_path(&t, "dir", 0, 10).is_err());
+
+        // A set-aside version with a junction planted in it; many entries,
+        // so the listing is read in batches.
+        let (t, slot) = installed("remove-junction");
+        let old = slot.join(".old-n6");
+        std::fs::create_dir_all(old.join("a/b/c")).unwrap();
+        for i in 0..(REMOVE_BATCH + 10) {
+            std::fs::write(old.join(format!("a/f{i}")), b"x").unwrap();
+        }
+        junction::create(&outside, old.join("a/b/out")).unwrap();
+        remove_aside(
+            &t.root,
+            &t.plugin,
+            &t.slot,
+            &[
+                "1.0.0".to_string(),
+                "current".to_string(),
+                "../icons+lucide".to_string(),
+                ".old-x/../1.0.0".to_string(),
+                r".old-x\..\1.0.0".to_string(),
+                ".old-n6".to_string(),
+                ".old-gone".to_string(),
+            ],
+        );
+        assert_eq!(listing(&slot), ["1.0.0", "current"]);
+        assert!(
+            outside.join("deep/keep").exists(),
+            "a junction is removed itself"
+        );
+        // A set-aside name that is itself a junction.
+        junction::create(&outside, slot.join(".old-link")).unwrap();
+        remove_aside(&t.root, &t.plugin, &t.slot, &[".old-link".to_string()]);
+        assert_eq!(listing(&slot), ["1.0.0", "current"]);
+        assert!(outside.join("deep/keep").exists());
+        // Deeper than an install makes: refused, not followed down.
+        let mut deep = slot.join(".old-deep");
+        for _ in 0..(TREE_DEPTH_MAX + 2) {
+            deep.push("d");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        remove_aside(&t.root, &t.plugin, &t.slot, &[".old-deep".to_string()]);
+        assert!(slot.join(".old-deep").exists());
+        std::fs::remove_dir_all(slot.join(".old-deep")).unwrap();
+        // Remove: the whole slot goes, a junction in it as itself.
+        junction::create(&outside, slot.join("1.0.0/out")).unwrap();
+        let gone = uninstall(&t.root, &t.plugin, &t.slot).unwrap().unwrap();
+        assert!(!slot.exists(), "one rename takes the slot");
+        remove_gone(&t.root, &t.plugin, &gone).unwrap();
+        assert_eq!(listing(&t.root.join("demo")), Vec::<String>::new());
+        assert!(outside.join("deep/keep").exists());
     }
 
     #[test]
@@ -1095,10 +1141,7 @@ mod tests {
         // Renames only so far: both old versions are out of reach, not gone.
         assert_eq!(aside.len(), 2, "{aside:?}");
         assert!(aside.iter().all(|n| n.starts_with(".old-n1-")), "{aside:?}");
-        assert_eq!(
-            std::fs::read_link(slot.join("current")).unwrap(),
-            PathBuf::from("2.0.0")
-        );
+        assert_eq!(current_of(&slot), "2.0.0");
         assert_eq!(listing(&slot).len(), 4);
         assert_eq!(read_path(&t, "svg/a.svg", 0, 100).unwrap(), b".unpack-n1");
         remove_aside(&t.root, &t.plugin, &t.slot, &aside);
@@ -1113,10 +1156,7 @@ mod tests {
         // The new copy took a name of its own, so `current` moved in one
         // step from one whole folder to another; the old copy is aside.
         assert_eq!(aside, [".old-n2-0"]);
-        assert_eq!(
-            std::fs::read_link(slot.join("current")).unwrap(),
-            PathBuf::from("1.0.0+n2")
-        );
+        assert_eq!(current_of(&slot), "1.0.0+n2");
         assert_eq!(read_path(&t, "svg/a.svg", 0, 100).unwrap(), b".unpack-n2");
         remove_aside(&t.root, &t.plugin, &t.slot, &aside);
         assert_eq!(listing(&slot), ["1.0.0+n2", "current"]);
@@ -1140,6 +1180,60 @@ mod tests {
         );
     }
 
+    /// What `current` names, as each platform's install writes it.
+    fn current_of(slot: &Path) -> String {
+        #[cfg(unix)]
+        let name = std::fs::read_link(slot.join("current"))
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        #[cfg(windows)]
+        let name = std::fs::read_to_string(slot.join("current")).unwrap();
+        name
+    }
+
+    /// An update, a stale sweep and a removal, with no link anywhere: the
+    /// steps every platform takes (Unix by descriptor, Windows through
+    /// cap-std).
+    #[test]
+    fn a_pack_keeps_one_version_and_goes_in_one_step() {
+        let (t, slot) = installed("lifecycle");
+        let unpacked = |name: &str, version: &str| {
+            let dir = slot.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut r = record("any", SHA);
+            let mut v: serde_json::Value = serde_json::from_slice(&r).unwrap();
+            v["version"] = version.into();
+            r = serde_json::to_vec(&v).unwrap();
+            std::fs::write(dir.join(super::super::toolchain::RECORD), r).unwrap();
+        };
+        unpacked(".unpack-a", "2.0.0");
+        let aside = place(&t.root, &t.plugin, &t.slot, ".unpack-a", "2.0.0", "n1").unwrap();
+        assert_eq!(current_of(&slot), "2.0.0");
+        assert_eq!(aside.len(), 1, "{aside:?}");
+        assert!(!slot.join("1.0.0").exists());
+        remove_aside(&t.root, &t.plugin, &t.slot, &aside);
+        assert!(!slot.join(&aside[0]).exists());
+        // A reinstall of the same version goes in beside it.
+        unpacked(".unpack-b", "2.0.0");
+        let aside = place(&t.root, &t.plugin, &t.slot, ".unpack-b", "2.0.0", "n2").unwrap();
+        assert_eq!(current_of(&slot), "2.0.0+n2");
+        remove_aside(&t.root, &t.plugin, &t.slot, &aside);
+        // A version left beside current (an older daemon's update) is swept.
+        unpacked("1.5.0", "1.5.0");
+        let stale = set_aside_stale(&t.root, &t.plugin, &t.slot);
+        assert_eq!(stale.len(), 1, "{stale:?}");
+        remove_aside(&t.root, &t.plugin, &t.slot, &stale);
+        assert!(!slot.join("1.5.0").exists());
+        // Remove: the slot goes in one rename, its files after.
+        let gone = uninstall(&t.root, &t.plugin, &t.slot).unwrap().unwrap();
+        assert!(!slot.exists());
+        remove_gone(&t.root, &t.plugin, &gone).unwrap();
+        assert!(!t.root.join("demo").join(&gone).exists());
+        assert!(uninstall(&t.root, &t.plugin, &t.slot).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&t.root);
+    }
+
     #[test]
     fn a_failed_place_leaves_the_old_version_current() {
         let (t, slot) = installed("place-fails");
@@ -1157,7 +1251,7 @@ mod tests {
         assert!(!slot.join("2.0.0").exists());
         std::fs::remove_dir_all(slot.join("current")).unwrap();
         std::fs::remove_dir_all(slot.join(".unpack-n4")).unwrap();
-        std::os::unix::fs::symlink("1.0.0", slot.join("current")).unwrap();
+        set_current(&slot, "1.0.0");
         assert_eq!(listing(&slot), before);
         assert_eq!(read_path(&t, "svg/a.svg", 0, 100).unwrap(), b"<svg/>");
         // A name that is not a version is refused before anything moves.
@@ -1181,7 +1275,7 @@ mod tests {
         plant(&slot, "notes", None);
         plant(&slot, "0.7.0", Some("linux-x86_64"));
         std::fs::write(slot.join("0.6.0"), b"a file").unwrap();
-        std::os::unix::fs::symlink(outside.join("9.9.9"), slot.join("0.5.0")).unwrap();
+        dir_link(&outside.join("9.9.9"), &slot.join("0.5.0"));
         plant(&slot, ".keep", Some("any"));
         let aside = set_aside_stale(&t.root, &t.plugin, &t.slot);
         assert_eq!(aside.len(), 2, "{aside:?}");
@@ -1203,22 +1297,23 @@ mod tests {
         let before = listing(&slot);
         // `current` names something that is not a pack's version.
         for target in ["nowhere", "../1.0.0", ".keep"] {
-            std::fs::remove_file(slot.join("current")).unwrap();
-            std::os::unix::fs::symlink(target, slot.join("current")).unwrap();
+            set_current(&slot, target);
             assert!(set_aside_stale(&t.root, &t.plugin, &t.slot).is_empty());
         }
         std::fs::remove_file(slot.join("current")).unwrap();
         assert!(set_aside_stale(&t.root, &t.plugin, &t.slot).is_empty());
-        std::os::unix::fs::symlink("1.0.0", slot.join("current")).unwrap();
+        set_current(&slot, "1.0.0");
         assert_eq!(listing(&slot), before);
         // No slot, no plugin folder, and a slot that is a link elsewhere.
         assert!(set_aside_stale(&t.root, &t.plugin, "icons+none").is_empty());
         assert!(set_aside_stale(&t.root, "nobody", &t.slot).is_empty());
-        std::os::unix::fs::symlink(&slot, t.root.join("demo/icons+link")).unwrap();
+        dir_link(&slot, &t.root.join("demo/icons+link"));
         assert!(set_aside_stale(&t.root, &t.plugin, "icons+link").is_empty());
         assert_eq!(listing(&slot), before);
     }
 
+    /// Every platform: folder links are junctions on Windows, and the link
+    /// to a file (privileged there) is Unix's.
     #[test]
     fn a_removal_never_follows_a_link_or_leaves_the_slot() {
         let (t, slot) = installed("remove");
@@ -1232,7 +1327,8 @@ mod tests {
         for i in 0..(REMOVE_BATCH + 10) {
             std::fs::write(old.join(format!("a/f{i}")), b"x").unwrap();
         }
-        std::os::unix::fs::symlink(&outside, old.join("a/b/out")).unwrap();
+        dir_link(&outside, &old.join("a/b/out"));
+        #[cfg(unix)]
         std::os::unix::fs::symlink(outside.join("deep/keep"), old.join("a/b/c/file")).unwrap();
         // Names a set-aside never makes are not touched.
         remove_aside(
@@ -1251,7 +1347,7 @@ mod tests {
         assert_eq!(listing(&slot), ["1.0.0", "current"]);
         assert!(outside.join("deep/keep").exists(), "a link is unlinked");
         // A set-aside name that is itself a link: the link goes, not its target.
-        std::os::unix::fs::symlink(&outside, slot.join(".old-link")).unwrap();
+        dir_link(&outside, &slot.join(".old-link"));
         remove_aside(&t.root, &t.plugin, &t.slot, &[".old-link".to_string()]);
         assert_eq!(listing(&slot), ["1.0.0", "current"]);
         assert!(outside.join("deep/keep").exists());
@@ -1308,8 +1404,8 @@ mod tests {
         // target untouched.
         let outside = temp("uninstall-outside");
         plant(&outside, "1.0.0", Some("any"));
-        std::os::unix::fs::symlink("1.0.0", outside.join("current")).unwrap();
-        std::os::unix::fs::symlink(&outside, plugin.join("icons+lucide")).unwrap();
+        set_current(&outside, "1.0.0");
+        dir_link(&outside, &plugin.join("icons+lucide"));
         assert_eq!(uninstall(&t.root, &t.plugin, &t.slot).unwrap(), None);
         assert!(plugin.join("icons+lucide").is_symlink());
         assert_eq!(listing(&outside), ["1.0.0", "current"]);
@@ -1325,7 +1421,7 @@ mod tests {
         // that name; and what is not a removed pack's.
         plant(&plugin.join(".gone-abc"), "1.0.0", Some("any"));
         plant(&plugin.join(".gone-def"), "2.0.0", Some("any"));
-        std::os::unix::fs::symlink(&outside, plugin.join(".gone-link")).unwrap();
+        dir_link(&outside, &plugin.join(".gone-link"));
         plant(&plugin.join(".kept"), "1.0.0", Some("any"));
         plant(&plugin.join("jq"), "1.7", Some("linux-x86_64"));
         sweep_gone(&t.root, &t.plugin);

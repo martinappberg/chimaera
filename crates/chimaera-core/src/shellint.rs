@@ -4,7 +4,11 @@
 //! Locally, [`shell_launch`] materializes the scripts under the runtime dir
 //! and returns the argv + env that spawn the user's shell with the
 //! integration injected (bash `--init-file`, zsh `ZDOTDIR` shim, fish
-//! `vendor_conf.d`) while still sourcing their normal rc files. For remote
+//! `vendor_conf.d`; on Windows, PowerShell dot-sources its script after the
+//! user's profile, unless a Group Policy allows only signed scripts, which
+//! starts it plain; Git Bash takes its own `--init-file`) while still
+//! sourcing their normal rc files. The daemon picks which shell
+//! ([`crate::login_shell`] unless the user chose one). For remote
 //! hosts (where nothing is installed), [`snippet`] returns a self-contained
 //! bash+zsh script the user can append to a remote rc file.
 //!
@@ -24,6 +28,7 @@ use anyhow::Context;
 pub const BASH: &str = include_str!("shellint/integration.bash");
 pub const ZSH: &str = include_str!("shellint/integration.zsh");
 pub const FISH: &str = include_str!("shellint/integration.fish");
+pub const POWERSHELL: &str = include_str!("shellint/integration.ps1");
 
 /// The environment-prelude sourcing block, POSIX syntax (bash and zsh both
 /// source it verbatim; fish gets an env-capture handler in its integration
@@ -67,7 +72,9 @@ fi
 "#;
 
 /// The `--init-file` of a bash terminal, `@INTEGRATION@` standing for the
-/// integration script's path. bash reads no init file under `--login`, so
+/// integration script's path as one single-quoted word ([`sh_quote`]), so a
+/// `$`, a backtick or a quote in the path (a Windows user name may hold
+/// them) is read as itself. bash reads no init file under `--login`, so
 /// this file is the login startup: `/etc/profile`, then the first readable
 /// of the three profiles, the files and order of a login bash. What it
 /// cannot give: `shopt login_shell` stays off, `~/.bash_logout` is not run,
@@ -110,14 +117,28 @@ unset __chimaera_p
 if [ -n "$__chimaera_profile" ]; then . "$__chimaera_profile"; fi
 if [ -n "$__chimaera_rc" ] && [ -r "$HOME/.bashrc" ]; then . "$HOME/.bashrc"; fi
 unset __chimaera_profile __chimaera_rc
-. "@INTEGRATION@"
+. @INTEGRATION@
 "##;
+
+/// `text` as one POSIX shell word that nothing inside expands: single
+/// quotes, each `'` written as `'\''`. bash and zsh read it the same way
+/// (zsh's `RC_QUOTES` changes only a doubled `''` inside quotes, which this
+/// never writes).
+fn sh_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
 
 /// How to spawn a shell with integration injected.
 #[derive(Clone, Debug)]
 pub struct ShellLaunch {
     pub argv: Vec<String>,
     pub env: Vec<(String, String)>,
+    /// The launch itself dot-sources the session's prelude file
+    /// (`CHIMAERA_PRELUDE`) after the user's startup files: bash, zsh, fish
+    /// (through its bash capture) and, on Windows, PowerShell after its
+    /// profiles. A spawn that gets a launch without it (cmd.exe, an unknown
+    /// shell) gets the prelude some other way or not at all.
+    pub sources_prelude: bool,
 }
 
 /// The self-contained bash+zsh snippet for remote hosts.
@@ -166,7 +187,7 @@ fn zsh_shim(dotfile: &str, integration: Option<&Path>) -> String {
          unset __chimaera_zdot\n"
     );
     if let Some(integration) = integration {
-        s.push_str(&format!(". \"{}\"\n", integration.display()));
+        s.push_str(&format!(". {}\n", sh_quote(&integration.to_string_lossy())));
     }
     s
 }
@@ -185,6 +206,13 @@ pub fn materialize_in(base: &Path) -> anyhow::Result<PathBuf> {
     write_if_changed(&bash_script, BASH)?;
     write_if_changed(&zsh_script, ZSH)?;
     write_if_changed(&fish_dir.join("chimaera.fish"), FISH)?;
+    if cfg!(windows) {
+        write_if_changed(&dir.join("integration.ps1"), POWERSHELL)?;
+        write_if_changed(
+            &dir.join("bash-init-msys.sh"),
+            &msys_bash_init(&bash_script),
+        )?;
+    }
 
     // Both shells end their startup the same way: the shim dir back in front
     // of PATH, then the environment prelude (last, so it can override the
@@ -195,7 +223,7 @@ pub fn materialize_in(base: &Path) -> anyhow::Result<PathBuf> {
         &dir.join("bash-init.sh"),
         &format!(
             "{}{tail}",
-            BASH_INIT.replace("@INTEGRATION@", &bash_script.to_string_lossy())
+            BASH_INIT.replace("@INTEGRATION@", &sh_quote(&bash_script.to_string_lossy()))
         ),
     )?;
 
@@ -213,9 +241,9 @@ pub fn materialize_in(base: &Path) -> anyhow::Result<PathBuf> {
     write_if_changed(
         &zsh_dir.join(".zshrc"),
         &format!(
-            "{}if [[ ! -o login || \"$ZDOTDIR\" != \"{}\" ]]; then\n{tail}fi\n",
+            "{}if [[ ! -o login || \"$ZDOTDIR\" != {} ]]; then\n{tail}fi\n",
             zsh_shim(".zshrc", Some(&zsh_script)),
-            zsh_dir.display()
+            sh_quote(&zsh_dir.to_string_lossy())
         ),
     )?;
     write_if_changed(
@@ -226,20 +254,234 @@ pub fn materialize_in(base: &Path) -> anyhow::Result<PathBuf> {
     Ok(dir)
 }
 
+/// The variable that hands a PowerShell terminal its integration script's
+/// path. The path never appears in PowerShell source, so it needs no
+/// quoting: a single-quoted literal also ends at U+2018–U+201B, and a
+/// profile folder like `O’Brien` would otherwise break the parse.
+const PS_INTEGRATION_VAR: &str = "CHIMAERA_PS_INTEGRATION";
+
+/// The PowerShell launch that dot-sources `script` after the user's profile
+/// and stays interactive: the argv, and the variable that names the script
+/// ([`PS_INTEGRATION_VAR`], removed once read so the shell's children never
+/// see it).
+///
+/// The script is read as text and dot-sourced as a script block, so a
+/// `RemoteSigned` or `Restricted` policy set by the person themselves (the
+/// default on client Windows), which the process scope below outranks
+/// anyway, never matters to it. `integration.ps1` loads the prelude the same
+/// way. Its text is UTF-8 (Windows PowerShell reads a file without a BOM as
+/// the ANSI code page). `-ExecutionPolicy Bypass`, process scope, is for the
+/// user's own `$PROFILE`, a file the default policy on client Windows
+/// refuses. A managed (Group Policy) policy that refuses unsigned scripts
+/// outranks that flag, and then this launch is not used at all
+/// ([`shell_launch_for`]): the shell starts plain, as the administrator's
+/// policy says.
+fn powershell_launch(shell: &str, script: &Path) -> (Vec<String>, (String, String)) {
+    let argv = vec![
+        shell.to_string(),
+        "-NoLogo".to_string(),
+        "-NoExit".to_string(),
+        "-ExecutionPolicy".to_string(),
+        "Bypass".to_string(),
+        "-Command".to_string(),
+        format!(
+            "$__chimaera_ps = $env:{PS_INTEGRATION_VAR}; \
+             Remove-Item -Path Env:{PS_INTEGRATION_VAR} -ErrorAction SilentlyContinue; \
+             . ([ScriptBlock]::Create([string](Get-Content -LiteralPath $__chimaera_ps -Raw -Encoding UTF8))); \
+             Remove-Variable -Name __chimaera_ps"
+        ),
+    ];
+    let var = (
+        PS_INTEGRATION_VAR.to_string(),
+        script.to_string_lossy().into_owned(),
+    );
+    (argv, var)
+}
+
+/// cmd.exe's cwd report, OSC 7 in its prompt template: `$E` is ESC, `$P`
+/// the current drive and folder (`C:\x y`; the pty's parser takes the
+/// backslashes and raw spaces), and `$E\` the string terminator. Windows has
+/// no other way to read a cmd tab's folder, which its name, link resolution
+/// and restore follow.
+const CMD_CWD_MARK: &str = "$E]7;file://localhost/$P$E\\";
+
+/// The `PROMPT` a cmd.exe terminal gets: the cwd report ahead of the user's
+/// own prompt (cmd's default `$P$G` when they set none), never twice when a
+/// terminal's cmd starts another.
+fn cmd_prompt(user: Option<&str>) -> String {
+    let user = user.filter(|p| !p.is_empty()).unwrap_or("$P$G");
+    if user.starts_with(CMD_CWD_MARK) {
+        user.to_string()
+    } else {
+        format!("{CMD_CWD_MARK}{user}")
+    }
+}
+
+/// The `--init-file` of a Git Bash (MSYS2, Cygwin) terminal on Windows: the
+/// login startup of `BASH_INIT`, then the shim dir back in front of PATH.
+/// Paths are written with forward slashes, which the MSYS runtime opens as
+/// Windows paths. `CHIMAERA_SHIMS` is a Windows path while PATH inside the
+/// shell is POSIX (`/c/...`), so the snippet runs on its `cygpath -u` form
+/// and the variable gets its own value back afterwards. No prelude here: on
+/// Windows the prelude is PowerShell, and the spawn lays its captured
+/// environment over this shell's instead.
+fn msys_bash_init(integration: &Path) -> String {
+    let integration = integration.to_string_lossy().replace('\\', "/");
+    let to_posix = r#"if [ -n "${CHIMAERA_SHIMS:-}" ] && command -v cygpath >/dev/null 2>&1; then
+  __chimaera_shims_win="$CHIMAERA_SHIMS"
+  CHIMAERA_SHIMS=$(cygpath -u "$CHIMAERA_SHIMS")
+fi
+"#;
+    let back = r#"if [ -n "${__chimaera_shims_win:-}" ]; then
+  CHIMAERA_SHIMS="$__chimaera_shims_win"
+  unset __chimaera_shims_win
+fi
+"#;
+    format!(
+        "{}{to_posix}{SHIMS_SNIPPET_POSIX}{back}",
+        BASH_INIT.replace("@INTEGRATION@", &sh_quote(&integration))
+    )
+}
+
+/// Whether a Windows `bash.exe` is an MSYS2 or Cygwin bash (Git Bash), which
+/// reads our init file, rather than WSL's `bash.exe` launcher in the Windows
+/// directory: that one starts a Linux shell, which can't open a Windows path
+/// and gets no integration. A bare `bash` (no folder) is taken for WSL's
+/// too, since that is what `PATH` finds first on a stock system.
+fn is_msys_bash(shell: &str) -> bool {
+    let path = shell.replace('/', "\\").to_ascii_lowercase();
+    if !path.contains('\\') {
+        return false;
+    }
+    #[cfg(windows)]
+    let windir = crate::win::windows_dir()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    // Pure elsewhere: the Windows paths its tests name.
+    #[cfg(not(windows))]
+    let windir = r"c:\windows".to_string();
+    !path.starts_with(&format!("{}\\", windir.trim_end_matches('\\')))
+}
+
+/// What Chimaera's integration does with a shell, read off its program path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flavor {
+    /// Windows PowerShell or PowerShell 7, on Windows.
+    PowerShell,
+    /// Git Bash (MSYS2) or Cygwin bash, on Windows.
+    MsysBash,
+    Bash,
+    Zsh,
+    Fish,
+    /// No integration: cmd.exe (its execs run in sentinel mode; only its
+    /// cwd is reported, through `cmd_prompt`), WSL, and any shell the
+    /// scripts don't cover. The terminal still works, with no command marks.
+    Plain,
+}
+
+/// Whether `shell` is cmd.exe.
+fn is_cmd(shell: &str) -> bool {
+    let name = shell.rsplit(['/', '\\']).next().unwrap_or(shell);
+    let name = name.to_ascii_lowercase();
+    name.strip_suffix(".exe").unwrap_or(&name) == "cmd"
+}
+
+impl Flavor {
+    pub fn of(shell: &str) -> Flavor {
+        let name = shell.rsplit(['/', '\\']).next().unwrap_or(shell);
+        if cfg!(windows) {
+            let name = name.to_ascii_lowercase();
+            return match name.strip_suffix(".exe").unwrap_or(&name) {
+                "powershell" | "pwsh" => Flavor::PowerShell,
+                "bash" if is_msys_bash(shell) => Flavor::MsysBash,
+                _ => Flavor::Plain,
+            };
+        }
+        match name {
+            "bash" => Flavor::Bash,
+            "zsh" => Flavor::Zsh,
+            "fish" => Flavor::Fish,
+            _ => Flavor::Plain,
+        }
+    }
+
+    /// Whether a terminal running this shell gets command marks and cwd
+    /// reports.
+    pub fn integrated(self) -> bool {
+        self != Flavor::Plain
+    }
+}
+
 /// Compose the launch for `shell` with integration injected, materializing
-/// scripts under `base`. Unknown shells launch plain (no integration).
+/// scripts under `base`. A [`Flavor::Plain`] shell launches as it is, except
+/// cmd.exe, whose execs run in sentinel mode: it gets a `PROMPT` that reports
+/// its cwd (`cmd_prompt`).
+///
+/// A PowerShell whose managed (Group Policy) execution policy refuses
+/// unsigned scripts starts plain ([`powershell_refused`]). Blocking: it
+/// writes the scripts when they changed and, on Windows, reads the policy.
 pub fn shell_launch_for(shell: &str, base: &Path) -> anyhow::Result<ShellLaunch> {
+    shell_launch_with(shell, base, powershell_refused(shell))
+}
+
+/// Whether `shell` is a PowerShell whose managed execution policy refuses
+/// unsigned scripts (`win::powershell_policy_refuses`). Chimaera then loads
+/// none of its own script text into that shell: the policy is the
+/// administrator's, and the script block the launch would run steps around
+/// it. Always false off Windows. Blocking (registry reads).
+pub fn powershell_refused(shell: &str) -> bool {
+    #[cfg(windows)]
+    {
+        Flavor::of(shell) == Flavor::PowerShell && crate::win::powershell_policy_refuses(shell)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = shell;
+        false
+    }
+}
+
+/// Whether a terminal running `shell` gets command marks and cwd reports:
+/// its [`Flavor`] is integrated and, for PowerShell, the policy lets the
+/// integration load. Blocking (registry reads on Windows).
+pub fn integrates(shell: &str) -> bool {
+    Flavor::of(shell).integrated() && !powershell_refused(shell)
+}
+
+/// [`shell_launch_for`] with the policy's answer given: `ps_refused` makes
+/// a PowerShell start as itself (`-NoLogo` only), with no integration, no
+/// prelude of its own and no `-ExecutionPolicy`, which no Group Policy
+/// yields to. The spawn then lays a captured prelude over it as for cmd.exe
+/// (none runs under that policy either).
+fn shell_launch_with(shell: &str, base: &Path, ps_refused: bool) -> anyhow::Result<ShellLaunch> {
     let dir = materialize_in(base)?;
-    let name = Path::new(shell)
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
     let mut launch = ShellLaunch {
         argv: vec![shell.to_string()],
         env: Vec::new(),
+        sources_prelude: false,
     };
-    match name.as_str() {
-        "bash" => {
+    let flavor = Flavor::of(shell);
+    match flavor {
+        Flavor::PowerShell if ps_refused => {
+            launch.argv.push("-NoLogo".to_string());
+            return Ok(launch);
+        }
+        Flavor::PowerShell => {
+            let (argv, var) = powershell_launch(shell, &dir.join("integration.ps1"));
+            launch.argv = argv;
+            launch.env.push(var);
+        }
+        // Git's `bin\bash.exe` is a launcher that sets MSYSTEM and PATH and
+        // passes its arguments on to `usr\bin\bash.exe`.
+        Flavor::MsysBash => {
+            launch.argv.push("--init-file".to_string());
+            launch.argv.push(
+                dir.join("bash-init-msys.sh")
+                    .to_string_lossy()
+                    .replace('\\', "/"),
+            );
+        }
+        Flavor::Bash => {
             // Not `--login`: bash would then ignore the init file, which
             // reads the login files itself (`BASH_INIT`).
             launch.argv.push("--init-file".to_string());
@@ -247,7 +489,7 @@ pub fn shell_launch_for(shell: &str, base: &Path) -> anyhow::Result<ShellLaunch>
                 .argv
                 .push(dir.join("bash-init.sh").to_string_lossy().into_owned());
         }
-        "zsh" => {
+        Flavor::Zsh => {
             launch.argv.push("-l".to_string());
             if let Some(orig) = std::env::var_os("ZDOTDIR") {
                 launch.env.push((
@@ -263,7 +505,7 @@ pub fn shell_launch_for(shell: &str, base: &Path) -> anyhow::Result<ShellLaunch>
         // fish stays as it was, not login: it has no profile file (every
         // fish reads `config.fish`), so only `status is-login` blocks and its
         // own macOS `/etc/paths` import are left out.
-        "fish" => {
+        Flavor::Fish => {
             let ours = dir.join("fish-xdg").to_string_lossy().into_owned();
             let value = match std::env::var("XDG_DATA_DIRS") {
                 Ok(cur) if !cur.is_empty() => format!("{ours}:{cur}"),
@@ -273,8 +515,20 @@ pub fn shell_launch_for(shell: &str, base: &Path) -> anyhow::Result<ShellLaunch>
             };
             launch.env.push(("XDG_DATA_DIRS".to_string(), value));
         }
-        _ => {}
+        Flavor::Plain if cfg!(windows) && is_cmd(shell) => {
+            let user = std::env::var("PROMPT").ok();
+            launch
+                .env
+                .push(("PROMPT".to_string(), cmd_prompt(user.as_deref())));
+        }
+        Flavor::Plain => {}
     }
+    // Git Bash on Windows gets the captured prelude instead (it is
+    // PowerShell there).
+    launch.sources_prelude = matches!(
+        flavor,
+        Flavor::PowerShell | Flavor::Bash | Flavor::Zsh | Flavor::Fish
+    );
     Ok(launch)
 }
 
@@ -321,6 +575,7 @@ mod tests {
         ] {
             assert!(dir.join(f).is_file(), "{f} missing");
         }
+        assert_eq!(dir.join("integration.ps1").is_file(), cfg!(windows));
         // Re-materializing rewrites nothing.
         materialize_in(&base).unwrap();
         let second = std::fs::metadata(dir.join("integration.bash"))
@@ -332,6 +587,383 @@ mod tests {
     }
 
     #[test]
+    fn flavor_per_shell_and_os() {
+        let windows = cfg!(windows);
+        for (shell, unix, win) in [
+            ("/bin/zsh", Flavor::Zsh, Flavor::Plain),
+            ("/opt/homebrew/bin/bash", Flavor::Bash, Flavor::MsysBash),
+            ("/usr/bin/fish", Flavor::Fish, Flavor::Plain),
+            ("/bin/tcsh", Flavor::Plain, Flavor::Plain),
+            ("/usr/local/bin/pwsh", Flavor::Plain, Flavor::PowerShell),
+            (
+                r"C:\Program Files\Git\bin\bash.exe",
+                Flavor::Plain,
+                Flavor::MsysBash,
+            ),
+            (r"C:\Windows\System32\cmd.exe", Flavor::Plain, Flavor::Plain),
+            (r"C:\Windows\System32\wsl.exe", Flavor::Plain, Flavor::Plain),
+            (
+                r"C:\WINDOWS\system32\WindowsPowerShell\v1.0\PowerShell.EXE",
+                Flavor::Plain,
+                Flavor::PowerShell,
+            ),
+        ] {
+            let want = if windows { win } else { unix };
+            assert_eq!(Flavor::of(shell), want, "{shell}");
+        }
+        if windows {
+            let windir = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+            let wsl_bash = format!(r"{windir}\System32\bash.exe");
+            assert_eq!(Flavor::of(&wsl_bash), Flavor::Plain);
+            assert_eq!(Flavor::of("bash.exe"), Flavor::Plain);
+        }
+        assert!(!Flavor::Plain.integrated());
+        assert!(Flavor::MsysBash.integrated());
+    }
+
+    #[test]
+    fn powershell_launch_names_the_script_outside_the_source() {
+        // Every spelling of PowerShell's single quote: none reaches the argv.
+        for name in [
+            "O'Brien",
+            "O\u{2018}Brien",
+            "O’Brien",
+            "O\u{201A}Brien",
+            "O\u{201B}Brien",
+        ] {
+            let script = format!("C:/Users/{name}/rt/integration.ps1");
+            let (argv, var) = powershell_launch("pwsh.exe", Path::new(&script));
+            assert_eq!(
+                argv[..6],
+                [
+                    "pwsh.exe",
+                    "-NoLogo",
+                    "-NoExit",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                ]
+            );
+            assert!(!argv[6].contains("Brien"), "{argv:?}");
+            assert!(argv[6].contains(&format!("$env:{PS_INTEGRATION_VAR}")));
+            assert_eq!(var, (PS_INTEGRATION_VAR.to_string(), script));
+        }
+        assert!(POWERSHELL.contains("133;D;"));
+        assert!(POWERSHELL.contains("633;E;"));
+        assert!(POWERSHELL.contains("PSConsoleHostReadLine"));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_launch_shapes() {
+        let base = test_base("winlaunch");
+        let ps = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+        let launch = shell_launch_with(ps, &base, false).unwrap();
+        assert!(launch.sources_prelude);
+        assert_eq!(launch.argv[0], ps);
+        assert_eq!(launch.argv[5], "-Command");
+        assert_eq!(launch.env.len(), 1);
+        assert_eq!(launch.env[0].0, PS_INTEGRATION_VAR);
+        assert!(launch.env[0].1.ends_with("integration.ps1"));
+        let pwsh =
+            shell_launch_with("C:/Program Files/PowerShell/7/PWSH.EXE", &base, false).unwrap();
+        assert_eq!(pwsh.argv.len(), 7);
+        let cmd = shell_launch_for(r"C:\Windows\system32\cmd.exe", &base).unwrap();
+        assert_eq!(cmd.argv, vec![r"C:\Windows\system32\cmd.exe"]);
+        assert_eq!(cmd.env.len(), 1);
+        assert_eq!(cmd.env[0].0, "PROMPT");
+        assert!(cmd.env[0].1.starts_with(CMD_CWD_MARK));
+        assert!(!cmd.sources_prelude, "cmd.exe gets the captured prelude");
+        let git_bash = r"C:\Program Files\Git\bin\bash.exe";
+        let bash = shell_launch_for(git_bash, &base).unwrap();
+        assert_eq!(bash.argv[..2], [git_bash, "--init-file"]);
+        assert!(
+            bash.argv[2].ends_with("/bash-init-msys.sh"),
+            "{:?}",
+            bash.argv
+        );
+        assert!(!bash.argv[2].contains('\\'));
+        assert!(!bash.sources_prelude, "Git Bash gets the captured prelude");
+        let init = std::fs::read_to_string(&bash.argv[2]).unwrap();
+        assert!(init.contains("integration.bash'\n"), "{init}");
+        assert!(init.contains("cygpath -u"));
+        assert!(
+            !init.contains("CHIMAERA_PRELUDE"),
+            "no POSIX prelude on Windows"
+        );
+        // WSL's launchers start a Linux shell: plain.
+        let windir = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        for wsl in [
+            format!(r"{windir}\System32\bash.exe"),
+            "bash.exe".to_string(),
+        ] {
+            let launch = shell_launch_for(&wsl, &base).unwrap();
+            assert_eq!(launch.argv, vec![wsl.clone()]);
+        }
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// Under a managed policy that refuses unsigned scripts, PowerShell
+    /// starts as itself: no script block, no variable naming a script, no
+    /// `-ExecutionPolicy`, no prelude of its own. Every other shell's launch
+    /// is unchanged by the answer.
+    #[test]
+    fn a_refusing_managed_policy_starts_powershell_plain() {
+        let base = test_base("ps-refused");
+        let shells = [
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            "C:/Program Files/PowerShell/7/pwsh.exe",
+            r"C:\Windows\system32\cmd.exe",
+            r"C:\Program Files\Git\bin\bash.exe",
+            "/bin/zsh",
+            "/bin/bash",
+        ];
+        for shell in shells {
+            let plain = shell_launch_with(shell, &base, true).unwrap();
+            let open = shell_launch_with(shell, &base, false).unwrap();
+            if Flavor::of(shell) == Flavor::PowerShell {
+                assert_eq!(plain.argv, [shell, "-NoLogo"]);
+                assert!(plain.env.is_empty(), "{:?}", plain.env);
+                assert!(!plain.sources_prelude);
+                assert!(open.argv.len() > 2 && open.sources_prelude);
+            } else {
+                assert_eq!(plain.argv, open.argv, "{shell}");
+                assert_eq!(plain.env, open.env, "{shell}");
+                assert_eq!(plain.sources_prelude, open.sources_prelude, "{shell}");
+            }
+        }
+        if !cfg!(windows) {
+            assert!(shells.iter().all(|s| !powershell_refused(s)));
+        }
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// The init files name the integration script as one single-quoted
+    /// word: a `$`, a backtick or a quote in the path (a Windows user name
+    /// may hold the first two) is never expanded.
+    #[test]
+    fn init_files_quote_the_integration_path_as_one_literal_word() {
+        assert_eq!(sh_quote("C:/Users/Jo$h"), "'C:/Users/Jo$h'");
+        assert_eq!(sh_quote("a'b"), r"'a'\''b'");
+        let init = msys_bash_init(Path::new(r"C:\Users\Jo$h `x` O'Neil\rt\integration.bash"));
+        assert!(
+            init.contains("\n. 'C:/Users/Jo$h `x` O'\\''Neil/rt/integration.bash'\n"),
+            "{init}"
+        );
+        assert!(!init.contains("@INTEGRATION@"));
+    }
+
+    #[test]
+    fn cmd_prompt_reports_the_cwd_ahead_of_the_users_prompt() {
+        assert_eq!(cmd_prompt(None), format!("{CMD_CWD_MARK}$P$G"));
+        assert_eq!(cmd_prompt(Some("")), format!("{CMD_CWD_MARK}$P$G"));
+        assert_eq!(
+            cmd_prompt(Some("$T $P$G")),
+            format!("{CMD_CWD_MARK}$T $P$G")
+        );
+        // A terminal's cmd that starts another keeps one report.
+        let ours = cmd_prompt(None);
+        assert_eq!(cmd_prompt(Some(&ours)), ours);
+    }
+
+    /// cmd.exe expands the template into an OSC 7 the pty's parser reads:
+    /// ESC ] 7 ; file://localhost/<cwd> ESC \.
+    #[test]
+    #[cfg(windows)]
+    fn cmd_prompt_expands_to_osc7() {
+        let dir = crate::paths::canonicalize(&std::env::temp_dir()).unwrap();
+        // An interactive cmd reading a closed stdin prints one prompt, then ends.
+        let out = crate::proc::command("cmd.exe")
+            .arg("/d")
+            .env("PROMPT", cmd_prompt(None))
+            .current_dir(&dir)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let want = format!(
+            "\x1b]7;file://localhost/{}\x1b\\",
+            dir.display().to_string().trim_end_matches('\\')
+        );
+        assert!(text.contains(&want), "{text:?}");
+    }
+
+    /// The script parses and runs under the PowerShell this machine has
+    /// (5.1 at least): with redirected stdin PSReadLine is absent, so the
+    /// wrapped prompt reports only the cwd, in the drive-URL form.
+    #[test]
+    #[cfg(windows)]
+    fn powershell_prompt_reports_cwd() {
+        let base = test_base("psprompt");
+        let dir = materialize_in(&base).unwrap();
+        let script = dir.join("integration.ps1");
+        let out = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+            ])
+            .arg(format!(
+                ". '{}'; . '{}'; Set-Location C:\\Windows; [Console]::Out.Write((prompt))",
+                script.display(),
+                script.display()
+            ))
+            .output()
+            .expect("run powershell");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.trim().is_empty(), "stderr: {stderr}");
+        assert!(stdout.contains("\x1b]7;file://"), "{stdout:?}");
+        assert!(stdout.contains("/C:/Windows\x07"), "{stdout:?}");
+        assert!(stdout.contains("PS C:\\Windows>"), "{stdout:?}");
+        assert!(
+            !stdout.contains("133;A"),
+            "no PSReadLine, no prompt marks: {stdout:?}"
+        );
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// A runtime dir under a profile like `O’Brien` (PowerShell reads U+2019
+    /// as a single quote): the terminal's launch still dot-sources the
+    /// integration script, and the variable that named it is gone after.
+    #[test]
+    #[cfg(windows)]
+    fn powershell_launch_survives_a_curly_apostrophe_in_the_path() {
+        let base = test_base("ps-O\u{2019}Brien \u{2018}x\u{201B}");
+        let launch = shell_launch_with("powershell.exe", &base, false).unwrap();
+        assert!(launch.env[0].1.contains('\u{2019}'));
+        let command = launch.argv.last().unwrap();
+        let out = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+            ])
+            .arg(format!(
+                "{command}; [Console]::Out.Write([string]$global:__chimaera_integration + '|' + \
+                 [string](Test-Path Env:{PS_INTEGRATION_VAR}) + '|' + \
+                 [string](Test-Path Variable:__chimaera_ps))"
+            ))
+            .envs(launch.env.iter().map(|(k, v)| (k, v)))
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run powershell");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.trim().is_empty(), "stderr: {stderr}");
+        assert_eq!(
+            stdout.lines().last().unwrap_or_default(),
+            "True|False|False",
+            "{stdout:?}"
+        );
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// A policy that refuses unsigned script files at process scope
+    /// (`PSExecutionPolicyPreference`), not a managed one, with
+    /// `-ExecutionPolicy` left out: the integration script and the prelude
+    /// still load, because they run as script blocks read from their text,
+    /// not as files. (A managed policy that refuses them starts the shell
+    /// plain instead: `a_refusing_managed_policy_starts_powershell_plain`.)
+    #[test]
+    #[cfg(windows)]
+    fn powershell_integration_loads_where_the_policy_refuses_script_files() {
+        let base = test_base("ps-allsigned");
+        let launch = shell_launch_with("powershell.exe", &base, false).unwrap();
+        let prelude = base.join("prelude.ps1");
+        std::fs::write(&prelude, "\u{FEFF}$env:FROM_PRELUDE = 'caf\u{e9}'\n").unwrap();
+        let command = launch.argv.last().unwrap();
+        let out = std::process::Command::new("powershell.exe")
+            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"])
+            .arg(format!(
+                "{command}; [Console]::Out.Write([string](Get-ExecutionPolicy) + '|' + \
+                 [string]$global:__chimaera_integration + '|' + \
+                 [string][int][char]$env:FROM_PRELUDE[3])"
+            ))
+            .envs(launch.env.iter().map(|(k, v)| (k, v)))
+            .env("PSExecutionPolicyPreference", "AllSigned")
+            // Under a PowerShell 7 parent (CI's shell) the inherited value
+            // names PowerShell 7's modules, and Windows PowerShell then
+            // cannot load the one `Get-ExecutionPolicy` lives in. Unset, it
+            // builds its own.
+            .env_remove("PSModulePath")
+            .env("CHIMAERA_PRELUDE", &prelude)
+            .env_remove("CHIMAERA_PRELUDE_DONE")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run powershell");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stdout.contains("AllSigned|True|233"),
+            "stdout: {stdout:?} stderr: {stderr}"
+        );
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// A PowerShell terminal: after the profile (here dot-sourced first, as
+    /// the shell loads it before `-Command`), the integration script puts
+    /// the shim dir back in front of PATH and dot-sources the prelude once,
+    /// so it overrides what the profile set and its functions stay; a
+    /// prelude that throws is reported and the shell goes on.
+    #[test]
+    #[cfg(windows)]
+    fn powershell_sources_the_prelude_after_the_profile() {
+        let base = test_base("psprelude");
+        let dir = materialize_in(&base).unwrap();
+        let script = dir.join("integration.ps1");
+        let profile = base.join("profile.ps1");
+        std::fs::write(
+            &profile,
+            "$env:JAVA_HOME = 'from-profile'\n$env:Path = 'C:\\profile-first;' + $env:Path\n",
+        )
+        .unwrap();
+        let prelude = base.join("prelude.ps1");
+        std::fs::write(
+            &prelude,
+            "\u{FEFF}$env:JAVA_HOME = 'from-prelude'\nfunction global:Get-FromPrelude { 'hello' }\n$env:RUNS = [string]([int]$env:RUNS + 1)\nthrow 'late'\n",
+        )
+        .unwrap();
+        let out = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+            ])
+            .arg(format!(
+                ". '{}'; . '{}'; $global:__chimaera_integration = $null; . '{}'; \
+                 [Console]::Out.Write($env:JAVA_HOME + '|' + (Get-FromPrelude) + '|' + $env:RUNS + '|' + ($env:Path -split ';')[0])",
+                profile.display(),
+                script.display(),
+                script.display()
+            ))
+            .env("CHIMAERA_PRELUDE", &prelude)
+            .env_remove("CHIMAERA_PRELUDE_DONE")
+            .env("CHIMAERA_SHIMS", r"C:\chimaera-shims")
+            .output()
+            .expect("run powershell");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            stdout.lines().last().unwrap_or_default(),
+            r"from-prelude|hello|1|C:\chimaera-shims",
+            "stderr: {stderr}"
+        );
+        assert!(stderr.contains("late"), "the throw is reported: {stderr}");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn launch_shapes_per_shell() {
         let base = test_base("launch");
 
@@ -432,6 +1064,62 @@ mod tests {
         assert!(FISH.contains("--on-event fish_prompt"));
         assert!(FISH.contains("functions -e __chimaera_prelude"));
 
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// A Git Bash terminal's startup runs on Windows: the init file loads,
+    /// the integration marks a command, and the cwd report is the Windows
+    /// path (`/c:/…`, which the daemon reads as `C:/…`), not MSYS's `/c/…`.
+    /// The runtime dir's path holds a `$`, a backtick and a quote, as a
+    /// profile folder may: the init file still finds the integration.
+    /// Skipped where Git isn't installed, except under CI, whose Windows
+    /// image has it: a missing Git there fails rather than passing silently.
+    #[test]
+    #[cfg(windows)]
+    fn git_bash_reports_a_windows_cwd() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let git_bash = std::env::var("ProgramFiles")
+            .map(|p| PathBuf::from(p).join(r"Git\bin\bash.exe"))
+            .ok()
+            .filter(|p| p.is_file());
+        let Some(git_bash) = git_bash else {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "no Git Bash under %ProgramFiles%\\Git on a CI runner"
+            );
+            eprintln!("skipped: no Git Bash");
+            return;
+        };
+        let base = test_base("gitbash-$x `y` O'Neil");
+        let launch = shell_launch_for(&git_bash.to_string_lossy(), &base).unwrap();
+        let mut child = Command::new(&launch.argv[0])
+            .args(&launch.argv[1..])
+            .arg("-i")
+            .env("CHIMAERA_SHIMS", base.to_string_lossy().as_ref())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"cd /c/Windows\necho shims=$CHIMAERA_SHIMS\nexit\n")
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(text.contains("/c%3A/Windows\x07"), "{text}");
+        assert!(text.contains("\x1b]133;D;0\x07"), "{text}");
+        // The variable keeps its Windows form for what the shell starts.
+        let want = format!("shims={}", base.to_string_lossy());
+        assert!(text.contains(&want), "{text}");
         std::fs::remove_dir_all(&base).ok();
     }
 
@@ -543,6 +1231,42 @@ PROMPT_COMMAND='RET=$?; : logger-standin'
             out.contains("\x1b]133;C\x07recovered"),
             "re-arm did not keep the hook: {out:?}"
         );
+    }
+
+    /// Off MSYS and Cygwin the cwd report is `$PWD` as it is, chosen when the
+    /// script is sourced: the helper sets a variable and runs no command
+    /// substitution, so a prompt forks once (the URL encoding), not twice.
+    #[test]
+    #[cfg(unix)]
+    fn bash_cwd_report_is_pwd_with_no_extra_fork() {
+        let out = bash_probe("cwd", "", "", "declare -f __chimaera_cwd\ncd /tmp\n");
+        let body = out
+            .split("__chimaera_cwd ()")
+            .nth(1)
+            .unwrap_or_else(|| panic!("no helper: {out}"));
+        let body = &body[..body.find('}').unwrap_or(body.len())];
+        assert!(!body.contains("$("), "a substitution in the helper: {body}");
+        assert!(
+            !body.contains("cygpath"),
+            "the MSYS helper off Windows: {body}"
+        );
+        assert!(out.contains("\x1b]7;file://"), "no cwd report: {out:?}");
+        assert!(out.contains("/tmp\x07"), "{out:?}");
+    }
+
+    /// A bash terminal whose runtime dir's path holds a `$`, a backtick and
+    /// a quote still sources the integration from its init file.
+    #[test]
+    #[cfg(unix)]
+    fn bash_terminal_sources_the_integration_from_a_path_with_shell_characters() {
+        let s = startup_probe(
+            "bash-$x `y` O'Neil",
+            "/bin/bash",
+            &[(".bashrc", &mark("rc"))],
+        )
+        .expect("bash");
+        assert_eq!(s.order, ">rc>prelude", "{s:?}");
+        assert!(s.out.contains("\x1b]133;A"), "no prompt mark: {s:?}");
     }
 
     /// A scalar PROMPT_COMMAND ending in `;` (common in rc files: `history

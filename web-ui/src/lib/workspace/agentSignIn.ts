@@ -73,10 +73,11 @@ export async function getSignIn(agent: string, check = false): Promise<SignInSta
   return status;
 }
 
-export function startSignIn(agent: string, workspaceId: string, requestId: string, theme: "light" | "dark", sessionId: string | null = null): Promise<SignInProgress> {
+export function startSignIn(agent: string, workspaceId: string | null, requestId: string, theme: "light" | "dark", sessionId: string | null = null): Promise<SignInProgress> {
   // `session_id`: the chat the sign-in was asked from, relaunched by the
-  // daemon once the login lands.
-  return request<SignInProgress>(path(agent), postJson({ workspace_id: workspaceId, request_id: requestId, theme, ...(sessionId ? { session_id: sessionId } : {}) }), TIMEOUT);
+  // daemon once the login lands. No `workspace_id` (Settings over Home):
+  // the daemon signs in on its own host, from the home folder.
+  return request<SignInProgress>(path(agent), postJson({ ...(workspaceId !== null ? { workspace_id: workspaceId } : {}), request_id: requestId, theme, ...(sessionId ? { session_id: sessionId } : {}) }), TIMEOUT);
 }
 
 export const cancelSignIn = (agent: string, id: string) =>

@@ -3,9 +3,9 @@ name: app
 # PR build-check for the native-shell bundle (Tauri) on all three desktop
 # platforms — one matrix so the build recipe can never drift per-OS. It lives
 # in its own cargo workspace, so ci.yml's root-workspace clippy never touches
-# it — this catches app breakage before merge. The windows leg is the ONLY
-# compile gate for the app's cfg(windows) code paths (macOS dev machines
-# cannot cross-check them: dependency C builds need the Windows SDK).
+# it — this catches app breakage before merge. Clippy and fmt for the app
+# run in ci.yml (fmt in `rust`, clippy and tests in `windows`).
+# This workflow also checks Mac-specific lint and the bundle on each OS.
 # release.yml builds every bundle again before it publishes, so no main-push
 # trigger here.
 #
@@ -107,11 +107,10 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: npm ci
         working-directory: crates/chimaera-app
-      # tauri's beforeBuildCommand installs and builds web-ui;
+      # tauri's beforeBuildCommand installs and builds web-ui on every leg;
       # setup-node above guarantees it sees a modern node — the UI build
-      # uses the exact version in .nvmrc. The windows
-      # overlay SKIPS that command: nothing in the Windows bundle consumes
-      # web-ui/dist (chimaera-server, its only consumer, is cfg(unix)).
+      # uses the exact version in .nvmrc. chimaera-server embeds the resulting
+      # web-ui/dist on all three platforms.
       #
       # createUpdaterArtifacts is forced off here: this check only proves the
       # app compiles and bundles. The signed updater artifact needs
@@ -119,13 +118,17 @@ jobs:
       # (release.yml on main) — a PR must not require it.
       - run: npx tauri build --config '{"bundle":{"createUpdaterArtifacts":false}}'
         working-directory: crates/chimaera-app
-      # On Unix the app workspace pulls in chimaera-server, whose RustEmbed
+      # The app workspace pulls in chimaera-server, whose RustEmbed
       # derive requires web-ui/dist at compile time. Run tests after Tauri's
       # beforeBuildCommand has created that directory on a clean runner.
       # Usually 1–9 minutes, compiling included; a hung test fails here.
       - run: cargo test
         working-directory: crates/chimaera-app
         timeout-minutes: 30
+      # The Windows job cannot see unused code in the macOS build.
+      - run: cargo clippy --all-targets -- -D warnings
+        if: runner.os == 'macOS'
+        working-directory: crates/chimaera-app
       # Plugin execution must also work inside the hardened, signed executable;
       # cargo test runs an ordinary test binary and cannot catch macOS kills.
       - name: Exercise plugins in the signed macOS bundle

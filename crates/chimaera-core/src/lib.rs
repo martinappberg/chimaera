@@ -1,11 +1,21 @@
 //! Shared types and helpers for the chimaera daemon and CLI.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_methods,
+        reason = "unit tests spawn under the test runner's console and may use std's canonicalize and home; production code is linted in the non-test build"
+    )
+)]
 
 pub mod cluster;
-#[cfg(unix)]
+pub mod paths;
+pub mod proc;
 pub mod shellint;
 pub mod slurm;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+#[cfg(windows)]
+pub mod win;
 
 use std::io::ErrorKind;
 use std::io::Write;
@@ -111,7 +121,7 @@ pub fn builds_match(local: &str, remote: Option<&str>) -> bool {
 fn state_home() -> Option<PathBuf> {
     match std::env::var_os("CHIMAERA_HOME") {
         Some(v) if !v.is_empty() => Some(PathBuf::from(v)),
-        _ if is_dev_build() => dirs::home_dir().map(|h| h.join(".chimaera-dev")),
+        _ if is_dev_build() => paths::home_dir().map(|h| h.join(".chimaera-dev")),
         _ => None,
     }
 }
@@ -132,7 +142,7 @@ fn env_dir(name: &str) -> Option<PathBuf> {
 fn data_dir_in(home: Option<&Path>) -> PathBuf {
     match home {
         Some(home) => home.join("data"),
-        None => dirs::home_dir()
+        None => paths::home_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join(".chimaera"),
     }
@@ -142,6 +152,16 @@ fn data_dir_in(home: Option<&Path>) -> PathBuf {
 /// workspace. Keep explicit/dev homes isolated, but ignore CHIMAERA_DATA_DIR.
 pub fn managed_agents_dir() -> PathBuf {
     data_dir_in(state_home().as_deref()).join("agents")
+}
+
+/// Where daemons keep a build-named copy of their own executable for the
+/// commands they write into agents' settings (`~/.chimaera/builds`; under
+/// `$CHIMAERA_HOME/data` when isolated). Host-wide like
+/// [`managed_agents_dir`]: every daemon on a home, cluster workspace jobs
+/// included, shares it, and so it ignores `CHIMAERA_DATA_DIR`. Not created
+/// here.
+pub fn builds_dir() -> PathBuf {
+    data_dir_in(state_home().as_deref()).join("builds")
 }
 
 /// Per-user data directory (`~/.chimaera`, or `$CHIMAERA_HOME/data` when
@@ -167,7 +187,7 @@ pub fn config_dir() -> PathBuf {
         None => {
             let base = match std::env::var_os("XDG_CONFIG_HOME") {
                 Some(base) if !base.is_empty() => PathBuf::from(base),
-                _ => dirs::home_dir()
+                _ => paths::home_dir()
                     .unwrap_or_else(|| PathBuf::from("."))
                     .join(".config"),
             };
@@ -190,7 +210,7 @@ pub fn cache_dir() -> PathBuf {
         None => {
             let base = match std::env::var_os("XDG_CACHE_HOME") {
                 Some(base) if !base.is_empty() => PathBuf::from(base),
-                _ => dirs::home_dir()
+                _ => paths::home_dir()
                     .unwrap_or_else(|| PathBuf::from("."))
                     .join(".cache"),
             };
@@ -201,7 +221,8 @@ pub fn cache_dir() -> PathBuf {
 
 /// Per-user runtime directory: `$XDG_RUNTIME_DIR/chimaera` if set, else
 /// `/tmp/chimaera-$UID` (`$CHIMAERA_HOME/run` when isolated; on Windows
-/// `%LOCALAPPDATA%\chimaera\run` — already per-user, no /tmp analogue).
+/// `%LOCALAPPDATA%\chimaera\run` — already per-user, no /tmp analogue, and
+/// no OS scrub: the daemon clears its stale agent files there at start).
 /// Created with mode 0700 on demand where the platform has modes.
 pub fn runtime_dir() -> PathBuf {
     let dir = match (env_dir(cluster::ENV_RUNTIME_DIR), state_home()) {
@@ -307,6 +328,21 @@ pub fn login_shell() -> String {
     })
 }
 
+/// The user's interactive shell on Windows: PowerShell 7 (`pwsh.exe`) when it
+/// is on `PATH`, else Windows PowerShell (by its System32 path, never one a
+/// PATH folder holds), else `%COMSPEC%` (cmd.exe).
+#[cfg(windows)]
+pub fn login_shell() -> String {
+    if let Some(pwsh) = paths::find_on_path("pwsh.exe", None) {
+        return pwsh.to_string_lossy().into_owned();
+    }
+    let ps = win::windows_powershell();
+    if ps.is_file() {
+        return ps.to_string_lossy().into_owned();
+    }
+    std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string())
+}
+
 /// Pure core of [`login_shell`] (env + passwd threaded in for testability).
 /// `$SHELL` wins when it names an existing shell that isn't the launchd-
 /// minimal `/bin/sh`; otherwise the passwd shell; otherwise `/bin/sh`.
@@ -329,9 +365,9 @@ fn resolve_login_shell(
 }
 
 /// CREATE_NO_WINDOW for child-process spawns: a windowless GUI parent
-/// otherwise flashes a console per spawned console-subsystem child (wsl.exe,
-/// ssh.exe, curl.exe). One shared constant so the spawn-flag discipline
-/// can't drift between crates.
+/// otherwise flashes a console per spawned console-subsystem child (ssh.exe,
+/// git.exe, curl.exe). One shared constant so the spawn-flag discipline
+/// can't drift between crates; `proc::command` sets it on every spawn.
 #[cfg(windows)]
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -341,6 +377,20 @@ pub fn generate_token() -> String {
     let mut bytes = [0u8; 32];
     rand::rng().fill_bytes(&mut bytes);
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Whether a presented secret equals the expected one, in time that depends
+/// only on the lengths: an early exit at the first differing byte would let
+/// a caller find a token a prefix at a time. Every token check goes through
+/// this one (the daemon's bearer, job-host's, the terminal bridge, the app's
+/// askpass relay).
+pub fn tokens_equal(given: &[u8], want: &[u8]) -> bool {
+    given.len() == want.len()
+        && given
+            .iter()
+            .zip(want)
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0
 }
 
 /// Atomically replace a small token-bearing JSON file without ever exposing
@@ -469,14 +519,54 @@ impl Manifest {
         this_node().is_none_or(|node| same_node(&node, &self.hostname))
     }
 
-    /// Whether the recorded pid is alive (signal 0 probe). Unix-only by
-    /// design: on Windows the pid in a manifest belongs to a process inside
-    /// WSL, so liveness must be probed in the distro, never on the host.
-    /// Meaningless for a manifest another node wrote — check
-    /// [`Manifest::written_here`] first.
-    #[cfg(unix)]
+    /// Whether the recorded pid is a live process of ours. Unix: a signal-0
+    /// probe, where EPERM (a recycled pid now owned by another user) reads
+    /// as dead — on a shared login node a stale manifest must not look like
+    /// a running daemon. Windows: [`proc::pid_alive`]. Meaningless for a
+    /// manifest another node wrote — check [`Manifest::written_here`] first.
     pub fn is_alive(&self) -> bool {
-        nix::sys::signal::kill(nix::unistd::Pid::from_raw(self.pid as i32), None).is_ok()
+        #[cfg(unix)]
+        {
+            i32::try_from(self.pid).is_ok_and(|pid| {
+                nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok()
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            proc::pid_alive(self.pid)
+        }
+    }
+
+    /// Windows: whether the recorded pid is still the daemon this manifest
+    /// records: alive, and created within [`Manifest::start_window`].
+    /// Windows recycles pids quickly, so a live pid alone proves nothing.
+    #[cfg(windows)]
+    pub fn is_this_daemon(&self) -> bool {
+        self.is_alive()
+            && proc::pid_started_at(self.pid)
+                .is_some_and(|secs| self.start_window().contains(&secs))
+    }
+
+    /// Windows: end the recorded daemon (`TerminateProcess`), only while
+    /// its pid still names it ([`proc::kill_pid_started_within`]). Returns
+    /// whether the request was delivered.
+    #[cfg(windows)]
+    pub fn end_this_daemon(&self) -> bool {
+        proc::kill_pid_started_within(self.pid, self.start_window())
+    }
+
+    /// Windows: the creation times (Unix seconds) a process may have and
+    /// still be the daemon this manifest records. Its startup (handoff,
+    /// listener) runs before `started_at` is read, which is truncated to
+    /// whole seconds; a pid recycled after the daemon died names a process
+    /// created after `started_at`, outside this window.
+    #[cfg(windows)]
+    pub fn start_window(&self) -> std::ops::RangeInclusive<u64> {
+        /// How long before writing its manifest a daemon may have started.
+        const STARTUP_SECS: u64 = 600;
+        /// Clock slack for a start time read after the process began.
+        const CLOCK_SLACK_SECS: u64 = 2;
+        self.started_at.saturating_sub(STARTUP_SECS)..=self.started_at + CLOCK_SLACK_SECS
     }
 }
 
@@ -732,6 +822,15 @@ mod tests {
         assert_eq!(token.len(), 64);
         assert!(token.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
         assert_ne!(generate_token(), token, "tokens should be random");
+    }
+
+    #[test]
+    fn tokens_are_equal_only_whole() {
+        assert!(tokens_equal(b"abc", b"abc"));
+        assert!(tokens_equal(b"", b""));
+        for given in [&b"abd"[..], b"ab", b"abcd", b"", b"ABC"] {
+            assert!(!tokens_equal(given, b"abc"), "{given:?}");
+        }
     }
 
     #[test]

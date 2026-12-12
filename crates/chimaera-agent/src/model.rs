@@ -2205,6 +2205,59 @@ pub fn fresh_uuid() -> String {
     )
 }
 
+/// Agents on Windows name files natively (`C:\x\y`); the wire carries one
+/// path form (`chimaera_core::paths::wire_path`). Every path an event hands
+/// the UI goes through here before it is journaled or answered: the live
+/// pump (`ChatManager::absorb`), a seeded journal (`journal::seed_journal`),
+/// an imported transcript and a subagent's conversation, so imported history
+/// and live rows name a file the same way. A no-op off Windows, where a
+/// backslash is an ordinary filename byte.
+pub fn wire_paths(ev: &mut AgentEvent) {
+    #[cfg(windows)]
+    wire_paths_windows(ev);
+    #[cfg(not(windows))]
+    let _ = ev;
+}
+
+/// The Windows half of [`wire_paths`], compiled everywhere so its rules are
+/// testable on any host.
+pub fn wire_paths_windows(ev: &mut AgentEvent) {
+    use chimaera_core::paths::wire_path_windows as wire;
+    match ev {
+        AgentEvent::ToolCall { locations, .. } => {
+            for location in locations.iter_mut() {
+                *location = wire(location);
+            }
+        }
+        AgentEvent::ToolCallUpdate {
+            content: Some(content),
+            ..
+        } => wire_content_paths(content),
+        AgentEvent::RewindResult { files_changed, .. } => {
+            for file in files_changed.iter_mut() {
+                *file = wire(file);
+            }
+        }
+        AgentEvent::BackgroundTasks { closed, .. } => {
+            for close in closed.iter_mut() {
+                if let Some(file) = close.output_file.as_mut() {
+                    *file = wire(file);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A diff's file, and every file of a Codex per-turn batch.
+fn wire_content_paths(content: &mut ToolContent) {
+    match content {
+        ToolContent::Diff { path, .. } => *path = chimaera_core::paths::wire_path_windows(path),
+        ToolContent::Batch { diffs } => diffs.iter_mut().for_each(wire_content_paths),
+        _ => {}
+    }
+}
+
 /// Head+tail truncation for stored tool output (the marks.rs philosophy:
 /// the start explains what ran, the end holds the verdict). Returns the
 /// capped text and whether truncation happened.
@@ -3267,6 +3320,80 @@ mod plan_note_tests {
             note.contains("1. pending: 00x") && note.contains("more steps)"),
             "{note}"
         );
+    }
+}
+
+#[cfg(test)]
+mod wire_path_tests {
+    use super::*;
+
+    fn tool_call(locations: &[&str]) -> AgentEvent {
+        AgentEvent::ToolCall {
+            id: "t1".into(),
+            kind: ToolKind::Edit,
+            title: "Edit".into(),
+            locations: locations.iter().map(|l| l.to_string()).collect(),
+            status: ToolStatus::Completed,
+            cross_turn: false,
+            command: None,
+        }
+    }
+
+    fn diff(path: &str) -> ToolContent {
+        ToolContent::Diff {
+            path: path.into(),
+            old_text: None,
+            new_text: "b".into(),
+            truncated: false,
+        }
+    }
+
+    #[test]
+    fn every_path_an_event_carries_takes_the_wire_form() {
+        let mut call = tool_call(&[r"C:\work\a.rs", r"\\?\C:\work\b.rs"]);
+        wire_paths_windows(&mut call);
+        assert_eq!(call, tool_call(&["C:/work/a.rs", "C:/work/b.rs"]));
+
+        let update = |diffs| AgentEvent::ToolCallUpdate {
+            id: "t1".into(),
+            status: ToolStatus::Completed,
+            content: Some(ToolContent::Batch { diffs }),
+        };
+        let mut batch = update(vec![diff(r"c:\work\a.rs"), diff(r"\\srv\share\b.rs")]);
+        wire_paths_windows(&mut batch);
+        assert_eq!(
+            batch,
+            update(vec![diff("C:/work/a.rs"), diff("//srv/share/b.rs")])
+        );
+
+        let mut closed = AgentEvent::BackgroundTasks {
+            tasks: vec![],
+            closed: vec![BackgroundTaskClose {
+                id: "b1".into(),
+                description: "build".into(),
+                status: "completed".into(),
+                summary: None,
+                output_file: Some(r"C:\tmp\out.txt".into()),
+                monitor: false,
+            }],
+        };
+        wire_paths_windows(&mut closed);
+        let AgentEvent::BackgroundTasks { closed, .. } = closed else {
+            unreachable!()
+        };
+        assert_eq!(closed[0].output_file.as_deref(), Some("C:/tmp/out.txt"));
+    }
+
+    #[test]
+    fn wire_paths_leaves_a_unix_backslash_alone() {
+        let mut call = tool_call(&[r"/tmp/a\b"]);
+        wire_paths(&mut call);
+        let expected = if cfg!(windows) {
+            "/tmp/a/b"
+        } else {
+            r"/tmp/a\b"
+        };
+        assert_eq!(call, tool_call(&[expected]));
     }
 }
 

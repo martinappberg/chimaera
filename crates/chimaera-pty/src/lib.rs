@@ -7,14 +7,28 @@
 //! zero attached clients. Clients are ephemeral: [`SessionManager::attach`]
 //! returns a snapshot escape stream that reconstructs the terminal in a fresh
 //! xterm.js instance, plus live output/event receivers and an input sender.
+//!
+//! [`PtyProcess`] is the other shape: one short-lived program on its own
+//! pty with no session around it, for a daemon job that must give a CLI a
+//! terminal (a sign-in) and only reads its output.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_methods,
+        reason = "unit tests spawn under the test runner's console and may use std's canonicalize and home; production code is linted in the non-test build"
+    )
+)]
 
+mod console;
 pub mod exec;
 pub mod marks;
+mod process;
 mod session;
 mod snapshot;
 
 pub use exec::{ExecError, ExecMode, ExecOptions, ExecOutcome, ExecStage};
 pub use marks::{CommandMeta, CommandSource, CommandView, Marks, ShellPhase};
+pub use process::{PtyInput, PtyOutput, PtyProcess};
 pub use session::KILL_ESCALATION_GRACE;
 
 #[cfg(test)]
@@ -52,6 +66,7 @@ fn validate_dimensions(cols: u16, rows: u16) -> anyhow::Result<()> {
 pub struct SessionInfo {
     pub id: SessionId,
     pub name: String,
+    #[cfg_attr(windows, serde(serialize_with = "serialize_wire_path"))]
     pub cwd: PathBuf,
     pub cols: u16,
     pub rows: u16,
@@ -74,6 +89,16 @@ pub struct SessionInfo {
     pub last_output_at: u64,
 }
 
+/// Paths reach the UI in the daemon's wire form (forward slashes, no
+/// verbatim prefix); on Unix that is the plain path, so only Windows needs it.
+#[cfg(windows)]
+fn serialize_wire_path<S: serde::Serializer>(
+    path: &std::path::Path,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    s.serialize_str(&chimaera_core::paths::wire_path(path))
+}
+
 /// Options for spawning a new session.
 #[derive(Clone, Debug)]
 pub struct SpawnOpts {
@@ -81,8 +106,8 @@ pub struct SpawnOpts {
     pub name: Option<String>,
     pub cols: u16,
     pub rows: u16,
-    /// `None` spawns the user's shell (`$SHELL`, else `/bin/bash`) as an
-    /// interactive shell.
+    /// `None` spawns the user's shell (`$SHELL`, else `/bin/bash`; on
+    /// Windows [`chimaera_core::login_shell`]) as an interactive shell.
     pub command: Option<Vec<String>>,
     /// Caller-chosen session id (must be unused). `None` generates one. This
     /// lets callers embed the id in the command/environment before spawning.
@@ -134,6 +159,85 @@ pub struct Attachment {
     pub output: tokio::sync::broadcast::Receiver<bytes::Bytes>,
     pub events: tokio::sync::broadcast::Receiver<SessionEvent>,
     pub input: tokio::sync::mpsc::Sender<bytes::Bytes>,
+    /// Whether this client shows the stream (and so answers the terminal's
+    /// queries itself) or is parked. Shown from `attach`, parked from
+    /// `attach_quiet`; the client's park and unpark go through it.
+    pub view: View,
+}
+
+/// One attachment's part in who answers the terminal's queries. On Windows
+/// the daemon answers them (DSR cursor reports, DA) while no client shows
+/// the stream: a parked client receives nothing until it is shown again,
+/// so a TUI started in a background tab would otherwise wait for answers
+/// that never come. Elsewhere only the client answers, and this changes
+/// nothing. Dropping it counts the client out.
+pub struct View {
+    viewers: Arc<session::Viewers>,
+    shown: bool,
+    /// The terminal's query count when this view was parked.
+    parked_at: u64,
+}
+
+impl View {
+    fn shown(viewers: Arc<session::Viewers>) -> Self {
+        viewers
+            .shown
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        View {
+            viewers,
+            shown: true,
+            parked_at: 0,
+        }
+    }
+
+    fn parked(viewers: Arc<session::Viewers>) -> Self {
+        let parked_at = viewers.queries.load(std::sync::atomic::Ordering::SeqCst);
+        View {
+            viewers,
+            shown: false,
+            parked_at,
+        }
+    }
+
+    /// The client stopped showing the stream: the daemon answers for it
+    /// while no other client shows it. Idempotent.
+    pub fn park(&mut self) {
+        if std::mem::take(&mut self.shown) {
+            self.parked_at = self
+                .viewers
+                .queries
+                .load(std::sync::atomic::Ordering::SeqCst);
+            self.viewers
+                .shown
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// The client shows the stream again and answers its queries. Returns
+    /// whether the output carried a query while it was parked: replaying
+    /// that output would answer it a second time, so the client repaints
+    /// from a snapshot instead. Idempotent (`false` when already shown).
+    pub fn unpark(&mut self) -> bool {
+        if self.shown {
+            return false;
+        }
+        self.shown = true;
+        // Counted in before the query count is read: a query the daemon
+        // answered without this view counted its own count first.
+        self.viewers
+            .shown
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.viewers
+            .queries
+            .load(std::sync::atomic::Ordering::SeqCst)
+            != self.parked_at
+    }
+}
+
+impl Drop for View {
+    fn drop(&mut self) {
+        self.park();
+    }
 }
 
 /// The final screen of an exited session, kept briefly so late attachers (a
@@ -287,7 +391,14 @@ impl SessionManager {
     /// session; a busy integrated shell queues up to `opts.queue_timeout`.
     pub async fn exec(&self, id: &str, opts: ExecOptions) -> Result<ExecOutcome, ExecError> {
         let session = self.session(id).ok_or(ExecError::SessionGone)?;
-        exec::exec(session.marks(), session.input(), session.exec_lock(), opts).await
+        exec::exec(
+            session.marks(),
+            session.input(),
+            session.exec_lock(),
+            session.shell(),
+            opts,
+        )
+        .await
     }
 
     /// Signal the session's child to terminate (SIGHUP); the wait thread
@@ -298,6 +409,25 @@ impl SessionManager {
             session.kill();
         }
         Ok(())
+    }
+
+    /// The daemon is about to exit and leaves its sessions to the next
+    /// start (a planned stop, a restart, an update): end them the way the
+    /// process's exit ends them on Unix, where the PTYs close and their
+    /// programs get the hangup. Windows: each terminal's console is closed
+    /// and its job let go ([`Session::kill`]'s hangup), so the programs with
+    /// windows started from a terminal outlive the daemon instead of going
+    /// with its kill-on-close jobs. Call it last, once nothing will record
+    /// the sessions again: their exits follow. A no-op on Unix.
+    pub fn hang_up_all_for_exit(&self) {
+        #[cfg(windows)]
+        {
+            let sessions: Vec<Arc<session::Session>> =
+                lock_unpoisoned(&self.sessions).values().cloned().collect();
+            for session in &sessions {
+                session.hang_up();
+            }
+        }
     }
 
     /// Terminate every live session (same SIGHUP-then-SIGKILL-escalation as

@@ -229,11 +229,57 @@ fn worker_generated_settings_and_codex_argv_are_unchanged() {
         None,
         Some(&[]),
         crate::agents::Compaction::default(),
+        None,
         false,
     )
     .expect("write settings");
     let body = std::fs::read_to_string(&path).unwrap();
-    // Normalize the per-host bits (the runtime dir) so the fixture is portable.
+    // Normalize the per-host bits (this executable, the runtime dir) so the
+    // fixture is portable. Windows quotes the status line and SessionStart
+    // commands for its three shells (`agent_hook::shell_word`): each is
+    // pinned here exactly, then compared in the fixture's POSIX form.
+    #[cfg(windows)]
+    let body = {
+        let mut body = body;
+        let header = crate::agents::statusline_header_path(&runtime, "s-agentview");
+        for mode in [
+            crate::agent_hook::Mode::StatusLine,
+            crate::agent_hook::Mode::SessionStart,
+        ] {
+            let command =
+                crate::agent_hook::command(mode, 4242, "s-agentview", &header, None).unwrap();
+            let (arg, rest) = command.split_once(" agent-hook ").unwrap();
+            let exe = crate::agent_hook::hook_exe().unwrap().to_string_lossy();
+            // Forward slashes, quoted only where a character needs it.
+            assert_eq!(arg.replace('"', ""), exe.replace('\\', "/"));
+            assert!(
+                rest.replace('"', "").ends_with(&format!(
+                    "--header {}",
+                    header.to_string_lossy().replace('\\', "/")
+                )),
+                "{rest}"
+            );
+            let command = serde_json::to_string(&command).unwrap();
+            assert!(body.contains(&command), "{body}");
+            let (mode_arg, _) = rest.split_once(' ').unwrap();
+            body = body.replace(
+                &command,
+                &format!(
+                    "\"'<EXE>' agent-hook {mode_arg} --port 4242 --session s-agentview \
+                     --header '<RUNTIME>/agents/s-agentview-statusline.hdr'\""
+                ),
+            );
+        }
+        body
+    };
+    #[cfg(unix)]
+    let body = body.replace(
+        &crate::agent_hook::hook_exe()
+            .unwrap()
+            .to_string_lossy()
+            .to_string(),
+        "<EXE>",
+    );
     let body = body.replace(&runtime.to_string_lossy().to_string(), "<RUNTIME>");
     check("worker_settings.json", &body);
     let _ = std::fs::remove_file(path);

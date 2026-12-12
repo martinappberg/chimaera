@@ -22,6 +22,10 @@
 //!     PowerPoint opens the deck with NO owner file: such a hold cannot be
 //!     seen from the host at all.
 //!
+//!   PowerPoint on Windows is assumed to name its owner file the same way;
+//!   that has not been measured, and neither has whether Windows PowerPoint's
+//!   sharing mode lets a write rename over a deck it has open.
+//!
 //!   The owner file holds the person's name: it is only ever stat'ed, never
 //!   read, and nothing about it reaches a plugin but "office".
 //!
@@ -54,7 +58,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -186,15 +189,11 @@ impl Inner {
 /// `dir` beside `name`. Blocking fs, all of it relative to `dir`'s
 /// descriptor and never following a link. Never reads the owner file.
 pub(crate) fn owner_file(dir: &std::fs::File, name: &OsStr) -> bool {
-    use rustix::fs::{AtFlags, FileType};
-    if name.as_bytes().len() >= OWNER_NAME_MAX {
+    if at::name_len(name) >= OWNER_NAME_MAX {
         // PowerPoint cannot create one: this hold is undetectable.
         return false;
     }
-    let regular = |owner: &OsStr| {
-        rustix::fs::statat(dir, owner, AtFlags::SYMLINK_NOFOLLOW)
-            .is_ok_and(|st| FileType::from_raw_mode(st.st_mode) == FileType::RegularFile)
-    };
+    let regular = |owner: &OsStr| at::kind(dir, owner) == Some(at::Kind::File);
     let mut owner = OsString::from("~$");
     owner.push(name);
     if regular(owner.as_os_str()) {
@@ -209,15 +208,52 @@ pub(crate) fn owner_file(dir: &std::fs::File, name: &OsStr) -> bool {
         return false;
     };
     let want: String = format!("~${name}").nfc().collect();
-    let Ok(entries) = rustix::fs::Dir::read_from(dir) else {
-        return false;
-    };
-    entries.take(LIST_MAX).filter_map(Result::ok).any(|e| {
-        let Ok(found) = e.file_name().to_str() else {
+    at::names(dir, LIST_MAX).iter().any(|found| {
+        let Some(found) = found.to_str() else {
             return false;
         };
         found.starts_with("~$") && found.nfc().eq(want.chars()) && regular(OsStr::new(found))
     })
+}
+
+/// What the owner-file and hold checks ask of a folder's handle, never
+/// following a link (`crate::confined`; on Windows PowerPoint writes the
+/// same `~$<name>` owner file).
+pub(crate) mod at {
+    use crate::confined;
+    use std::ffi::{OsStr, OsString};
+    use std::fs::File;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(crate) enum Kind {
+        File,
+        Link,
+        Other,
+    }
+
+    pub(crate) use confined::name_len;
+
+    /// What `name` in `dir` is, the link itself rather than its target;
+    /// None when it isn't there.
+    pub(crate) fn kind(dir: &File, name: &OsStr) -> Option<Kind> {
+        let dir = confined::Dir::from_file(dir.try_clone().ok()?);
+        Some(match dir.stat(name).ok()?.kind {
+            confined::Kind::File => Kind::File,
+            confined::Kind::Link => Kind::Link,
+            confined::Kind::Dir | confined::Kind::Other => Kind::Other,
+        })
+    }
+
+    /// Up to `max` of the names in `dir` (empty when it can't be listed).
+    pub(crate) fn names(dir: &File, max: usize) -> Vec<OsString> {
+        let Ok(entries) = dir
+            .try_clone()
+            .and_then(|d| confined::Dir::from_file(d).entries())
+        else {
+            return Vec::new();
+        };
+        entries.take(max).filter_map(Result::ok).collect()
+    }
 }
 
 // --- the seams ---------------------------------------------------------------------
@@ -233,24 +269,17 @@ pub(crate) fn owner_file(dir: &std::fs::File, name: &OsStr) -> bool {
 /// `hostfns::hold_target` refuses such a path in words before it gets here;
 /// this holds without it.
 pub(crate) fn held_blocking(app: &AppState, root: &Path, rel: &Path) -> Option<HoldBy> {
-    use rustix::fs::{AtFlags, FileType, OFlags};
     let name = rel.file_name()?;
     if !rel.components().all(|c| matches!(c, Component::Normal(_))) {
         return None;
     }
-    let root_dir = std::fs::File::open(root).ok()?;
+    let root_dir = crate::download::open_dir_path(root).ok()?;
     let parent = rel.parent().unwrap_or(Path::new(""));
-    let dir = crate::download::open_beneath(
-        &root_dir,
-        parent,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-    )
-    .ok()?;
+    let dir =
+        crate::download::open_beneath(&root_dir, parent, crate::download::Beneath::Dir).ok()?;
     // The file itself may be missing (nothing holds it then but a stale
     // registration), never a link.
-    if rustix::fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW)
-        .is_ok_and(|st| FileType::from_raw_mode(st.st_mode) == FileType::Symlink)
-    {
+    if at::kind(&dir, name) == Some(at::Kind::Link) {
         return None;
     }
     if app_held(&app.plugin_platform.holds, &root.join(rel)) {
@@ -268,7 +297,7 @@ fn app_held(holds: &Holds, path: &Path) -> bool {
         }
     }
     // The app names the path as its window does: compare canonical forms.
-    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let canonical = chimaera_core::paths::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mut inner = crate::lock(&holds.inner);
     let now = Instant::now();
     inner.app_held(&canonical, now) || inner.app_held(path, now)
@@ -474,7 +503,7 @@ pub(crate) async fn hold_route(
     Json(body): Json<HoldBody>,
 ) -> Response {
     let path = body.path;
-    if !path.starts_with('/') || path.len() > PATH_MAX || path.contains('\0') {
+    if !Path::new(&path).is_absolute() || path.len() > PATH_MAX || path.contains('\0') {
         return refuse(StatusCode::BAD_REQUEST, "not an absolute path on this host");
     }
     let ext = Path::new(&path)
@@ -500,7 +529,7 @@ pub(crate) async fn hold_route(
     let looked = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let file = std::fs::metadata(&raw).is_ok_and(|m| m.is_file());
-        let canonical = std::fs::canonicalize(&raw).ok();
+        let canonical = chimaera_core::paths::canonicalize(&raw).ok();
         (raw, file, canonical)
     })
     .await;
@@ -535,7 +564,7 @@ mod tests {
     /// `owner_file` as `held_blocking` calls it: the deck's folder open,
     /// its name.
     fn owner(deck: &Path) -> bool {
-        let dir = std::fs::File::open(deck.parent().unwrap()).unwrap();
+        let dir = crate::download::open_dir_path(deck.parent().unwrap()).unwrap();
         owner_file(&dir, deck.file_name().unwrap())
     }
 
@@ -570,7 +599,7 @@ mod tests {
         let deck = d.join(composed);
         std::fs::write(&deck, b"x").unwrap();
         assert!(!owner(&deck));
-        let owner_name = std::ffi::OsStr::from_bytes("~$Pra\u{308}sentation.pptx".as_bytes());
+        let owner_name = std::ffi::OsStr::new("~$Pra\u{308}sentation.pptx");
         std::fs::write(d.join(owner_name), b"Person Name").unwrap();
         assert!(owner(&deck), "found by path or by listing");
         // And the other way round: a decomposed deck, a composed owner.
@@ -588,10 +617,14 @@ mod tests {
         let deck = d.join("x.pptx");
         std::fs::create_dir(d.join("~$x.pptx")).unwrap();
         assert!(!owner(&deck), "a directory");
-        let deck = d.join("y.pptx");
-        std::fs::write(d.join("target"), b"x").unwrap();
-        std::os::unix::fs::symlink(d.join("target"), d.join("~$y.pptx")).unwrap();
-        assert!(!owner(&deck), "a symlink");
+        // A symlink needs privileges on Windows.
+        #[cfg(unix)]
+        {
+            let deck = d.join("y.pptx");
+            std::fs::write(d.join("target"), b"x").unwrap();
+            std::os::unix::fs::symlink(d.join("target"), d.join("~$y.pptx")).unwrap();
+            assert!(!owner(&deck), "a symlink");
+        }
         // Non-ASCII names go through the listing too: the same rules.
         let deck = d.join("\u{e9}.pptx");
         std::fs::create_dir(d.join("~$e\u{301}.pptx")).unwrap();

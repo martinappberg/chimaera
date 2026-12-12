@@ -40,10 +40,15 @@ import { registerUrlLinks } from "./urlLinks";
 import type { PoolHandlers } from "./termPool";
 import { BASE_FONT_SIZE, baseFontSize, fontFamily } from "./terminalMetrics";
 import { activeTheme, getSetting, onSettingsChange } from "../settings/store.svelte";
-import { isMac } from "../shared/keys";
+import { isMac, isWindows } from "../shared/keys";
 import { copyText } from "../shared/clipboard";
 import { ownInputAgoMs } from "../shared/ownInput";
-import { wordNavigationInput } from "./terminalKeys";
+import { copyChord, pasteChord, wordNavigationInput, type TerminalPlatform } from "./terminalKeys";
+
+// The client's platform, not the session host's, on purpose: a Windows client
+// pastes on Ctrl+V in a remote Linux shell too, like Windows Terminal and VS
+// Code, at the cost of ^V there (vim visual-block, readline quoted-insert).
+const PASTE_PLATFORM: TerminalPlatform = isMac ? "mac" : isWindows ? "windows" : "other";
 
 const POOL_CAP = 12;
 // Search uses xterm's selection internally; it must never trigger copy-on-select.
@@ -420,6 +425,9 @@ function scheduleFit(entry: PoolEntry): void {
  * browser's native copy grabs nothing. copyOnSelect is the separate
  * as-you-select convenience; this is the explicit-chord path.
  *
+ * Paste is the browser's own (`pasteChord`): Cmd+V on macOS; Ctrl+V and
+ * Ctrl+Shift+V on Windows; Ctrl+Shift+V elsewhere, where bare Ctrl+V stays ^V.
+ *
  * All writes go through shared/clipboard's `copyText` — native-shell first
  * (WKWebView rejects non-gesture `navigator.clipboard` writes), browser
  * fallback second.
@@ -451,14 +459,21 @@ function registerTerminalClipboard(term: Terminal): void {
       e.stopPropagation();
       return false;
     }
-    if (e.type !== "keydown" || (e.key !== "c" && e.key !== "C")) return true;
-    const copyChord = isMac
-      ? e.metaKey && !e.ctrlKey && !e.altKey
-      : e.ctrlKey && e.shiftKey && !e.metaKey && !e.altKey;
-    if (!copyChord) return true;
+    if (pasteChord(e, PASTE_PLATFORM)) {
+      // No preventDefault: the browser's own paste then fires on xterm's
+      // textarea, through the image-upload capture, the provenance listener
+      // and xterm's bracketed paste. Returning false only stops xterm from
+      // sending ^V. The Windows menu's Paste accelerator never sees the key
+      // (WebView2 hands it to the page; menu.rs), so nothing pastes twice.
+      e.stopPropagation();
+      return false;
+    }
+    if (!copyChord(e, PASTE_PLATFORM)) return true;
     const selection = term.getSelection();
     if (selection === "") return true; // nothing selected: let the chord fall through
     void copyText(selection);
+    // Windows' bare Ctrl+C copies once: the next press interrupts.
+    if (!e.shiftKey && PASTE_PLATFORM === "windows") term.clearSelection();
     e.preventDefault();
     e.stopPropagation();
     return false;

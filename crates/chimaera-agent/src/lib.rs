@@ -15,6 +15,13 @@
 //! registry of live structured sessions, each one a driver task (child
 //! process + protocol translation) feeding a pump that assigns sequence
 //! numbers, journals every event, and fans out to attached clients.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_methods,
+        reason = "unit tests spawn under the test runner's console and may use std's canonicalize and home; production code is linted in the non-test build"
+    )
+)]
 
 pub mod acp;
 pub mod autonomy;
@@ -22,6 +29,7 @@ pub mod capabilities;
 pub mod claude;
 pub mod codex;
 pub mod cron;
+pub mod cursor_launcher;
 pub mod driver;
 pub mod elicitation;
 pub mod journal;
@@ -251,6 +259,16 @@ impl Drop for EnqueueReservation<'_> {
     }
 }
 
+/// The wire form of a path (`chimaera_core::paths::wire_path`): forward
+/// slashes and no `\\?\` prefix on Windows; Unix serializes as before.
+#[cfg(windows)]
+fn serialize_wire_path<S: serde::Serializer>(
+    path: &std::path::Path,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    s.serialize_str(&chimaera_core::paths::wire_path(path))
+}
+
 impl ChatInfo {
     /// Whether an agent process is running for the session: a sleeping
     /// session is `alive` without one.
@@ -263,6 +281,7 @@ impl ChatInfo {
 pub struct ChatInfo {
     pub id: String,
     pub agent: String,
+    #[cfg_attr(windows, serde(serialize_with = "serialize_wire_path"))]
     pub cwd: PathBuf,
     pub created_at_ms: u64,
     pub alive: bool,
@@ -822,10 +841,10 @@ fn fold_session_metadata(info: &mut ChatInfo, ev: &AgentEvent) {
         AgentEvent::ModelSwitched { to, .. } if model::is_real_model(to) => {
             info.model = Some(to.clone());
         }
-        AgentEvent::ModeChanged {
-            mode_id,
-            chosen: false,
-        } => {
+        // A user's pick (`chosen`, the driver's ack of SetMode) is in effect
+        // as much as a mode the agent switched to itself; `chosen` matters
+        // only to the per-agent prefs.
+        AgentEvent::ModeChanged { mode_id, .. } => {
             info.current_mode = Some(mode_id.clone());
         }
         AgentEvent::Capabilities { capabilities } => {
@@ -1032,8 +1051,9 @@ impl ChatSession {
         }
     }
 
-    /// Ask the process to stop (polite, then SIGKILL after the grace
-    /// period). False when there is none or it is already gone.
+    /// Ask the process to stop: the driver's polite stop, then after the
+    /// grace the end of its whole tree (the process group on Unix, the Job
+    /// Object on Windows). False when there is none or it is already gone.
     fn stop_process(&self) -> bool {
         match &self.process.lock().expect("process lock").process {
             Process::Live(link) | Process::Stopping(link) => link.kill_tx.send(true).is_ok(),
@@ -1615,6 +1635,7 @@ impl ChatManager {
         {
             *sign_in = model::sign_in_failure(message);
         }
+        model::wire_paths(&mut ev);
         session
             .command_budget
             .lock()
@@ -1963,7 +1984,11 @@ impl ChatManager {
                 }
             })?;
         match tokio::time::timeout(SUBAGENT_READ_TIMEOUT, answer).await {
-            Ok(Ok(Ok(transcript))) => Ok(transcript),
+            Ok(Ok(Ok(mut transcript))) => {
+                // Never through the pump: normalized here instead.
+                transcript.events.iter_mut().for_each(model::wire_paths);
+                Ok(transcript)
+            }
             Ok(Ok(Err(reason))) => Err(anyhow::anyhow!(reason)),
             Ok(Err(_)) => Err(anyhow::anyhow!("the agent stopped before it answered")),
             Err(_) => Err(anyhow::anyhow!("the agent did not answer in time")),
@@ -2134,8 +2159,9 @@ impl ChatManager {
         }
     }
 
-    /// Ask the driver to shut the child down (polite, then SIGKILL after the
-    /// grace period). The pump reports the exit through the usual hooks.
+    /// Ask the driver to shut the child down (polite, then the end of its
+    /// tree after the grace period). The pump reports the exit through the
+    /// usual hooks.
     pub fn kill(&self, id: &str) -> bool {
         match self.get_session(id) {
             Ok(session) => session.stop_process(),
@@ -2212,8 +2238,9 @@ impl ChatManager {
         }
     }
 
-    /// The live process's group id (its child's pid): every process a stop
-    /// would signal is in it. `None` without a spawned process.
+    /// The live process's pid: the root of the tree a stop ends (on Unix
+    /// also its process group's id; on Windows the first process of its Job
+    /// Object). `None` without a spawned process.
     pub fn process_group(&self, id: &str) -> Option<u32> {
         let session = self.get_session(id).ok()?;
         let pid = session.link(|link| link.pid.load(Ordering::Relaxed))?;
@@ -2759,6 +2786,17 @@ mod tests {
             },
         );
         assert_eq!(info.current_mode.as_deref(), Some("auto-review"));
+
+        // The user's pick, once the driver acked it, is the mode the next
+        // turn runs in: the row shows it at once.
+        fold_session_metadata(
+            &mut info,
+            &AgentEvent::ModeChanged {
+                mode_id: "read-only".into(),
+                chosen: true,
+            },
+        );
+        assert_eq!(info.current_mode.as_deref(), Some("read-only"));
     }
 
     #[test]

@@ -8,12 +8,12 @@ Sources: **live** = probed against the real CLI at the version named; **official
 
 | Provider | Driver | Pin (current value) | Live gate | Reference | Latest pass |
 |---|---|---|---|---|---|
-| Claude Code stream-json | `src/claude.rs` | `TESTED_CLAUDE_VERSION` = 2.1.341 | `just chat-smoke` | [claude-code.md](protocol/claude-code.md) | Pass 76 |
-| Codex app-server | `src/codex.rs` | `TESTED_CODEX_VERSION` = 0.176.0 | `just chat-smoke` | [codex.md](protocol/codex.md) | Pass 76 |
-| ACP: Grok Build | `src/acp.rs` | `TESTED_GROK_VERSION` = 1.0.106 | `just chat-smoke-acp` | [acp.md](protocol/acp.md) | Pass 76 |
-| ACP: Google Antigravity | `src/acp.rs` | `TESTED_AGY_VERSION` = 1.4.5 (standalone server); `TESTED_AGY_CLI_VERSION` = 1.5.28 (`agy acp`) | `just chat-smoke-acp` | [acp.md](protocol/acp.md) | Pass 76 |
-| ACP: Cursor CLI | `src/acp.rs` | `TESTED_CURSOR_VERSION` = 2026.10.22-27dcf5f | `just chat-smoke-acp` | [acp.md](protocol/acp.md) | Pass 76 (handshake only) |
-| Claude Mods native UI | `src/native_ui.rs` | `TESTED_CLAUDE_VERSION` | `just chat-mods-smoke` | [mods.md](protocol/mods.md) | Pass 63 |
+| Claude Code stream-json | `src/claude.rs` | `TESTED_CLAUDE_VERSION` = 2.1.346 | `just chat-smoke` | [claude-code.md](protocol/claude-code.md) | Pass 88; on Windows Pass 82 (2.1.332) |
+| Codex app-server | `src/codex.rs` | `TESTED_CODEX_VERSION` = 0.177.3 | `just chat-smoke` | [codex.md](protocol/codex.md) | Pass 88; on Windows Pass 82 (0.172.0) |
+| ACP: Grok Build | `src/acp.rs` | `TESTED_GROK_VERSION` = 1.0.106 | `just chat-smoke-acp` | [acp.md](protocol/acp.md) | Pass 88 |
+| ACP: Google Antigravity | `src/acp.rs` | `TESTED_AGY_VERSION` = 1.4.5 (standalone server); `TESTED_AGY_CLI_VERSION` = 1.5.29 (`agy acp`) | `just chat-smoke-acp` | [acp.md](protocol/acp.md) | Pass 88; on Windows Pass 82 (1.5.26) |
+| ACP: Cursor CLI | `src/acp.rs` | `TESTED_CURSOR_VERSION` = 2026.12.04-3564be9 | `just chat-smoke-acp` | [acp.md](protocol/acp.md) | Pass 83; Pass 88 reached the plan limit on both 2026.12.10 builds |
+| Claude Mods native UI | `src/native_ui.rs` | `TESTED_CLAUDE_VERSION` | `just chat-mods-smoke` | [mods.md](protocol/mods.md) | Pass 88 |
 
 The shared rules are in [cross-agent.md](protocol/cross-agent.md). The live gates bill turns, except `chat-mods-smoke`.
 
@@ -24,7 +24,7 @@ The shared rules are in [cross-agent.md](protocol/cross-agent.md). The live gate
 - The version comes from `--version`, not the wire; drift warns and never blocks ([version detection](protocol/cross-agent.md#version-detection)).
 - Every ask gets a definitive outcome, and teardown drains pending asks ([ask lifecycle](protocol/cross-agent.md#ask-lifecycle)).
 - A mid-turn message is read at the agent's next step; Stop never discards waiting messages; `dropped` means undeliverable ([delivery](protocol/cross-agent.md#user-message-delivery)).
-- Stop always recovers: an interrupt watchdog closes a wedged turn, and every stop SIGTERMs before it closes stdin ([watchdog](protocol/cross-agent.md#interrupt-watchdog), [teardown](protocol/cross-agent.md#stop-and-teardown)).
+- Stop always recovers: an interrupt watchdog closes a wedged turn, and every stop SIGTERMs (on Windows, Ctrl+Breaks a Claude driver) before it closes stdin ([watchdog](protocol/cross-agent.md#interrupt-watchdog), [teardown](protocol/cross-agent.md#stop-and-teardown)).
 
 ## Recording a new wire fact
 

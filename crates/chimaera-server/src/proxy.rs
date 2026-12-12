@@ -195,6 +195,12 @@ impl ProxyStore {
     }
 }
 
+/// The null known_hosts for a relay hop, in the platform ssh's own spelling.
+#[cfg(unix)]
+const NULL_KNOWN_HOSTS: &str = "UserKnownHostsFile=/dev/null";
+#[cfg(windows)]
+const NULL_KNOWN_HOSTS: &str = "UserKnownHostsFile=NUL";
+
 /// The label key in `data_dir`, created (0600, atomically) on first use. A
 /// key that can't be saved still serves this run; labels then change at the
 /// next start, which costs the apps their stored state, nothing more.
@@ -984,7 +990,8 @@ async fn start_relay(host: &str, port: u16) -> Result<(tokio::process::Child, u1
             .map_err(|e| format!("no local port for the relay: {e}"))?
             .port()
     };
-    let mut child = tokio::process::Command::new("ssh")
+    let mut ssh = tokio::process::Command::from(chimaera_core::proc::command("ssh"));
+    let mut child = ssh
         .args([
             "-o",
             "BatchMode=yes",
@@ -999,7 +1006,7 @@ async fn start_relay(host: &str, port: u16) -> Result<(tokio::process::Child, u1
             "-o",
             "StrictHostKeyChecking=no",
             "-o",
-            "UserKnownHostsFile=/dev/null",
+            NULL_KNOWN_HOSTS,
             "-o",
             "ConnectTimeout=10",
             "-o",
@@ -1375,7 +1382,7 @@ pub(crate) async fn fallback(State(state): State<Arc<AppState>>, req: Request) -
 
     let trimmed = path.trim_start_matches('/');
     if !trimmed.is_empty() {
-        if let Some(resp) = assets::try_serve(trimmed) {
+        if let Some(resp) = assets::try_serve(trimmed, req.headers()) {
             return resp;
         }
     }
@@ -1449,7 +1456,8 @@ pub(crate) async fn fallback(State(state): State<Arc<AppState>>, req: Request) -
     if path.starts_with("/assets/") {
         return StatusCode::NOT_FOUND.into_response();
     }
-    assets::try_serve("index.html").unwrap_or_else(|| StatusCode::NOT_FOUND.into_response())
+    assets::try_serve("index.html", req.headers())
+        .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response())
 }
 
 /// The forwarder: dial, stream the request up, stream the response back,

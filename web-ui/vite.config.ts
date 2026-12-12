@@ -3,6 +3,7 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { gzipSync } from "node:zlib";
 import { defineConfig, type Plugin } from "vite";
 import { svelte } from "@sveltejs/vite-plugin-svelte";
 
@@ -74,6 +75,31 @@ function pdfjsAssets(): Plugin {
   };
 }
 
+/** A new SSH tunnel has a fresh origin and an empty webview cache. Compress
+ * the shell and lazy Home chunk once here, never on a shared login node.
+ * Keep the binary small by leaving the preview and editor chunks alone. */
+function compressedStartupAssets(): Plugin {
+  return {
+    name: "chimaera-compressed-startup",
+    apply: "build",
+    generateBundle: {
+      order: "post",
+      handler(_options, bundle) {
+        const index = bundle["index.html"];
+        if (index?.type !== "asset") this.error("Missing built index.html");
+        const html = Buffer.from(index.source).toString();
+        for (const file of Object.values(bundle)) {
+          const path = file.fileName;
+          if (!/^assets\/.*\.(js|css)$/.test(path)) continue;
+          if (!html.includes(`"/${path}"`) && !path.startsWith("assets/HomeScreen-")) continue;
+          const source = gzipSync(file.type === "chunk" ? file.code : file.source);
+          this.emitFile({ type: "asset", fileName: path + ".gz", source });
+        }
+      },
+    },
+  };
+}
+
 /** Keep the always-loaded application shell under Vite's 500 kB warning
  * threshold. Feature chunks are intentionally excluded: heavyweight previews
  * and workbench surfaces load only when the user opens them. */
@@ -140,7 +166,7 @@ const MARP_HLJS_KEEP = [
 ];
 
 export default defineConfig({
-  plugins: [svelte(), devManifest(), entryBundleBudget(), pdfjsAssets(), marpSharesKatex()],
+  plugins: [svelte(), devManifest(), entryBundleBudget(), compressedStartupAssets(), pdfjsAssets(), marpSharesKatex()],
   resolve: {
     // Marp (the slides view, its own lazy chunk) imports all of MathJax and
     // every highlight.js grammar up front: stubs for those — slides render

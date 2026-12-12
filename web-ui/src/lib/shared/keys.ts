@@ -24,14 +24,16 @@ interface NavigatorUAData {
   platform?: string;
 }
 
-export const isMac: boolean = (() => {
+/** The host platform matches: User-Agent Client Hints first, else `navigator.platform`. */
+function platformIs(hint: RegExp, legacy: RegExp): boolean {
   if (typeof navigator === "undefined") return false;
   const uaData = (navigator as Navigator & { userAgentData?: NavigatorUAData }).userAgentData;
-  if (uaData?.platform !== undefined && uaData.platform !== "") {
-    return /mac/i.test(uaData.platform);
-  }
-  return /mac|iphone|ipad/i.test(navigator.platform);
-})();
+  if (uaData?.platform !== undefined && uaData.platform !== "") return hint.test(uaData.platform);
+  return legacy.test(navigator.platform);
+}
+
+export const isMac: boolean = platformIs(/mac/i, /mac|iphone|ipad/i);
+export const isWindows: boolean = platformIs(/windows/i, /^win/i);
 
 // Keep this registry independent of native.ts's API/settings imports. The
 // shell installs its global bridge before loading the daemon-served bundle.
@@ -137,7 +139,7 @@ export const ACTIONS = [
     id: "closeView",
     label: "Close View",
     description:
-      "Close the focused pane's active tab (a pane closes with its last tab). The native app also binds ⌘W in its menu; browsers reserve ⌘W/⌘T for themselves, so those only work in the app.",
+      "Close the focused pane's active tab (a pane closes with its last tab). The native app also binds ⌘W (Ctrl+W elsewhere, except in a terminal on Windows) in its menu; browsers reserve ⌘W/⌘T for themselves, so those only work in the app.",
     def: "Mod+Backspace",
   },
   {
@@ -511,27 +513,104 @@ export const PINNED = {
 } as const;
 
 /**
+ * Labels for the fixed gestures that take the primary modifier (code that
+ * checks `metaKey || ctrlKey`): ⌘ on macOS, Ctrl elsewhere. Never "⌘" off
+ * macOS: on Windows that key is the Windows key, which the OS keeps.
+ */
+export const PRIMARY = {
+  enter: isMac ? "⌘↵" : "Ctrl+↵",
+  click: isMac ? "⌘-click" : "Ctrl-click",
+  save: isMac ? "⌘S" : "Ctrl+S",
+  undo: isMac ? "⌘Z" : "Ctrl+Z",
+  redo: isMac ? "⇧⌘Z" : "Ctrl+Y",
+} as const;
+
+/**
  * The native app's menu-bar accelerators (⌘ on macOS, Ctrl elsewhere — fixed by
  * the menu bar, independent of the base-modifier setting). These fire only
  * inside the chimaera app, because a browser reserves ⌘W/⌘T/⌘N for itself; the
  * shell "finally owns" them (see crates/chimaera-app/src/menu.rs). ⌘W/⌘T/⇧⌘T
  * are a second, browser-reserved way to reach a rebindable action above (Close
- * View / New Terminal / New Agent). Listed so the settings surface can show the
- * full map in one place — keep in sync with menu.rs.
+ * View / New Terminal / New Agent). On Windows the page runs them itself
+ * (`menuChord`: WebView2 keeps keys from the menu), and New Window has none:
+ * Ctrl+Shift+N is New Empty Pane (`Mod+n`) there. "" = no chord. Listed so the
+ * settings surface can show the full map in one place — keep in sync with
+ * menu.rs.
  */
 export const APP_MENU = {
   closeView: isMac ? "⌘W" : "Ctrl+W",
   newTerminal: isMac ? "⌘T" : "Ctrl+T",
   newAgent: isMac ? "⇧⌘T" : "Ctrl+Shift+T",
-  newWindow: isMac ? "⇧⌘N" : "Ctrl+Shift+N",
+  newWindow: isMac ? "⇧⌘N" : isWindows ? "" : "Ctrl+Shift+N",
   // F5 off macOS: Ctrl+R is the shell's reverse history search (the terminal
   // owns bare Ctrl), and Ctrl+Shift+R is the pinned reference chord there.
+  // The page runs it (`windowKey`), except in a focused terminal.
   reloadWindow: isMac ? "⌘R" : "F5",
+  // Windows only: the page's menu shows it (macOS draws the native item with
+  // its own chord). Likewise left to a focused terminal.
+  fullScreen: "F11",
 } as const;
 
 /** Bare F5 off macOS: Reload Window's menu chord there (APP_MENU). */
 export function isReloadWindowKey(e: KeyboardEvent): boolean {
   return !isMac && e.key === "F5" && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey;
+}
+
+/** Bare F11 in the Windows app: Toggle Full Screen (APP_MENU). */
+export function isFullScreenKey(e: KeyboardEvent): boolean {
+  return isWindows && e.key === "F11" && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey;
+}
+
+export type WindowKey = "reload-window" | "fullscreen";
+
+/**
+ * The window command a bare function key runs in the native app off macOS:
+ * F5 Reload Window, F11 (Windows) Toggle Full Screen. A focused terminal
+ * keeps both, as it keeps Ctrl+W/Ctrl+T (`menuChord`): `mc` and `htop` bind
+ * them. Both stay in the app menu, so the window can still be reloaded or
+ * made full screen from there. macOS chords carry a modifier and are the
+ * native menu's, never this.
+ */
+export function windowKey(e: KeyboardEvent, inTerminal: boolean): WindowKey | null {
+  if (inTerminal) return null;
+  if (isReloadWindowKey(e)) return "reload-window";
+  if (isFullScreenKey(e)) return "fullscreen";
+  return null;
+}
+
+/** Keyboard focus is in a terminal: xterm's helper textarea is its key sink. */
+export function isTerminalKeyTarget(t: EventTarget | null): boolean {
+  return (
+    typeof t === "object" &&
+    t !== null &&
+    "classList" in t &&
+    (t as Element).classList.contains("xterm-helper-textarea")
+  );
+}
+
+export type MenuChord = "close-view" | "new-terminal" | "new-agent" | "settings";
+
+/**
+ * The menu action a Ctrl chord stands for, for the Windows app: WebView2 keeps
+ * keystrokes from the native menu, so the page runs its accelerators itself.
+ * VS Code's split: in a terminal the shell keeps Ctrl+W (delete word) and
+ * Ctrl+T (transpose); Ctrl+Shift+T and Ctrl+, no shell needs, so they win
+ * there too. The key is the one typed when it is a Latin letter or "," (the menu
+ * follows the layout too), else the key's place, so non-Latin layouts still
+ * reach it. Nothing fires mid-composition (IME).
+ */
+export function menuChord(e: KeyboardEvent, inTerminal: boolean): MenuChord | null {
+  if (!e.ctrlKey || e.metaKey || e.altKey || e.isComposing || e.key === "Process") return null;
+  // The character typed decides first: Dvorak types "w" on the Comma key.
+  const key = /^[a-z,]$/i.test(e.key)
+    ? e.key.toLowerCase()
+    : e.code === "Comma"
+      ? ","
+      : /^Key([A-Z])$/.exec(e.code)?.[1].toLowerCase();
+  if (key === ",") return e.shiftKey ? null : "settings";
+  if (key === "t") return e.shiftKey ? "new-agent" : inTerminal ? null : "new-terminal";
+  if (key === "w" && !e.shiftKey && !inTerminal) return "close-view";
+  return null;
 }
 
 /** The pinned reference chord as a parsed matcher. */

@@ -7,13 +7,13 @@
    * so an app on this computer can open it.
    */
   import {
-    basename,
     formatMtime,
     fsDownload,
     fsList,
     humanSize,
     type FsEntry,
   } from "./files";
+  import { basename, dirname } from "../shared/paths";
   import { isRemoteHost } from "../net/api";
 
   interface Props {
@@ -31,7 +31,7 @@
   $effect(() => {
     const p = path;
     entry = null;
-    const dir = p.slice(0, Math.max(p.lastIndexOf("/"), 1));
+    const dir = dirname(p);
     let stale = false;
     fsList(dir, true)
       .then((listing) => {

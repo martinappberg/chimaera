@@ -8,8 +8,10 @@
  * Escape cancels an active drag.
  */
 
+import type { ShellFlavor } from "../shared/shell";
 import type { DiffMode } from "../workspace/git";
 import type { DiffTab, GitDetailTab, Side, SplitDir, Tab, Zone } from "./layout";
+import type { TitleBarRole } from "./windowChrome";
 
 export interface FolderTarget {
   paneId: string | null;
@@ -96,6 +98,9 @@ export interface DragPayload {
 
 /** Layout mutations the pane tree invokes; implemented by App. */
 export interface LayoutCtrl {
+  /** The pane's part in the Windows app's title bar row (`windowChrome.ts`):
+   *  its tab strip is in the row, and maybe under the window buttons. */
+  titleBarRole(paneId: string): TitleBarRole;
   /** Stable pane numbers, shared by discovery and keyboard destinations. */
   paneTargets(): { id: string; number: number }[];
   newPaneAt(paneId: string): void;
@@ -168,9 +173,13 @@ export interface LayoutCtrl {
   /**
    * Run `command` (a chat's shell block) for the chat `sessionId` shown in
    * `paneId`: in the terminal that chat last ran in while it lives, else a
-   * new shell in the chat's folder, beside the chat.
+   * new shell in the chat's folder, beside the chat. `lang`, the block's
+   * fence language, is checked against that terminal's shell before typing.
    */
-  runCommandFrom(paneId: string, sessionId: string, command: string): void;
+  runCommandFrom(paneId: string, sessionId: string, command: string, lang: string): void;
+  /** The shell a Run from the chat `sessionId` is expected to type into,
+   *  null when not known (which fences get a Run button follow from it). */
+  runShellFor(sessionId: string): ShellFlavor | null;
   /** Persist a Finder instance's current directory (its navigation state). */
   navigateFinder(id: string, path: string): void;
   /** Persist a browser instance's current in-app path (navigation state). */

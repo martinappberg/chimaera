@@ -14,7 +14,10 @@
 //! A per-shell-session watcher polls the PTY's foreground process (~2s):
 //! the fg pid comes from `tcgetpgrp` on the PTY master (via portable-pty,
 //! portable across unixes); its name and cwd come from `/proc` on Linux and
-//! from libproc (`proc_name` / `PROC_PIDVNODEPATHINFO`) on macOS. Resolved
+//! from libproc (`proc_name` / `PROC_PIDVNODEPATHINFO`) on macOS. A Windows
+//! console has no foreground process group: the newest live descendant of
+//! the shell (a ToolHelp32 process snapshot) stands in, and the cwd is the
+//! shell integration's last OSC 7 report. Resolved
 //! names land in `AppState::display_names`, the polled cwd in
 //! `AppState::current_cwds` (the `cwd_current` session field, for the context
 //! bridge); both nudge the events bus, which already throttles snapshot
@@ -69,6 +72,19 @@ pub(crate) fn spawn_shell_watch(state: Arc<AppState>, session_id: String) {
 
             let mut changed = false;
 
+            // The cwd below is the shell's OSC 7 report, which `Marks` keeps
+            // only when it stays on this machine or on a share the session's
+            // folders stand on; the workspace root is one of those. Every
+            // tick, since the session may join its workspace after the spawn
+            // (`trust` is bounded and keeps one copy).
+            #[cfg(windows)]
+            if let (Some(marks), Some(ws)) = (
+                state.sessions.marks(&session_id),
+                crate::mcp::workspace_of(&state, &session_id),
+            ) {
+                marks.trust(ws.root);
+            }
+
             // The shell's cwd, polled once per tick: feeds both the idle name
             // and the `cwd_current` field on session JSON (context bridge).
             // The probe is a handful of /proc reads plus a tty ioctl — cheap,
@@ -81,6 +97,14 @@ pub(crate) fn spawn_shell_watch(state: Arc<AppState>, session_id: String) {
                         .pid
                         .and_then(|pid| i32::try_from(pid).ok())
                         .and_then(proc_info::cwd);
+                    #[cfg(windows)]
+                    let cwd = cwd.or_else(|| {
+                        state
+                            .sessions
+                            .marks(&info.id)
+                            .and_then(|m| m.cwd())
+                            .map(PathBuf::from)
+                    });
                     let name = resolve_shell_name(&state, &info, cwd.clone());
                     (cwd, name)
                 })
@@ -169,7 +193,7 @@ pub(crate) fn shell_display_name(info: &chimaera_pty::SessionInfo, polled: Optio
         .as_deref()
         .map(str::trim)
         .filter(|t| !t.is_empty())
-        .filter(|t| !is_shell_prompt_title(t))
+        .filter(|t| !is_shell_prompt_title(t) && !is_console_default_title(t))
     {
         return title.to_string();
     }
@@ -186,6 +210,17 @@ pub(crate) fn shell_display_name(info: &chimaera_pty::SessionInfo, polled: Optio
 /// user part then holds a space. A false negative only costs a
 /// slightly-less-specific name for one poll cycle.
 fn is_shell_prompt_title(title: &str) -> bool {
+    // Git Bash's default prompt titles the window `$MSYSTEM:$PWD`
+    // ("UCRT64:/c/Users/me").
+    if let Some((prefix, path)) = title.split_once(':') {
+        let msystem = matches!(
+            prefix,
+            "MSYS" | "MINGW32" | "MINGW64" | "UCRT64" | "CLANG32" | "CLANG64" | "CLANGARM64"
+        );
+        if msystem && path.starts_with('/') {
+            return true;
+        }
+    }
     let Some((user, rest)) = title.split_once('@') else {
         return false;
     };
@@ -197,10 +232,37 @@ fn is_shell_prompt_title(title: &str) -> bool {
         && !host.contains(char::is_whitespace)
 }
 
+/// Windows titles a console with its program until the program sets its own
+/// (the PTY layer reduces that to the name): for a shell the title is then
+/// just "powershell", which names nothing the polled name doesn't and would
+/// hide the running command or the cwd for good.
+fn is_console_default_title(title: &str) -> bool {
+    cfg!(windows)
+        && matches!(
+            title.to_ascii_lowercase().as_str(),
+            "powershell" | "pwsh" | "cmd"
+        )
+}
+
 /// One poll: resolve what the shell is doing right now, per naming rule zero.
 /// Executable name of a pid (exec-policy checks reuse the naming lookup).
 pub(crate) fn comm_name(pid: i32) -> Option<String> {
     proc_info::comm(pid)
+}
+
+/// The process in the foreground of a session's terminal: `tcgetpgrp` on
+/// the PTY on Unix; on Windows the newest live descendant of the session's
+/// shell, or the shell itself while it runs nothing.
+pub(crate) fn foreground_pid(state: &AppState, id: &str) -> Option<i32> {
+    #[cfg(not(windows))]
+    {
+        state.sessions.foreground_pid(id)
+    }
+    #[cfg(windows)]
+    {
+        let child = proc_info::shell_of(i32::try_from(state.sessions.get(id)?.pid?).ok()?);
+        Some(proc_info::newest_descendant(child).unwrap_or(child))
+    }
 }
 
 /// `polled_cwd` is the watcher's fresh cwd reading for this tick, if any.
@@ -210,7 +272,12 @@ fn resolve_shell_name(
     polled_cwd: Option<PathBuf>,
 ) -> Option<String> {
     let child = i32::try_from(info.pid?).ok()?;
+    #[cfg(not(windows))]
     let fg = state.sessions.foreground_pid(&info.id).unwrap_or(child);
+    #[cfg(windows)]
+    let child = proc_info::shell_of(child);
+    #[cfg(windows)]
+    let fg = proc_info::newest_descendant(child).unwrap_or(child);
 
     // A foreground process group other than the shell's own means a command
     // is running — its name is the most specific thing we know. But trust it
@@ -232,7 +299,7 @@ fn resolve_shell_name(
     let shell = proc_info::comm(child).unwrap_or_else(default_shell_name);
     match workspace_root(state, &info.id) {
         Some(root) => match cwd.strip_prefix(&root) {
-            Ok(rel) if !rel.as_os_str().is_empty() => Some(rel.to_string_lossy().into_owned()),
+            Ok(rel) if !rel.as_os_str().is_empty() => Some(chimaera_core::paths::wire_path(rel)),
             Ok(_) => Some(shell),               // at the root: the shell itself
             Err(_) => Some(display_path(&cwd)), // wandered outside the workspace
         },
@@ -271,6 +338,7 @@ fn workspace_root(state: &AppState, session_id: &str) -> Option<PathBuf> {
 }
 
 /// Basename of `$SHELL`, the same binary shell sessions spawn by default.
+#[cfg(not(windows))]
 pub(crate) fn default_shell_name() -> String {
     std::env::var("SHELL")
         .ok()
@@ -282,9 +350,48 @@ pub(crate) fn default_shell_name() -> String {
         .unwrap_or_else(|| "shell".to_string())
 }
 
+/// The login shell's program name ("powershell", "pwsh"), the same binary
+/// shell sessions spawn by default.
+#[cfg(windows)]
+pub(crate) fn default_shell_name() -> String {
+    Path::new(&chimaera_core::login_shell())
+        .file_stem()
+        .and_then(|n| windows_program_name(&n.to_string_lossy()))
+        .unwrap_or_else(|| "shell".to_string())
+}
+
+/// A chosen shell's name the way a terminal shows it (`terminal.shell`):
+/// the file name, and on Windows without `.exe`, in lower case.
+pub(crate) fn shell_name_of(program: &str) -> String {
+    let file = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let name = if cfg!(windows) {
+        windows_program_name(file)
+    } else {
+        (!file.is_empty()).then(|| file.to_string())
+    };
+    name.unwrap_or_else(|| "shell".to_string())
+}
+
+/// A Windows program's name the way a terminal shows it: the file name
+/// without `.exe`, in lower case. Windows file names ignore case and its own
+/// tools ship in capitals (`PING.EXE`), so this reads like the Unix names
+/// ("ping") and matches them in the exec policy's lists.
+fn windows_program_name(file_name: &str) -> Option<String> {
+    let stem = match file_name.len().checked_sub(4) {
+        Some(cut)
+            if file_name.is_char_boundary(cut) && file_name[cut..].eq_ignore_ascii_case(".exe") =>
+        {
+            &file_name[..cut]
+        }
+        _ => file_name,
+    };
+    (!stem.is_empty()).then(|| stem.to_lowercase())
+}
+
 /// Human path for a cwd outside the workspace: home-relative when possible.
+#[cfg(not(windows))]
 fn display_path(path: &Path) -> String {
-    if let Ok(home) = std::env::var("HOME") {
+    if let Some(home) = chimaera_core::paths::home_dir() {
         if let Ok(rel) = path.strip_prefix(&home) {
             return if rel.as_os_str().is_empty() {
                 "~".to_string()
@@ -294,6 +401,23 @@ fn display_path(path: &Path) -> String {
         }
     }
     path.display().to_string()
+}
+
+/// [`display_path`] in the wire form: home-relative under the profile
+/// folder, forward slashes throughout.
+#[cfg(windows)]
+fn display_path(path: &Path) -> String {
+    use chimaera_core::paths::wire_path;
+    if let Some(home) = chimaera_core::paths::home_dir() {
+        if let Ok(rel) = path.strip_prefix(&home) {
+            return if rel.as_os_str().is_empty() {
+                "~".to_string()
+            } else {
+                format!("~/{}", wire_path(rel))
+            };
+        }
+    }
+    wire_path(path)
 }
 
 /// Process name + cwd lookups, Linux flavor: straight out of `/proc`.
@@ -382,9 +506,139 @@ mod proc_info {
     }
 }
 
+/// Process lookups, Windows flavor: one ToolHelp32 process snapshot per
+/// call (pid, parent pid, exe name). A process's cwd lives in its PEB and is
+/// not worth a cross-process memory read; the watcher uses the shell
+/// integration's OSC 7 report instead.
+#[cfg(windows)]
+mod proc_info {
+    use std::os::windows::io::AsHandle;
+    use std::path::PathBuf;
+
+    use chimaera_core::win::{self, Process};
+    use windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION;
+
+    /// How long one process snapshot serves every lookup: a naming poll asks
+    /// for the descendant, its name and its parent across every session at
+    /// once, and each walk of the whole process table costs a system call
+    /// per process.
+    const SNAPSHOT_TTL: std::time::Duration = std::time::Duration::from_millis(500);
+
+    /// Every process on the machine (shared for [`SNAPSHOT_TTL`]), or empty
+    /// when the snapshot fails.
+    fn snapshot() -> std::sync::Arc<Vec<Process>> {
+        use std::sync::{Arc, Mutex};
+        use std::time::Instant;
+        static LAST: Mutex<Option<(Instant, Arc<Vec<Process>>)>> = Mutex::new(None);
+        let mut last = LAST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((at, entries)) = last.as_ref() {
+            if at.elapsed() < SNAPSHOT_TTL {
+                return Arc::clone(entries);
+            }
+        }
+        let entries = Arc::new(win::processes());
+        *last = Some((Instant::now(), Arc::clone(&entries)));
+        entries
+    }
+
+    /// Creation time of `pid` in 100 ns ticks, when it can be opened.
+    fn created(pid: u32) -> Option<u64> {
+        let process = win::open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+        win::created_ticks(process.as_handle())
+    }
+
+    /// Program name of `pid` ("ssh", "ping"), the form the Unix lookups
+    /// return.
+    pub(super) fn comm(pid: i32) -> Option<String> {
+        let pid = u32::try_from(pid).ok()?;
+        let snapshot = snapshot();
+        super::windows_program_name(&snapshot.iter().find(|e| e.pid == pid)?.exe)
+    }
+
+    pub(super) fn cwd(_pid: i32) -> Option<PathBuf> {
+        None
+    }
+
+    pub(super) fn ppid(pid: i32) -> Option<i32> {
+        let pid = u32::try_from(pid).ok()?;
+        let ppid = snapshot().iter().find(|e| e.pid == pid)?.parent;
+        i32::try_from(ppid).ok()
+    }
+
+    /// The shell of a terminal whose program is `root`: `root` itself, or,
+    /// when `root` is Git for Windows' `bin\bash.exe` launcher, the
+    /// `usr\bin\bash.exe` it started. The launcher only waits, so without
+    /// this an idle Git Bash would read as a terminal running "bash".
+    pub(super) fn shell_of(root: i32) -> i32 {
+        let Ok(pid) = u32::try_from(root) else {
+            return root;
+        };
+        let launcher = image_path(pid).is_some_and(|path| {
+            let path = path.to_ascii_lowercase();
+            path.ends_with(r"\bin\bash.exe") && !path.ends_with(r"\usr\bin\bash.exe")
+        });
+        if !launcher {
+            return root;
+        }
+        let Some(root_created) = created(pid) else {
+            return root;
+        };
+        snapshot()
+            .iter()
+            .filter(|e| e.parent == pid && e.pid != pid && e.exe.eq_ignore_ascii_case("bash.exe"))
+            .filter_map(|e| Some((created(e.pid)?, e.pid)))
+            .filter(|&(at, _)| win::parent_counts(root_created, at))
+            .min()
+            .and_then(|(_, child)| i32::try_from(child).ok())
+            .unwrap_or(root)
+    }
+
+    /// The full path of `pid`'s program, when it can be opened.
+    fn image_path(pid: u32) -> Option<String> {
+        let process = win::open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+        let path = win::image_path(process.as_handle())?;
+        Some(path.to_string_lossy().into_owned())
+    }
+
+    /// The most recently started live descendant of `root`. Windows reuses
+    /// pids and keeps a dead parent's pid in its children's entries, so a
+    /// candidate must also have started after `root` did: an older process
+    /// naming a recycled pid as its parent is no descendant.
+    pub(super) fn newest_descendant(root: i32) -> Option<i32> {
+        let root = u32::try_from(root).ok()?;
+        let root_created = created(root)?;
+        let all = snapshot();
+        let mut frontier = vec![root];
+        let mut best: Option<(u64, u32)> = None;
+        let mut seen = 0usize;
+        while let Some(parent) = frontier.pop() {
+            for entry in all.iter().filter(|e| e.parent == parent && e.pid != parent) {
+                seen += 1;
+                // A cycle through recycled pids cannot outgrow the snapshot.
+                if seen > all.len() {
+                    return best.and_then(|(_, pid)| i32::try_from(pid).ok());
+                }
+                let Some(at) = created(entry.pid) else {
+                    continue;
+                };
+                if !win::parent_counts(root_created, at) {
+                    continue;
+                }
+                if best.is_none_or(|(t, _)| at > t) {
+                    best = Some((at, entry.pid));
+                }
+                frontier.push(entry.pid);
+            }
+        }
+        best.and_then(|(_, pid)| i32::try_from(pid).ok())
+    }
+}
+
 /// Fallback for other platforms: no foreground introspection; the watcher
 /// then keeps the title/name fallbacks from `shell_display_name`.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod proc_info {
     use std::path::PathBuf;
 
@@ -424,15 +678,45 @@ mod tests {
     }
 
     #[test]
+    fn windows_program_names_lose_exe_and_capitals() {
+        assert_eq!(windows_program_name("PING.EXE").as_deref(), Some("ping"));
+        assert_eq!(windows_program_name("ssh.exe").as_deref(), Some("ssh"));
+        assert_eq!(windows_program_name("Code.exe").as_deref(), Some("code"));
+        assert_eq!(windows_program_name("pwsh").as_deref(), Some("pwsh"));
+        assert_eq!(windows_program_name(".exe"), None);
+        // Four bytes from the end can fall inside a character.
+        assert_eq!(windows_program_name("日本").as_deref(), Some("日本"));
+    }
+
+    #[test]
     fn prompt_titles_are_recognized() {
         for t in [
             "mkjellbe@smsh11dsu-srcf-d15-37:~",
             "mkjellbe@smsh11dsu-srcf-d15-37:~/pd_project/notes",
             "user@host: ~/dir",
             "me@laptop",
+            "UCRT64:/c/Users/me/project",
+            "MINGW64:/c/Users/me",
         ] {
             assert!(is_shell_prompt_title(t), "{t:?} should read as a prompt");
         }
+        assert!(!is_shell_prompt_title("UCRT64: build log"));
+    }
+
+    /// A Windows console's default title (its shell's name) never hides
+    /// the polled name; elsewhere a program called that keeps its title.
+    #[test]
+    fn a_consoles_default_title_yields_to_the_polled_name() {
+        for title in ["powershell", "pwsh", "cmd"] {
+            assert_eq!(
+                shell_display_name(&info(Some(title)), Some("crates")),
+                if cfg!(windows) { "crates" } else { title }
+            );
+        }
+        assert_eq!(
+            shell_display_name(&info(Some("vim README.md")), Some("crates")),
+            "vim README.md"
+        );
     }
 
     #[test]

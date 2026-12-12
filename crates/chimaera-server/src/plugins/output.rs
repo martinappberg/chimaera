@@ -6,7 +6,8 @@
 //!   `$XDG_CACHE_HOME/chimaera`, survives restarts, never night-scrubbed).
 //! - The plugin addresses it as `output:<path>`: every path is relative,
 //!   walked from the folder's own descriptor with `O_NOFOLLOW` on each
-//!   component (a program the plugin runs could leave a link there), so
+//!   component (a program the plugin runs could leave a link there; on
+//!   Windows a cap-std walk that refuses junctions and symlinks alike), so
 //!   nothing it names leaves the folder.
 //! - Reads start at an offset and stop at 8 MiB a call (a large log
 //!   streams); the plugin's own writes are ≤ 8 MiB a file, written to a
@@ -23,6 +24,7 @@
 //!   PDF viewer, the log view and `/raw` tickets work unchanged.
 
 use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
@@ -32,9 +34,9 @@ use std::time::{Duration, Instant, SystemTime};
 use axum::extract::{Path as AxPath, State};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use serde_json::json;
 
+use crate::confined::{self, Beneath, Create, Dir, Kind};
 use crate::AppState;
 
 /// A read's ceiling, whatever `cap` the plugin asks for.
@@ -93,7 +95,7 @@ fn io(rel: &Path, err: impl std::fmt::Display) -> String {
 }
 
 /// The folder itself, created (0700) if missing.
-fn open_root(dir: &Path) -> Result<File, String> {
+fn open_root(dir: &Path) -> Result<Dir, String> {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -101,22 +103,17 @@ fn open_root(dir: &Path) -> Result<File, String> {
     builder
         .create(dir)
         .map_err(|e| format!("the output folder: {e}"))?;
-    File::open(dir).map_err(|e| format!("the output folder: {e}"))
-}
-
-fn dir_flags() -> OFlags {
-    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+    confined::open_dir_path(dir)
+        .map(Dir::from_file)
+        .map_err(|e| format!("the output folder: {e}"))
 }
 
 /// Bytes of `rel` from `offset`, at most `cap` (blocking).
 pub(crate) fn read(dir: &Path, rel: &Path, offset: u64, cap: usize) -> Result<Vec<u8>, String> {
     let root = open_root(dir)?;
-    let mut file = crate::download::open_beneath(
-        &root,
-        rel,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-    )
-    .map_err(|e| io(rel, e))?;
+    let mut file = root
+        .open_beneath(rel, Beneath::Any)
+        .map_err(|e| io(rel, e))?;
     let meta = file.metadata().map_err(|e| io(rel, e))?;
     if !meta.is_file() {
         return Err(io(rel, "not a regular file"));
@@ -137,28 +134,19 @@ pub(crate) fn list(
     cap: usize,
 ) -> Result<Vec<super::runtime::wit::Entry>, String> {
     let root = open_root(dir)?;
-    let folder = crate::download::open_beneath(&root, rel, dir_flags()).map_err(|e| io(rel, e))?;
-    let entries = rustix::fs::Dir::read_from(&folder).map_err(|e| io(rel, e))?;
+    let folder = root.open_dir_beneath(rel).map_err(|e| io(rel, e))?;
     let mut out = Vec::new();
-    for entry in entries {
+    for name in folder.entries().map_err(|e| io(rel, e))? {
         if out.len() >= cap.min(LIST_MAX) {
             break;
         }
-        let entry = entry.map_err(|e| io(rel, e))?;
-        let name = entry.file_name();
-        if name.to_bytes() == b"." || name.to_bytes() == b".." {
-            continue;
-        }
-        let kind = match entry.file_type() {
-            FileType::Unknown => rustix::fs::statat(&folder, name, AtFlags::SYMLINK_NOFOLLOW)
-                .map(|st| FileType::from_raw_mode(st.st_mode))
-                .unwrap_or(FileType::Unknown),
-            known => known,
-        };
+        let name = name.map_err(|e| io(rel, e))?;
+        // The link's own kind, never its target's.
+        let kind = folder.stat(&name).ok().map(|st| st.kind);
         out.push(super::runtime::wit::Entry {
             name: name.to_string_lossy().into_owned(),
-            is_dir: kind == FileType::Directory,
-            is_symlink: kind == FileType::Symlink,
+            is_dir: kind == Some(Kind::Dir),
+            is_symlink: kind == Some(Kind::Link),
         });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -169,26 +157,21 @@ pub(crate) fn list(
 /// and remove the rest, never following a link (blocking). A folder that
 /// isn't there yet is fine.
 pub(crate) fn prune_oldest(dir: &Path, rel: &Path, keep: usize) -> Result<(), String> {
-    use std::os::unix::ffi::OsStrExt;
     let root = open_root(dir)?;
-    let folder = match crate::download::open_beneath(&root, rel, dir_flags()) {
+    let folder = match root.open_dir_beneath(rel) {
         Ok(folder) => folder,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(io(rel, e)),
     };
     let mut entries = Vec::new();
-    for entry in rustix::fs::Dir::read_from(&folder).map_err(|e| io(rel, e))? {
+    for name in folder.entries().map_err(|e| io(rel, e))? {
         if entries.len() >= LIST_MAX {
             break;
         }
-        let entry = entry.map_err(|e| io(rel, e))?;
-        let name = entry.file_name().to_bytes();
-        if name == b"." || name == b".." {
-            continue;
-        }
-        let name = std::ffi::OsStr::from_bytes(name).to_os_string();
-        if let Ok(st) = rustix::fs::statat(&folder, name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW) {
-            entries.push((st.st_mtime, name));
+        let name = name.map_err(|e| io(rel, e))?;
+        // A link's own time, never its target's.
+        if let Some(mtime) = folder.stat(&name).ok().and_then(|st| st.modified) {
+            entries.push((mtime, name));
         }
     }
     if entries.len() <= keep {
@@ -196,8 +179,9 @@ pub(crate) fn prune_oldest(dir: &Path, rel: &Path, keep: usize) -> Result<(), St
     }
     entries.sort_by_key(|(mtime, _)| std::cmp::Reverse(*mtime));
     let mut left = WALK_MAX;
-    // One that can't go (a log a `keep` job's leftover still holds open on
-    // NFS, as `.nfs*`) doesn't stop the rest; the next prune tries again.
+    // One that can't go (a log a `keep` job's leftover still holds open: on
+    // NFS as `.nfs*`, on Windows by its handle) doesn't stop the rest; the
+    // next prune tries again.
     let mut first = None;
     for (_, name) in entries.into_iter().skip(keep) {
         if let Err(e) = remove_entry(&folder, &name, &mut left) {
@@ -210,17 +194,14 @@ pub(crate) fn prune_oldest(dir: &Path, rel: &Path, keep: usize) -> Result<(), St
 /// The parent folder of `rel` beneath `root`, made on the way (never
 /// through a link, private: the output folder's), and `rel`'s last
 /// component.
-fn parent_of(root: &File, rel: &Path) -> Result<(File, std::ffi::OsString), String> {
+fn parent_of(root: &Dir, rel: &Path) -> Result<(Dir, OsString), String> {
     parent_made(root, rel, 0o700)
 }
 
-/// `parent_of`, making missing folders with `mode` (the umask applies).
-fn parent_made(
-    root: &File,
-    rel: &Path,
-    mode: rustix::fs::RawMode,
-) -> Result<(File, std::ffi::OsString), String> {
-    let mut parts: Vec<&std::ffi::OsStr> = rel
+/// `parent_of`, making missing folders with `mode` (Unix; the umask
+/// applies).
+fn parent_made(root: &Dir, rel: &Path, mode: u32) -> Result<(Dir, OsString), String> {
+    let mut parts: Vec<&OsStr> = rel
         .components()
         .map(|c| match c {
             Component::Normal(n) => Ok(n),
@@ -233,15 +214,18 @@ fn parent_made(
         .to_os_string();
     let mut dir = root.try_clone().map_err(|e| io(rel, e))?;
     for part in parts {
-        match rustix::fs::mkdirat(&dir, part, Mode::from_raw_mode(mode)) {
-            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
-            Err(e) => return Err(io(rel, e)),
-        }
-        dir = File::from(
-            rustix::fs::openat(&dir, part, dir_flags(), Mode::empty()).map_err(|e| io(rel, e))?,
-        );
+        made(dir.create_dir(part, mode)).map_err(|e| io(rel, e))?;
+        dir = dir.open_dir(part).map_err(|e| io(rel, e))?;
     }
     Ok((dir, name))
+}
+
+/// A folder made, or one already there.
+fn made(result: std::io::Result<()>) -> std::io::Result<()> {
+    match result {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        other => other,
+    }
 }
 
 /// Make folder `rel` (and those on its path) beneath the output folder,
@@ -252,14 +236,9 @@ pub(crate) fn make_dir(dir: &Path, rel: &Path) -> Result<(), String> {
         return Ok(());
     }
     let (parent, name) = parent_of(&root, rel)?;
-    match rustix::fs::mkdirat(&parent, name.as_os_str(), Mode::from_raw_mode(0o700)) {
-        Ok(()) | Err(rustix::io::Errno::EXIST) => {}
-        Err(e) => return Err(io(rel, e)),
-    }
+    made(parent.create_dir(&name, 0o700)).map_err(|e| io(rel, e))?;
     // It must be a folder, not a link someone left there.
-    rustix::fs::openat(&parent, name.as_os_str(), dir_flags(), Mode::empty())
-        .map(drop)
-        .map_err(|e| io(rel, e))
+    parent.open_dir(&name).map(drop).map_err(|e| io(rel, e))
 }
 
 /// Create (or truncate) file `rel` for writing, never through a link
@@ -267,14 +246,9 @@ pub(crate) fn make_dir(dir: &Path, rel: &Path) -> Result<(), String> {
 pub(crate) fn create_file(dir: &Path, rel: &Path) -> Result<File, String> {
     let root = open_root(dir)?;
     let (parent, name) = parent_of(&root, rel)?;
-    let fd = rustix::fs::openat(
-        &parent,
-        name.as_os_str(),
-        OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_raw_mode(0o600),
-    )
-    .map_err(|e| io(rel, e))?;
-    Ok(File::from(fd))
+    parent
+        .create_file(&name, Create::Truncate, 0o600)
+        .map_err(|e| io(rel, e))
 }
 
 /// A file of `len` bytes is one the plugin may write itself.
@@ -297,31 +271,53 @@ pub(crate) fn write(dir: &Path, rel: &Path, bytes: &[u8]) -> Result<(), String> 
     fits(rel, bytes.len())?;
     let root = open_root(dir)?;
     let (parent, name) = parent_of(&root, rel)?;
+    write_renamed(
+        &parent,
+        &name,
+        0o600,
+        &mut &bytes[..],
+        &|e: &dyn std::fmt::Display| io(rel, e),
+    )
+    .map(drop)
+}
+
+/// Write `from` beside `name` under a new temporary name (`mode` on Unix)
+/// and rename it into place, removing the temporary on any failure;
+/// `shown` names the target in errors. Its bytes.
+fn write_renamed(
+    parent: &Dir,
+    name: &OsStr,
+    mode: u32,
+    from: &mut dyn Read,
+    shown: &dyn Fn(&dyn std::fmt::Display) -> String,
+) -> Result<u64, String> {
     let tmp = format!(
         ".{}.{}.tmp",
         name.to_string_lossy(),
         &chimaera_core::generate_token()[..8]
     );
-    let fd = rustix::fs::openat(
-        &parent,
-        tmp.as_str(),
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_raw_mode(0o600),
-    )
-    .map_err(|e| io(rel, e))?;
-    let mut file = File::from(fd);
-    let written = file.write_all(bytes).and_then(|()| file.flush());
+    let mut file = parent
+        .create_file(&tmp, Create::New, mode)
+        .map_err(|e| shown(&e))?;
+    let written = std::io::copy(from, &mut file).and_then(|n| {
+        file.flush()?;
+        Ok(n)
+    });
     drop(file);
-    if let Err(err) = written {
-        let _ = rustix::fs::unlinkat(&parent, tmp.as_str(), AtFlags::empty());
-        return Err(io(rel, err));
-    }
-    // A folder where the file goes is refused by rename (EISDIR); a link
-    // there is replaced, never written through.
-    rustix::fs::renameat(&parent, tmp.as_str(), &parent, name.as_os_str()).map_err(|e| {
-        let _ = rustix::fs::unlinkat(&parent, tmp.as_str(), AtFlags::empty());
-        io(rel, e)
-    })
+    let n = match written {
+        Ok(n) => n,
+        Err(err) => {
+            let _ = parent.remove_file(&tmp);
+            return Err(shown(&err));
+        }
+    };
+    // A folder where the file goes is refused by the rename (EISDIR); a
+    // link there is replaced (or on Windows refused), never written through.
+    parent.rename(&tmp, parent, name).map_err(|e| {
+        let _ = parent.remove_file(&tmp);
+        shown(&e)
+    })?;
+    Ok(n)
 }
 
 /// Copy output file `rel` to `dst_rel` beneath the workspace root `dst`
@@ -335,64 +331,33 @@ pub(crate) fn copy_out(
     replace: bool,
 ) -> Result<u64, String> {
     let root = open_root(dir)?;
-    let mut src = crate::download::open_beneath(
-        &root,
-        rel,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-    )
-    .map_err(|e| io(rel, e))?;
+    let mut src = root
+        .open_beneath(rel, Beneath::Any)
+        .map_err(|e| io(rel, e))?;
     if !src.metadata().map_err(|e| io(rel, e))?.is_file() {
         return Err(io(rel, "not a regular file"));
     }
-    let dst_root = File::open(dst).map_err(|e| format!("the workspace root: {e}"))?;
+    let dst_root = confined::open_dir_path(dst)
+        .map(Dir::from_file)
+        .map_err(|e| format!("the workspace root: {e}"))?;
     // Folders made in the workspace are ordinary ones (collaborators on a
     // shared project read them), not the output folder's private ones.
     let (parent, name) = parent_made(&dst_root, dst_rel, 0o755)?;
-    let shown = || dst_rel.display().to_string();
-    match rustix::fs::statat(&parent, name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(st) if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile => {
-            return Err(format!("{}: something other than a file is there", shown()))
+    let shown = |e: &dyn std::fmt::Display| format!("{}: {e}", dst_rel.display());
+    match parent.stat(&name) {
+        Ok(st) if st.kind != Kind::File => {
+            return Err(shown(&"something other than a file is there"))
         }
-        Ok(_) if !replace => return Err(format!("{} already exists", shown())),
+        Ok(_) if !replace => return Err(format!("{} already exists", dst_rel.display())),
         _ => {}
     }
-    let tmp = format!(
-        ".{}.{}.tmp",
-        name.to_string_lossy(),
-        &chimaera_core::generate_token()[..8]
-    );
-    let fd = rustix::fs::openat(
-        &parent,
-        tmp.as_str(),
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_raw_mode(0o644),
-    )
-    .map_err(|e| format!("{}: {e}", shown()))?;
-    let mut out = File::from(fd);
-    let copied = std::io::copy(&mut (&mut src).take(QUOTA), &mut out).and_then(|n| {
-        out.flush()?;
-        Ok(n)
-    });
-    drop(out);
-    let n = match copied {
-        Ok(n) => n,
-        Err(err) => {
-            let _ = rustix::fs::unlinkat(&parent, tmp.as_str(), AtFlags::empty());
-            return Err(format!("{}: {err}", shown()));
-        }
-    };
-    rustix::fs::renameat(&parent, tmp.as_str(), &parent, name.as_os_str()).map_err(|e| {
-        let _ = rustix::fs::unlinkat(&parent, tmp.as_str(), AtFlags::empty());
-        format!("{}: {e}", shown())
-    })?;
-    Ok(n)
+    write_renamed(&parent, &name, 0o644, &mut (&mut src).take(QUOTA), &shown)
 }
 
 /// Whether any component of `rel` is hidden (starts with a dot).
 fn hidden(rel: &Path) -> bool {
-    use std::os::unix::ffi::OsStrExt;
     rel.components()
-        .any(|c| c.as_os_str().as_bytes().first() == Some(&b'.'))
+        .any(|c| c.as_os_str().as_encoded_bytes().first() == Some(&b'.'))
 }
 
 /// Remove `rel`, a file or a whole folder, never following a link
@@ -410,33 +375,30 @@ pub(crate) fn remove(dir: &Path, rel: &Path) -> Result<(), String> {
     remove_entry(&parent, &name, &mut WALK_MAX.clone()).map_err(|e| io(rel, e))
 }
 
-fn remove_entry(parent: &File, name: &std::ffi::OsStr, left: &mut usize) -> std::io::Result<()> {
-    let st = match rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+/// Remove `name` from `parent`: a folder emptied by its own handle first,
+/// a link (on Windows a junction too) itself, never what it points at.
+/// Each name taken counts against `left`.
+fn remove_entry(parent: &Dir, name: &OsStr, left: &mut usize) -> std::io::Result<()> {
+    let st = match parent.stat(name) {
         Ok(st) => st,
-        Err(rustix::io::Errno::NOENT) => return Ok(()),
-        Err(e) => return Err(e.into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
     };
-    if FileType::from_raw_mode(st.st_mode) == FileType::Directory {
-        let dir = File::from(rustix::fs::openat(
-            parent,
-            name,
-            dir_flags(),
-            Mode::empty(),
-        )?);
-        empty_folder(&dir, left)?;
-        rustix::fs::unlinkat(parent, name, AtFlags::REMOVEDIR)?;
-    } else {
-        rustix::fs::unlinkat(parent, name, AtFlags::empty())?;
+    match st.kind {
+        Kind::Link => parent.remove_link(name),
+        Kind::Dir => {
+            let dir = parent.open_dir(name)?;
+            empty_folder(&dir, left)?;
+            // Windows won't remove a folder a handle still holds.
+            drop(dir);
+            parent.remove_dir(name)
+        }
+        Kind::File | Kind::Other => parent.remove_file(name),
     }
-    Ok(())
 }
 
-fn empty_folder(dir: &File, left: &mut usize) -> std::io::Result<()> {
-    let names: Vec<std::ffi::OsString> = rustix::fs::Dir::read_from(dir)?
-        .filter_map(Result::ok)
-        .map(|e| std::ffi::OsString::from(e.file_name().to_string_lossy().into_owned()))
-        .filter(|n| n != "." && n != "..")
-        .collect();
+fn empty_folder(dir: &Dir, left: &mut usize) -> std::io::Result<()> {
+    let names: Vec<OsString> = dir.entries()?.filter_map(Result::ok).collect();
     for name in names {
         if *left == 0 {
             return Err(std::io::Error::other("too many entries to remove"));
@@ -507,11 +469,12 @@ impl Usage {
                 if total <= quota {
                     break;
                 }
-                let removed = if path.is_dir() && !path.is_symlink() {
-                    std::fs::remove_dir_all(&path)
-                } else {
-                    std::fs::remove_file(&path)
-                };
+                // Beneath the plugin's folder, never through a link, and a
+                // link (a Windows junction too) removed as itself.
+                let removed = path
+                    .strip_prefix(&dir)
+                    .map_err(|e| e.to_string())
+                    .and_then(|rel| remove(&dir, rel));
                 match removed {
                     Ok(()) => {
                         total = total.saturating_sub(bytes);
@@ -693,7 +656,7 @@ pub(crate) async fn folder_route(
     if let Ok(Err(err)) = made {
         return super::bad_request(err);
     }
-    Json(json!({"root": dir.display().to_string()})).into_response()
+    Json(json!({"root": chimaera_core::paths::wire_path(&dir)})).into_response()
 }
 
 #[derive(serde::Deserialize)]
@@ -743,7 +706,7 @@ pub(crate) async fn save_route(
     };
     match copied {
         Ok(Ok(bytes)) => {
-            let target = target.display().to_string();
+            let target = chimaera_core::paths::wire_path(&target);
             crate::git::mark_path_dirty(&state, &target).await;
             Json(json!({"path": target, "bytes": bytes})).into_response()
         }
@@ -766,6 +729,7 @@ mod tests {
         dir
     }
 
+    #[cfg(unix)]
     #[test]
     fn pruning_keeps_the_newest_and_never_follows_a_link() {
         let dir = temp("prune");
@@ -797,6 +761,45 @@ mod tests {
         prune_oldest(&dir, Path::new("none"), 2).unwrap();
     }
 
+    /// Windows: a log held open without delete sharing (what a `keep`
+    /// job's leftover holds) refuses its removal; the rest still goes.
+    #[cfg(windows)]
+    #[test]
+    fn one_entry_that_cant_go_doesnt_stop_the_rest_on_windows() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = temp("prune-stuck-win");
+        let jobs = dir.join(".jobs");
+        std::fs::create_dir_all(&jobs).unwrap();
+        let now = SystemTime::now();
+        for (i, name) in ["j-old", "j-stuck", "j-new"].iter().enumerate() {
+            let f = jobs.join(name);
+            std::fs::create_dir(&f).unwrap();
+            std::fs::write(f.join("stdout.log"), b"log").unwrap();
+            // FILE_WRITE_ATTRIBUTES, on the folder itself.
+            std::fs::OpenOptions::new()
+                .access_mode(0x100)
+                .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS)
+                .open(&f)
+                .unwrap()
+                .set_modified(now + Duration::from_secs(10 + i as u64 * 10))
+                .unwrap();
+        }
+        // Read and write sharing only: no delete.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2)
+            .open(jobs.join("j-stuck").join("stdout.log"))
+            .unwrap();
+        let refused = prune_oldest(&dir, Path::new(".jobs"), 1);
+        drop(held);
+        assert!(!jobs.join("j-old").exists(), "the rest still goes");
+        assert!(jobs.join("j-new").exists());
+        assert!(jobs.join("j-stuck").exists());
+        assert!(refused.is_err());
+    }
+
+    // A folder made unremovable by its mode bits.
+    #[cfg(unix)]
     #[test]
     fn one_entry_that_cant_go_doesnt_stop_the_rest() {
         use std::os::unix::fs::PermissionsExt;
@@ -835,6 +838,7 @@ mod tests {
         assert!(!hidden(Path::new("thesis/main.pdf")));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_plugin_stays_in_its_folder() {
         let dir = temp("output");
@@ -870,13 +874,127 @@ mod tests {
             .unwrap();
         old.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1))
             .unwrap();
-        std::fs::File::open(ws.join("old"))
-            .unwrap()
+        drop(old);
+        // A folder's own handle: Windows opens one only with backup
+        // semantics, and needs write-attributes access to set its time.
+        #[cfg(unix)]
+        let folder_handle = std::fs::File::open(ws.join("old")).unwrap();
+        #[cfg(windows)]
+        let folder_handle = {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
+            };
+            std::fs::OpenOptions::new()
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(ws.join("old"))
+                .unwrap()
+        };
+        folder_handle
             .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1))
             .unwrap();
+        drop(folder_handle);
         assert_eq!(Usage::enforce(&root, "p", 1000), 600);
         assert!(!ws.join("old").exists());
         assert!(ws.join("new").exists());
+    }
+
+    /// Windows: a junction among the oldest entries is evicted as itself;
+    /// what it points at stays.
+    #[cfg(windows)]
+    #[test]
+    fn eviction_removes_a_junction_itself() {
+        let root = temp("quota-junction");
+        let outside = temp("quota-junction-outside");
+        std::fs::write(outside.join("keep.txt"), b"keep").unwrap();
+        let ws = folder(&root, "p", "w-1");
+        write(&ws, Path::new("big"), &[0; 600]).unwrap();
+        junction::create(&outside, ws.join("link")).unwrap();
+        // The junction's own time, older than everything else.
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_WRITE_ATTRIBUTES,
+            };
+            std::fs::OpenOptions::new()
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(ws.join("link"))
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1))
+                .unwrap();
+        }
+        // Over a quota of 100 bytes: the junction goes first, then `big`.
+        assert_eq!(Usage::enforce(&root, "p", 100), 0);
+        assert!(std::fs::symlink_metadata(ws.join("link")).is_err());
+        assert!(!ws.join("big").exists());
+        assert_eq!(std::fs::read(outside.join("keep.txt")).unwrap(), b"keep");
+    }
+
+    /// Windows: a junction someone left in the folder is never read,
+    /// listed into, written or removed through, and pruning removes the
+    /// junction itself, never what it points at.
+    #[cfg(windows)]
+    #[test]
+    fn a_plugin_stays_in_its_folder_past_a_junction() {
+        let dir = temp("output-win");
+        let outside = temp("output-win-outside");
+        std::fs::write(outside.join("secret.txt"), b"secret").unwrap();
+        write(&dir, Path::new("a/b.txt"), b"hello").unwrap();
+        assert_eq!(read(&dir, Path::new("a/b.txt"), 1, 3).unwrap(), b"ell");
+        write(&dir, Path::new("a/b.txt"), b"again").unwrap();
+        assert_eq!(read(&dir, Path::new("a/b.txt"), 0, 10).unwrap(), b"again");
+        junction::create(&outside, dir.join("out")).unwrap();
+        assert!(read(&dir, Path::new("out/secret.txt"), 0, 10).is_err());
+        assert!(read(&dir, Path::new("out"), 0, 10).is_err());
+        assert!(list(&dir, Path::new("out"), 10).is_err());
+        assert!(write(&dir, Path::new("out/x"), b"x").is_err());
+        assert!(create_file(&dir, Path::new("out/log")).is_err());
+        assert!(create_file(&dir, Path::new("out")).is_err());
+        assert!(make_dir(&dir, Path::new("out/sub")).is_err());
+        assert!(make_dir(&dir, Path::new("out")).is_err());
+        let listed = list(&dir, Path::new(""), 10).unwrap();
+        let out = listed.iter().find(|e| e.name == "out").unwrap();
+        assert!(out.is_symlink && !out.is_dir);
+        // Save to workspace: never through a junction on the far side.
+        let ws = temp("output-win-ws");
+        junction::create(&outside, ws.join("docs")).unwrap();
+        assert!(copy_out(
+            &dir,
+            Path::new("a/b.txt"),
+            &ws,
+            Path::new("docs/b.txt"),
+            true
+        )
+        .is_err());
+        assert_eq!(
+            copy_out(
+                &dir,
+                Path::new("a/b.txt"),
+                &ws,
+                Path::new("saved/b.txt"),
+                false
+            )
+            .unwrap(),
+            5
+        );
+        assert!(copy_out(
+            &dir,
+            Path::new("a/b.txt"),
+            &ws,
+            Path::new("saved/b.txt"),
+            false
+        )
+        .is_err());
+        remove(&dir, Path::new("out")).unwrap();
+        assert!(!dir.join("out").exists());
+        junction::create(&outside, dir.join("jobs-link")).unwrap();
+        prune_oldest(&dir, Path::new(""), 0).unwrap();
+        remove(&dir, Path::new("")).unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        assert!(outside.join("secret.txt").exists());
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1);
     }
 
     #[test]

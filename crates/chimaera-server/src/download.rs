@@ -7,10 +7,9 @@
 //! duplex pipe, deflate window, and entry-capped traversal stack; nothing is
 //! spooled to disk.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fs::{File, Metadata};
-use std::os::unix::ffi::OsStrExt;
-use std::path::{Component, Path as FsPath, PathBuf};
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -81,7 +80,7 @@ impl ZipPathBudget {
     }
 
     fn reserve(&mut self, path: &FsPath) -> anyhow::Result<()> {
-        let bytes = path.as_os_str().as_bytes().len();
+        let bytes = path.as_os_str().as_encoded_bytes().len();
         let Some(next) = self.used.checked_add(bytes) else {
             anyhow::bail!("zip traversal path budget overflow");
         };
@@ -96,7 +95,7 @@ impl ZipPathBudget {
     }
 
     fn release(&mut self, path: &FsPath) {
-        self.used -= path.as_os_str().as_bytes().len();
+        self.used -= path.as_os_str().as_encoded_bytes().len();
     }
 }
 
@@ -304,15 +303,7 @@ enum OpenedTicketTarget {
 /// a plain download, and a folder walk inherits this already-anchored root.
 async fn open_ticket_target(path: PathBuf) -> anyhow::Result<OpenedTicketTarget> {
     tokio::task::spawn_blocking(move || {
-        let fd = rustix::fs::open(
-            &path,
-            rustix::fs::OFlags::RDONLY
-                | rustix::fs::OFlags::NOFOLLOW
-                | rustix::fs::OFlags::CLOEXEC
-                | rustix::fs::OFlags::NONBLOCK,
-            rustix::fs::Mode::empty(),
-        )?;
-        let file = File::from(fd);
+        let file = open_nofollow(&path, Beneath::Any)?;
         let metadata = file.metadata()?;
         if metadata.is_dir() {
             Ok(OpenedTicketTarget::Directory(Arc::new(file)))
@@ -339,46 +330,51 @@ async fn list_zip_directory(
     remaining: usize,
 ) -> anyhow::Result<Option<(Metadata, Vec<OsString>)>> {
     tokio::task::spawn_blocking(move || {
-        let directory = match open_beneath(
-            &root,
-            &relative,
-            rustix::fs::OFlags::RDONLY
-                | rustix::fs::OFlags::DIRECTORY
-                | rustix::fs::OFlags::NOFOLLOW
-                | rustix::fs::OFlags::CLOEXEC,
-        ) {
+        let directory = match open_beneath(&root, &relative, Beneath::Dir) {
             Ok(directory) => directory,
-            Err(_) => return Ok(None),
+            Err(err) => {
+                left_out(&relative, &err);
+                return Ok(None);
+            }
         };
         let metadata = directory.metadata()?;
         let mut names = Vec::new();
         let mut retained_name_bytes = 0;
-        let mut listing = match rustix::fs::Dir::read_from(&directory) {
+        let listing = match crate::confined::Dir::from_file(directory).entries() {
             Ok(listing) => listing,
             Err(_) => return Ok(None),
         };
-        while let Some(entry) = listing.read() {
-            let Ok(entry) = entry else {
+        for name in listing {
+            let Ok(name) = name else {
                 break; // unreadable remainder: preserve the usable prefix
             };
-            let bytes = entry.file_name().to_bytes();
-            if bytes == b"." || bytes == b".." {
-                continue;
-            }
             if names.len() >= remaining {
                 anyhow::bail!("more than {MAX_ZIP_ENTRIES} entries — refusing to zip");
             }
+            // Bytes on Unix; on Windows the WTF-8 encoding.
             charge_directory_name_bytes(
                 &mut retained_name_bytes,
-                bytes.len(),
+                name.as_encoded_bytes().len(),
                 MAX_ZIP_DIRECTORY_NAME_BYTES,
             )?;
-            names.push(OsStr::from_bytes(bytes).to_os_string());
+            names.push(name);
         }
         Ok(Some((metadata, names)))
     })
     .await
     .map_err(|e| anyhow::anyhow!("zip directory task failed: {e}"))?
+}
+
+/// A folder download leaves out an entry it cannot open; say which, so a
+/// missing file is not a mystery (a Windows App Execution Alias fails here
+/// with os error 1920). A link (never followed) and a name gone since the
+/// listing are left out by design and go unsaid. `relative` is beneath the
+/// downloaded folder.
+fn left_out(relative: &std::path::Path, err: &std::io::Error) {
+    if err.kind() == std::io::ErrorKind::NotFound || crate::confined::is_link_refusal(err) {
+        return;
+    }
+    tracing::warn!(path = %relative.display(), %err, "folder download left out an entry it cannot read");
 }
 
 /// Safely classify and open one discovered name. O_NONBLOCK prevents a FIFO
@@ -389,16 +385,12 @@ async fn open_zip_entry(
     relative: PathBuf,
 ) -> anyhow::Result<Option<OpenedZipEntry>> {
     tokio::task::spawn_blocking(move || {
-        let file = match open_beneath(
-            &root,
-            &relative,
-            rustix::fs::OFlags::RDONLY
-                | rustix::fs::OFlags::NOFOLLOW
-                | rustix::fs::OFlags::CLOEXEC
-                | rustix::fs::OFlags::NONBLOCK,
-        ) {
+        let file = match open_beneath(&root, &relative, Beneath::Any) {
             Ok(file) => file,
-            Err(_) => return Ok(None),
+            Err(err) => {
+                left_out(&relative, &err);
+                return Ok(None);
+            }
         };
         let metadata = file.metadata()?;
         let file_type = metadata.file_type();
@@ -414,41 +406,9 @@ async fn open_zip_entry(
     .map_err(|e| anyhow::anyhow!("zip entry task failed: {e}"))?
 }
 
-/// Open `relative` by walking from an already-open root descriptor. Every
-/// intermediate and final component is `O_NOFOLLOW`; no path lookup is ever
-/// restarted from the process cwd after the root is anchored.
-pub(crate) fn open_beneath(
-    root: &File,
-    relative: &FsPath,
-    final_flags: rustix::fs::OFlags,
-) -> std::io::Result<File> {
-    if relative.as_os_str().is_empty() {
-        return root.try_clone();
-    }
-    let mut directory = root.try_clone()?;
-    let mut components = relative.components().peekable();
-    while let Some(component) = components.next() {
-        let Component::Normal(name) = component else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "zip path contains a non-normal component",
-            ));
-        };
-        let flags = if components.peek().is_none() {
-            final_flags
-        } else {
-            rustix::fs::OFlags::RDONLY
-                | rustix::fs::OFlags::DIRECTORY
-                | rustix::fs::OFlags::NOFOLLOW
-                | rustix::fs::OFlags::CLOEXEC
-        };
-        directory = File::from(
-            rustix::fs::openat(&directory, name, flags, rustix::fs::Mode::empty())
-                .map_err(std::io::Error::from)?,
-        );
-    }
-    Ok(directory)
-}
+#[cfg(windows)]
+pub(crate) use crate::confined::cap_dir;
+pub(crate) use crate::confined::{open_beneath, open_dir_path, open_nofollow, Beneath};
 
 /// One filesystem name as a safe cross-platform ZIP path component. ZIP uses
 /// `/` separators, but Windows extractors commonly also treat `\` as one;
@@ -480,11 +440,12 @@ fn zip_entry_name(root_name: &str, relative: &std::path::Path, directory: bool) 
 }
 
 /// The daemon host's current UTC offset in seconds, via `date +%z` (POSIX;
-/// prints e.g. `-0700`). std exposes no timezone and the workspace stays
-/// unsafe-free, so a subprocess it is — one per folder download, noise next
-/// to streaming the archive. Falls back to UTC (0) if `date` misbehaves.
+/// prints e.g. `-0700`). std exposes no timezone, so a subprocess it is —
+/// one per folder download, noise next to streaming the archive. Falls back
+/// to UTC (0) if `date` misbehaves.
+#[cfg(unix)]
 async fn local_utc_offset() -> i64 {
-    match tokio::process::Command::new("date")
+    match tokio::process::Command::from(chimaera_core::proc::command("date"))
         .arg("+%z")
         .output()
         .await
@@ -496,8 +457,33 @@ async fn local_utc_offset() -> i64 {
     }
 }
 
+/// The daemon host's current UTC offset in seconds, from the system time
+/// zone and whether daylight time is in effect now. UTC (0) if unknown.
+#[cfg(windows)]
+async fn local_utc_offset() -> i64 {
+    use windows_sys::Win32::System::Time::{
+        GetTimeZoneInformation, TIME_ZONE_ID_INVALID, TIME_ZONE_INFORMATION,
+    };
+    // SystemServices' names for these; not worth that feature for two values.
+    const TIME_ZONE_ID_STANDARD: u32 = 1;
+    const TIME_ZONE_ID_DAYLIGHT: u32 = 2;
+    // SAFETY: TIME_ZONE_INFORMATION is plain data (integers and u16 arrays),
+    // valid all-zero, and the call only writes into it.
+    let mut tz: TIME_ZONE_INFORMATION = unsafe { std::mem::zeroed() };
+    let id = unsafe { GetTimeZoneInformation(&mut tz) };
+    // Bias is minutes west of UTC (UTC = local + bias).
+    let bias = match id {
+        TIME_ZONE_ID_INVALID => return 0,
+        TIME_ZONE_ID_DAYLIGHT => tz.Bias + tz.DaylightBias,
+        TIME_ZONE_ID_STANDARD => tz.Bias + tz.StandardBias,
+        _ => tz.Bias,
+    };
+    -i64::from(bias) * 60
+}
+
 /// Parse a `[+-]HHMM` (or `[+-]HH:MM`) UTC offset into seconds; 0 on
 /// anything unexpected.
+#[cfg(any(unix, test))]
 fn parse_utc_offset(s: &str) -> i64 {
     let (sign, rest) = match s.as_bytes().first() {
         Some(b'+') => (1, &s[1..]),
@@ -517,15 +503,21 @@ fn parse_utc_offset(s: &str) -> i64 {
 /// the writer's defaults extract as 1980-dated, mode-000 files (Info-ZIP
 /// applies the zeroed attribute bits verbatim). The full st_mode goes in —
 /// type bits like Info-ZIP writes them, so the executable bit survives on
-/// scripts; `fallback` covers an unreadable metadata.
+/// scripts; `fallback` covers an unreadable metadata, and every entry on
+/// Windows, which has no mode to carry.
 fn stamp(
     builder: ZipEntryBuilder,
     meta: Option<&std::fs::Metadata>,
     utc_offset: i64,
     fallback: u32,
 ) -> ZipEntryBuilder {
-    use std::os::unix::fs::PermissionsExt;
-    let mode = meta.map(|m| m.permissions().mode()).unwrap_or(fallback);
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        meta.map(|m| m.permissions().mode()).unwrap_or(fallback)
+    };
+    #[cfg(windows)]
+    let mode = fallback;
     let builder = builder
         .attribute_compatibility(AttributeCompatibility::Unix)
         .unix_permissions((mode & 0xFFFF) as u16);
@@ -672,13 +664,19 @@ mod tests {
 
     #[test]
     fn zip_entry_names_cannot_encode_windows_traversal_or_drive_paths() {
+        // On Unix `\` is a filename byte; on Windows it separates, and the
+        // `..` it makes is dropped like any non-normal component.
         assert_eq!(
             zip_entry_name(
                 &safe_zip_component(std::ffi::OsStr::new("C:")),
                 std::path::Path::new(r"..\startup.cmd"),
                 false,
             ),
-            "C_/.._startup.cmd"
+            if cfg!(windows) {
+                "C_/startup.cmd"
+            } else {
+                "C_/.._startup.cmd"
+            }
         );
         assert_eq!(
             zip_entry_name("folder", std::path::Path::new("sub/file.txt"), false),
@@ -728,6 +726,7 @@ mod tests {
         assert!(err.to_string().contains("8 retained bytes"), "{err}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn descriptor_walk_cannot_escape_after_root_path_is_swapped() {
         let nonce = SystemTime::now()
@@ -760,13 +759,144 @@ mod tests {
         std::fs::rename(&root, &anchored).unwrap();
         std::os::unix::fs::symlink(&outside, &root).unwrap();
 
-        let flags =
-            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC;
-        assert!(open_beneath(&root_fd, FsPath::new("safe.txt"), flags).is_ok());
-        assert!(open_beneath(&root_fd, FsPath::new("secret.txt"), flags).is_err());
+        assert!(open_beneath(&root_fd, FsPath::new("safe.txt"), Beneath::Any).is_ok());
+        assert!(open_beneath(&root_fd, FsPath::new("secret.txt"), Beneath::Any).is_err());
 
         std::fs::remove_file(&root).unwrap();
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A junction is Windows' unprivileged directory link: one inside the
+    /// root that points out is never walked through, nor opened itself.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_junction_never_leads_out_of_the_root() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = chimaera_core::test_support::temp_path(format!(
+            "chimaera-zip-junction-{}-{nonce}",
+            std::process::id()
+        ));
+        let root = base.join("root");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("sub/safe.txt"), "safe").unwrap();
+        std::fs::write(outside.join("secret.txt"), "secret").unwrap();
+        junction::create(&outside, root.join("out")).unwrap();
+        assert!(
+            root.join("out/secret.txt").exists(),
+            "the junction resolves"
+        );
+
+        let root_fd = open_dir_path(&root).unwrap();
+        let ok = open_beneath(&root_fd, FsPath::new("sub/safe.txt"), Beneath::Any).unwrap();
+        assert!(ok.metadata().unwrap().is_file());
+        let sub = open_beneath(&root_fd, FsPath::new("sub"), Beneath::Any).unwrap();
+        assert!(
+            sub.metadata().unwrap().is_dir(),
+            "Any opens a directory too"
+        );
+        for (rel, kind) in [
+            ("out/secret.txt", Beneath::Any),
+            ("out", Beneath::Any),
+            ("out", Beneath::Dir),
+            ("sub/safe.txt", Beneath::Dir),
+        ] {
+            assert!(
+                open_beneath(&root_fd, FsPath::new(rel), kind).is_err(),
+                "{rel} as {kind:?}"
+            );
+        }
+        assert!(open_nofollow(&root.join("out"), Beneath::Dir).is_err());
+        assert!(open_nofollow(&root.join("sub"), Beneath::Dir).is_ok());
+
+        // The Unix swap attack can't start here: Windows refuses to rename
+        // a directory while a handle to it is open.
+        let anchored = open_nofollow(&root.join("sub"), Beneath::Dir).unwrap();
+        assert!(std::fs::rename(root.join("sub"), root.join("moved")).is_err());
+        assert!(open_beneath(&anchored, FsPath::new("safe.txt"), Beneath::Any).is_ok());
+        drop(anchored);
+
+        // The zip walk lists the junction but never descends into it.
+        let names =
+            list_zip_directory(Arc::new(open_dir_path(&root).unwrap()), PathBuf::new(), 100)
+                .await
+                .unwrap()
+                .unwrap()
+                .1;
+        assert!(names.iter().any(|n| n == "out"), "{names:?}");
+        let entry = open_zip_entry(
+            Arc::new(open_dir_path(&root).unwrap()),
+            PathBuf::from("out"),
+        )
+        .await
+        .unwrap();
+        assert!(entry.is_none(), "a junction is skipped like a symlink");
+
+        assert!(outside.join("secret.txt").exists());
+        // Windows won't remove a folder something still holds open.
+        drop((ok, sub, root_fd));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A reparse point that is not a link is opened through its filter, not
+    /// as its stub. An App Execution Alias (`IO_REPARSE_TAG_APPEXECLINK`,
+    /// the one such tag an unelevated test finds on a stock install) reads
+    /// as zero bytes when opened as the reparse point itself; through
+    /// reparse processing it fails as a plain open does. The same reopen is
+    /// what gives a OneDrive online-only or deduplicated file its content.
+    #[cfg(windows)]
+    #[test]
+    fn a_reparse_point_that_is_not_a_link_is_never_read_as_its_stub() {
+        use std::os::windows::fs::MetadataExt;
+        let Some(apps) = std::env::var_os("LOCALAPPDATA")
+            .map(|d| PathBuf::from(d).join(r"Microsoft\WindowsApps"))
+        else {
+            eprintln!("no LOCALAPPDATA: no App Execution Alias to try");
+            return;
+        };
+        let alias = std::fs::read_dir(&apps).ok().and_then(|entries| {
+            entries.flatten().map(|e| e.path()).find(|p| {
+                std::fs::symlink_metadata(p).is_ok_and(|m| {
+                    m.is_file() && m.file_attributes() & 0x400 != 0 && !m.is_symlink()
+                })
+            })
+        });
+        let Some(alias) = alias else {
+            eprintln!(
+                "no App Execution Alias under {}: nothing to try",
+                apps.display()
+            );
+            return;
+        };
+        let plain = std::fs::File::open(&alias);
+        match open_nofollow(&alias, Beneath::Any) {
+            // Only a filter that serves the alias's data may let it open.
+            Ok(_) => assert!(plain.is_ok(), "{}", alias.display()),
+            Err(err) => assert_eq!(
+                Some(err.raw_os_error()),
+                plain.err().map(|e| e.raw_os_error()),
+                "{}",
+                alias.display()
+            ),
+        }
+        // A plain file is not touched by the reopen.
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-reparse-stub-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "real bytes").unwrap();
+        let mut text = String::new();
+        std::io::Read::read_to_string(
+            &mut open_nofollow(&dir.join("a.txt"), Beneath::Any).unwrap(),
+            &mut text,
+        )
+        .unwrap();
+        assert_eq!(text, "real bytes");
     }
 
     #[test]

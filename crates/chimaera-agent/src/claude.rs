@@ -48,9 +48,9 @@ use crate::model::{
 use crate::model::{RemoteControlSnapshot, RemoteControlState};
 use crate::ndjson::{JsonlChild, JsonlSink, JsonlStream};
 
-/// CLI version these frame shapes were verified against (2026-12-10, the
-/// Claude part of chat-smoke; PROTOCOL.md Pass 76).
-pub const TESTED_CLAUDE_VERSION: &str = "2.1.341";
+/// CLI version these frame shapes were verified against (2026-12-11, the
+/// Claude part of chat-smoke, PROTOCOL.md Pass 88).
+pub const TESTED_CLAUDE_VERSION: &str = "2.1.346";
 
 /// The environment variable that lowers Claude Code's auto-compact
 /// threshold to a percentage of its window (PROTOCOL.md Pass 55). Chimaera
@@ -208,7 +208,7 @@ fn queued_message_frame(uuid: &str, content: Value, priority: &str, requeue: boo
 
 /// Built-in catalog rows only a server-launched session can run ("server-
 /// launched sessions only", "workflow_launch event sessions only"; listed
-/// since at least 2.1.332, Pass 76): a person typing them gets nothing.
+/// since at least 2.1.332, Pass 85): a person typing them gets nothing.
 const CLAUDE_INTERNAL_COMMANDS: [&str; 2] = ["__remote-workflow", "workflow-launch-exec"];
 
 /// The composer catalog from the CLI's command list: the `initialize`
@@ -384,7 +384,7 @@ fn control_request_frame(id: &str, request: Value) -> Value {
 /// ONE adopt path — `background_tasks_changed` — because only that frame can
 /// tell a backgrounded task from a foreground one (see
 /// [`ClaudeMapper::on_background_started`]). The start is the entry's
-/// `start_time` (epoch ms, 2.1.341, Pass 76) when it carries one, so a task
+/// `start_time` (epoch ms, 2.1.341, Pass 85) when it carries one, so a task
 /// first seen late (a reattach, a straggler set) keeps its real age; else
 /// `now`, the driver's first sight. Never later than `now`: a skewed or
 /// hostile value cannot show a negative age. The stamp is journaled so
@@ -715,6 +715,14 @@ impl Driver for ClaudeDriver {
 
     fn tested_version(&self) -> &'static str {
         TESTED_CLAUDE_VERSION
+    }
+
+    /// Claude handles Ctrl+Break as it does SIGTERM: idle, mid-turn or with a
+    /// `run_in_background` Bash running, it exited 0 within 0.75 s with
+    /// nothing left in its job (PROTOCOL.md Pass 80, claude 2.1.337 on
+    /// Windows). A closed stdin alone left that shell running past the grace.
+    fn stops_on_ctrl_break(&self) -> bool {
+        true
     }
 
     fn env_extra(&self) -> Vec<(String, String)> {
@@ -4645,7 +4653,7 @@ impl ClaudeMapper {
         }
     }
 
-    /// The backstop `lifecycle_idle_v1` allows (2.1.341, Pass 76): a
+    /// The backstop `lifecycle_idle_v1` allows (2.1.341, Pass 85): a
     /// `cancelled` frame with `idle: true` is written when no turn is under
     /// way and no result is owed, so a turn still open here would wait for a
     /// result that never comes. It ends now, as the interrupt watchdog ends
@@ -8787,7 +8795,7 @@ pub(crate) mod tests {
     }
 
     fn idle_cancel(id: &str) -> Value {
-        // Captured, claude 2.1.341 (Pass 76).
+        // Captured, claude 2.1.341 (Pass 85).
         json!({ "type": "command_lifecycle", "command_uuid": id, "state": "cancelled",
             "idle": true, "uuid": "b4b75eb7-9519-46a5-bb21-136c62bbfcd8",
             "written_at": "2026-12-10T20:56:37.197Z" })
@@ -8807,7 +8815,7 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// Live 2.1.341 order for a Stop (Pass 76): the stopped turn's
+    /// Live 2.1.341 order for a Stop (Pass 85): the stopped turn's
     /// `error_during_execution` result, then the opener `cancelled` with
     /// `idle: true`. The result ended the turn; the idle frame ends nothing
     /// twice, and the watchdog stays quiet.
@@ -10445,7 +10453,7 @@ pub(crate) mod tests {
         }))
     }
 
-    /// Live 2.1.341 (Pass 76): set entries carry `start_time`, epoch ms,
+    /// Live 2.1.341 (Pass 85): set entries carry `start_time`, epoch ms,
     /// equal to the frame's own `written_at` at spawn. It anchors the age; a
     /// stamp from the future is clamped to first sight, and an entry without
     /// one is stamped at first sight as before.
@@ -12989,7 +12997,7 @@ pub(crate) mod tests {
         ));
     }
 
-    /// Rows as live 2.1.341 lists them (Pass 76): the two built-ins only a
+    /// Rows as live 2.1.341 lists them (Pass 85): the two built-ins only a
     /// server-launched session runs are left out (a user command of the same
     /// name is not), and a row's `menuDescription` wins over the long
     /// model-facing `description`; a blank one falls back.

@@ -44,12 +44,22 @@ pub(crate) struct AppState {
     /// session id -> the scheme ("light"/"dark") it was spawned/themed for;
     /// resurrection re-themes successors with it. Pruned by the reconciler.
     pub(crate) session_themes: Mutex<HashMap<String, String>>,
+    /// The program each plain terminal runs (`terminal_shell`), so a
+    /// restart restores the same shell whatever `terminal.shell` says by
+    /// then. Pruned with the theme map.
+    pub(crate) session_shells: Mutex<HashMap<String, String>>,
     /// What the daemon knows about newer releases (see `update`).
     pub(crate) update: Mutex<update::UpdateStatus>,
     /// The newest known upstream release per agent CLI (see `agent_updates`):
     /// filled by its slow checker and Settings' inline `?check=true`, read by
     /// the GET /agents row builder. Bounded: one entry per known agent.
     pub(crate) agent_updates: Mutex<HashMap<agents::AgentKind, agent_updates::AgentLatest>>,
+    /// Launches reserve one background attempt per provider per check interval.
+    pub(crate) agent_update_attempts: Mutex<HashMap<agents::AgentKind, Instant>>,
+    /// The agents whose install lock this daemon's own background update
+    /// holds (`agent_setup::auto_update`), so a person's request that meets
+    /// the lock is told the true reason.
+    pub(crate) agent_auto_updates: Mutex<std::collections::HashSet<agents::AgentKind>>,
     /// Bumped when the update status changes; drives the `update` ws frame.
     pub(crate) update_epoch: std::sync::atomic::AtomicU64,
     /// Serializes release checks (the periodic one and any "check now"), so
@@ -235,14 +245,6 @@ pub(crate) struct AppState {
     /// away instead of on its next poll. Bounded; a lagging receiver just
     /// falls back to that poll. See `fs_watch::TOUCHED_CAPACITY`.
     pub(crate) fs_touched: tokio::sync::broadcast::Sender<crate::fs_watch::Touched>,
-    /// Live install sessions, one per agent (POST /agents/{id}/install
-    /// answers 409 while one runs): session id + reservation time. The id
-    /// registers in `SessionManager` only after spawn, so a reservation
-    /// younger than `runtimes::INSTALL_RESERVATION_GRACE` is busy even with
-    /// no visible session. Cleaned up by the install watcher.
-    pub(crate) installs: Mutex<HashMap<agents::AgentKind, (String, Instant)>>,
-    /// Latest installer result per built-in agent; bounded by the catalog.
-    pub(crate) install_results: Mutex<HashMap<agents::AgentKind, crate::runtimes::InstallResult>>,
     /// Each agent's managed install or update in progress, and its last
     /// result (`agent_setup`, on `operation`).
     pub(crate) agent_setup: crate::agent_setup::Operations,
@@ -335,9 +337,10 @@ impl AppState {
         data_dir: PathBuf,
         config_dir: PathBuf,
     ) -> Self {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
+        // Before anything this daemon starts: every spawn of Cursor's
+        // launcher, a terminal's included, runs its node.
+        chimaera_agent::cursor_launcher::install();
+        let home = chimaera_core::paths::home_dir().unwrap_or_else(|| PathBuf::from("."));
         // `cfg(test)` is this crate's own test build, never a daemon.
         let runtime_dir = cfg!(test).then(|| data_dir.join("run"));
         let (chat, chat_signals_rx) = chat::new_manager(data_dir.join("chat"));
@@ -364,10 +367,13 @@ impl AppState {
             recents_epoch: std::sync::atomic::AtomicU64::new(0),
             ledger: Mutex::new(ledger::LedgerStore::new(data_dir.join("sessions.json"))),
             session_themes: Mutex::new(HashMap::new()),
+            session_shells: Mutex::new(HashMap::new()),
             update: Mutex::new(update::UpdateStatus::default()),
             update_epoch: std::sync::atomic::AtomicU64::new(0),
             update_check: tokio::sync::Mutex::new(()),
             agent_updates: Mutex::new(HashMap::new()),
+            agent_update_attempts: Mutex::new(HashMap::new()),
+            agent_auto_updates: Mutex::new(std::collections::HashSet::new()),
             settings: Mutex::new(settings::SettingsStore::load(
                 config_dir.join("settings.json"),
             )),
@@ -392,7 +398,7 @@ impl AppState {
             exec_status: Mutex::new(HashMap::new()),
             links: Mutex::new(HashMap::new()),
             browser_links: Mutex::new(HashMap::new()),
-            browsers: crate::agent_browser::Browsers::new(),
+            browsers: crate::agent_browser::Browsers::new(runtime_dir.clone()),
             events_preauth: std::sync::atomic::AtomicUsize::new(0),
             tickets: Mutex::new(fs::TicketStore::default()),
             proxies: Mutex::new(proxies),
@@ -419,8 +425,6 @@ impl AppState {
             chunked_uploads: Default::default(),
             drafts_root: data_dir.join("drafts"),
             fs_touched: tokio::sync::broadcast::channel(crate::fs_watch::TOUCHED_CAPACITY).0,
-            installs: Mutex::new(HashMap::new()),
-            install_results: Mutex::new(HashMap::new()),
             agent_setup: Default::default(),
             agent_plugin_installs: Default::default(),
             agent_auth: crate::agent_auth::AuthState::default(),
@@ -570,7 +574,7 @@ pub(crate) fn real_path(path: &std::path::Path) -> PathBuf {
     let mut tail = Vec::new();
     let mut cur = path;
     loop {
-        if let Ok(real) = std::fs::canonicalize(cur) {
+        if let Ok(real) = chimaera_core::paths::canonicalize(cur) {
             return tail.iter().rev().fold(real, |acc: PathBuf, c| acc.join(c));
         }
         match (cur.parent(), cur.file_name()) {

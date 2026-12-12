@@ -6,7 +6,7 @@
    * size, scaled to the card. The deck's relative images resolve in one
    * `resolve_targets` round trip to their `/raw` tickets.
    */
-  import { dirname } from "../../previews/files";
+  import { dirname } from "../paths";
   import { relativeImages, rewriteImages, slideDocument, slideSize } from "../../previews/marp";
   import { isMissing, resolveTargets } from "./embed";
 

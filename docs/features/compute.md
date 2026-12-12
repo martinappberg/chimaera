@@ -66,10 +66,17 @@ startup commands, the lease) in `crates/chimaera-server/src/{compute,lifecycle,e
   state; while it still calls the job live, nothing is kept and it is asked again
   later); the workspaces not open
   anywhere; one quiet count of the user's other Slurm jobs. Masthead: Home, Terminal (a
-  terminal-only window, "<host> · login node", running `ssh <host>` over the app's
-  ControlMaster — never listed as a workspace, never restored, its session ends when the
-  window closes), ⋯ (startup commands, rules for agents, refresh partitions, connection settings) and **Start a job**. The app's own binary install on the
+  terminal-only window, "<host> · login node": the login shell, never listed as a
+  workspace, never restored, its session ends when the window closes. Over the
+  ControlMaster it is `ssh -t <host>` on the app's master; over the relay (as on
+  Windows) a terminal stream on the host's connection, so it asks for no sign-in, resizes
+  with the window and hangs the shell up when the window closes; with a host chimaera too
+  old for that it is an `ssh -t` that signs in itself —
+  [remote connect](remote-connect.md#one-connection-per-host-the-two-transports), [design](../design/ssh-relay-plan.md#login-node-terminals)), ⋯ (startup commands, rules for agents, refresh partitions, connection settings) and **Start a job**. The app's own binary install on the
   cluster shows on the Home row while it runs and ends with a `done` progress event.
+  Opening a folder and typing a path can request two listings during the first install.
+  Both listings and any job start on that alias wait for the same verified copy. A failed
+  install can be retried, and an explicit update checks the installed file again.
 - **Workspaces.** Added with a folder picker (`chimaera browse --dir`: folders only, git
   and already-added marks) — the only browsing outside a workspace window. It types like
   the workspace folder picker: the box filters this folder (names that start with what
@@ -121,7 +128,10 @@ Nothing site-specific is ever coded.
   (`j/<id>/`: `job.sh`, `job.json`, `startup.sh`, `agent-rules.md`, `facts.json`) written
   on the cluster — every file rides the ssh exec's stdin, never argv. Partitions that take
   only interactive jobs get an `srun` held in the foreground by the app's own ssh
-  connection (`ssh -tt`): it stops when the app disconnects, and the UI says so.
+  connection (`ssh -tt`): it stops when the app disconnects, and the UI says so. Over the
+  [relay transport](remote-connect.md#one-connection-per-host-the-two-transports) the
+  `srun` is a stream on the host's one connection, and the relay hangs it up when that
+  stream or the connection ends.
 - **A start is recorded or not at all.** The start script is one brace group, so a
   connection cut while it still arrives runs none of it; once it runs it ignores hangups
   and closed output, and it writes `job.json` (with the cluster's clock as the submit
@@ -149,6 +159,9 @@ Nothing site-specific is ever coded.
   through the login node — one to job-host, one per open workspace window — for as long
   as the job runs and the app is open. Fallback: ssh into the node; else "can't reach
   compute nodes here". Every rung is proven by an authenticated 200 through our forward.
+  Over the relay transport both rungs ride the login connection the cluster commands
+  already use — a stream to `<node>:<port>`, or to the node's sshd for the fallback — so
+  reaching a job asks for no further sign-in to the login node.
 - **Stop.** `scancel`; "Invalid job id" is success; the record says "stopped by you" only
   when the stop took. Confirming closes the dialog immediately; progress and any
   retryable error appear on the job card. The card and its workspace rows switch to
@@ -166,7 +179,7 @@ Nothing site-specific is ever coded.
   once it runs, its job-host stops the old job (once, by the Slurm id in its record, and only when the queue shows that id under the old job's name); each
   workspace's chimaera waits for the old lease to go, then resumes its chats idle. The
   old windows say "moving" and reopen in the new job. Nothing restarts on its own: a
-  person starts every job. An attached job can't continue (the app holds it); its window
+  person starts every job. An attached job can't continue (the app holds it; over the relay it runs on a pty stream, so it is hung up when the app or the relay goes, even when the relay is killed outright); its window
   says when it ends without offering to (job-host sets `CHIMAERA_JOB_ATTACHED` on its
   workspaces' chimaeras, and their `/compute` `self` block carries `attached`).
 - **Update in this job.** A job window whose chimaera is older than the app updates in

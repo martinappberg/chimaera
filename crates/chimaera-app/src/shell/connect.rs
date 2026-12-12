@@ -478,7 +478,12 @@ pub(super) async fn do_connect(
         // We own the complete invocation, including the healthy-tunnel probe.
         // Publishing the flight before that first await keeps the only Home
         // fallback alive in case this path proceeds into password/2FA SSH.
-        let owned = async {
+        //
+        // Boxed: the flight is the bulk of every future that can connect
+        // (connect_host, each cluster command through ensure_cluster), and a
+        // command's future is moved by value many times on the main thread on
+        // its way to the runtime (the stack note in build.rs).
+        let owned = Box::pin(async {
             let reused = if update_daemon {
                 None
             } else {
@@ -507,7 +512,7 @@ pub(super) async fn do_connect(
                 Some(reply) => Ok(reply),
                 None => run_flight(app, &alias, update_daemon, &cancel).await,
             }
-        };
+        });
         // Every owner path lands in the shared cleanup below so joiners never
         // hang: a reused tunnel, a new one, a failure, or a cancel.
         let result = cancellable(&cancel, owned).await;
@@ -671,7 +676,121 @@ async fn run_flight(
         return Err(CANCELLED.to_string());
     }
     reopen_windows(app, alias, port, &token);
+    if !update_daemon && host_state.outdated && host_state.live_sessions != Some(0) {
+        wait_for_idle(app.clone(), alias.to_string(), port, token);
+    }
     Ok(host_state)
+}
+
+/// The newest idle watch per alias. A reconnect to the same outdated daemon
+/// can land on the same port and token, which the older watch would still
+/// take for its own tunnel.
+static IDLE_WATCHES: LazyLock<Mutex<HashMap<String, u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static IDLE_WATCH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Make a new watch `alias`'s only one; returns its id.
+fn begin_idle_watch(watches: &Mutex<HashMap<String, u64>>, alias: &str) -> u64 {
+    let id = IDLE_WATCH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    lock(watches).insert(alias.to_string(), id);
+    id
+}
+
+fn is_newest_idle_watch(watches: &Mutex<HashMap<String, u64>>, alias: &str, id: u64) -> bool {
+    lock(watches).get(alias) == Some(&id)
+}
+
+/// Only a deferred update polls, over its existing tunnel. No SSH login
+/// for the probe. A disconnect, replacement, quit or a newer watch of the
+/// same alias ends the watch.
+fn wait_for_idle(app: AppHandle, alias: String, port: u16, token: String) {
+    let watch = begin_idle_watch(&IDLE_WATCHES, &alias);
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            if !is_newest_idle_watch(&IDLE_WATCHES, &alias, watch) {
+                return;
+            }
+            let Some(state) = app.try_state::<Shell>() else {
+                return;
+            };
+            let current = || async {
+                !state.quitting.load(std::sync::atomic::Ordering::Relaxed)
+                    && state.tunnels.lock().await.get(&alias).is_some_and(|t| {
+                        t.outdated && t.local_port == port && t.manifest.token == token
+                    })
+            };
+            if !current().await {
+                return;
+            }
+            if lock(&state.unhealthy_tunnels).contains(&alias)
+                || super::unsaved::windows_with_unsaved(&app) > 0
+                || !crate::daemon::remote_idle(port, &token).await
+            {
+                continue;
+            }
+            let Ok((tx, cancel)) = claim_connect_flight(&state.connecting, &FLIGHT_CANCELS, &alias)
+            else {
+                continue;
+            };
+            let refresh = Box::pin(async {
+                if !current().await {
+                    return Ok(false);
+                }
+                let entry = host_entry(&alias).await;
+                // Never force. Connect checks for work again before upload
+                // and before stop. Keep the old forward until the new one
+                // works so a failed download still leaves a usable window.
+                let fresh = run_connect(&app, &alias, &entry, None, false)
+                    .await
+                    .map_err(|e| format!("{e:#}"))?;
+                let retry = fresh.outdated && fresh.live_sessions != Some(0);
+                if fresh.outdated
+                    && fresh.manifest.pid
+                        == state
+                            .tunnels
+                            .lock()
+                            .await
+                            .get(&alias)
+                            .map_or(0, |t| t.manifest.pid)
+                {
+                    fresh.close().await;
+                } else {
+                    authorize_scope_origin(&app, Some(&alias), fresh.local_port)
+                        .map_err(|e| e.to_string())?;
+                    let old = {
+                        let mut tunnels = state.tunnels.lock().await;
+                        if is_cancelled(&cancel) {
+                            return Err(CANCELLED.to_string());
+                        }
+                        tunnels.insert(alias.clone(), fresh)
+                    };
+                    if let Some(old) = old {
+                        old.close().await;
+                    }
+                }
+                Ok(retry)
+            });
+            let result = cancellable(&cancel, refresh).await;
+            finish_flight(
+                &state.connecting,
+                &FLIGHT_CANCELS,
+                &alias,
+                &tx,
+                &cancel,
+                &result,
+            );
+            if let Err(e) = &result {
+                tracing::warn!("idle update of {alias} deferred: {e}");
+            }
+            if !is_cancelled(&cancel) {
+                publish_connected_state(&app, &state, &alias).await;
+            }
+            if !matches!(result, Ok(true)) {
+                return;
+            }
+        }
+    });
 }
 
 /// Open every persisted window record for `alias` without a live window
@@ -781,6 +900,7 @@ async fn landed_on_cluster(
         cluster_setup_complete: false,
         not_cluster: false,
         scheduler: Some(found.scheduler),
+        transport: None,
     });
     lock(&state.host_entries).insert(alias.to_string(), entry.clone());
     // Saved windows onto this host's old login-node daemon can't come back.
@@ -809,6 +929,13 @@ async fn landed_on_cluster(
             node: None,
         },
     );
+    // Refresh the executable for future jobs without touching any running
+    // allocation. A failed refresh stays retryable by the picker/job start.
+    if entry.cluster_setup_complete && found.scheduler == chimaera_core::slurm::Scheduler::Slurm {
+        if let Err(error) = super::cluster::ensure_binary(app, alias, true).await {
+            tracing::warn!("could not refresh the cluster binary on {alias}: {error}");
+        }
+    }
     state_for(&entry, "cluster", None).with_cluster(&entry, Some(&info))
 }
 
@@ -838,6 +965,7 @@ async fn host_entry(alias: &str) -> HostEntry {
             cluster_setup_complete: false,
             not_cluster: false,
             scheduler: None,
+            transport: None,
         })
 }
 
@@ -1008,5 +1136,17 @@ mod tests {
         // Work that is ready at once still loses to an earlier cancel.
         let result = cancellable(&cancel, async { Ok::<u8, String>(1) }).await;
         assert_eq!(result, Err(CANCELLED.to_string()));
+    }
+
+    #[test]
+    fn a_newer_idle_watch_of_the_same_host_ends_the_older_one() {
+        let watches = Mutex::new(HashMap::new());
+        let older = super::begin_idle_watch(&watches, "host");
+        let other = super::begin_idle_watch(&watches, "elsewhere");
+        assert!(super::is_newest_idle_watch(&watches, "host", older));
+        let newer = super::begin_idle_watch(&watches, "host");
+        assert!(!super::is_newest_idle_watch(&watches, "host", older));
+        assert!(super::is_newest_idle_watch(&watches, "host", newer));
+        assert!(super::is_newest_idle_watch(&watches, "elsewhere", other));
     }
 }

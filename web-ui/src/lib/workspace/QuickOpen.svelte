@@ -12,6 +12,7 @@
   import { dotState, dotTitle, type Session } from "./sessions";
   import { getSetting } from "../settings/store.svelte";
   import { modalFocus } from "../shared/modalFocus";
+  import { PRIMARY } from "../shared/keys";
   import FileIcon from "../shared/FileIcon.svelte";
   import SessionGlyph from "../shared/SessionGlyph.svelte";
   import ExtensionsGlyph from "../plugins/ExtensionsGlyph.svelte";
@@ -275,7 +276,7 @@
     </div>
     <div class="foot">
       <span><kbd>↵</kbd> open</span>
-      <span><kbd>⌘↵</kbd> split</span>
+      <span><kbd>{PRIMARY.enter}</kbd> split</span>
       <span><kbd>esc</kbd> close</span>
     </div>
   </div>

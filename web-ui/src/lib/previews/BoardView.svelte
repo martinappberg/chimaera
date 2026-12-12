@@ -19,6 +19,7 @@
    */
   import { untrack, type Component, type Snippet } from "svelte";
   import { onDiskVersion, paneVisibility, useFileEntry } from "./viewLifecycle.svelte";
+  import { avoidDeviceName } from "../shared/fsNames";
   import { fetchRawBytes, saveBlob, TooLargeError } from "./rawBytes";
   import { activeTheme } from "../settings/store.svelte";
   import { boardFormat, boardStem, fitView, zoomAround, type Rect } from "./boards/format";
@@ -423,7 +424,7 @@
 
   function exportName(ext: string): string {
     const pageName = pages.length > 1 ? `-${(pages[page]?.name ?? String(page + 1)).replace(/[^\w.-]+/g, "_")}` : "";
-    return `${boardStem(path)}${pageName}.${ext}`;
+    return avoidDeviceName(`${boardStem(path)}${pageName}.${ext}`, "-board");
   }
 
   function exportSvg(): void {

@@ -49,18 +49,20 @@ in the [reference](REFERENCE.md#file-map-in-full).
 |---|---|
 | `lib.rs` | `ChatManager`: the session registry, the pump (`absorb`), `spawn`/`attach`/`command`/`kill`/`remove`, the retained-Send budget, `annotate`, the folded `ChatInfo` and `Carryover`, `main_wait()`; a session outlives its process: `sleep`, `busy`, held commands and the wake hook ([detail](REFERENCE.md#a-session-outlives-its-process)). |
 | `driver.rs` | The `AgentAdapter`/`Mapper` traits, `SpawnSpec`, `StartGate`, `DriverExit`, and the `run_driver` harness (version drift, startup failure, `tick`/`drain_pending`). |
-| `model.rs` | The normalized `AgentEvent`/`AgentCommand` types, command-ingress validation, `Usage`, the delta `Coalescer`, every size cap, and `plan_reanchor_note` (the plan a compacted agent is handed back). Some events are journal-only, appended by the daemon and emitted by no driver (`OpenItems`, `ThreadSuggestion`: [cross-agent.md](protocol/cross-agent.md#thread-suggestions)). |
+| `model.rs` | The normalized `AgentEvent`/`AgentCommand` types, `wire_paths` (every path an event carries in wire form `C:/x` on Windows: the live pump, seeded journals, imported and subagent transcripts), command-ingress validation, `Usage`, the delta `Coalescer`, every size cap, and `plan_reanchor_note` (the plan a compacted agent is handed back). Some events are journal-only, appended by the daemon and emitted by no driver (`OpenItems`, `ThreadSuggestion`: [cross-agent.md](protocol/cross-agent.md#thread-suggestions)). |
 | `native_ui.rs` | Claude Mod controls: a transient, bounded lane per window that never takes a journal seq ([Mods feature](../../docs/features/claude-mods.md)). |
-| `autonomy.rs` · `cron.rs` | Claude's loops, wakeups, jobs and goals (pure trackers the driver journals); a DST-safe 5-field local-time cron. |
+| `autonomy.rs` · `cron.rs` | Claude's loops, wakeups, jobs and goals (pure trackers the driver journals); a DST-safe 5-field local-time cron (the system time zone on Windows). |
 | `claude.rs` | The Claude Code driver: `stream-json` + `control_response`; a turn left open is ended by the interrupt watchdog or an idle `cancelled` lifecycle frame (`abort_open_turn`). Pinned to `TESTED_CLAUDE_VERSION`. |
 | `codex.rs` | The Codex driver: `codex app-server` JSON-RPC 2.0; reports unavailable Chimaera MCP tools, re-injects the developer note and plan after a compaction, offers "Allow for this session" on an MCP ask that lists it, and re-lists skills on `skills/changed`. Pinned to `TESTED_CODEX_VERSION`. |
 | `acp.rs` | The shared ACP v1 adapter for Grok Build, Google Antigravity (`agy acp` and standalone) and Cursor CLI, including `call_mcp_tool` / `update_steps` mapping, launch-gated Full access (Grok: `session/resume` with `_meta.yoloMode`, no relaunch), Grok mid-turn messages by `_x.ai/interject` (built, off until its unprobed cases run live), "Allow for this session" on MCP asks that offer no lasting allow, and recovery when an agent rejects Chimaera’s MCP registration. |
+| `cursor_launcher.rs` | Cursor CLI's Windows launcher (`cursor-agent.cmd` / `.ps1`) run as the package's own `node.exe index.js`; `install` hands `redirect` to `chimaera_core::proc::redirect_launchers` (the daemon's `AppState::new`), so every spawn that names the launcher, a terminal's included, starts node directly. `None` on Unix. |
 | `elicitation.rs` | Bounded MCP form schemas and typed reply validation (Claude/Codex); distinct from tool approvals. |
 | `capabilities.rs` | Normalized session controls + compatibility defaults for legacy journals. |
 | `journal.rs` | Append-only JSONL + replay ring + native-id index + `AgentPrefsStore` + `reopened()` + dir pruning. The gap-replay crown jewel. |
 | `transcript.rs` · `subagent.rs` | Bounded offline import of Claude's native transcripts (off the reactor); one subagent's conversation (`DriverQuery`, never journaled). |
-| `ndjson.rs` | Capped line-JSON transport over child stdio; each child leads its own process group. |
-| `bin/fake-claude.rs` | The scripted fake claude for hermetic and live-UI tests. |
+| `ndjson.rs` | Capped line-JSON transport over child stdio; each child lives in a `chimaera_core::proc::ProcessTree` (a process group on Unix, a Job Object on Windows, where stop is Ctrl+Break into the agent's own console for a driver that asks (`Driver::stops_on_ctrl_break`: Claude), close stdin, the grace, then end the tree, sparing the programs with windows the agent opened (`ProcessTree::end_except_windowed`, on a blocking thread; the Ctrl+Break too); the job is kill-on-close until then, so a daemon killed outright takes its agents with it and a restart's resume never finds the old agent still running). |
+| `bin/fake-claude.rs` | The scripted fake claude for hermetic and live-UI tests; `FAKE_ENV_DUMP=<file>` appends its argv and environment there, to check what a launch hands an agent; `FAKE_REPLY_TEXT=<markdown>` replaces its canned reply. |
+| `bin/fake-login.rs` | A stand-in for agent CLIs' sign-in surfaces (Claude `auth`/`mcp`, agy's print-mode login and `models`) whose logins refuse a non-terminal stdin, for live checks of the daemon's sign-ins (an agent's custom executable). |
 | `tests/` | `wire_contract.rs` (golden shapes + the `chat-events.json` fixture), `manager.rs` (hermetic), `live.rs` / `acp_live.rs` (`just chat-smoke` / `just chat-smoke-acp`, billed). |
 
 ## Invariants (breaking these is a review failure)
@@ -95,7 +97,7 @@ Implement `AgentAdapter` over `ndjson.rs`, emit only `model.rs` events, pin
   messages `dropped`** ([detail](REFERENCE.md#background-work-dies-with-its-process)).
 - **Take a resumed claude session's id from `system/init`;** never pin
   `--session-id` with `--resume` ([detail](REFERENCE.md#a-resumed-claude-sessions-id)).
-- **Every stop SIGTERMs before closing stdin;** snapshot `Carryover` before the
+- **Every stop SIGTERMs (Windows: Ctrl+Breaks Claude) before closing stdin;** snapshot `Carryover` before the
   stop ([detail](REFERENCE.md#stopping-a-driver)).
 - **Remote Control is process-owned** on both wires ([detail](REFERENCE.md#remote-control-is-process-owned)).
 - **Portable branch context is spawn initialization, never a synthetic `Send`**

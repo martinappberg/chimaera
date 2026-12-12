@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -10,13 +10,413 @@ use serde_json::json;
 use crate::session_view::sessions_json;
 use crate::AppState;
 
-/// GET /api/v1/sessions
-pub(crate) async fn list_sessions(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+#[derive(Deserialize)]
+pub(crate) struct SessionQuery {
+    #[serde(default)]
+    for_update: bool,
+}
+
+/// GET /api/v1/sessions. Only the update probe may omit idle, restorable
+/// chats. Older daemons ignore the flag and count all live sessions.
+pub(crate) async fn list_sessions(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<SessionQuery>,
+) -> Response {
     // Mid-restore the roster is a lie — and this endpoint feeds the remote
     // update decision, where an undercount reads as "safe to replace the
     // daemon" and would kill the very sessions being resurrected.
     state.wait_restored().await;
-    Json(serde_json::Value::Array(sessions_json(&state)))
+    let rows = sessions_json(&state);
+    if query.for_update {
+        // Work the roster does not show: a plugin job, an agent install or
+        // update (a launch's background one included), a sign-in.
+        if state.plugin_platform.jobs.blocks_update()
+            || crate::agent_setup::blocks_update(&state)
+            || crate::agent_auth::blocks_update(&state)
+        {
+            return StatusCode::CONFLICT.into_response();
+        }
+        if idle_for_update(&state, &rows).await {
+            return Json(json!([])).into_response();
+        }
+    }
+    Json(rows).into_response()
+}
+
+/// Check the whole host, keeping the full roster for a manual restart
+/// warning if any session is busy. A prompt can still have background jobs.
+async fn idle_for_update(state: &Arc<AppState>, rows: &[serde_json::Value]) -> bool {
+    if !crate::lock(&state.settings).restore_sessions() {
+        return false;
+    }
+    let mut roots = std::collections::HashSet::new();
+    #[cfg(unix)]
+    let mut shells = std::collections::HashSet::new();
+    for row in rows {
+        if row["alive"] == false {
+            continue;
+        }
+        let Some(id) = row["id"].as_str() else {
+            return false;
+        };
+        if row["alive"] != true || !row["workspace_id"].is_string() {
+            return false;
+        }
+        if row["ui"] == "chat" {
+            match crate::chat::sleep::can_sleep(state, id).await {
+                Ok(false) if state.chat.is_asleep(id) => continue,
+                Ok(true) => {
+                    let Some(pid) = state.chat.process_group(id) else {
+                        return false;
+                    };
+                    roots.insert(pid);
+                }
+                _ => return false,
+            }
+        } else if row["kind"] == "shell" && row["phase"] == "ready" && row["exec_stage"].is_null() {
+            let Some(pid) = row["pid"].as_u64().and_then(|p| u32::try_from(p).ok()) else {
+                return false;
+            };
+            if state.sessions.foreground_pid(id) != i32::try_from(pid).ok() {
+                return false;
+            }
+            #[cfg(unix)]
+            shells.insert(pid);
+            roots.insert(pid);
+        } else {
+            return false;
+        }
+    }
+    if roots.is_empty() {
+        return true;
+    }
+    // A command may already have returned after starting a watcher. Check
+    // children, process groups and each shell's session, which also holds
+    // a job its subshell left reparented to init (`(job &)`).
+    #[cfg(unix)]
+    {
+        // The session column is procps's. macOS's ps has none (its `sess`
+        // is a kernel pointer), and asking for one fails the whole table,
+        // which would hold every update there: off Linux the session rule
+        // is left out and the child and group rules decide alone.
+        #[cfg(target_os = "linux")]
+        const COLUMNS: &[&str] = &["pid=", "ppid=", "pgid=", "sid="];
+        #[cfg(not(target_os = "linux"))]
+        const COLUMNS: &[&str] = &["pid=", "ppid=", "pgid="];
+        if let Some(table) = crate::compute::process_table(COLUMNS).await {
+            return tokio::task::spawn_blocking(move || {
+                #[cfg(not(target_os = "linux"))]
+                let table = without_sessions(&table);
+                can_restart_roots(&table, &roots, &shells, independent_job)
+            })
+            .await
+            .unwrap_or(false);
+        }
+    }
+    false
+}
+
+/// A `pid ppid pgid` table as [`can_restart_roots`] reads one, every row in
+/// session 0: no shell leads it, so the session rule finds nothing. A row
+/// that was malformed stays malformed.
+#[cfg(any(all(unix, not(target_os = "linux")), test))]
+fn without_sessions(table: &str) -> String {
+    table.lines().map(|row| format!("{row} 0\n")).collect()
+}
+
+/// Whether nothing but `roots` runs of the work they started, from a
+/// `pid ppid pgid sid` table. Nothing may share a root's group. `shells` are
+/// the roots that lead their terminal's session (the pty's `setsid`); a
+/// shell's work is its children and every other process in its session,
+/// wherever it was reparented (`(job &)` leaves one under init). Each such
+/// process blocks unless `independent` vets it with its parent from the
+/// table (at most 16 in all), it is nobody's parent or group leader, and a
+/// direct child is a single process in its own group (a pipeline or worker
+/// tree needs the user's decision). A chat agent is a group leader in the
+/// daemon's own session: any child of one blocks.
+#[cfg(any(unix, test))]
+fn can_restart_roots(
+    table: &str,
+    roots: &std::collections::HashSet<u32>,
+    shells: &std::collections::HashSet<u32>,
+    independent: impl Fn(u32, u32) -> bool,
+) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    let mut jobs = Vec::new();
+    let mut parents_and_groups = std::collections::HashSet::new();
+    for line in table.lines() {
+        let mut fields = line.split_whitespace().map(str::parse::<u32>);
+        let (Some(Ok(pid)), Some(Ok(parent)), Some(Ok(group)), Some(Ok(session))) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            return false;
+        };
+        if fields.next().is_some() || (pid != group && roots.contains(&group)) {
+            return false;
+        }
+        parents_and_groups.insert(parent);
+        if group != pid {
+            parents_and_groups.insert(group);
+        }
+        let child = roots.contains(&parent);
+        if child || (pid != session && shells.contains(&session)) {
+            // Bound the /proc work.
+            if (child && (!shells.contains(&parent) || pid != group)) || jobs.len() >= 16 {
+                return false;
+            }
+            jobs.push((pid, parent));
+        }
+        if roots.contains(&pid) {
+            seen.insert(pid);
+        }
+    }
+    seen == *roots
+        && jobs
+            .into_iter()
+            .all(|(pid, parent)| !parents_and_groups.contains(&pid) && independent(pid, parent))
+}
+
+// The shell has already returned to its prompt. GNU nohup typically execs
+// the job, so its name says nothing about whether it still needs the PTY.
+#[cfg(target_os = "linux")]
+fn independent_job(pid: u32, parent: u32) -> bool {
+    use std::fs;
+    use std::path::Path;
+
+    fn probe(pid: u32, parent: u32) -> Option<bool> {
+        let dir = std::path::PathBuf::from(format!("/proc/{pid}"));
+        let status = fs::read_to_string(dir.join("status")).ok()?;
+        let field = |name: &str| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix(name))
+                .map(str::trim)
+        };
+        // SIGHUP is bit zero of SigIgn. A stopped job may need interactive
+        // input later, even when its standard streams currently look safe.
+        if field("PPid:")?.parse::<u32>().ok()? != parent
+            || u64::from_str_radix(field("SigIgn:")?, 16).ok()? & 1 == 0
+            || !matches!(field("State:")?.bytes().next()?, b'R' | b'S')
+        {
+            return Some(false);
+        }
+        let mut stdio = [false; 3];
+        for (i, fd) in fs::read_dir(dir.join("fd")).ok()?.enumerate() {
+            if i >= 32 {
+                return None;
+            }
+            let fd = fd.ok()?;
+            let n = fd.file_name().to_str()?.parse::<usize>().ok()?;
+            // Check every descriptor, including saved copies of a terminal.
+            // Pipes and sockets can depend on the shell or another process.
+            if fs::read_link(fd.path()).ok()? != Path::new("/dev/null")
+                && !fs::metadata(fd.path()).ok()?.is_file()
+            {
+                return Some(false);
+            }
+            if let Some(open) = stdio.get_mut(n) {
+                *open = true;
+            }
+        }
+        Some(stdio == [true; 3])
+    }
+
+    probe(pid, parent).unwrap_or(false)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn independent_job(_pid: u32, _parent: u32) -> bool {
+    false
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn a_linux_job_needs_both_hangup_protection_and_independent_io() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let parent = std::process::id();
+    for (script, output, expected) in [
+        ("trap '' HUP; exec sleep 15", Stdio::null(), true),
+        ("trap '' HUP; exec sleep 15", Stdio::piped(), false),
+        (
+            "trap '' HUP; exec sleep 15 3>&1 >/dev/null",
+            Stdio::piped(),
+            false,
+        ),
+        ("trap - HUP; exec sleep 15", Stdio::null(), false),
+    ] {
+        // The test runner can pass extra pipes through exec. Give the fixture
+        // exactly the descriptors the case specifies, as a fresh PTY would.
+        let setup = r#"for path in /proc/$$/fd/*; do
+            fd=${path##*/}
+            if (( fd > 2 )); then exec {fd}>&-; fi
+        done
+        "#;
+        let mut child = chimaera_core::proc::command("/bin/bash")
+            .arg("-c")
+            .arg(format!("{setup}{script}"))
+            .stdin(Stdio::null())
+            .stdout(output)
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // Wait for sleep to finish loading and close transient descriptors.
+        let stat = format!("/proc/{pid}/stat");
+        let ready = loop {
+            if std::fs::read_to_string(&stat).is_ok_and(|s| s.contains(" (sleep) S ")) {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let actual = independent_job(pid, parent);
+        let wrong_parent = independent_job(pid, 0);
+        let _ = child.kill();
+        child.wait().unwrap();
+        assert!(ready);
+        assert!(!wrong_parent);
+        assert_eq!(actual, expected, "{script}");
+    }
+}
+
+#[test]
+fn a_prompt_is_not_proof_that_its_jobs_finished() {
+    // 8 and 12 are shells, each leading its terminal's session; 5 is the
+    // daemon's session.
+    let roots = std::collections::HashSet::from([8, 12]);
+    let shells = roots.clone();
+    let roots_are_alone = |table: &str| can_restart_roots(table, &roots, &shells, |_, _| false);
+    let idle = "8 1 8 8\n12 1 12 12\n";
+    assert!(roots_are_alone(idle));
+    for other in ["13 8 13 8", "14 1 12 12", "bad row"] {
+        assert!(!roots_are_alone(&format!("{idle}{other}")));
+    }
+    assert!(!roots_are_alone("8 1 8 8"));
+    assert!(!roots_are_alone("8\n12\n"));
+    // The old three-column shape and a row with a field too many fail too.
+    assert!(!roots_are_alone("8 1 8\n12 1 12\n"));
+    assert!(!roots_are_alone(&format!("{idle}30 1 30 30 7")));
+    let allowed = |extra: &str| {
+        can_restart_roots(&format!("{idle}{extra}"), &roots, &shells, |pid, parent| {
+            (pid, parent) == (13, 8)
+        })
+    };
+    assert!(allowed("13 8 13 8"));
+    for jobs in [
+        "13 8 8 8",
+        "13 12 13 12",
+        "13 8 13 8\n14 8 14 8",
+        "14 13 14 8\n13 8 13 8",
+        "13 8 13 8\n14 1 13 8",
+    ] {
+        assert!(!allowed(jobs));
+    }
+    // A process in another session is someone else's: a `setsid` job, the
+    // daemon, another login.
+    assert!(allowed("30 1 30 30\n31 30 30 30\n5 1 5 5"));
+    assert!(allowed("13 8 13 8\n30 1 30 30"));
+}
+
+/// Where ps has no session column the child and group rules still hold, and
+/// a reparented job is not seen.
+#[test]
+fn a_table_without_sessions_keeps_the_child_and_group_rules() {
+    let roots = std::collections::HashSet::from([8, 12]);
+    let shells = roots.clone();
+    let check = |table: &str, vetted: &[(u32, u32)]| {
+        can_restart_roots(&without_sessions(table), &roots, &shells, |pid, parent| {
+            vetted.contains(&(pid, parent))
+        })
+    };
+    let idle = "8 1 8\n12 1 12\n";
+    assert!(check(idle, &[]));
+    assert!(!check(&format!("{idle}13 8 13"), &[]));
+    assert!(check(&format!("{idle}13 8 13"), &[(13, 8)]));
+    assert!(!check(&format!("{idle}14 1 12"), &[]));
+    assert!(
+        check(&format!("{idle}20 1 20"), &[]),
+        "reparented: not seen"
+    );
+    assert!(!check(&format!("{idle}bad row"), &[]));
+    assert!(!check("8 1 8 8\n12 1 12 12\n", &[]), "a fourth column");
+}
+
+/// A job a subshell left at a prompt, `(job &)`: the subshell is gone, the
+/// job was reparented to init and is still in the shell's session. It holds
+/// the host exactly when the same test a direct child gets fails.
+#[test]
+fn a_reparented_job_in_a_shells_session_is_vetted_like_a_child() {
+    let roots = std::collections::HashSet::from([8, 12]);
+    let shells = roots.clone();
+    let idle = "8 1 8 8\n12 1 12 12\n";
+    let check = |extra: &str, vetted: &[(u32, u32)]| {
+        can_restart_roots(&format!("{idle}{extra}"), &roots, &shells, |pid, parent| {
+            vetted.contains(&(pid, parent))
+        })
+    };
+    // `(nohup job > out.log 2>&1 &)`: in the dead subshell's group, or its
+    // own; its parent is init or a subreaper, as the table says.
+    for (row, job) in [
+        ("20 1 19 8", (20, 1)),
+        ("20 1 20 8", (20, 1)),
+        ("21 77 21 12", (21, 77)),
+    ] {
+        assert!(check(row, &[job]), "{row}");
+        // `(job > /dev/tty &)` fails the test: busy.
+        assert!(!check(row, &[]), "{row}");
+    }
+    // With a vetted direct child too; each is vetted on its own.
+    assert!(check("13 8 13 8\n20 1 19 8", &[(13, 8), (20, 1)]));
+    assert!(!check("13 8 13 8\n20 1 19 8", &[(13, 8)]));
+    // A vetted process that something else runs under is not alone.
+    assert!(!check("20 1 20 8\n22 20 22 8", &[(20, 1), (22, 20)]));
+    // Another session's process is never asked about.
+    assert!(check("30 1 30 30", &[]));
+    // Sixteen vetted jobs at most, then the check fails closed.
+    let many = |n: u32| {
+        (0..n)
+            .map(|i| format!("{} 1 {} 8\n", 100 + i, 100 + i))
+            .collect::<String>()
+    };
+    let all = |_: u32, _: u32| true;
+    assert!(can_restart_roots(
+        &format!("{idle}{}", many(16)),
+        &roots,
+        &shells,
+        all
+    ));
+    assert!(!can_restart_roots(
+        &format!("{idle}{}", many(17)),
+        &roots,
+        &shells,
+        all
+    ));
+}
+
+/// A chat agent leads its own group in the daemon's session, not a session
+/// of its own: the daemon and that session's other processes never hold
+/// it, and any child of it does, however independent.
+#[test]
+fn a_chat_root_is_held_by_its_children_and_group_only() {
+    let roots = std::collections::HashSet::from([8, 40]);
+    let shells = std::collections::HashSet::from([8]);
+    let check = |extra: &str| {
+        can_restart_roots(
+            &format!("8 1 8 8\n5 1 5 5\n40 5 40 5\n{extra}"),
+            &roots,
+            &shells,
+            |_, _| true,
+        )
+    };
+    assert!(check(""));
+    assert!(check("41 1 41 5"));
+    assert!(!check("41 40 41 5"));
+    assert!(!check("41 1 40 5"));
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -74,6 +474,16 @@ pub(crate) struct CreateSession {
     /// `environment`). Old clients never send it; nothing changes shape.
     #[serde(default)]
     prelude: Option<String>,
+    /// A program to run in the terminal in place of the user's shell (kind
+    /// "shell" only): spawned as given, its first word found on the
+    /// daemon's PATH. No shell integration and no launch-scope prelude
+    /// (nothing would source one), so never together with `prelude`; on
+    /// Windows the Environment prelude's variables are still laid over the
+    /// program, as over every session there. The session ends when
+    /// the program does, and a daemon restart brings it back as a shell. Old
+    /// clients never send it.
+    #[serde(default)]
+    argv: Option<Vec<String>>,
     /// Where the session starts, when not the workspace root: a folder
     /// inside the workspace or one of its repository's worktrees (validated —
     /// never an arbitrary path). Old clients never send it.
@@ -146,6 +556,21 @@ fn thread_parent(state: &AppState, workspace_id: &str, parent: &str) -> Option<T
     })
 }
 
+/// Whether `argv` may be spawned as a session's program: a named program,
+/// no NUL (it would cut the word short), and no more text than a prelude.
+fn program_argv_ok(argv: &[String]) -> Result<(), &'static str> {
+    if argv.first().is_none_or(|program| program.trim().is_empty()) {
+        return Err("argv names no program");
+    }
+    if argv.iter().any(|word| word.contains('\0')) {
+        return Err("argv contains a NUL byte");
+    }
+    if argv.iter().map(|word| word.len() + 1).sum::<usize>() > crate::environment::MAX_SCOPE_BYTES {
+        return Err("argv is too long");
+    }
+    Ok(())
+}
+
 /// POST /api/v1/sessions — spawn a shell (kind "shell", the default) or an
 /// agent TUI (kind "agent") at the workspace root. Claude agents get the
 /// injected hook settings (and `--model`/`--resume` when given); codex and
@@ -194,6 +619,21 @@ pub(crate) async fn create_session(
         }
     }
 
+    if let Some(argv) = &body.argv {
+        if let Err(msg) = program_argv_ok(argv) {
+            return bad_request(msg.to_string());
+        }
+        if body.kind != SessionKind::Shell || body.ui.as_deref() == Some("chat") {
+            return bad_request("argv requires kind \"shell\"".to_string());
+        }
+        if body
+            .prelude
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty())
+        {
+            return bad_request("argv cannot be combined with prelude".to_string());
+        }
+    }
     // A thread of a live agent session. Refused when that session is gone:
     // the rail offers it only on a running row, so this is a row that ended
     // under the click.
@@ -541,7 +981,7 @@ async fn spawn_requested(
             let remembered = crate::lock(&state.recents).cwd_of(&workspace.id, id);
             match remembered {
                 Some(dir) => {
-                    let raw = dir.to_string_lossy().into_owned();
+                    let raw = chimaera_core::paths::wire_path(&dir);
                     crate::git::allowed_session_cwd(state, &workspace, &raw)
                         .await
                         .ok()
@@ -583,7 +1023,10 @@ async fn spawn_requested(
     }
 
     let kind = match body.kind {
-        SessionKind::Shell => crate::spawn::SpawnKind::Shell,
+        SessionKind::Shell => match body.argv {
+            Some(argv) => crate::spawn::SpawnKind::Program(argv),
+            None => crate::spawn::SpawnKind::Shell,
+        },
         SessionKind::Agent => {
             let agent_kind = match &body.agent {
                 None => crate::agents::AgentKind::Claude,
@@ -633,6 +1076,7 @@ async fn spawn_requested(
     };
 
     let spec = crate::spawn::SpawnSpec {
+        shell: None,
         workspace,
         id: None,
         name: body.name,

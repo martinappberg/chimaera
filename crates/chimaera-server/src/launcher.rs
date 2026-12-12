@@ -23,9 +23,15 @@
 //! claude installer's `~/.local/bin` PATH line lives in the interactive-only
 //! `.zshrc` — a login-only `-lc` (or a GUI launch with no usable `$SHELL`)
 //! misses both, so a plain `which` from the daemon's environment is not enough.
+//!
+//! Windows has no login shell to ask: the daemon's own PATH (with `PATHEXT`)
+//! and the vendors' Windows install folders are the search, nothing is
+//! wrapped at spawn, and an npm `.cmd` shim is launched as the program it
+//! runs ([`wrap_login_shell`]).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -40,13 +46,12 @@ use serde_json::json;
 use crate::agents::AgentKind;
 use crate::AppState;
 
-/// Curated per-agent model list: `(id, label)` pairs, default first. The id
-/// is passed verbatim as `--model <id>` (all three CLIs take the flag). This
-/// is the FALLBACK: once a chat session of that kind has handshaked, the
-/// catalog the agent itself advertised (`ChatManager::latest_models`) is what
-/// `GET /api/v1/agents` returns — the agent's list is account-specific and
-/// tracks releases without a chimaera change.
-pub(crate) fn models(kind: AgentKind) -> &'static [(&'static str, &'static str)] {
+/// Launch choices until the first chat supplies the account's own catalog
+/// through `ChatManager::latest_models`. An explicit pick uses the id verbatim.
+fn fallback_models(
+    kind: AgentKind,
+    version: Option<&str>,
+) -> &'static [(&'static str, &'static str)] {
     match kind {
         // Claude Code resolves the family aliases to the latest snapshots
         // itself (`claude --help`: "an alias for the latest model, e.g.
@@ -57,20 +62,30 @@ pub(crate) fn models(kind: AgentKind) -> &'static [(&'static str, &'static str)]
             ("sonnet", "Sonnet"),
             ("haiku", "Haiku"),
         ],
-        // Fresh-launch fallback; the account's model/list replaces it after
-        // a handshake. GPT-6.2 Sol is the catalog default from codex 0.171.0
-        // (`isDefault` in a live 0.172.0 `model/list`); the 6.2 models are not
-        // on the free plans, so GPT-6.1 Sol stays listed right after them.
-        AgentKind::Codex => &[
-            ("gpt-6.2-sol", "GPT-6.2 Sol"),
-            ("gpt-6.2-astra", "GPT-6.2 Astra"),
-            ("gpt-6.1-sol", "GPT-6.1 Sol"),
-            ("gpt-6-astra", "GPT-6 Astra"),
-            ("gpt-6.1-terra", "GPT-6.1 Terra"),
-            ("gpt-6-sol", "GPT-6 Sol"),
-            ("gpt-6-luna", "GPT-6 Luna"),
-            ("gpt-5.6-sol", "GPT-5.6 Sol"),
-        ],
+        AgentKind::Codex => {
+            const MODELS: &[(&str, &str)] = &[
+                ("gpt-6.3-astra", "GPT-6.3 Astra"),
+                ("gpt-6.2-sol", "GPT-6.2 Sol"),
+                ("gpt-6.2-astra", "GPT-6.2 Astra"),
+                ("gpt-6.1-sol", "GPT-6.1 Sol"),
+                ("gpt-6-astra", "GPT-6 Astra"),
+                ("gpt-6.1-terra", "GPT-6.1 Terra"),
+                ("gpt-6-sol", "GPT-6 Sol"),
+                ("gpt-6-luna", "GPT-6 Luna"),
+                ("gpt-5.6-luna", "GPT-5.6 Luna"),
+            ];
+            // ChatGPT sign-in requires Codex 0.177.1 for GPT-6.3 Astra.
+            // If the version probe failed, wait for model/list to offer it.
+            if version
+                .and_then(crate::agent_updates::bare_version)
+                .and_then(chimaera_core::parse_version)
+                .is_some_and(|v| v >= (0, 177, 1))
+            {
+                MODELS
+            } else {
+                &MODELS[1..]
+            }
+        }
         // ACP catalogs come from the signed-in session; never guess a model.
         AgentKind::Antigravity | AgentKind::Grok | AgentKind::Cursor => &[],
         // Static list (gemini is not installed here to probe): the models
@@ -162,6 +177,9 @@ pub(crate) fn extension_action(
 /// Install command for a missing agent — pre-typed (never executed) into a
 /// fresh terminal session; the user reviews and presses Enter.
 pub(crate) fn install_command(kind: AgentKind) -> &'static str {
+    if cfg!(windows) {
+        return windows_install_command(kind);
+    }
     match kind {
         // The official installer script (claude.ai/install.sh), not npm:
         // it needs no node on the host, which matters on HPC login nodes.
@@ -173,6 +191,20 @@ pub(crate) fn install_command(kind: AgentKind) -> &'static str {
         AgentKind::Gemini => "npm install -g @google/gemini-cli",
         AgentKind::Grok => "curl -fsSL https://x.ai/cli/install.sh | bash",
         AgentKind::Cursor => "curl https://cursor.com/install -fsS | bash",
+    }
+}
+
+/// Each vendor's official native-Windows install command, for a PowerShell
+/// prompt (the Windows login shell): what a row shows a user who installs
+/// the agent themself instead of through the managed install.
+pub(crate) fn windows_install_command(kind: AgentKind) -> &'static str {
+    match kind {
+        AgentKind::Claude => "irm https://claude.ai/install.ps1 | iex",
+        AgentKind::Codex => "npm install -g @openai/codex",
+        AgentKind::Antigravity => "irm https://antigravity.google/cli/install.ps1 | iex",
+        AgentKind::Gemini => "npm install -g @google/gemini-cli",
+        AgentKind::Grok => "irm https://x.ai/cli/install.ps1 | iex",
+        AgentKind::Cursor => "irm 'https://cursor.com/install?win32=true' | iex",
     }
 }
 
@@ -192,8 +224,27 @@ pub(crate) fn docs_url(kind: AgentKind) -> &'static str {
 /// blind: the npm-era TypeScript codex (0.1.x) predates `codex login` and
 /// only knows `OPENAI_API_KEY` auth — found in the field when a spawn died
 /// in ~400ms with "Missing OpenAI API key" on a host with no key anywhere.
+/// On Windows also an agy known to predate `agy acp`: Windows has no
+/// standalone chat server to set up, so an update is what brings chat.
 pub(crate) fn is_outdated(kind: AgentKind, version: Option<&str>) -> bool {
-    kind == AgentKind::Codex && version.is_some_and(|v| v.starts_with("0.1."))
+    match kind {
+        AgentKind::Codex => version.is_some_and(|v| v.starts_with("0.1.")),
+        AgentKind::Antigravity => {
+            cfg!(windows) && version.is_some() && !agy_cli_serves_chat(version)
+        }
+        _ => false,
+    }
+}
+
+/// Whether a catalog row offers to set chat up: chat needs something an
+/// install can add. Windows has nothing to add for Antigravity (no
+/// standalone server exists for it, and an old agy is [`is_outdated`]), so
+/// its row never offers a "set up chat" that would only reinstall agy.
+fn chat_setup_offered(kind: AgentKind, installed: bool, chat_ready: bool) -> bool {
+    kind.chat_capable()
+        && installed
+        && !chat_ready
+        && !(cfg!(windows) && kind == AgentKind::Antigravity)
 }
 
 /// One cached detection result: where the binary lives (or why it could not
@@ -341,7 +392,7 @@ async fn detect_inner(
     .await
 }
 
-async fn detect_with_resolver<F, Fut>(
+pub(crate) async fn detect_with_resolver<F, Fut>(
     state: &AppState,
     kind: AgentKind,
     refresh: bool,
@@ -359,6 +410,57 @@ where
         crate::agent_setup::settle(state, kind, &detection);
     }
     detection
+}
+
+/// Whether a cached managed hit is still the install `bin/<agent>` names.
+///
+/// Unix: the hit is the activation link itself, in the managed bin folder of
+/// the root in use, and an update moves the link's target, which the hit's
+/// mtime stamp notices. Windows: the hit is the package's own executable
+/// (`activation::resolve`; the pointer file is not runnable), so it is
+/// current exactly while the pointer still names it. An update moves the
+/// pointer to a new package and the hit goes stale, though its file may still
+/// be there for a running session. Without this a managed agent was resolved
+/// and its 300 MB program started for `--version` on every spawn and every
+/// catalog read. Blocking, like the stat beside it: the activation's reads.
+fn managed_hit_is_current(roots: &ManagedRoots, kind: AgentKind, path: &Path) -> bool {
+    let managed_bin = crate::runtimes::managed_bin_in(&roots.0, roots.1.as_deref(), kind.as_str());
+    if path.parent() == Some(managed_bin.as_path()) {
+        return true;
+    }
+    let owned = crate::runtimes::is_managed(path, &roots.0)
+        || roots
+            .1
+            .as_deref()
+            .is_some_and(|legacy| crate::runtimes::is_managed(path, legacy));
+    cfg!(windows) && owned && managed_fallback(kind.as_str(), &managed_bin).as_deref() == Some(path)
+}
+
+/// The managed root in use and the legacy one, if any (`AppState`'s), owned
+/// so the cache check can run off the reactor.
+struct ManagedRoots(PathBuf, Option<PathBuf>);
+
+impl ManagedRoots {
+    fn of(state: &AppState) -> Self {
+        Self(
+            state.managed_root.clone(),
+            state.legacy_managed_root.clone(),
+        )
+    }
+}
+
+/// What a cached detection is worth now: `None` when it names another
+/// install than the one in use (a managed update moved the activation),
+/// else its stat check. Blocking: one stat and, for a managed hit, the
+/// activation's reads; [`look`] runs it off the reactor.
+fn check_cached(hit: &AgentDetection, roots: &ManagedRoots, kind: AgentKind) -> Option<CacheHit> {
+    let same_install = hit.explicit
+        || !hit.managed
+        || hit
+            .path
+            .as_ref()
+            .is_ok_and(|p| managed_hit_is_current(roots, kind, p));
+    same_install.then(|| validate_cache_hit(hit))
 }
 
 /// The detection, and whether it was looked for now (false only for a
@@ -379,39 +481,49 @@ where
     // miss is recorded over it.
     let mut validating_hit = None;
     if refresh {
-        if let Some(hit) = crate::lock(&state.agent_bins).get(&kind).cloned() {
-            if !matches!(validate_cache_hit(&hit), CacheHit::Gone) {
-                validating_hit = Some(hit);
+        // Its own statement: a guard in the `if let` would live across the
+        // await below.
+        let hit = crate::lock(&state.agent_bins).get(&kind).cloned();
+        if let Some(hit) = hit {
+            let checked =
+                tokio::task::spawn_blocking(move || (validate_cache_hit(&hit), hit)).await;
+            if let Ok((check, hit)) = checked {
+                if !matches!(check, CacheHit::Gone) {
+                    validating_hit = Some(hit);
+                }
             }
         }
     } else {
         let hit = crate::lock(&state.agent_bins).get(&kind).cloned();
-        if let Some(hit) = hit {
-            let same_install = hit.explicit
-                || !hit.managed
-                || hit.path.as_ref().is_ok_and(|p| {
-                    p.parent()
-                        == Some(crate::runtimes::managed_bin_for(state, kind.as_str()).as_path())
-                });
-            if same_install {
-                match validate_cache_hit(&hit) {
-                    CacheHit::Fresh => return (hit, true),
-                    CacheHit::Changed(mtime) => {
-                        // In-place update: the path still serves, but the cached
-                        // version is stale news — is_outdated/chat_capable and the
-                        // chat drift notice must see the new binary. 2s budget,
-                        // paid only on an actual mtime change.
-                        let mut fresh = hit;
-                        if let Ok(bin) = &fresh.path {
-                            fresh.version = probe_version(bin).await;
-                        }
-                        fresh.mtime = Some(mtime);
-                        crate::lock(&state.agent_bins).insert(kind, fresh.clone());
-                        return (fresh, true);
+        // The stat and, on Windows, a managed hit's activation read, off the
+        // reactor: this runs on every spawn and every catalog read.
+        let checked = match hit {
+            Some(hit) => {
+                let roots = ManagedRoots::of(state);
+                tokio::task::spawn_blocking(move || (check_cached(&hit, &roots, kind), hit))
+                    .await
+                    .ok()
+            }
+            None => None,
+        };
+        if let Some((Some(check), hit)) = checked {
+            match check {
+                CacheHit::Fresh => return (hit, true),
+                CacheHit::Changed(mtime) => {
+                    // In-place update: the path still serves, but the cached
+                    // version is stale news — is_outdated/chat_capable and the
+                    // chat drift notice must see the new binary. 2s budget,
+                    // paid only on an actual mtime change.
+                    let mut fresh = hit;
+                    if let Ok(bin) = &fresh.path {
+                        fresh.version = version_of(state, kind, bin, fresh.managed).await;
                     }
-                    CacheHit::Gone => {
-                        crate::lock(&state.agent_bins).remove(&kind);
-                    }
+                    fresh.mtime = Some(mtime);
+                    crate::lock(&state.agent_bins).insert(kind, fresh.clone());
+                    return (fresh, true);
+                }
+                CacheHit::Gone => {
+                    crate::lock(&state.agent_bins).remove(&kind);
                 }
             }
         }
@@ -432,20 +544,30 @@ where
         Err(Unresolved { reason, unchecked }) => (Err(reason), unchecked),
     };
     crate::lock(&state.shell_probes.looked).insert(kind, Instant::now());
-    let version = match &path {
-        Ok(bin) => probe_version(bin).await,
-        Err(_) => None,
-    };
     let managed = path
         .as_ref()
         .is_ok_and(|p| crate::runtimes::owns_binary(state, p));
+    let mtime = path.as_ref().ok().and_then(|p| exec_mtime(p));
+    // A refresh that found the same unchanged executable keeps the version
+    // it already read: a catalog refresh comes every minute while the
+    // launcher or Settings shows, and each `--version` was a whole start of
+    // the agent (agy: 280 MB, seconds of CPU-starved start on a busy machine,
+    // and a timed-out probe turned a known version into "unknown").
+    let known = validating_hit
+        .as_ref()
+        .filter(|hit| hit.mtime.is_some() && hit.mtime == mtime && hit.path == path)
+        .and_then(|hit| hit.version.clone());
+    let version = match (&path, known) {
+        (Ok(_), Some(known)) => Some(known),
+        (Ok(bin), None) => version_of(state, kind, bin, managed).await,
+        (Err(_), _) => None,
+    };
     // The explicit path was set AND it's what resolved (resolve_bin returns it
     // verbatim only when runnable; a typo falls through to normal resolution).
     let used_explicit = explicit.as_deref().is_some_and(|e| {
         path.as_ref()
             .is_ok_and(|p| p.as_os_str() == std::ffi::OsStr::new(e))
     });
-    let mtime = path.as_ref().ok().and_then(|p| exec_mtime(p));
     let detection = AgentDetection {
         path,
         version,
@@ -469,7 +591,16 @@ where
             crate::lock(&state.agent_misses).remove(&kind);
         }
         Err(reason) => {
-            tracing::warn!(agent = kind.as_str(), %reason, "agent executable resolution failed");
+            // A refresh re-resolves every minute; an agent that is simply not
+            // installed would warn each time. Warn when the answer changes.
+            let repeated = crate::lock(&state.agent_misses)
+                .get(&kind)
+                .is_some_and(|(miss, _)| miss.reason == *reason);
+            if repeated {
+                tracing::debug!(agent = kind.as_str(), %reason, "agent executable resolution failed");
+            } else {
+                tracing::warn!(agent = kind.as_str(), %reason, "agent executable resolution failed");
+            }
             if let Some(mut hit) = validating_hit {
                 // The executable is still there: the probe, not the install,
                 // failed this time. An update replaced it in place, though,
@@ -479,7 +610,7 @@ where
                     let changed =
                         |now: &std::time::SystemTime| hit.mtime.is_some_and(|was| was != *now);
                     if let Some(now) = exec_mtime(bin).filter(changed) {
-                        hit.version = probe_version(bin).await;
+                        hit.version = version_of(state, kind, bin, hit.managed).await;
                         hit.mtime = Some(now);
                         crate::lock(&state.agent_bins).insert(kind, hit.clone());
                     }
@@ -503,8 +634,9 @@ where
 pub(crate) const MISS_TTL: Duration = Duration::from_secs(90);
 
 /// How often the catalog's `?refresh=true` resolves an agent again. The
-/// launcher sends it every time it opens and Settings → Agents each time it
-/// shows, and each one was an interactive login shell (seconds on a slow
+/// launcher sends it every time it opens, Settings → Agents each time it
+/// shows, and a window each time it regains focus while either shows
+/// (`web-ui/src/lib/workspace/catalogFocus.ts`); each one was an interactive login shell (seconds on a slow
 /// rc) plus a `--version` per installed agent. Inside this window it serves
 /// the cache, which every read still validates by mtime, so an agent
 /// updated or removed in place shows at once. What waits up to a minute is
@@ -561,37 +693,108 @@ pub(crate) fn forget_misses(state: &AppState) {
 
 /// The managed install of `bin` under the managed bin dir, if present and
 /// executable — detection's last fallback when the login shell and the
-/// well-known prefixes all miss.
+/// well-known prefixes all miss. Unix answers the activation link itself;
+/// Windows, where the activation is a pointer file, the package's own
+/// executable (`runtimes::activation`). Blocking.
 pub(crate) fn managed_fallback(bin: &str, managed_bin: &Path) -> Option<PathBuf> {
-    let path = managed_bin.join(bin);
-    is_executable(&path).then_some(path)
+    crate::runtimes::activation::resolve(managed_bin, bin)
 }
 
 /// Whether `path` is a regular executable file (symlinks followed — a
 /// versioned `~/.local/bin/claude` symlink counts). One stat: cheap enough
 /// for spawn-time re-validation (the degrade path checks its recipe bin).
+/// On Windows an executable is a file whose extension is in `PATHEXT`.
 pub(crate) fn is_executable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path)
-        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        .unwrap_or(false)
+    chimaera_core::paths::is_executable(path)
 }
 
 /// The mtime of `path` when it is a regular executable (symlinks followed) —
 /// the cache-validation stamp. `None` = missing, not executable, or the fs
 /// reports no mtime.
 fn exec_mtime(path: &Path) -> Option<std::time::SystemTime> {
-    use std::os::unix::fs::PermissionsExt;
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+    if !is_executable(path) {
         return None;
     }
-    meta.modified().ok()
+    std::fs::metadata(path).ok()?.modified().ok()
+}
+
+/// `path` as a runnable file: itself on Unix; on Windows, also `path` plus
+/// each `PATHEXT` extension in order (`claude` → `claude.exe`), the way
+/// `cmd.exe` resolves a bare name.
+fn runnable(path: PathBuf) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        chimaera_core::paths::find_on_path(&path.to_string_lossy(), None)
+    }
+    #[cfg(not(windows))]
+    {
+        is_executable(&path).then_some(path)
+    }
 }
 
 /// Concrete installer locations, used only after a completed login-shell
 /// probe and the inherited PATH both miss. Do not scan version-manager
 /// directories: an installed version is not necessarily the user's selection.
+#[cfg(windows)]
+fn well_known_agent_paths(bin: &str, home: Option<&Path>) -> Vec<PathBuf> {
+    let env_dir = |name| {
+        std::env::var_os(name)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    well_known_windows_paths(
+        bin,
+        home,
+        env_dir("LOCALAPPDATA").as_deref(),
+        env_dir("APPDATA").as_deref(),
+    )
+}
+
+/// The Windows installers' targets, extensionless (resolution adds
+/// `PATHEXT`): each vendor's PowerShell installer puts its directory on the
+/// user PATH, but a daemon started before the install (or by a parent with
+/// an older environment) doesn't see that. Claude's native installer and
+/// `~/bin` mirror Unix; Grok's `install.ps1` uses `~/.grok/bin`; Antigravity
+/// `%LOCALAPPDATA%\agy\bin`; Cursor's `%LOCALAPPDATA%\cursor-agent`; npm
+/// global shims (`codex.cmd`) `%APPDATA%\npm`; WinGet's portable links last.
+#[cfg(any(windows, test))]
+fn well_known_windows_paths(
+    bin: &str,
+    home: Option<&Path>,
+    local_app_data: Option<&Path>,
+    app_data: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(home) = home {
+        out.push(home.join(".local").join("bin").join(bin));
+        out.push(home.join("bin").join(bin));
+        if bin == "grok" {
+            out.push(home.join(".grok").join("bin").join(bin));
+        }
+    }
+    if let Some(local) = local_app_data {
+        match bin {
+            "agy" => out.push(local.join("agy").join("bin").join(bin)),
+            "cursor-agent" => out.push(local.join("cursor-agent").join(bin)),
+            _ => {}
+        }
+    }
+    if let Some(roaming) = app_data {
+        out.push(roaming.join("npm").join(bin));
+    }
+    if let Some(local) = local_app_data {
+        out.push(
+            local
+                .join("Microsoft")
+                .join("WinGet")
+                .join("Links")
+                .join(bin),
+        );
+    }
+    out
+}
+
+#[cfg(not(windows))]
 fn well_known_agent_paths(bin: &str, home: Option<&Path>) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Some(home) = home {
@@ -622,6 +825,7 @@ const SHELL_PROBE_PATIENT: Duration = Duration::from_secs(30);
 /// one answers within it; no longer than that, because the roster is held
 /// back while a restore runs.
 const SHELL_PROBE_RESTORE: Duration = Duration::from_secs(75);
+#[cfg(unix)]
 const SHELL_PROBE_OUTPUT_CAP: u64 = 64 * 1024;
 
 /// A login shell that couldn't answer `command -v`: `reason` for the logs,
@@ -653,6 +857,7 @@ impl From<&str> for ShellProbeError {
 
 /// How long a login shell we stopped waiting for gets to clean up before it
 /// is killed.
+#[cfg(unix)]
 const SHELL_END_GRACE: Duration = Duration::from_millis(1000);
 
 /// Hang up on the rc's children as well as the shell when the wait for it is
@@ -661,8 +866,23 @@ const SHELL_END_GRACE: Duration = Duration::from_millis(1000);
 /// owned. HUP and nothing after it: there is no one left to hold the child
 /// through a grace, and an outright SIGKILL here is how an rc tool's lock
 /// was left behind for the next start to wait on. A shell that ran out of
-/// time goes through [`end_shell_group`], which does follow up.
-pub(crate) struct ShellProbeGroup(pub(crate) Option<nix::unistd::Pid>);
+/// time goes through [`end_shell_group`], which does follow up. `None` once
+/// the leader is reaped.
+#[cfg(unix)]
+pub(crate) struct ShellProbeGroup(pub(crate) Option<chimaera_core::proc::ProcessTree>);
+
+#[cfg(unix)]
+impl ShellProbeGroup {
+    /// The group of `child`, spawned a moment ago from a command given its
+    /// own group (`TreePolicy::prepare`).
+    pub(crate) fn of(child: &tokio::process::Child) -> Self {
+        Self(
+            child
+                .id()
+                .and_then(|pid| chimaera_core::proc::TreePolicy::default().take(pid).ok()),
+        )
+    }
+}
 
 /// Start a login shell with the signals that end it at their defaults. A
 /// daemon started detached ignores SIGHUP (`serve --daemonize`, a WSL daemon
@@ -670,6 +890,7 @@ pub(crate) struct ShellProbeGroup(pub(crate) Option<nix::unistd::Pid>);
 /// a shell or script that starts with one ignored can neither die of it nor
 /// trap it: the hang-up in [`end_shell_group`] would do nothing on exactly
 /// the remote hosts whose rc files are slowest.
+#[cfg(unix)]
 pub(crate) fn default_signals(cmd: &mut tokio::process::Command) {
     // SAFETY: the closure runs between fork and exec and makes only
     // async-signal-safe calls (sigaction through `signal`).
@@ -704,26 +925,27 @@ pub(crate) fn default_signals(cmd: &mut tokio::process::Command) {
 ///
 /// `child` is held unreaped for the grace: its zombie keeps the group id
 /// ours, so the late SIGKILL can never land on a recycled id.
+#[cfg(unix)]
 pub(crate) fn end_shell_group(mut group: ShellProbeGroup, child: tokio::process::Child) {
-    use nix::sys::signal::{killpg, Signal};
-    let Some(pgid) = group.0.take() else {
+    let Some(tree) = group.0.take() else {
         return; // Already reaped: nothing left that is ours to signal.
     };
-    let _ = killpg(pgid, Signal::SIGHUP);
+    tree.hangup();
     tokio::spawn(async move {
         let mut child = child;
         tokio::time::sleep(SHELL_END_GRACE).await;
-        let _ = killpg(pgid, Signal::SIGKILL);
+        tree.kill();
         // Do not extend anyone's deadline on a process stuck in
         // uninterruptible filesystem IO: this task waits, no caller does.
         let _ = child.wait().await;
     });
 }
 
+#[cfg(unix)]
 impl Drop for ShellProbeGroup {
     fn drop(&mut self) {
-        if let Some(group) = self.0 {
-            let _ = nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGHUP);
+        if let Some(tree) = &self.0 {
+            tree.hangup();
         }
     }
 }
@@ -748,10 +970,37 @@ async fn probe_login_shell(
 /// a path (that bin's error alone); the whole shell failing is the outer one.
 type ShellAnswers = Result<Vec<Result<Option<PathBuf>, ShellProbeError>>, ShellProbeError>;
 
+/// Windows has no login shell to ask: the daemon's own environment (PATH
+/// from the registry, through its parent) is the agents' environment, so
+/// each bin is looked up on that PATH with `PATHEXT`, the way a fresh
+/// PowerShell would find it. Never an error: a miss is a completed answer.
+#[cfg(windows)]
+async fn probe_login_shell_all(_shell: &str, bins: &[&str], _timeout: Duration) -> ShellAnswers {
+    let bins: Vec<String> = bins.iter().map(|b| b.to_string()).collect();
+    tokio::task::spawn_blocking(move || {
+        bins.iter()
+            .map(|bin| {
+                Ok(path_without_shims(bin).and_then(|p| {
+                    chimaera_core::paths::find_on_path(bin, Some(&p))
+                        .filter(|found| found.is_absolute())
+                }))
+            })
+            .collect()
+    })
+    .await
+    .map_err(|e| {
+        ShellProbeError::new(
+            format!("PATH lookup failed: {e}"),
+            "Chimaera couldn't search your PATH.".into(),
+        )
+    })
+}
+
 /// `command -v` for each of `bins` in ONE interactive login shell. Nonce
 /// markers separate the answers from each other and from startup/logout
 /// banners, and prove startup reached our command. A completed empty answer
 /// is the ONLY shell result that permits fallback.
+#[cfg(unix)]
 async fn probe_login_shell_all(shell: &str, bins: &[&str], timeout: Duration) -> ShellAnswers {
     use tokio::io::AsyncReadExt;
     let nonce = chimaera_core::generate_token();
@@ -773,15 +1022,15 @@ async fn probe_login_shell_all(shell: &str, bins: &[&str], timeout: Duration) ->
             " command -v {bin} || true; printf '\\n{after}\\n';"
         ));
     }
-    let mut command = tokio::process::Command::new(shell);
+    let mut command = tokio::process::Command::from(chimaera_core::proc::command(shell));
     command
         .arg("-ilc")
         .arg(script)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .process_group(0)
         .kill_on_drop(true);
+    chimaera_core::proc::TreePolicy::default().prepare(command.as_std_mut());
     default_signals(&mut command);
     let mut child = command.spawn().map_err(|e| {
         ShellProbeError::new(
@@ -789,7 +1038,7 @@ async fn probe_login_shell_all(shell: &str, bins: &[&str], timeout: Duration) ->
             format!("Your login shell ({shell}) couldn't start: {e}."),
         )
     })?;
-    let mut group = ShellProbeGroup(child.id().map(|pid| nix::unistd::Pid::from_raw(pid as i32)));
+    let mut group = ShellProbeGroup::of(&child);
     let stdout = child.stdout.take().expect("piped stdout");
     let work = async {
         let mut bytes = Vec::new();
@@ -885,8 +1134,10 @@ async fn probe_login_shell_all(shell: &str, bins: &[&str], timeout: Duration) ->
 /// a patient check's 30 s; it runs as its own task, so a caller that goes
 /// away can't strand it; and it ends with its shell — answers are never kept
 /// past it (`agent_bins` / `agent_misses` are the cache).
+/// Unused on Windows, where detection asks no shell (see [`resolve_bin`]).
 #[derive(Default)]
 pub(crate) struct ShellProbes {
+    #[cfg(not(windows))]
     flights: std::sync::Mutex<HashMap<FlightKey, (Arc<AtomicBool>, Flight)>>,
     /// When each agent was last resolved to the end (`look`), probe and
     /// all: a catalog refresh inside `CATALOG_REFRESH_EVERY` of it serves
@@ -895,10 +1146,13 @@ pub(crate) struct ShellProbes {
 }
 
 /// The login shell and the budget a flight runs with.
+#[cfg(not(windows))]
 type FlightKey = (String, Duration);
+#[cfg(not(windows))]
 type Flight = futures::future::Shared<futures::future::BoxFuture<'static, Arc<ShellAnswers>>>;
 
 impl ShellProbes {
+    #[cfg(not(windows))]
     async fn answer(
         &self,
         shell: &str,
@@ -962,9 +1216,34 @@ struct BinarySearch {
     well_known: Vec<PathBuf>,
 }
 
+/// The daemon's PATH without a Chimaera shim dir for `bin` (Windows): a
+/// daemon started from a Chimaera terminal inherits one, and its shim is
+/// never the user's own install. Blocking: a stat per PATH entry.
+#[cfg(windows)]
+fn path_without_shims(bin: &str) -> Option<std::ffi::OsString> {
+    let path = std::env::var_os("PATH")?;
+    let kept: Vec<PathBuf> = std::env::split_paths(&path)
+        .filter(|dir| !crate::runtimes::windows_shims::is_shim_dir(dir, bin))
+        .collect();
+    std::env::join_paths(kept).ok().or(Some(path))
+}
+
 impl BinarySearch {
     fn current(kind: AgentKind) -> Self {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
+        // This crate's test build searches nothing of the host's: an agent
+        // found on the developer's PATH or in an installer's folder is their
+        // real CLI, signed in to their account, and a test that starts it
+        // runs it against their own config (one rewrote the developer's
+        // stored sign-in). A test's agent is a preset, an explicit path
+        // setting, or an install under its state's own managed root.
+        if cfg!(test) {
+            return Self {
+                shell: login_shell(),
+                path: None,
+                well_known: Vec::new(),
+            };
+        }
+        let home = chimaera_core::paths::home_dir();
         Self {
             shell: login_shell(),
             path: std::env::var_os("PATH"),
@@ -984,7 +1263,25 @@ async fn resolve_bin(
     shell_budget: Duration,
 ) -> Result<PathBuf, Unresolved> {
     let search = BinarySearch::current(kind);
-    let probe = probes.answer(&search.shell, kind, shell_budget);
+    // Windows: no login shell — the inherited PATH and the installers'
+    // directories below are the whole search (a completed empty answer).
+    #[cfg(windows)]
+    let probe = {
+        let _ = (probes, shell_budget);
+        std::future::ready(Ok(None))
+    };
+    // A test build never asks the login shell either: it would answer with
+    // the developer's real CLI ([`BinarySearch::current`]).
+    #[cfg(not(windows))]
+    let probe = {
+        let shell = &search.shell;
+        async move {
+            if cfg!(test) {
+                return Ok(None);
+            }
+            probes.answer(shell, kind, shell_budget).await
+        }
+    };
     resolve_with_search(kind, managed_bin, explicit, &search, probe).await
 }
 
@@ -1032,10 +1329,12 @@ async fn resolve_with_search(
             let inherited = search_path.as_deref().into_iter()
                 .flat_map(std::env::split_paths)
                 .filter(|dir| dir.is_absolute())
+                .filter(|dir| !(cfg!(windows) && crate::runtimes::windows_shims::is_shim_dir(dir, kind.path_bin())))
                 .map(|dir| ("inherited PATH", dir.join(kind.path_bin())));
             let known = well_known.into_iter().map(|path| ("well-known location", path));
             for (source, path) in inherited.chain(known) {
-                if is_executable(&path) && !(kind == AgentKind::Antigravity && agy_is_ide_shim(&path)) {
+                let Some(path) = runnable(path) else { continue };
+                if !(kind == AgentKind::Antigravity && agy_is_ide_shim(&path)) {
                     return Ok(resolved_binary(kind, source, path));
                 }
             }
@@ -1047,7 +1346,26 @@ async fn resolve_with_search(
 }
 
 fn resolved_binary(kind: AgentKind, source: &str, path: PathBuf) -> PathBuf {
-    tracing::info!(agent = kind.as_str(), source, path = %path.display(), "resolved agent executable");
+    // Logged at info when the answer changes: a catalog refresh resolves
+    // every agent again each minute while the launcher or Settings shows.
+    static LAST: std::sync::Mutex<Vec<(AgentKind, String, PathBuf)>> =
+        std::sync::Mutex::new(Vec::new());
+    let changed = {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let same = last
+            .iter()
+            .any(|(k, s, p)| *k == kind && s == source && *p == path);
+        if !same {
+            last.retain(|(k, _, _)| *k != kind);
+            last.push((kind, source.to_string(), path.clone()));
+        }
+        !same
+    };
+    if changed {
+        tracing::info!(agent = kind.as_str(), source, path = %path.display(), "resolved agent executable");
+    } else {
+        tracing::debug!(agent = kind.as_str(), source, path = %path.display(), "resolved agent executable");
+    }
     path
 }
 
@@ -1055,6 +1373,17 @@ fn resolved_binary(kind: AgentKind, source: &str, path: PathBuf) -> PathBuf {
 /// attempt (GET /agents only exposes the `installed` boolean).
 fn not_found(kind: AgentKind, shell: &str) -> String {
     let bin = kind.path_bin();
+    if cfg!(windows) {
+        let _ = shell;
+        return format!(
+            "{bin} not found on the PATH, in well-known install locations, or as a \
+             chimaera-managed install; install {name} (`{cmd}`, see {url}), then restart \
+             chimaera if the installer changed your PATH",
+            name = kind.product_name(),
+            cmd = install_command(kind),
+            url = docs_url(kind),
+        );
+    }
     format!(
         "{bin} not found via `{shell} -ilc 'command -v {bin}'`, the inherited PATH, well-known install \
          locations, or a chimaera-managed install; install {name} (`{cmd}`, see {url}) \
@@ -1072,24 +1401,84 @@ fn not_found(kind: AgentKind, shell: &str) -> String {
 /// `code` pattern; users symlink it to `agy` by hand on Linux), while the
 /// real CLI binary is `agy` itself.
 fn agy_is_ide_shim(path: &Path) -> bool {
-    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let target = chimaera_core::paths::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     target
         .components()
         .any(|c| c.as_os_str().to_string_lossy() == "Antigravity.app")
         || target.file_name().is_some_and(|f| f == "antigravity")
+        // Windows: the IDE's launcher carries a PATHEXT extension
+        // (`antigravity.cmd`).
+        || (cfg!(windows)
+            && target
+                .file_stem()
+                .is_some_and(|f| f.eq_ignore_ascii_case("antigravity")))
 }
 
 /// Version-probe budget: node-backed CLIs take ~1s to boot; anything past
 /// 2s is "no version" rather than a stalled launcher.
 const VERSION_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// The version a detection records: `<bin> --version`, else, for a managed
+/// install, the version its package folder was installed as
+/// (`activation::package_version`). The probe is the truth when it answers;
+/// the folder is what the install's own manifest named, so a managed agent
+/// whose start outlasted the probe's budget is still "agy 1.5.25", not
+/// "Version unknown" (which also cost an Antigravity chat its `agy acp`).
+async fn version_of(
+    state: &AppState,
+    kind: AgentKind,
+    bin: &Path,
+    managed: bool,
+) -> Option<String> {
+    if let Some(version) = probe_version(bin).await {
+        return Some(version);
+    }
+    if !managed {
+        return None;
+    }
+    let managed_bin = crate::runtimes::managed_bin_for(state, kind.as_str());
+    let bin = bin.to_path_buf();
+    let fallback = tokio::task::spawn_blocking(move || {
+        // Only the package the pointer names now: a Windows hit can still be
+        // an older package's executable a session runs from.
+        let current = managed_fallback(kind.as_str(), &managed_bin).as_deref() == Some(&*bin);
+        current
+            .then(|| crate::runtimes::activation::package_version(&managed_bin, kind.as_str()))
+            .flatten()
+    })
+    .await
+    .ok()
+    .flatten();
+    if let Some(version) = &fallback {
+        tracing::info!(agent = kind.as_str(), %version, "`--version` gave no answer; using the managed package's version");
+    }
+    fallback
+}
+
+/// The environment of every `--version` run (here and the managed install's
+/// check): one Go scheduler thread. Only a Go program reads it, and agy is
+/// one. A 280 MB agy with the default (one per CPU) took 4 s to past 60 s,
+/// once 350 s, for `--version` on an 8-CPU Windows machine whose CPUs were
+/// saturated, against 0.5–8 s with `GOMAXPROCS=1` run alternately beside it;
+/// idle, both take half a second. Its threads sat ready to run but
+/// unscheduled while it used under a second of CPU: a runtime with eight
+/// threads to bring together waits for the slowest one to be scheduled.
+/// Never set on an agent session, whose tools would inherit it.
+pub(crate) const VERSION_PROBE_ENV: (&str, &str) = ("GOMAXPROCS", "1");
+
 /// First non-empty line of `<bin> --version`, or `None` on any failure.
 pub(crate) async fn probe_version(bin: &Path) -> Option<String> {
-    let output = tokio::process::Command::new(bin)
-        .arg("--version")
+    let mut cmd = tokio::process::Command::from(chimaera_core::proc::command(bin));
+    cmd.arg("--version")
+        .env(VERSION_PROBE_ENV.0, VERSION_PROBE_ENV.1)
         .stdin(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .output();
+        .kill_on_drop(true);
+    // The agent starts like any other: nothing of a Claude Code session
+    // around the daemon is handed on (`api::launcher_context_env`).
+    for name in crate::api::launcher_context_env() {
+        cmd.env_remove(name);
+    }
+    let output = cmd.output();
     let out = tokio::time::timeout(VERSION_TIMEOUT, output)
         .await
         .ok()?
@@ -1157,6 +1546,18 @@ pub(crate) async fn list_agents(
     };
     let enterprise_mcp = crate::agents::claude_managed_mcp(&state).await;
     let latest_by_kind = crate::agent_updates::snapshot(&state);
+    // Claude Code without Git Bash (Windows): it works, in PowerShell, and
+    // its row says so. Stats and a settings read, off the reactor; no
+    // workspace here, so only the user's settings `env` is consulted.
+    let claude_notice = if cfg!(windows) {
+        let user = state.claude_settings_path.clone();
+        tokio::task::spawn_blocking(move || crate::git_bash::catalog_notice(&[user]))
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
 
     let rows = detections
         .into_iter()
@@ -1176,11 +1577,16 @@ pub(crate) async fn list_agents(
             if let Some(sign_in) = crate::agent_auth::descriptor(&state, kind) {
                 row.insert("sign_in".into(), sign_in);
             }
-            if let Some(status) = crate::runtimes::installation_status(&state, kind) {
-                row.insert("installation".into(), status);
-            }
             if let Some(setup) = crate::agent_setup::summary(&state, kind) {
                 row.insert("setup".into(), setup);
+            }
+            // Additive: something the installed agent lacks on this host
+            // that changes how it works, in words, with where to get it
+            // (`{text, url, label}`).
+            if kind == AgentKind::Claude && detection.path.is_ok() {
+                if let Some(notice) = &claude_notice {
+                    row.insert("prerequisite".into(), notice.clone());
+                }
             }
             if detection.path.is_ok() && is_outdated(kind, detection.version.as_deref()) {
                 // Installed but too old to run usefully: the UI offers the
@@ -1216,18 +1622,18 @@ pub(crate) async fn list_agents(
                 // Resolved from the user's explicit agents.<id>.path setting.
                 row.insert("explicit".into(), json!(true));
             }
-            // Whether POST /agents/{id}/install has a curated managed
-            // install for this agent (gemini needs a node runtime: phase 2).
+            // Whether POST /agents/{id}/setup has a managed install for
+            // this agent (gemini needs a node runtime: phase 2).
             row.insert(
                 "managed_install".into(),
-                json!(crate::runtimes::install_script(kind, &state.managed_root).is_some()),
+                json!(crate::runtimes::install::supported(kind)),
             );
             // The agent's own catalog (from the newest chat Init of this
             // kind) beats the curated fallback: it is account-specific and
             // carries the vendor's descriptions.
             let live = state.chat.latest_models(kind.as_str());
             let models: Vec<_> = if live.is_empty() {
-                models(kind)
+                fallback_models(kind, detection.version.as_deref())
                     .iter()
                     .map(|(id, label)| json!({"id": id, "label": label}))
                     .collect()
@@ -1241,7 +1647,7 @@ pub(crate) async fn list_agents(
             row.insert("fork_capable".into(), json!(chat_ready));
             row.insert(
                 "chat_setup_required".into(),
-                json!(kind.chat_capable() && detection.path.is_ok() && !chat_ready),
+                json!(chat_setup_offered(kind, detection.path.is_ok(), chat_ready)),
             );
             // Antigravity's answer depends on which server chat runs; the
             // others' is the agent's own, chat set up or not.
@@ -1298,7 +1704,7 @@ fn resolution_fields(row: &mut serde_json::Map<String, serde_json::Value>, d: &A
         row.insert("unchecked".into(), json!(why));
     }
     if let Ok(path) = &d.path {
-        row.insert("path".into(), json!(path));
+        row.insert("path".into(), json!(chimaera_core::paths::wire_path(path)));
     }
     if let Some(version) = &d.version {
         row.insert("version".into(), json!(version));
@@ -1757,6 +2163,21 @@ fn toml_basic_string(s: &str) -> String {
 /// `bash -c` never sees; the exec chain still leaves the agent as the
 /// PTY's direct child. No bash on the host → the prelude is skipped,
 /// never a failed launch.
+///
+/// Windows has no login shell to source (the daemon's environment is the
+/// agents'), so nothing is wrapped; the one rewrite is an npm `.cmd` shim
+/// (`%APPDATA%\npm\codex.cmd`) replaced by the program it starts
+/// ([`unwrap_npm_shim`]). A `.cmd` runs under `cmd.exe`, which re-parses
+/// every argument: std refuses one with a newline, and `"`, `%`, `&` in a
+/// `-c key="…"` override or a prompt don't survive its quoting. Cursor's
+/// `cursor-agent.cmd` is no npm shim and stays in `argv[0]`: the spawn
+/// itself runs it as its bundled node (`chimaera_agent::cursor_launcher`).
+#[cfg(windows)]
+pub(crate) fn wrap_login_shell(_shell: &str, argv: Vec<String>) -> Vec<String> {
+    unwrap_npm_shim(argv)
+}
+
+#[cfg(not(windows))]
 pub(crate) fn wrap_login_shell(shell: &str, argv: Vec<String>) -> Vec<String> {
     let script = if shell.rsplit('/').next() == Some("fish") {
         // fish has no `$0`/`$@`; -c puts trailing args in $argv instead.
@@ -1783,6 +2204,109 @@ if [ -n "${{CHIMAERA_SHIMS:-}}" ]; then PATH="$CHIMAERA_SHIMS:$PATH"; export PAT
     let mut cmd = vec![shell.to_string(), "-lc".to_string(), script];
     cmd.extend(argv);
     cmd
+}
+
+/// `argv` with an npm `cmd-shim` launcher in `argv[0]` replaced by what the
+/// shim itself would run: `node <script>` (the shim's own `node.exe` beside
+/// it, else `node` on PATH) or the native executable it points at. Anything
+/// else — an `.exe`, a `.cmd` that isn't npm's, a shim whose target is gone —
+/// is returned untouched.
+#[cfg(any(windows, test))]
+pub(crate) fn unwrap_npm_shim(mut argv: Vec<String>) -> Vec<String> {
+    let Some(first) = argv.first() else {
+        return argv;
+    };
+    let shim = Path::new(first);
+    let is_batch = shim
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+    let Some(dir) = shim.parent().filter(|_| is_batch) else {
+        return argv;
+    };
+    // Shims are a few hundred bytes; anything larger is not one.
+    let text = match std::fs::metadata(shim) {
+        Ok(meta) if meta.len() <= 16 * 1024 => std::fs::read_to_string(shim).ok(),
+        _ => None,
+    };
+    let Some(target) = text.and_then(|t| parse_cmd_shim(&t, dir)) else {
+        return argv;
+    };
+    let prefix = match target {
+        ShimTarget::Node(script) if script.is_file() => {
+            let local = dir.join("node.exe");
+            let node = if local.is_file() {
+                Some(local)
+            } else {
+                chimaera_core::paths::find_on_path("node", None)
+            };
+            match node {
+                Some(node) => vec![node, script],
+                None => return argv,
+            }
+        }
+        ShimTarget::Direct(exe)
+            if exe.is_file()
+                && exe
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("exe")) =>
+        {
+            vec![exe]
+        }
+        _ => return argv,
+    };
+    let prefix: Vec<String> = prefix
+        .into_iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    argv.splice(..1, prefix);
+    argv
+}
+
+/// What an npm `cmd-shim` runs.
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq)]
+enum ShimTarget {
+    /// `node <script>`.
+    Node(PathBuf),
+    /// A native executable started directly.
+    Direct(PathBuf),
+}
+
+/// Read an npm `cmd-shim` (`dir` is the shim's folder, its `%dp0%`). The
+/// launch line is the last one that forwards `%*`, ending in the quoted
+/// target: `"%_prog%"  "%dp0%\node_modules\…\cli.js" %*` (node, today's
+/// shim), `node  "%~dp0\…\cli.js" %*` (older shims) or `"%dp0%\…\x.exe"
+/// %*` (a native bin). Any other shape — shebang arguments, a different
+/// interpreter — is not read, so the shim runs as written.
+#[cfg(any(windows, test))]
+fn parse_cmd_shim(text: &str, dir: &Path) -> Option<ShimTarget> {
+    let line = text.lines().rev().find(|l| l.contains("%*"))?;
+    let before = line[..line.find("%*")?].trim_end();
+    let quoted = before.strip_suffix('"')?;
+    let open = quoted.rfind('"')?;
+    let inner = &quoted[open + 1..];
+    let relative = inner
+        .strip_prefix("%dp0%")
+        .or_else(|| inner.strip_prefix("%~dp0"))?;
+    let mut target = dir.to_path_buf();
+    for part in relative.split(['\\', '/']).filter(|p| !p.is_empty()) {
+        target.push(part);
+    }
+    let rest = quoted[..open].trim_end();
+    let rest = rest.trim_start_matches('@');
+    let node = rest.ends_with("\"%_prog%\"")
+        || rest.ends_with("\"%~dp0\\node.exe\"")
+        || rest == "node"
+        || rest.ends_with(" node");
+    if node {
+        Some(ShimTarget::Node(target))
+    } else if rest.is_empty() {
+        Some(ShimTarget::Direct(target))
+    } else {
+        None
+    }
 }
 
 /// The user's login shell. `$SHELL` when a terminal set it; otherwise the
@@ -2019,8 +2543,9 @@ fn first_prompt_text(value: &serde_json::Value) -> Option<String> {
 /// Antigravity: an explicit `agents.agy.chatPath` wins (a standalone `.par`
 /// or an agy CLI). Otherwise the terminal agy's own `agy acp` serves chat once
 /// its probed `version` (the cached detection, no new spawn) reaches
-/// `AGY_CLI_CHAT_MIN`; before that, `agy acp` ended a turn under a running
-/// subagent, so the standalone `agy-acp-server` the installer fetched does.
+/// `AGY_CLI_CHAT_MIN`, or on Windows is unknown ([`agy_cli_serves_chat`]);
+/// before that, `agy acp` ended a turn under a running subagent, so the
+/// standalone `agy-acp-server` the installer fetched does (macOS, Linux).
 pub(crate) async fn chat_executable(
     state: &AppState,
     kind: AgentKind,
@@ -2037,16 +2562,26 @@ pub(crate) async fn chat_executable(
         "agy-acp",
         &crate::runtimes::managed_bin_for(state, "agy-acp"),
     ) {
-        return Ok(tokio::fs::canonicalize(path).await?);
+        return canonical(path).await;
     }
     if let Some(path) = resolve_via_login_shell(&login_shell(), "agy_acp_server.par")
         .await
         .map_err(anyhow::Error::msg)?
         .filter(|p| is_executable(p))
     {
-        return Ok(tokio::fs::canonicalize(path).await?);
+        return canonical(path).await;
+    }
+    if cfg!(windows) {
+        let (major, minor, patch) = chimaera_agent::acp::AGY_CLI_CHAT_MIN;
+        anyhow::bail!("Antigravity chat needs agy {major}.{minor}.{patch} or newer, which serves chat itself (`agy acp`). Update Antigravity in Settings → Agents.")
     }
     anyhow::bail!("Antigravity chat isn't set up yet. Choose ‘set up chat’ beside Antigravity in the new-agent menu.")
+}
+
+/// The canonical form of an executable to spawn — without Windows' `\\?\`
+/// prefix, which some programs read back from their own argv[0].
+async fn canonical(path: PathBuf) -> anyhow::Result<PathBuf> {
+    Ok(tokio::task::spawn_blocking(move || chimaera_core::paths::canonicalize(&path)).await??)
 }
 
 /// The Antigravity chat executable chosen without a fallback search: an
@@ -2069,15 +2604,28 @@ async fn agy_chat_choice(
             is_executable(&path),
             "Antigravity chat executable is not runnable"
         );
-        return Ok(Some(tokio::fs::canonicalize(path).await?));
+        return Ok(Some(canonical(path).await?));
     }
-    if version.is_some_and(|v| {
-        chimaera_agent::acp::agy_version_at_least(v, chimaera_agent::acp::AGY_CLI_CHAT_MIN)
-    }) && is_executable(terminal)
-    {
-        return Ok(Some(tokio::fs::canonicalize(terminal).await?));
+    if agy_cli_serves_chat(version) && is_executable(terminal) {
+        return Ok(Some(canonical(terminal.to_path_buf()).await?));
     }
     Ok(None)
+}
+
+/// Whether the terminal agy runs chat itself (`agy acp`), judged from its
+/// `--version` line: from `AGY_CLI_CHAT_MIN`. On Windows also when the
+/// version is unknown (a probe that outlasted its budget): Google publishes
+/// the standalone server for macOS and Linux only, so Windows has no other
+/// chat to fall back to, and the managed install fetches the current
+/// release. An agy too old for `acp` then says so itself when the chat
+/// starts. A Windows agy known to be older is outdated ([`is_outdated`]).
+fn agy_cli_serves_chat(version: Option<&str>) -> bool {
+    match version {
+        Some(v) => {
+            chimaera_agent::acp::agy_version_at_least(v, chimaera_agent::acp::AGY_CLI_CHAT_MIN)
+        }
+        None => cfg!(windows),
+    }
 }
 
 /// Whether a chat of `kind` started now would share the terminal's
@@ -2139,7 +2687,9 @@ pub(crate) fn build_acp_chat_command(
     argv
 }
 
-#[cfg(test)]
+// unix-only: the fixtures are `sh` scripts made executable by mode bits,
+// found through a login shell.
+#[cfg(all(test, unix))]
 #[path = "launcher_detection_tests.rs"]
 mod detection_tests;
 
@@ -2203,6 +2753,7 @@ mod tests {
         assert!(extension_action(AgentKind::Gemini, "manage_plugins", None).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn agy_shim_detection_spans_platforms() {
         let dir = chimaera_core::test_support::temp_path(format!(
@@ -2522,6 +3073,7 @@ mod tests {
     /// agy resumes a terminal with `--conversation <id>` (in agy since
     /// 1.2.16) and takes its session settings like claude, by `--settings`;
     /// the switch-to-terminal path reuses the same builder.
+    #[cfg(not(windows))]
     #[test]
     fn agy_terminal_resumes_by_conversation_id() {
         let fresh = build_agent_command(
@@ -2556,6 +3108,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn wrap_login_shell_passes_argv_untouched() {
         // sh-family: `$0`/`$@` carry the argv — nothing is interpolated
@@ -2630,6 +3183,7 @@ mod tests {
     /// Through a real login shell: the profile runs first (on macOS it puts
     /// the system directories in front), then the wrap puts back the PATH the
     /// interactive shell had, shims first, and drops its handle.
+    #[cfg(unix)] // runs /bin/sh
     #[tokio::test]
     async fn the_wrap_restores_the_interactive_path_after_the_profile() {
         let home = chimaera_core::test_support::temp_path(format!(
@@ -2878,6 +3432,7 @@ mod tests {
     /// The well-known fallback covers the official installers' targets — most
     /// importantly `~/.local/bin`, where `claude.ai/install.sh` lands and
     /// which macOS zsh keeps on PATH only via the interactive-only `.zshrc`.
+    #[cfg(not(windows))]
     #[test]
     fn well_known_paths_cover_installer_targets() {
         let home = PathBuf::from("/home/u");
@@ -2915,6 +3470,7 @@ mod tests {
     /// invalidates the entry. `mtime: None` (stat failed at detection, or a
     /// test preset) is trusted as before — never a fall-through to the real
     /// login shell.
+    #[cfg(unix)]
     #[test]
     fn cache_hits_are_validated_against_the_binary_on_disk() {
         use std::os::unix::fs::PermissionsExt;
@@ -2980,6 +3536,7 @@ mod tests {
 
     /// `is_executable` follows symlinks (a versioned `~/.local/bin/claude`
     /// symlink is the real install shape) and rejects non-exec / missing.
+    #[cfg(unix)]
     #[test]
     fn is_executable_follows_symlinks_and_checks_mode() {
         use std::os::unix::fs::PermissionsExt;
@@ -3129,6 +3686,23 @@ mod tests {
     }
 
     #[test]
+    fn codex_fallback_waits_for_astra_support() {
+        let current = fallback_models(AgentKind::Codex, Some("codex-cli 0.177.1"));
+        assert_eq!(current[0].0, "gpt-6.3-astra");
+        assert_eq!(fallback_models(AgentKind::Codex, Some("0.178.0")), current);
+        for version in [
+            None,
+            Some("unknown"),
+            Some("codex-cli 0.177.0"),
+            Some("0.176.0"),
+        ] {
+            let older = fallback_models(AgentKind::Codex, version);
+            assert_eq!(older, &current[1..]);
+            assert_eq!(older[0].0, "gpt-6.2-sol");
+        }
+    }
+
+    #[test]
     fn curated_lists_cover_every_agent() {
         for kind in AgentKind::ALL {
             // agy has no curated model list (empty is fine); install and
@@ -3144,9 +3718,9 @@ mod tests {
         assert!(!is_outdated(AgentKind::Claude, Some("0.1.99")));
         // The curated FALLBACK lists (the live Init catalog wins once seen):
         // claude's family aliases, which the CLI resolves itself; codex's
-        // model/list ids (0.172.0), which thread/start accepts verbatim.
+        // visible model/list ids (0.177.3).
         assert_eq!(
-            models(AgentKind::Claude),
+            fallback_models(AgentKind::Claude, None),
             [
                 ("fable", "Fable"),
                 ("opus", "Opus"),
@@ -3155,8 +3729,9 @@ mod tests {
             ]
         );
         assert_eq!(
-            models(AgentKind::Codex),
+            fallback_models(AgentKind::Codex, Some("codex-cli 0.177.3")),
             [
+                ("gpt-6.3-astra", "GPT-6.3 Astra"),
                 ("gpt-6.2-sol", "GPT-6.2 Sol"),
                 ("gpt-6.2-astra", "GPT-6.2 Astra"),
                 ("gpt-6.1-sol", "GPT-6.1 Sol"),
@@ -3164,15 +3739,328 @@ mod tests {
                 ("gpt-6.1-terra", "GPT-6.1 Terra"),
                 ("gpt-6-sol", "GPT-6 Sol"),
                 ("gpt-6-luna", "GPT-6 Luna"),
-                ("gpt-5.6-sol", "GPT-5.6 Sol")
+                ("gpt-5.6-luna", "GPT-5.6 Luna")
             ]
         );
         // Claude's context-window suffix is a legal model id in argv.
         assert!(safe_arg("opus[1m]"));
         assert!(safe_arg("claude-fable-5-1[1m]"));
         assert!(!safe_arg("opus[1m];rm"));
-        assert!(install_command(AgentKind::Claude).starts_with("curl "));
+        if cfg!(windows) {
+            assert!(install_command(AgentKind::Claude).starts_with("irm "));
+        } else {
+            assert!(install_command(AgentKind::Claude).starts_with("curl "));
+        }
         assert!(install_command(AgentKind::Codex).contains("npm install -g @openai/codex"));
         assert!(install_command(AgentKind::Gemini).contains("npm install -g @google/gemini-cli"));
+    }
+
+    /// Claude Code names a project folder by replacing every
+    /// non-alphanumeric character of the cwd with `-`; on Windows that turns
+    /// the drive colon and each separator into dashes, from either spelling
+    /// of the path (native `\` or the wire's `/`).
+    #[test]
+    fn encode_cwd_matches_claude_on_windows_paths() {
+        assert_eq!(
+            encode_cwd(Path::new(r"C:\Users\me\proj")),
+            "C--Users-me-proj"
+        );
+        assert_eq!(
+            encode_cwd(Path::new("C:/Users/me/proj")),
+            "C--Users-me-proj"
+        );
+        assert_eq!(
+            encode_cwd(Path::new(r"D:\work\my_proj.v2\.claude\worktrees\x")),
+            "D--work-my-proj-v2--claude-worktrees-x"
+        );
+    }
+
+    /// Every native-Windows installer target is searched, user installs
+    /// before npm's shims and WinGet's links, and only for its own agent.
+    #[test]
+    fn windows_well_known_paths_cover_vendor_installers() {
+        let home = PathBuf::from("home");
+        let local = PathBuf::from("local");
+        let roaming = PathBuf::from("roaming");
+        let paths = |bin| well_known_windows_paths(bin, Some(&home), Some(&local), Some(&roaming));
+        let claude = paths("claude");
+        assert_eq!(claude[0], home.join(".local").join("bin").join("claude"));
+        assert!(claude.contains(&roaming.join("npm").join("claude")));
+        assert!(claude.contains(
+            &local
+                .join("Microsoft")
+                .join("WinGet")
+                .join("Links")
+                .join("claude")
+        ));
+        assert!(paths("grok").contains(&home.join(".grok").join("bin").join("grok")));
+        assert!(paths("agy").contains(&local.join("agy").join("bin").join("agy")));
+        assert!(paths("cursor-agent").contains(&local.join("cursor-agent").join("cursor-agent")));
+        assert!(!claude.iter().any(|p| p.starts_with(local.join("agy"))));
+        let codex = paths("codex");
+        let at = |p: &PathBuf| codex.iter().position(|c| c == p).unwrap();
+        assert!(
+            at(&home.join(".local").join("bin").join("codex"))
+                < at(&roaming.join("npm").join("codex"))
+        );
+        // No profile and no AppData: nothing to guess at.
+        assert!(well_known_windows_paths("claude", None, None, None).is_empty());
+    }
+
+    /// The three shapes npm's `cmd-shim` writes, CRLF line ends included,
+    /// and the shapes that must be left to run as written.
+    #[test]
+    fn npm_cmd_shims_are_read_for_their_target() {
+        let dir = Path::new("npm");
+        let script = dir
+            .join("node_modules")
+            .join("@openai")
+            .join("codex")
+            .join("bin")
+            .join("codex.js");
+        let today = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  SET \"_prog=node\"\r\n  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n)\r\n\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\r\n";
+        assert_eq!(
+            parse_cmd_shim(today, dir),
+            Some(ShimTarget::Node(script.clone()))
+        );
+        let older = "@IF EXIST \"%~dp0\\node.exe\" (\n  \"%~dp0\\node.exe\"  \"%~dp0\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\n) ELSE (\n  @SETLOCAL\n  @SET PATHEXT=%PATHEXT:;.JS;=;%\n  node  \"%~dp0\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\n)\n";
+        assert_eq!(parse_cmd_shim(older, dir), Some(ShimTarget::Node(script)));
+        let native = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe\"   %*\r\n";
+        assert_eq!(
+            parse_cmd_shim(native, dir),
+            Some(ShimTarget::Direct(
+                dir.join("node_modules")
+                    .join("@anthropic-ai")
+                    .join("claude-code")
+                    .join("bin")
+                    .join("claude.exe")
+            ))
+        );
+        // Shebang arguments, another interpreter, a non-shim batch file.
+        for other in [
+            "\"%_prog%\" --no-warnings \"%dp0%\\x.js\" %*",
+            "python \"%dp0%\\x.py\" %*",
+            "@echo off\r\ncall \"C:\\tools\\agent.cmd\" %*\r\n",
+            "@echo off\r\necho hi\r\n",
+        ] {
+            assert_eq!(parse_cmd_shim(other, dir), None, "{other}");
+        }
+        // Not a batch file: untouched without a read.
+        let argv = vec!["/usr/bin/claude".to_string(), "--x".to_string()];
+        assert_eq!(unwrap_npm_shim(argv.clone()), argv);
+    }
+
+    /// On disk: a node shim becomes `node <script> args…` with the args
+    /// verbatim (newlines and quotes included), a native shim its `.exe`,
+    /// and a shim whose target is missing stays as it was.
+    #[test]
+    fn npm_shims_unwrap_to_their_program() {
+        let dir = chimaera_core::test_support::temp_path("chimaera-npm-shim");
+        let pkg = dir.join("node_modules").join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(dir.join("node.exe"), "").unwrap();
+        std::fs::write(pkg.join("cli.js"), "").unwrap();
+        std::fs::write(pkg.join("tool.exe"), "").unwrap();
+        let node_shim = dir.join("agent.cmd");
+        std::fs::write(
+            &node_shim,
+            "@ECHO off\r\n\"%_prog%\"  \"%dp0%\\node_modules\\pkg\\cli.js\" %*\r\n",
+        )
+        .unwrap();
+        let native_shim = dir.join("tool.CMD");
+        std::fs::write(
+            &native_shim,
+            "\"%dp0%\\node_modules\\pkg\\tool.exe\"   %*\r\n",
+        )
+        .unwrap();
+        let broken = dir.join("gone.cmd");
+        std::fs::write(&broken, "\"%dp0%\\node_modules\\pkg\\gone.js\" %*\r\n").unwrap();
+
+        let prompt = "line one\n\nline \"two\" 100% & more".to_string();
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+        assert_eq!(
+            unwrap_npm_shim(vec![s(&node_shim), "app-server".into(), prompt.clone()]),
+            vec![
+                s(&dir.join("node.exe")),
+                s(&pkg.join("cli.js")),
+                "app-server".into(),
+                prompt
+            ]
+        );
+        assert_eq!(
+            unwrap_npm_shim(vec![s(&native_shim), "--version".into()]),
+            vec![s(&pkg.join("tool.exe")), "--version".into()]
+        );
+        assert_eq!(unwrap_npm_shim(vec![s(&broken)]), vec![s(&broken)]);
+    }
+
+    /// Windows detection: an `agent.exe` and an npm `agent.cmd` on a custom
+    /// PATH are found through `PATHEXT` (`.exe` before `.cmd`, as `cmd.exe`
+    /// orders them), the well-known directories are searched the same way,
+    /// and nothing extensionless counts as a program.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_detection_resolves_pathext_programs() {
+        let root = chimaera_core::test_support::temp_path("chimaera-win-detect");
+        let exe_dir = root.join("exe");
+        let cmd_dir = root.join("npm");
+        let known = root.join("known");
+        for d in [&exe_dir, &cmd_dir, &known] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(exe_dir.join("codex.exe"), "").unwrap();
+        std::fs::write(cmd_dir.join("codex.cmd"), "@echo off\r\n").unwrap();
+        std::fs::write(cmd_dir.join("codex"), "#!/bin/sh\n").unwrap();
+        std::fs::write(known.join("codex.cmd"), "@echo off\r\n").unwrap();
+        let search = |path: &[&Path], known: Vec<PathBuf>| BinarySearch {
+            shell: "powershell.exe".into(),
+            path: Some(std::env::join_paths(path).unwrap()),
+            well_known: known,
+        };
+        let managed = root.join("managed");
+        let resolve = |search: BinarySearch| {
+            let managed = &managed;
+            async move {
+                resolve_with_search(
+                    AgentKind::Codex,
+                    managed,
+                    None,
+                    &search,
+                    std::future::ready(Ok(None)),
+                )
+                .await
+            }
+        };
+        // `PATHEXT` spells extensions in upper case; Windows paths compare
+        // case-insensitively.
+        let same = |a: &Path, b: &Path| {
+            a.to_string_lossy()
+                .eq_ignore_ascii_case(&b.to_string_lossy())
+        };
+        // PATH order first; the npm dir's extensionless sh shim is skipped.
+        let got = resolve(search(&[&cmd_dir, &exe_dir], vec![]))
+            .await
+            .unwrap();
+        assert!(same(&got, &cmd_dir.join("codex.cmd")), "{got:?}");
+        let got = resolve(search(&[&exe_dir, &cmd_dir], vec![]))
+            .await
+            .unwrap();
+        assert!(same(&got, &exe_dir.join("codex.exe")), "{got:?}");
+        // Same folder, both kinds: `.exe` wins.
+        std::fs::write(cmd_dir.join("codex.exe"), "").unwrap();
+        let got = resolve(search(&[&cmd_dir], vec![])).await.unwrap();
+        assert!(same(&got, &cmd_dir.join("codex.exe")), "{got:?}");
+        // Nothing on PATH: a well-known installer directory.
+        let got = resolve(search(&[], vec![known.join("codex")]))
+            .await
+            .unwrap();
+        assert!(same(&got, &known.join("codex.cmd")), "{got:?}");
+        let miss = resolve(search(&[], vec![])).await.unwrap_err();
+        assert!(
+            miss.reason.contains("not found on the PATH"),
+            "{}",
+            miss.reason
+        );
+        assert!(miss.unchecked.is_none());
+        // The PATH lookup that stands in for the login shell.
+        assert!(!is_executable(&cmd_dir.join("codex")));
+        assert!(is_executable(&cmd_dir.join("codex.cmd")));
+    }
+
+    /// The probe that stands in for the login shell on Windows answers every
+    /// bin at once from the daemon's PATH, and a miss is a completed answer.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_probe_reads_the_daemon_path() {
+        let answers = probe_login_shell_all(
+            "powershell.exe",
+            &["cmd", "no-such-agent-x"],
+            SHELL_PROBE_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        let cmd = answers[0]
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .expect("cmd.exe on PATH");
+        assert!(cmd
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with("cmd.exe"));
+        assert!(matches!(answers[1], Ok(None)));
+        // No wrapping on Windows; an exe passes through untouched.
+        let argv = vec![
+            cmd.to_string_lossy().into_owned(),
+            "/c".into(),
+            "a\nb".into(),
+        ];
+        assert_eq!(wrap_login_shell("powershell.exe", argv.clone()), argv);
+    }
+
+    /// A managed agent whose `--version` gave no answer still says the
+    /// version it was installed as; one of the user's own says nothing.
+    #[tokio::test]
+    async fn a_managed_agent_without_a_version_answer_reports_its_package_version() {
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-package-version-{}",
+            &chimaera_core::generate_token()[..8]
+        ));
+        let mut state = AppState::new(
+            "test-token".into(),
+            "testhost".into(),
+            4242,
+            0,
+            dir.join("data"),
+            dir.join("config"),
+        );
+        state.managed_root = dir.join("agents");
+        state.legacy_managed_root = None;
+        let package = "1.5.25-1796520167-152c4b";
+        // A program whose `--version` fails, as one that ran out of time.
+        let (entry, body) = if cfg!(windows) {
+            ("bin/agy.cmd", "@exit /b 3\r\n")
+        } else {
+            ("bin/agy", "#!/bin/sh\nexit 3\n")
+        };
+        let exe = state.managed_root.join("agy").join(package).join(entry);
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        crate::runtimes::activation::point(
+            &state.managed_root,
+            "agy",
+            &format!("../agy/{package}/{entry}"),
+        )
+        .unwrap();
+        let managed_bin = crate::runtimes::managed_bin_dir(&state.managed_root);
+        let bin = managed_fallback("agy", &managed_bin).expect("the pointer resolves");
+        let kind = AgentKind::Antigravity;
+        assert_eq!(
+            version_of(&state, kind, &bin, true).await.as_deref(),
+            Some("1.5.25")
+        );
+        assert_eq!(version_of(&state, kind, &bin, false).await, None);
+    }
+
+    #[test]
+    fn antigravity_chat_and_its_setup_follow_the_platform() {
+        let kind = AgentKind::Antigravity;
+        assert!(agy_cli_serves_chat(Some("1.5.25")));
+        assert!(!agy_cli_serves_chat(Some("1.5.12")));
+        // Unknown: Windows has no standalone server to fall back to.
+        assert_eq!(agy_cli_serves_chat(None), cfg!(windows));
+        // A known-old agy needs an update on Windows, a companion elsewhere.
+        assert_eq!(is_outdated(kind, Some("1.5.12")), cfg!(windows));
+        assert!(!is_outdated(kind, Some("1.5.25")));
+        assert!(!is_outdated(kind, None));
+        assert_eq!(chat_setup_offered(kind, true, false), !cfg!(windows));
+        assert!(!chat_setup_offered(kind, true, true));
+        assert!(!chat_setup_offered(kind, false, false));
+        assert!(!chat_setup_offered(AgentKind::Claude, true, true));
     }
 }

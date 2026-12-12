@@ -8,7 +8,7 @@ use crate::{lock, AppState};
 /// A document folder with a few real targets, canonicalized (the checker
 /// reports canonical paths).
 fn fixture(label: &str) -> PathBuf {
-    let dir = std::fs::canonicalize(test_dir(label)).unwrap();
+    let dir = canonical(&test_dir(label));
     std::fs::create_dir_all(dir.join("figs")).unwrap();
     std::fs::write(dir.join("figs/UMAP.png"), b"png").unwrap();
     std::fs::write(
@@ -32,6 +32,116 @@ fn check_root(dir: &std::path::Path, doc: &str, root: Option<&std::path::Path>) 
 
 fn codes(issues: &[Issue]) -> Vec<(usize, &'static str)> {
     issues.iter().map(|i| (i.line, i.code)).collect()
+}
+
+/// A document naming another machine's share is checked without a look at
+/// it: on Windows a look signs in to that server, and the UI checks an open
+/// document by itself. (192.0.2.1 is TEST-NET-1: even a regression reaches
+/// no one, and its SMB connect would take ~21 s.)
+#[cfg(windows)]
+#[test]
+fn a_share_the_document_does_not_stand_on_is_never_looked_at() {
+    let dir = fixture("doc-check-unc");
+    let path = dir.join("doc.md");
+    std::fs::write(
+        &path,
+        "# Shares\n\n\
+         ![a](%5C%5C192.0.2.1%5Cs%5Ca.png)\n\n\
+         ![b](/%2F192.0.2.1/s/b.png)\n\n\
+         [c](%5C%5C192.0.2.1@80%5Cs%5Cc.md)\n\n\
+         ![[\\\\192.0.2.1\\s\\d.png]]\n\n\
+         ![here](figs/UMAP.png)\n",
+    )
+    .unwrap();
+    let started = std::time::Instant::now();
+    let report = check_path(&path, Some(&dir)).unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "a share was dialed: {:?}",
+        started.elapsed()
+    );
+    // The figure, and `/%2F…` read root-relative (a local path); the two
+    // shares are said to be unchecked, and why.
+    assert_eq!(report.checked_targets, 2, "{:?}", report.issues);
+    let note = find(&report.issues, "unchecked");
+    assert!(
+        note.message
+            .starts_with("2 link or embed targets on another computer's network shares"),
+        "{}",
+        note.message
+    );
+    assert_eq!(note.line, 3);
+}
+
+/// An agent's absolute path on another machine's share is refused before
+/// any look, for `check_document` and for `browser_navigate`'s file pages
+/// (`path`, or a `file:` URL), which share `resolve_for_agent`. A share the
+/// session's workspace stands on still resolves.
+#[cfg(windows)]
+#[test]
+fn an_agents_path_on_another_machines_share_is_never_looked_at() {
+    use crate::doc_check::resolve_for_agent;
+    let dir = fixture("doc-check-agent-unc");
+    let started = std::time::Instant::now();
+    for raw in [
+        r"\\192.0.2.1\s\x.md",
+        "//192.0.2.1/s/x.md",
+        r"\\192.0.2.1@80\s\x.md",
+        r"\\?\UNC\192.0.2.1\s\x.md",
+        r"\\.\pipe\x",
+    ] {
+        let err = resolve_for_agent(raw, Some(&dir), Some(&dir)).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("another computer's share"),
+            "{raw}: {err:#}"
+        );
+    }
+    // The browser tool's file URL spellings reach the same refusal.
+    for url in [
+        "file:////192.0.2.1/s/r.html",
+        "file://localhost//192.0.2.1/s/r.html",
+    ] {
+        if let Some(raw) = crate::agent_browser::file_page::requested(None, url) {
+            assert!(resolve_for_agent(&raw, Some(&dir), None).is_err(), "{url}");
+        }
+    }
+    let page = crate::agent_browser::file_page::requested(Some(r"\\192.0.2.1\s\r.html"), "");
+    assert!(resolve_for_agent(&page.unwrap(), Some(&dir), None).is_err());
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "a share was dialed: {:?}",
+        started.elapsed()
+    );
+    // Lexical only: a share the workspace is on, and a local path, pass.
+    let ws = std::path::PathBuf::from(r"\\192.0.2.1\proj");
+    assert_eq!(
+        resolve_for_agent(r"\\192.0.2.1\proj\x.md", None, Some(&ws)).unwrap(),
+        std::path::PathBuf::from(r"\\192.0.2.1\proj\x.md")
+    );
+    let local = dir.join("methods.md");
+    assert_eq!(
+        resolve_for_agent(&local.to_string_lossy(), None, None).unwrap(),
+        local
+    );
+    assert_eq!(
+        resolve_for_agent("methods.md", Some(&dir), None).unwrap(),
+        dir.join("methods.md")
+    );
+}
+
+/// The MCP tool says why in words a model can act on.
+#[cfg(windows)]
+#[tokio::test]
+async fn check_document_refuses_a_share_with_a_reason() {
+    let dir = fixture("doc-check-agent-unc-report");
+    let err = crate::doc_check::agent_report(
+        r"\\192.0.2.1\s\x.md".to_string(),
+        Some(dir.clone()),
+        Some(dir),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("another computer's share"), "{err}");
 }
 
 fn find<'a>(issues: &'a [Issue], code: &str) -> &'a Issue {
@@ -418,6 +528,8 @@ fn check_within(path: PathBuf, root: Option<PathBuf>, secs: u64) -> Vec<Issue> {
         .unwrap()
 }
 
+// FIFOs, `mkfifo` and `/dev/zero` exist only on Unix.
+#[cfg(unix)]
 fn mkfifo(path: &std::path::Path) {
     let status = std::process::Command::new("mkfifo")
         .arg(path)
@@ -428,6 +540,7 @@ fn mkfifo(path: &std::path::Path) {
 
 /// A `#L` fragment makes the checker read its target: a device that never
 /// ends (`/dev/zero`) or a FIFO with no writer must never be opened.
+#[cfg(unix)]
 #[test]
 fn special_file_targets_are_never_read() {
     let dir = fixture("dc-special");
@@ -450,6 +563,7 @@ fn special_file_targets_are_never_read() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn a_fifo_or_device_document_is_refused_without_opening_it() {
     let dir = fixture("dc-fifo-doc");
@@ -489,11 +603,14 @@ fn oversize_targets_are_not_read() {
         Some(&b"abcd"[..])
     );
     assert_eq!(crate::doc_check::read_regular(&small, 3).unwrap(), None);
-    let pipe = dir.join("pipe");
-    mkfifo(&pipe);
-    for special in [pipe.as_path(), std::path::Path::new("/dev/zero")] {
-        let err = crate::doc_check::read_regular(special, 16).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{special:?}");
+    #[cfg(unix)]
+    {
+        let pipe = dir.join("pipe");
+        mkfifo(&pipe);
+        for special in [pipe.as_path(), std::path::Path::new("/dev/zero")] {
+            let err = crate::doc_check::read_regular(special, 16).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{special:?}");
+        }
     }
 }
 
@@ -705,7 +822,7 @@ async fn agent_docs_installs_are_idempotent() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["created"], true);
     let skill = home.join(".claude/skills/chimaera-docs/SKILL.md");
-    assert_eq!(body["path"], skill.to_string_lossy().as_ref());
+    assert_eq!(body["path"], wire(&skill));
     assert_eq!(
         std::fs::read_to_string(&skill).unwrap(),
         crate::agent_docs::skill_text()

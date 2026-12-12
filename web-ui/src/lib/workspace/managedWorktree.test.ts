@@ -64,6 +64,12 @@ describe("worktreeInUse", () => {
     expect(worktreeInUse([sess("b", { cwd: `${wt}-2` })], wt, "a")).toBe(false);
     expect(worktreeInUse([sess("b", { managed_worktree: wt, alive: false })], wt, "a")).toBe(false);
   });
+  it("matches a Windows folder regardless of case, a POSIX one exactly", () => {
+    const win = "C:/Users/me/.chimaera/worktrees/repo-1a2b/claude-abc123";
+    expect(worktreeInUse([sess("b", { cwd_current: "C:/users/ME/.chimaera/worktrees/repo-1a2b/claude-abc123/src" })], win, "a")).toBe(true);
+    expect(worktreeInUse([sess("b", { managed_worktree: win.toLowerCase().replace(/^c/, "C") })], win, "a")).toBe(true);
+    expect(worktreeInUse([sess("b", { cwd: wt.toUpperCase() })], wt, "a")).toBe(false);
+  });
 });
 
 describe("parseRecents worktree", () => {

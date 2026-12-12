@@ -14,6 +14,7 @@
 
 import { api, ApiError } from "../net/api";
 import { EXT_GLYPH, GLYPHS, NAME_GLYPH, type Glyph } from "../shared/icons";
+import * as paths from "../shared/paths";
 
 export interface FsEntry {
   name: string;
@@ -766,40 +767,59 @@ export async function fsRename(from: string, to: string): Promise<string> {
 }
 
 /**
+ * Links a copy or move could not recreate as links (a Windows host refuses a
+ * symbolic link without Developer Mode or an administrator): those whose
+ * target's contents stand in their place, and those left out. Counts are
+ * exact; the path lists (relative to the copied item) stop at 20.
+ */
+export interface FsLinkReport {
+  copied_targets: number;
+  skipped: number;
+  copied_target_paths: string[];
+  skipped_paths: string[];
+}
+
+/** A copy's or move's answer: the canonical new path, and `links` only when
+ *  a link could not be recreated. */
+export interface FsTransferResult {
+  path: string;
+  links?: FsLinkReport;
+}
+
+/**
  * Copy a file/dir/symlink (POST /fs/copy). `to` is the full destination path.
  * `unique` picks a free "name copy" sibling instead of a 409 on collision.
- * Resolves to the canonical new path. Prefer fsCopyOp (workspace/fsEvents) so
- * open surfaces refresh.
+ * Resolves to the canonical new path, with what happened to links it could
+ * not recreate. Prefer fsCopyOp (workspace/fsEvents) so open surfaces refresh.
  */
 export async function fsCopy(
   from: string,
   to: string,
   onConflict: "fail" | "unique" = "fail",
-): Promise<string> {
-  const body = await json<{ path: string }>(
+): Promise<FsTransferResult> {
+  return json<FsTransferResult>(
     await api("/fs/copy", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ from, to, on_conflict: onConflict }),
     }),
   );
-  return body.path;
 }
 
 /**
  * Move a file/dir/symlink (POST /fs/move). `to` is the full destination path;
- * an existing target is a 409. Resolves to the canonical new path. Prefer
+ * an existing target is a 409. Resolves to the canonical new path (and, for
+ * a move across drives, the links it had to copy as their targets). Prefer
  * fsMoveOp (workspace/fsEvents) so open surfaces refresh + tabs follow.
  */
-export async function fsMove(from: string, to: string): Promise<string> {
-  const body = await json<{ path: string }>(
+export async function fsMove(from: string, to: string): Promise<FsTransferResult> {
+  return json<FsTransferResult>(
     await api("/fs/move", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ from, to }),
     }),
   );
-  return body.path;
 }
 
 /**
@@ -872,16 +892,13 @@ export async function fsProbe(path: string): Promise<"ok" | "dead" | "unknown"> 
 
 // --- pure path/display helpers ----------------------------------------------
 
-export function basename(path: string): string {
-  const trimmed = path.endsWith("/") ? path.slice(0, -1) : path;
-  const i = trimmed.lastIndexOf("/");
-  return i >= 0 ? trimmed.slice(i + 1) : trimmed;
-}
-
-/** A directory as a drop-destination label: `src/`, and `/` for the root
- *  (never `//`). One helper so every "upload into …" chip agrees. */
+/** A directory as a drop-destination label: `src/`, and the root itself
+ *  (`/`, `C:/`) for a root (never `//`). One helper so every "upload into …"
+ *  chip agrees. Path syntax (`basename`, `dirname`, `joinPath`,
+ *  `parentName`) lives in `shared/paths.ts`. */
 export function dirLabel(path: string): string {
-  const name = basename(path);
+  if (paths.isRoot(path)) return paths.rootOf(path);
+  const name = paths.basename(path);
   return name === "" ? "/" : `${name}/`;
 }
 
@@ -894,25 +911,6 @@ export function midTruncate(s: string, max: number): string {
   const tail = Math.floor((max - 1) / 2);
   const head = max - 1 - tail;
   return `${s.slice(0, head)}…${s.slice(s.length - tail)}`;
-}
-
-/** Name of the containing directory ("/" for root-level paths). */
-export function parentName(path: string): string {
-  const i = path.lastIndexOf("/");
-  if (i <= 0) return "/";
-  return basename(path.slice(0, i));
-}
-
-/** Absolute path of the containing directory ("/" at the top). */
-export function dirname(path: string): string {
-  const trimmed = path.endsWith("/") ? path.slice(0, -1) : path;
-  const i = trimmed.lastIndexOf("/");
-  return i > 0 ? trimmed.slice(0, i) : "/";
-}
-
-/** Join a directory and a leaf into an absolute path. */
-export function joinPath(dir: string, leaf: string): string {
-  return dir.endsWith("/") ? `${dir}${leaf}` : `${dir}/${leaf}`;
 }
 
 /**
@@ -933,20 +931,35 @@ export function safeDecodeUri(s: string): string {
 }
 
 export function resolveDocPath(docPath: string, rel: string): string {
-  const i = docPath.lastIndexOf("/");
-  const base = i <= 0 ? "" : docPath.slice(0, i);
-  const parts = (rel.startsWith("/") ? rel : `${base}/${rel}`).split("/");
+  // The result keeps the document's root: `C:/a/b.md` + `../x.png` →
+  // `C:/x.png`, and a root-absolute `/x.png` lands on the same drive. Only a
+  // Windows document honors a drive-absolute `rel`; on a Unix host `C:/x` is
+  // an ordinary relative name.
+  const docRoot = paths.rootOf(docPath);
+  let root = docRoot === "" ? "/" : docRoot;
+  let rest: string;
+  const relRoot = paths.rootOf(rel);
+  if (paths.isWindowsHost(docPath) && paths.isWindowsHost(rel)) {
+    root = relRoot;
+    rest = rel.slice(relRoot.length);
+  } else if (rel.startsWith("/")) {
+    rest = rel;
+  } else {
+    const i = docPath.lastIndexOf("/");
+    const base = i <= 0 ? "" : docPath.slice(0, i);
+    rest = `${base.slice(Math.min(docRoot.length, base.length))}/${rel}`;
+  }
   const out: string[] = [];
-  for (const seg of parts) {
+  for (const seg of rest.split("/")) {
     if (seg === "" || seg === ".") continue;
     if (seg === "..") out.pop();
     else out.push(seg);
   }
-  return `/${out.join("/")}`;
+  return `${root}${out.join("/")}`;
 }
 
 export function extension(path: string): string {
-  const name = basename(path).toLowerCase();
+  const name = paths.basename(path).toLowerCase();
   const i = name.lastIndexOf(".");
   return i > 0 ? name.slice(i + 1) : "";
 }
@@ -967,7 +980,7 @@ export function isGzipped(path: string): boolean {
 export function innerExtension(path: string): string {
   const ext = extension(path);
   if (!GZIP_EXTS.has(ext)) return ext;
-  const stem = basename(path).toLowerCase().slice(0, -(ext.length + 1));
+  const stem = paths.basename(path).toLowerCase().slice(0, -(ext.length + 1));
   const i = stem.lastIndexOf(".");
   return i > 0 ? stem.slice(i + 1) : ext;
 }
@@ -1072,7 +1085,7 @@ export function viewKindFor(path: string): FileViewKind {
   if (MERMAID_EXTS.has(ext)) return "mermaid";
   if (DOCX_EXTS.has(ext)) return "docx";
   if (PPTX_EXTS.has(ext)) return "pptx";
-  if (BOARD_EXTS.has(ext) || basename(path).toLowerCase().endsWith(".excalidraw.json")) return "board";
+  if (BOARD_EXTS.has(ext) || paths.basename(path).toLowerCase().endsWith(".excalidraw.json")) return "board";
   if (PARQUET_EXTS.has(ext)) return "parquet";
   if (BINARY_EXTS.has(ext)) return "binary";
   return "text";
@@ -1089,7 +1102,7 @@ export const EDIT_MAX_BYTES = 1024 * 1024;
  * fall back to a quiet generic-file glyph.
  */
 export function iconFor(path: string): Glyph | null {
-  const name = basename(path).toLowerCase();
+  const name = paths.basename(path).toLowerCase();
   const byName = NAME_GLYPH[name];
   if (byName !== undefined) return GLYPHS[byName] ?? null;
   const ext = innerExtension(path);
@@ -1131,10 +1144,10 @@ export function formatMtime(mtime: number): string {
  * Tab titles for the open file tabs: basename, disambiguated by the parent
  * directory when two open files share a basename ("api.ts · lib").
  */
-export function fileTabTitles(paths: readonly string[]): Map<string, string> {
+export function fileTabTitles(open: readonly string[]): Map<string, string> {
   const byBase = new Map<string, string[]>();
-  for (const p of paths) {
-    const base = basename(p);
+  for (const p of open) {
+    const base = paths.basename(p);
     const list = byBase.get(base);
     if (list === undefined) byBase.set(base, [p]);
     else list.push(p);
@@ -1144,7 +1157,7 @@ export function fileTabTitles(paths: readonly string[]): Map<string, string> {
     if (ps.length === 1) {
       titles.set(ps[0], base);
     } else {
-      for (const p of ps) titles.set(p, `${base} · ${parentName(p)}`);
+      for (const p of ps) titles.set(p, `${base} · ${paths.parentName(p)}`);
     }
   }
   return titles;

@@ -1,4 +1,8 @@
 //! No model request: exercises the real Claude Mod engine and driver transport.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "integration tests spawn under the test runner's console"
+)]
 use chimaera_agent::{
     claude::{chat_args, ClaudeAdapter},
     driver::SpawnSpec,

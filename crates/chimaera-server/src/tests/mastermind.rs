@@ -500,6 +500,7 @@ async fn mcp_tier_gates_on_the_binding() {
     state.sessions.kill(&worker).ok();
 }
 
+#[cfg(unix)] // its shell is an integrated bash
 /// read_agent: every agent reads another AGENT in its workspace; a shell's
 /// screen stays behind the leash for workers (read_terminal, linked only)
 /// and open to the Mastermind; other workspaces are walled off.
@@ -1140,6 +1141,7 @@ async fn a_retired_mastermind_waits_unspawned_and_follows_the_setting() {
         cols: 120,
         rows: 40,
         theme: "dark".to_string(),
+        shell: None,
         created_at: 0,
         agent: Some(ledger::LedgerAgent {
             kind: agents::AgentKind::Claude,
@@ -1150,6 +1152,7 @@ async fn a_retired_mastermind_waits_unspawned_and_follows_the_setting() {
             model: None,
             carryover: None,
             lineage: Default::default(),
+            asleep: false,
         }),
     };
     let boot = ledger::BootLedger {
@@ -1223,6 +1226,120 @@ async fn a_retired_mastermind_waits_unspawned_and_follows_the_setting() {
     state.chat.kill("s-worker-chat");
 }
 
+/// A stand-in for every agent CLI the host could have installed, in one
+/// folder put first on this test process's PATH until it drops. Each only
+/// records that it ran: a test that starts one would have started the
+/// developer's real CLI, signed in to their account.
+struct HostAgentDecoys {
+    marker: PathBuf,
+    path_was: Option<std::ffi::OsString>,
+}
+
+impl HostAgentDecoys {
+    fn plant() -> Self {
+        let dir = test_dir("host-agents");
+        let marker = dir.join("ran");
+        for kind in agents::AgentKind::ALL {
+            let name = kind.path_bin();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let bin = dir.join(name);
+                std::fs::write(
+                    &bin,
+                    format!("#!/bin/sh\necho {name} >> '{}'\n", marker.display()),
+                )
+                .unwrap();
+                std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            // A batch file: an `.exe` beside a `.shim` would read as another
+            // daemon's shim folder, which the PATH search skips.
+            #[cfg(windows)]
+            std::fs::write(
+                dir.join(format!("{name}.cmd")),
+                format!("@echo {name}>> \"{}\"\r\n", marker.display()),
+            )
+            .unwrap();
+        }
+        let path_was = std::env::var_os("PATH");
+        let dirs = std::iter::once(dir).chain(path_was.iter().flat_map(std::env::split_paths));
+        std::env::set_var("PATH", std::env::join_paths(dirs).unwrap());
+        Self { marker, path_was }
+    }
+
+    /// The decoys that ran, one name per line; empty when none did.
+    fn ran(&self) -> String {
+        std::fs::read_to_string(&self.marker).unwrap_or_default()
+    }
+}
+
+impl Drop for HostAgentDecoys {
+    fn drop(&mut self) {
+        match self.path_was.take() {
+            Some(path) => std::env::set_var("PATH", path),
+            None => std::env::remove_var("PATH"),
+        }
+    }
+}
+
+/// No test reaches an agent CLI the host has installed. With a decoy of
+/// every agent first on PATH: resolving any agent without a preset finds
+/// nothing (a spawn's look, a refresh, a verify, a restore's warm-up), a
+/// chat or terminal agent with no preset is refused, and a restore that
+/// waits on its warm-up, then a Mastermind switched on, run the preset fake.
+#[tokio::test]
+async fn no_test_reaches_an_agent_the_host_has_installed() {
+    let decoys = HostAgentDecoys::plant();
+
+    let bare = test_state();
+    for kind in agents::AgentKind::ALL {
+        assert!(launcher::detect(&bare, kind, false).await.path.is_err());
+        assert!(launcher::detect(&bare, kind, true).await.path.is_err());
+        assert!(launcher::verify(&bare, kind).await.path.is_err());
+    }
+    launcher::warm_for_restore(&bare, agents::AgentKind::ALL.to_vec()).await;
+    for kind in agents::AgentKind::ALL {
+        assert!(launcher::detect(&bare, kind, false).await.path.is_err());
+    }
+    let ws = make_workspace(&bare, "host-agents-ws").await;
+    for ui in ["chat", "term"] {
+        let (status, body) = request(
+            &bare,
+            Method::POST,
+            "/api/v1/sessions",
+            Some(serde_json::json!({"workspace_id": ws, "kind": "agent", "ui": ui})),
+        )
+        .await;
+        assert!(!status.is_success(), "{ui}: {status} {body}");
+    }
+
+    // The restore that started the developer's own claude: a chat that
+    // respawns at boot awaits the warm-up, which looks again past the preset.
+    let sid = "s-mm-host-agents";
+    let (state, ws, mut boot) = bound_mastermind_boot("mm-host-agents", sid).await;
+    let mut worker = boot.sessions[0].clone();
+    worker.id = "s-host-agents-worker".to_string();
+    boot.sessions.push(worker);
+    state.restored.send_replace(false);
+    ledger::consume_boot(&state, boot).await;
+    assert!(state
+        .chat
+        .get("s-host-agents-worker")
+        .is_some_and(|c| c.alive));
+    set_mastermind_enabled(&state, true).await;
+    wait_until("the Mastermind respawns", || settled_live(&state, sid)).await;
+    assert_eq!(
+        workspace_entry(&state, &ws).await["mastermind"]["session_id"],
+        sid
+    );
+    // A decoy writes its line first thing when it starts.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    for id in [sid, "s-host-agents-worker"] {
+        state.chat.kill(id);
+    }
+    assert_eq!(decoys.ran(), "", "a test started a host agent CLI");
+}
+
 /// A daemon over a fresh data dir whose workspace binds `sid` as its
 /// Mastermind, and that Mastermind's ledger entry (a chat).
 async fn bound_mastermind_boot(
@@ -1259,6 +1376,7 @@ async fn bound_mastermind_boot(
             cols: 120,
             rows: 40,
             theme: "dark".to_string(),
+            shell: None,
             created_at: 0,
             agent: Some(ledger::LedgerAgent {
                 kind: agents::AgentKind::Claude,
@@ -1269,6 +1387,7 @@ async fn bound_mastermind_boot(
                 model: None,
                 carryover: None,
                 lineage: Default::default(),
+                asleep: false,
             }),
         }],
         links: std::collections::HashMap::new(),
@@ -1358,7 +1477,17 @@ async fn quick_mastermind_switches_converge_and_keep_the_entry() {
     }
     set_mastermind_enabled(&state, false).await;
     set_mastermind_enabled(&state, true).await;
-    wait_until("live again after off→on", || settled_live(&state, sid)).await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !settled_live(&state, sid) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "live again after off→on: chat {:?} agents {} dormant {:?}",
+            state.chat.get(sid).map(|c| c.alive),
+            lock(&state.agents).contains_key(sid),
+            ledger::dormant_ids(&state)
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
     // Still bound, and whole after a moment more.
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert!(settled_live(&state, sid));

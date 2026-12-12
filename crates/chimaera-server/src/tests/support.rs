@@ -14,8 +14,12 @@ pub(super) use tower::ServiceExt;
 pub(super) fn test_dir(label: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
+    // The pid alone repeats: Windows reuses pids at once, and a test run
+    // one per process would find an earlier process's leftovers.
+    static RUN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let run = RUN.get_or_init(|| chimaera_core::generate_token()[..6].to_string());
     let dir = chimaera_core::test_support::temp_path(format!(
-        "chimaera-server-test-{}-{label}-{}",
+        "chimaera-server-test-{}-{run}-{label}-{}",
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
@@ -23,15 +27,44 @@ pub(super) fn test_dir(label: &str) -> PathBuf {
     dir
 }
 
-/// A stand-in agent binary that stays up (`exec sleep 600`) whatever its
-/// arguments, so its session is not retired under a test that reads what
-/// the spawn wrote (a session that ends has its runtime files removed).
+/// `path` canonicalized the way the daemon does it: no `\\?\` prefix on
+/// Windows; exactly `std::fs::canonicalize` on Unix.
+pub(super) fn canonical(path: &std::path::Path) -> PathBuf {
+    chimaera_core::paths::canonicalize(path).unwrap()
+}
+
+/// `path` in the form the daemon sends it to the UI: forward slashes and an
+/// upper-case drive on Windows (`C:/…`); the lossy string itself on Unix.
+pub(super) fn wire(path: &std::path::Path) -> String {
+    chimaera_core::paths::wire_path(path)
+}
+
+/// The user's home folder as the daemon finds it (`$HOME` on Unix).
+pub(super) fn home() -> PathBuf {
+    chimaera_core::paths::home_dir().expect("home directory")
+}
+
+/// A stand-in agent binary that stays up whatever its arguments, so its
+/// session is not retired under a test that reads what the spawn wrote (a
+/// session that ends has its runtime files removed). Unix: `exec sleep 600`.
+/// Windows: `cmd.exe`, which runs a command only after `/c` or `/k`, ignores
+/// the rest of its command line, and waits on its console (the session's
+/// PTY) until the session is killed.
 pub(super) fn sleeping_agent(label: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-    let path = test_dir(label).join("agent");
-    std::fs::write(&path, "#!/bin/sh\nexec sleep 600\n").unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    path
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = test_dir(label).join("agent");
+        std::fs::write(&path, "#!/bin/sh\nexec sleep 600\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+    #[cfg(windows)]
+    {
+        let _ = label;
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        PathBuf::from(root).join(r"System32\cmd.exe")
+    }
 }
 
 /// Test state with its workspace registry persisted under a temp dir
@@ -134,7 +167,12 @@ pub(super) async fn request(
     (status, json)
 }
 
-/// Next frame from a tungstenite client stream, with a 10s timeout.
+/// How long a test waits on a fresh shell to answer: Windows PowerShell
+/// takes seconds to start, far longer on an emulated or loaded runner.
+pub(super) const SHELL_WAIT: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(windows) { 60 } else { 10 });
+
+/// Next frame from a tungstenite client stream, within [`SHELL_WAIT`].
 pub(super) async fn next_ws_frame<S>(socket: &mut S) -> tokio_tungstenite::tungstenite::Message
 where
     S: futures::Stream<
@@ -145,7 +183,7 @@ where
         > + Unpin,
 {
     use futures::StreamExt;
-    tokio::time::timeout(std::time::Duration::from_secs(10), socket.next())
+    tokio::time::timeout(SHELL_WAIT, socket.next())
         .await
         .expect("ws frame timeout")
         .expect("ws stream ended")
@@ -164,7 +202,39 @@ pub(super) fn inject_agent(state: &Arc<AppState>, key: &str) -> String {
 /// whenever the shell gets there, so a test reading the name must not have
 /// a shell underneath.
 pub(super) fn inject_silent_agent(state: &Arc<AppState>, key: &str) -> String {
-    inject_agent_running(state, key, Some(vec!["sleep".into(), "600".into()]))
+    #[cfg(unix)]
+    let command = vec!["sleep".into(), "600".into()];
+    // A Windows console is always titled, with its program's path until the
+    // program sets one. Titled `claude`, an agent's own name, it reads as
+    // untitled, the way `sleep` leaves a Unix terminal.
+    #[cfg(windows)]
+    let command = vec![
+        "powershell.exe".into(),
+        "-NoLogo".into(),
+        "-NoProfile".into(),
+        "-NonInteractive".into(),
+        "-Command".into(),
+        "$Host.UI.RawUI.WindowTitle = 'claude'; Start-Sleep -Seconds 600".into(),
+    ];
+    inject_agent_running(state, key, Some(command))
+}
+
+/// Wait until a silent agent's terminal reads as untitled: at once on Unix;
+/// on Windows once its PowerShell (seconds to start) titled itself.
+pub(super) async fn silent_agent_settled(state: &Arc<AppState>, id: &str) {
+    #[cfg(windows)]
+    {
+        let deadline = tokio::time::Instant::now() + SHELL_WAIT;
+        while state.sessions.get(id).and_then(|i| i.title).as_deref() != Some("claude") {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the silent agent never titled itself"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+    #[cfg(unix)]
+    let _ = (state, id);
 }
 
 fn inject_agent_running(state: &Arc<AppState>, key: &str, command: Option<Vec<String>>) -> String {
@@ -187,6 +257,20 @@ fn inject_agent_running(state: &Arc<AppState>, key: &str, command: Option<Vec<St
         agents::AgentRecord::new(key.to_string(), agents::AgentKind::Claude),
     );
     info.id
+}
+
+/// A real program that exits at once whatever its arguments: a stand-in
+/// agent binary that still runs the whole spawn path.
+pub(super) fn quick_exit_bin() -> PathBuf {
+    #[cfg(unix)]
+    {
+        PathBuf::from("/bin/echo")
+    }
+    #[cfg(windows)]
+    {
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        PathBuf::from(root).join(r"System32\whoami.exe")
+    }
 }
 
 /// Preset the launcher's detection cache for one agent, so tests never
@@ -325,12 +409,34 @@ pub(super) async fn post_hook(
 
 /// Spawn a real bash (no rc files, so no OSC titles interfere) at `root`,
 /// map it to `workspace_id`, and start the naming watcher — the shell
-/// equivalent of `inject_agent`.
+/// equivalent of `inject_agent`. On Windows: the default PowerShell with
+/// its integration, whose OSC 7 is the only way the daemon learns a
+/// Windows shell's cwd.
 pub(super) fn inject_shell(
     state: &Arc<AppState>,
     root: &std::path::Path,
     workspace_id: &str,
 ) -> String {
+    #[cfg(unix)]
+    let (command, env) = (
+        vec![
+            "/bin/bash".to_string(),
+            "--noprofile".to_string(),
+            "--norc".to_string(),
+        ],
+        Vec::new(),
+    );
+    // The launch's environment too: PowerShell finds its integration
+    // script through a variable, never in its argv.
+    #[cfg(windows)]
+    let (command, env) = {
+        let launch = chimaera_core::shellint::shell_launch_for(
+            &chimaera_core::login_shell(),
+            &test_dir("shell-base"),
+        )
+        .expect("launch");
+        (launch.argv, launch.env)
+    };
     let info = state
         .sessions
         .spawn(chimaera_pty::SpawnOpts {
@@ -338,13 +444,9 @@ pub(super) fn inject_shell(
             name: None,
             cols: 80,
             rows: 24,
-            command: Some(vec![
-                "/bin/bash".to_string(),
-                "--noprofile".to_string(),
-                "--norc".to_string(),
-            ]),
+            command: Some(command),
             id: None,
-            env: Vec::new(),
+            env,
             env_remove: Vec::new(),
             scrollback: None,
         })
@@ -353,6 +455,42 @@ pub(super) fn inject_shell(
     naming::spawn_shell_watch(state.clone(), info.id.clone());
     info.id
 }
+
+/// Wait until an `inject_shell` shell drew its first prompt. Windows only:
+/// until then ConPTY holds the session's output for a cursor reply that an
+/// attached client owes (the headless terminal answers only while none is
+/// attached), and only the PowerShell there reports its prompt.
+pub(super) async fn shell_ready(state: &Arc<AppState>, id: &str) {
+    #[cfg(windows)]
+    {
+        let marks = state.sessions.marks(id).expect("marks");
+        let deadline = tokio::time::Instant::now() + SHELL_WAIT;
+        while marks.phase() != chimaera_pty::ShellPhase::Ready {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "shell never reached ready"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+    #[cfg(unix)]
+    let _ = (state, id);
+}
+
+/// What an idle `inject_shell` shell is named: its program.
+pub(super) fn shell_name() -> String {
+    #[cfg(unix)]
+    {
+        "bash".to_string()
+    }
+    #[cfg(windows)]
+    {
+        crate::naming::default_shell_name()
+    }
+}
+
+/// The key that submits a typed line: a ConPTY reads Enter as CR.
+pub(super) const ENTER: &str = if cfg!(windows) { "\r" } else { "\n" };
 
 /// Poll GET /api/v1/sessions until the session's display_name matches.
 pub(super) async fn wait_display_name(state: &Arc<AppState>, id: &str, expected: &str) {
@@ -373,7 +511,7 @@ pub(super) async fn wait_display_name(state: &Arc<AppState>, id: &str, expected:
 
 /// Poll GET /api/v1/sessions until the session's cwd_current matches.
 pub(super) async fn wait_cwd_current(state: &Arc<AppState>, id: &str, expected: &std::path::Path) {
-    let expected = serde_json::json!(expected);
+    let expected = serde_json::json!(wire(expected));
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         let entry = session_entry(state, id).await;
@@ -389,6 +527,7 @@ pub(super) async fn wait_cwd_current(state: &Arc<AppState>, id: &str, expected: 
     }
 }
 
+#[cfg(unix)]
 /// Spawn an integrated bash with a hermetic HOME and wait for `ready`.
 pub(super) async fn spawn_integrated_bash(state: &Arc<AppState>, label: &str) -> String {
     let base = test_dir(&format!("{label}-base"));
@@ -428,17 +567,199 @@ pub(super) async fn spawn_integrated_bash(state: &Arc<AppState>, label: &str) ->
 /// Protocol depth lives in chimaera-agent's scripted `fake-claude`; this is
 /// just enough for "the driver spawned and registered".
 pub(super) fn write_fake_claude(label: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-    let path = test_dir(label).join("claude");
-    std::fs::write(
-        &path,
-        "#!/bin/sh\n\
-         printf '%s\\n' '{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"init\",\"response\":{\"commands\":[]}}}'\n\
-         cat >/dev/null\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    path
+    FakeAgent::default().write(label)
+}
+
+/// The variable that carries a fake agent's script (a path to its JSON) to
+/// [`fake_agent`]; unset, the fixture does nothing.
+const FAKE_AGENT_SCRIPT: &str = "CHIMAERA_TEST_FAKE_AGENT";
+/// [`fake_agent`]'s full name, run with `--exact` so nothing else runs.
+const FAKE_AGENT_FIXTURE: &str = "tests::support::fake_agent";
+/// The test binary's arguments ahead of the agent's own (which follow a
+/// `--`). `--quiet` because libtest's default format prints `test <name> ...`
+/// without a newline before a test runs on one thread, which would prefix
+/// the handshake line; its own lines are otherwise whole, and the drivers
+/// skip a line that isn't JSON.
+const FIXTURE_ARGS: [&str; 5] = [
+    "--ignored",
+    "--exact",
+    FAKE_AGENT_FIXTURE,
+    "--nocapture",
+    "--quiet",
+];
+
+/// A stand-in agent CLI on every OS: this test binary run again as the
+/// [`fake_agent`] fixture, behind a launcher named `claude` that adds the
+/// fixture's arguments ahead of the agent's own. Unix: an `sh` script that
+/// `exec`s the binary. Windows: the daemon's agent shim
+/// (`shim/agent_shim.rs`, a real `.exe`, so the agent's arguments never
+/// pass through cmd.exe) with a `.shim` that names the binary as the managed
+/// install. The script is a file beside it, read at each start, so
+/// [`FakeAgent::rewrite`] changes what an existing fake does next time.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(super) struct FakeAgent {
+    /// Write the folder it started in, canonical, here first.
+    #[serde(default)]
+    pub(super) cwd_to: Option<PathBuf>,
+    /// Signed out: print this on stderr and exit 1 at once.
+    #[serde(default)]
+    pub(super) fail_with: Option<String>,
+    /// Given this argument: print the second on stderr and exit 1.
+    #[serde(default)]
+    pub(super) refuse_arg: Option<(String, String)>,
+    /// Write its environment here, a `NAME=value` line each, whole at once
+    /// (through a rename), before anything else it does.
+    #[serde(default)]
+    pub(super) env_to: Option<PathBuf>,
+    /// Answer no handshake: only read stdin until it ends.
+    #[serde(default)]
+    pub(super) quiet: bool,
+}
+
+impl FakeAgent {
+    /// A new fake `claude` in a fresh folder; returns the path to spawn.
+    pub(super) fn write(&self, label: &str) -> PathBuf {
+        let dir = test_dir(label);
+        let script = dir.join("fake-agent.json");
+        self.write_script(&script);
+        let exe = std::env::current_exe().expect("test binary");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let quote =
+                |s: &std::path::Path| format!("'{}'", s.to_string_lossy().replace('\'', r"'\''"));
+            let path = dir.join("claude");
+            std::fs::write(
+                &path,
+                format!(
+                    "#!/bin/sh\n{FAKE_AGENT_SCRIPT}={}\nexport {FAKE_AGENT_SCRIPT}\n\
+                     exec {} {} -- \"$@\"\n",
+                    quote(&script),
+                    quote(&exe),
+                    FIXTURE_ARGS.join(" "),
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        }
+        #[cfg(windows)]
+        {
+            const SHIM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/agent-shim.exe"));
+            let path = dir.join("claude.exe");
+            std::fs::write(&path, SHIM).unwrap();
+            // A name no PATH holds, so the shim runs the managed install.
+            let mut config = String::from("name=chimaera-test-fake-agent\n");
+            config.push_str(&format!("managed={}\n", exe.display()));
+            for arg in FIXTURE_ARGS.into_iter().chain(["--"]) {
+                config.push_str(&format!("managed-arg={arg}\n"));
+            }
+            config.push_str(&format!(
+                "managed-env={FAKE_AGENT_SCRIPT}={}\n",
+                script.display()
+            ));
+            std::fs::write(dir.join("claude.shim"), config).unwrap();
+            path
+        }
+    }
+
+    /// Give the fake at `bin` (from [`FakeAgent::write`]) this script from
+    /// its next start on.
+    pub(super) fn rewrite(&self, bin: &std::path::Path) {
+        self.write_script(&bin.parent().unwrap().join("fake-agent.json"));
+    }
+
+    fn write_script(&self, path: &std::path::Path) {
+        std::fs::write(path, serde_json::to_vec(self).unwrap()).unwrap();
+    }
+
+    /// What the agent does; its exit code. The agent's own arguments are
+    /// the ones after `--`.
+    fn run(&self) -> i32 {
+        use std::io::Write as _;
+        let args: Vec<String> = std::env::args().skip_while(|a| a != "--").skip(1).collect();
+        if let Some(file) = &self.env_to {
+            let env: String = std::env::vars_os()
+                .map(|(k, v)| format!("{}={}\n", k.to_string_lossy(), v.to_string_lossy()))
+                .collect();
+            let tmp = file.with_extension("tmp");
+            std::fs::write(&tmp, env).unwrap();
+            std::fs::rename(&tmp, file).unwrap();
+        }
+        if let Some(marker) = &self.cwd_to {
+            let here = std::env::current_dir().unwrap();
+            let here = chimaera_core::paths::canonicalize(&here).unwrap();
+            std::fs::write(marker, here.to_string_lossy().as_bytes()).unwrap();
+        }
+        if let Some(words) = &self.fail_with {
+            eprintln!("{words}");
+            return 1;
+        }
+        if let Some((arg, words)) = &self.refuse_arg {
+            if args.contains(arg) {
+                eprintln!("{words}");
+                return 1;
+            }
+        }
+        if !self.quiet {
+            let mut out = std::io::stdout().lock();
+            writeln!(
+                out,
+                r#"{{"type":"control_response","response":{{"subtype":"success","request_id":"init","response":{{"commands":[]}}}}}}"#
+            )
+            .unwrap();
+            out.flush().unwrap();
+        }
+        // Up until the daemon closes its stdin or ends it.
+        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+        0
+    }
+}
+
+/// The fake agent [`FakeAgent::write`] starts. Run by name only, and only
+/// with its script set; it exits the process itself, so libtest's summary
+/// never follows the agent's own output.
+#[test]
+#[ignore = "the fake agent a route test starts"]
+fn fake_agent() {
+    let Some(script) = std::env::var_os(FAKE_AGENT_SCRIPT) else {
+        return;
+    };
+    let fake: FakeAgent = serde_json::from_slice(&std::fs::read(script).unwrap()).unwrap();
+    std::process::exit(fake.run());
+}
+
+/// The fake answers the handshake whatever the agent's arguments (quotes
+/// and spaces included), ends when its stdin does, and a rewritten script
+/// takes over at its next start.
+#[test]
+fn the_fake_agent_answers_the_handshake_and_follows_its_script() {
+    let bin = write_fake_claude("fake-agent-self");
+    let out = chimaera_core::proc::command(&bin)
+        .args(["-p", "--output-format", "stream-json", r#"say "hi" & go"#])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        stdout
+            .lines()
+            .any(|l| l.starts_with('{') && l.contains(r#""request_id":"init""#)),
+        "{stdout}"
+    );
+
+    FakeAgent {
+        refuse_arg: Some(("--mcp-config".into(), "no dynamic MCP".into())),
+        ..Default::default()
+    }
+    .rewrite(&bin);
+    let out = chimaera_core::proc::command(&bin)
+        .args(["--mcp-config", "x.json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no dynamic MCP"));
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("request_id"));
 }
 
 /// POST one JSON-RPC message to an agent's MCP endpoint.

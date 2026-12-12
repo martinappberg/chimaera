@@ -26,6 +26,16 @@ Check these first. Report each gap; do not claim a check you cannot run.
   UI change against an older bundle.
 - **`just`?** Absent: use the `cargo`/`npm` commands shown beside each recipe.
 - **Disk?** `df -h ~`. Under ~50 GiB free, run `scripts/worktree-gc` first.
+- **Windows host?** The isolated launchers (`serve-isolated.sh`, `run-app-isolated.sh`),
+  `scripts/worktree-gc` and the `chimaerad-isolated` preview config need `bash` (Git for
+  Windows' Git Bash). With bash on PATH they run as written: Git Bash's `-x` and `exec`
+  find `target/debug/chimaera` as `chimaera.exe`. Without it, start the daemon by hand: set
+  `CHIMAERA_HOME` to a folder inside the worktree, then run `target\debug\chimaera.exe serve`
+  from PowerShell and read its `#token=` URL from the output. `cargo`, `npm`, `node` and
+  `just` (`just check`, `just win-check`) run in PowerShell; `scripts/smoke-daemon.mjs` needs
+  only node. `scripts/smoke-windows.ps1 -Daemon target\debug\chimaera.exe` is the smoke CI's
+  `windows` job runs: a terminal round trip in a folder with spaces and non-ASCII letters, a
+  stop with the terminal open, and a restart that must bring it back.
 
 ## Isolated per-worktree run (coding agents — use this in a worktree)
 

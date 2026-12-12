@@ -18,6 +18,7 @@
   import CommitRow from "./CommitRow.svelte";
   import { decoFor } from "./gitDeco";
   import { displayName, type Session } from "./sessions";
+  import { isUnder } from "../shared/paths";
   import type { LayoutCtrl } from "../layout/dnd";
   import SessionEdits from "./SessionEdits.svelte";
 
@@ -199,7 +200,7 @@
   function openEntryDiff(path: string, entry: GitEntry, e: MouseEvent): void {
     const wt = ownWorktree;
     const newSplit = e.metaKey || e.ctrlKey;
-    if (wt !== null && (path === wt || path.startsWith(`${wt}/`))) {
+    if (wt !== null && isUnder(path, wt)) {
       ctrl.openGitFrom(
         paneId,
         { surface: "diff", path, mode: modeFor(entry), repo: wt, ...(e.detail >= 2 ? { preview: false } : {}) },

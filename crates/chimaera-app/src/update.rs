@@ -37,6 +37,10 @@ const INTENT_MAX_AGE_SECS: u64 = 10 * 60;
 #[derive(Serialize, Deserialize)]
 struct UpdateIntent {
     written_at: u64,
+    /// Reconnect these saved hosts even if their last window was closed.
+    /// An older updater hands off only the local restart.
+    #[serde(default)]
+    connected: Vec<String>,
 }
 
 fn intent_path() -> PathBuf {
@@ -45,9 +49,10 @@ fn intent_path() -> PathBuf {
 
 /// Record that the user asked for the full update chain (called by
 /// `begin_update` right before the app installs + restarts).
-pub fn write_intent() -> anyhow::Result<()> {
+pub fn write_intent(connected: Vec<String>) -> anyhow::Result<()> {
     let intent = UpdateIntent {
         written_at: unix_now(),
+        connected,
     };
     let path = intent_path();
     let tmp = path.with_extension("json.tmp");
@@ -57,22 +62,20 @@ pub fn write_intent() -> anyhow::Result<()> {
 }
 
 /// Discard a written intent (the install failed; the chain will not run).
+#[cfg(any(windows, test))]
 pub fn clear_intent() {
     std::fs::remove_file(intent_path()).ok();
 }
 
-/// Whether a fresh update intent is pending — consumed either way, so an
-/// intent can never act twice (or linger and fire weeks later).
-pub fn consume_intent() -> bool {
+/// A fresh intent, including one with no remotes, authorizes the local
+/// restart once. Remote reconnects always use the normal idle check.
+pub fn consume_intent() -> Option<Vec<String>> {
     let path = intent_path();
-    let Ok(contents) = std::fs::read_to_string(&path) else {
-        return false;
-    };
-    std::fs::remove_file(&path).ok();
-    let Ok(intent) = serde_json::from_str::<UpdateIntent>(&contents) else {
-        return false;
-    };
-    unix_now().saturating_sub(intent.written_at) <= INTENT_MAX_AGE_SECS
+    let contents = std::fs::read_to_string(&path).ok()?;
+    std::fs::remove_file(&path).ok()?;
+    let intent: UpdateIntent = serde_json::from_str(&contents).ok()?;
+    (unix_now().saturating_sub(intent.written_at) <= INTENT_MAX_AGE_SECS)
+        .then_some(intent.connected)
 }
 
 static INSTALL_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
@@ -221,6 +224,112 @@ pub fn spawn_update_watch(app: AppHandle) {
 mod tests {
     use super::*;
 
+    const INSTALLER: &str = include_str!("../installer/installer.nsi");
+
+    /// The Windows installer forks the NSIS template built into the Tauri CLI
+    /// that package-lock.json pins, and its header names that CLI. A bump
+    /// must merge the new upstream into the fork first
+    /// (`scripts/nsis-upstream.mjs`): the bundler fills a template's
+    /// placeholders as its own version defines them.
+    #[test]
+    fn the_installer_fork_matches_the_pinned_tauri_cli() {
+        let lock: serde_json::Value =
+            serde_json::from_str(include_str!("../package-lock.json")).expect("package-lock.json");
+        let cli = lock["packages"]["node_modules/@tauri-apps/cli"]["version"]
+            .as_str()
+            .expect("@tauri-apps/cli in package-lock.json");
+        assert!(
+            INSTALLER.contains(&format!("@tauri-apps/cli {cli})")),
+            "@tauri-apps/cli is {cli}, but installer/installer.nsi was forked from another \
+             version: merge its upstream template, then update the fork's header"
+        );
+    }
+
+    /// tauri-plugin-updater runs the installer with `/P` (or `/S`),
+    /// `/UPDATE`, `/R` and `/ARGS`; the fork must keep reading every one.
+    #[test]
+    fn the_installer_fork_reads_the_updaters_flags() {
+        for flag in ["/P", "/UPDATE", "/R", "/ARGS"] {
+            assert!(
+                INSTALLER.contains(&format!("$CMDLINE \"{flag}\"")),
+                "installer/installer.nsi no longer reads {flag}"
+            );
+        }
+        assert!(INSTALLER.contains("${Silent}"), "nor /S");
+    }
+
+    /// Install and uninstall stop a running daemon the way `daemon.rs`
+    /// does before a hard close: the in-band stop, with the token read from
+    /// the manifest inside the script, never passed on a command line. The
+    /// script runs from `-EncodedCommand` text, which no execution policy
+    /// governs, never as a `-File` a Group Policy one can refuse.
+    #[test]
+    fn the_installer_fork_stops_the_daemon_in_band() {
+        assert!(INSTALLER.contains("/api/v1/stop"));
+        assert!(INSTALLER.contains("$$m.token"));
+        assert!(INSTALLER.contains("\"$PLUGINSDIR\\chimaera-daemon.ps1\""));
+        let run = INSTALLER
+            .lines()
+            .find(|l| l.contains("nsExec::Exec") && l.contains("-EncodedCommand"))
+            .expect("the stop script's run");
+        assert!(run.contains("${CHIMAERA_STOP_COMMAND}"), "{run}");
+        assert!(
+            !run.contains("-File") && !run.to_lowercase().contains("token"),
+            "{run}"
+        );
+        const BOOT: &str = "& ([scriptblock]::Create([IO.File]::ReadAllText(\
+                            $env:CHIMAERA_STOP_SCRIPT))) $env:CHIMAERA_STOP_DIR";
+        assert!(
+            INSTALLER.contains(&format!(";   {BOOT}\n")),
+            "the readable copy"
+        );
+        let utf16: Vec<u8> = BOOT.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let define = format!("!define CHIMAERA_STOP_COMMAND \"{}\"", base64(&utf16));
+        assert!(
+            INSTALLER.contains(&define),
+            "the encoded command is not {BOOT}"
+        );
+        for var in ["CHIMAERA_STOP_SCRIPT", "CHIMAERA_STOP_DIR"] {
+            assert!(
+                INSTALLER.contains(&format!("SetEnvironmentVariableW(w \"{var}\", w ")),
+                "{var} is never set"
+            );
+        }
+    }
+
+    /// Standard base64 with padding (the `base64` crate is not a
+    /// dependency on every platform this test runs on).
+    fn base64(bytes: &[u8]) -> String {
+        const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let n =
+                chunk.iter().fold(0u32, |n, &b| n << 8 | u32::from(b)) << (8 * (3 - chunk.len()));
+            for i in 0..4 {
+                out.push(if i <= chunk.len() {
+                    char::from(ABC[(n >> (18 - 6 * i)) as usize & 63])
+                } else {
+                    '='
+                });
+            }
+        }
+        out
+    }
+
+    /// `File` writes over an existing file in place, which would rewrite a
+    /// daemon's hard-linked pin of the old build; the old exe is renamed
+    /// aside first.
+    #[test]
+    fn the_installer_fork_moves_the_old_exe_aside_before_writing_it() {
+        let rename = INSTALLER
+            .find("Rename \"$INSTDIR\\${MAINBINARYNAME}.exe\"")
+            .expect("the rename aside");
+        let file = INSTALLER
+            .find("File \"${MAINBINARYSRCPATH}\"")
+            .expect("the main binary's File");
+        assert!(rename < file);
+    }
+
     #[test]
     fn one_install_at_a_time_and_a_finished_one_frees_the_claim() {
         let first = claim_install().expect("nothing in flight");
@@ -246,25 +355,38 @@ mod tests {
     #[test]
     fn intent_consumes_once_and_expires() {
         // Point the data dir at a private HOME for this test only.
-        let dir = std::env::temp_dir().join(format!("chimaera-intent-test-{}", std::process::id()));
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-intent-test-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
+        let before = std::env::var_os("CHIMAERA_HOME");
         std::env::set_var("CHIMAERA_HOME", &dir);
 
-        assert!(!consume_intent(), "no intent yet");
-        write_intent().unwrap();
-        assert!(consume_intent(), "fresh intent acts");
-        assert!(!consume_intent(), "consume-once");
+        assert!(consume_intent().is_none(), "no intent yet");
+        write_intent(vec!["host".to_string()]).unwrap();
+        assert_eq!(consume_intent(), Some(vec!["host".to_string()]));
+        assert!(consume_intent().is_none(), "consume-once");
 
-        let stale = UpdateIntent { written_at: 1_000 };
+        let legacy = serde_json::json!({"written_at": unix_now()});
+        std::fs::write(intent_path(), legacy.to_string()).unwrap();
+        assert_eq!(consume_intent(), Some(vec![]));
+        let stale = UpdateIntent {
+            written_at: 1_000,
+            connected: vec!["host".to_string()],
+        };
         std::fs::write(intent_path(), serde_json::to_vec(&stale).unwrap()).unwrap();
-        assert!(!consume_intent(), "stale intent discarded");
+        assert!(consume_intent().is_none(), "stale intent discarded");
         assert!(!intent_path().exists());
 
-        write_intent().unwrap();
+        write_intent(vec!["host".to_string()]).unwrap();
         clear_intent();
-        assert!(!consume_intent(), "cleared intent never acts");
+        assert!(consume_intent().is_none(), "cleared intent never acts");
 
-        std::env::remove_var("CHIMAERA_HOME");
+        match before {
+            Some(value) => std::env::set_var("CHIMAERA_HOME", value),
+            None => std::env::remove_var("CHIMAERA_HOME"),
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 }

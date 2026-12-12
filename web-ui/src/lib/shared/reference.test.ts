@@ -14,7 +14,12 @@ import {
   referenceNow,
   setReferenceHandler,
   type FileSelection,
+  cmdEscapePath,
+  composeShellPathReference,
+  powershellEscapePath,
+  workspaceRelative,
 } from "./reference";
+import { shellFlavorOf, type ShellFlavor } from "./shell";
 
 const crop = new Blob([new Uint8Array([137, 80, 78, 71])], { type: "image/png" });
 
@@ -217,5 +222,120 @@ describe("composeCommitReference", () => {
       `commit 3f2a1c9 ("fix: 'rounding'") in tools/cloned `,
     );
     expect(composeCommitReference({ ...sel, subject: "" }, "/w")).toBe("commit 3f2a1c9 ");
+  });
+});
+
+describe("workspaceRelative", () => {
+  it("relativizes under a Unix root", () => {
+    expect(workspaceRelative("/w/p/a.rs", "/w/p")).toBe("a.rs");
+    expect(workspaceRelative("/w/p", "/w/p/")).toBe(".");
+    expect(workspaceRelative("/w/pp/a.rs", "/w/p")).toBe("/w/pp/a.rs");
+    expect(workspaceRelative("/a.rs", "/")).toBe("a.rs");
+  });
+
+  it("relativizes under a Windows drive or share", () => {
+    expect(workspaceRelative("C:/w/p/a.rs", "C:/w/p")).toBe("a.rs");
+    expect(workspaceRelative("C:/w/p", "C:/w/p")).toBe(".");
+    expect(workspaceRelative("D:/w/p/a.rs", "C:/w/p")).toBe("D:/w/p/a.rs");
+    expect(workspaceRelative("C:/a.rs", "C:/")).toBe("a.rs");
+    expect(workspaceRelative("C:/", "C:/")).toBe(".");
+    expect(workspaceRelative("D:/a.rs", "C:/")).toBe("D:/a.rs");
+    expect(workspaceRelative("//srv/share/x/a.rs", "//srv/share")).toBe("x/a.rs");
+  });
+});
+
+describe("composeShellPathReference", () => {
+  /** The typed text, or the refusal prefixed with `refused:`. */
+  const typed = (path: string, cwd: string, flavor: ShellFlavor | null): string => {
+    const r = composeShellPathReference(path, cwd, flavor);
+    return r.ok ? r.text : `refused: ${r.reason}`;
+  };
+
+  it("quotes for a POSIX shell, unchanged", () => {
+    for (const flavor of ["bash", "zsh", "sh"] as const) {
+      expect(typed("/w/data/x.tsv", "/w/data", flavor)).toBe("x.tsv ");
+      expect(typed("/w/a b/it's.txt", "/w", flavor)).toBe("'a b/it'\\''s.txt' ");
+      expect(typed("/o/x.tsv", "/w", flavor)).toBe("/o/x.tsv ");
+    }
+  });
+
+  it("quotes for fish, whose single quotes take \\' and \\\\", () => {
+    expect(typed("/w/x.tsv", "/w", "fish")).toBe("x.tsv ");
+    expect(typed("/w/it's a\\\\b.txt", "/w", "fish")).toBe("'it\\'s a\\\\\\\\b.txt' ");
+  });
+
+  it("quotes for Git Bash with POSIX quotes over the wire form's forward slashes", () => {
+    expect(typed("C:/w/data/x.tsv", "C:/w", "bash")).toBe("data/x.tsv ");
+    expect(typed("C:/a b/x.txt", "D:/w", "bash")).toBe("'C:/a b/x.txt' ");
+    // A backslash would be an escape to bash: the wire form never has one.
+    expect(typed("C:/w/x&calc&.txt", "C:/w", "bash")).toBe("'x&calc&.txt' ");
+  });
+
+  it("quotes for PowerShell, in native form", () => {
+    expect(typed("C:/w/data/x.tsv", "C:/w", "powershell")).toBe("data\\x.tsv ");
+    expect(typed("C:/a b/x.txt", "D:/w", "powershell")).toBe("'C:\\a b\\x.txt' ");
+    expect(typed("C:/w/it's.txt", "C:/w", "powershell")).toBe("'it''s.txt' ");
+    expect(typed("//srv/share/x.txt", "//srv/share/w", "powershell")).toBe("\\\\srv\\share\\x.txt ");
+    expect(powershellEscapePath("C:/x/$env.txt")).toBe("'C:\\x\\$env.txt'");
+    expect(powershellEscapePath("")).toBe("''");
+  });
+
+  it("doubles PowerShell's typographic single quotes too", () => {
+    expect(powershellEscapePath("C:/Users/me/Martin\u2019s notes.md")).toBe(
+      "'C:\\Users\\me\\Martin\u2019\u2019s notes.md'",
+    );
+    for (const q of ["\u2018", "\u2019", "\u201A", "\u201B"]) {
+      expect(powershellEscapePath(`C:/a${q}b`)).toBe(`'C:\\a${q}${q}b'`);
+    }
+    // A name that would close the string and run a command stays one literal.
+    expect(powershellEscapePath("C:/x\u2019; calc; \u2018.txt")).toBe(
+      "'C:\\x\u2019\u2019; calc; \u2018\u2018.txt'",
+    );
+    // Double quotes are literal inside a verbatim string; left alone.
+    expect(powershellEscapePath("C:/a \u201Cb\u201D.txt")).toBe("'C:\\a \u201Cb\u201D.txt'");
+  });
+
+  it("double-quotes for cmd.exe, where a single quote is no quote", () => {
+    // Single-quoted, `x&calc&.txt` would run calc on Enter.
+    expect(typed("C:/w/x&calc&.txt", "C:/w", "cmd")).toBe('"x&calc&.txt" ');
+    expect(typed("C:/w/a b/it's.txt", "C:/w", "cmd")).toBe('"a b\\it\'s.txt" ');
+    expect(typed("C:/w/data/x.tsv", "C:/w", "cmd")).toBe("data\\x.tsv ");
+    expect(typed("C:/w/a|b^c<d>.txt", "C:/w", "cmd")).toBe('"a|b^c<d>.txt" ');
+  });
+
+  it("refuses a path cmd.exe cannot quote, typing nothing", () => {
+    for (const name of ['a"&calc&".txt', "%PATH%.txt", "x!y!.txt", "100%.txt"]) {
+      expect(typed(`C:/w/${name}`, "C:/w", "cmd")).toMatch(/^refused: /);
+    }
+    expect(cmdEscapePath('C:/a"b')).toBeNull();
+  });
+
+  it("quotes for no shell when a Windows host's shell is not known", () => {
+    expect(typed("C:/w/a b.txt", "C:/w", null)).toBe("a b.txt ");
+    expect(typed("//srv/share/w/it's.txt", "//srv/share/w", null)).toBe("it's.txt ");
+    // Nothing that would press Enter goes in.
+    expect(typed("C:/w/a\nb\rc.txt", "C:/w", null)).toBe("abc.txt ");
+  });
+
+  it("keeps POSIX quotes on a POSIX host whose shell is not known (tcsh, nu)", () => {
+    expect(typed("/w/my file.tsv", "/w", null)).toBe("'my file.tsv' ");
+    expect(typed("/w/it's.txt", "/w", null)).toBe("'it'\\''s.txt' ");
+    expect(typed("/w/data/x.tsv", "/w", null)).toBe("data/x.tsv ");
+    // Nothing that would press Enter goes in, quoted or not.
+    expect(typed("/w/a\nb\rc d.txt", "/w", null)).toBe("'abc d.txt' ");
+  });
+
+  it("relates a Windows path to a cwd typed in another case", () => {
+    expect(typed("C:/Users/me/proj/src/x.ts", "C:/users/me/proj", "powershell")).toBe("src\\x.ts ");
+    expect(workspaceRelative("//SRV/Share/w/A.txt", "//srv/share/W")).toBe("A.txt");
+    expect(workspaceRelative("/W/a", "/w")).toBe("/W/a");
+  });
+});
+
+describe("shellFlavorOf", () => {
+  it("names only the shells the daemon names, and nothing it does not", () => {
+    for (const f of ["powershell", "cmd", "bash", "zsh", "fish", "sh"]) expect(shellFlavorOf({ shell_flavor: f })).toBe(f);
+    for (const f of [null, undefined, "", "tcsh", "PowerShell", "nu"]) expect(shellFlavorOf({ shell_flavor: f })).toBeNull();
+    expect(shellFlavorOf(undefined)).toBeNull();
   });
 });

@@ -49,7 +49,8 @@
    */
   import { tick, untrack } from "svelte";
   import type { SlideData, SlideHandle } from "@aiden0z/pptx-renderer";
-  import { basename, dirname, fsDownload, fsList } from "./files";
+  import { fsDownload, fsList } from "./files";
+  import { basename, dirname } from "../shared/paths";
   import { onDiskVersion, paneVisibility, useFileEntry } from "./viewLifecycle.svelte";
   import { FileChangedError, RawReadError, TooLargeError } from "./rawBytes";
   import { carryMedia, fastLink, inBackground, isOwnerFile, loadNotes, materializeSlide, mediaBytes, mediaUnchanged, readDeckAt, reindexLayouts, slideIndex, type Deck } from "./pptxDeck";
@@ -73,6 +74,7 @@
   import type { Target } from "./pptxTiming";
   import { revealRequest, takeReveal } from "../shared/reveal";
   import { activateUrl } from "../shared/urlOpen";
+  import { PRIMARY } from "../shared/keys";
   import { getActiveWorkspaceId, isRemoteHost } from "../net/api";
   import Spinner from "./Spinner.svelte";
   import ReferenceButton from "../shared/ReferenceButton.svelte";
@@ -2032,13 +2034,13 @@
           {:else if edits.dirty}
             <span class="status"><span class="dot" aria-hidden="true"></span>unsaved</span>
           {/if}
-          <button class="bbtn icon" onclick={undoEdit} disabled={!edits.canUndo} title="undo (⌘Z)" aria-label="undo">
+          <button class="bbtn icon" onclick={undoEdit} disabled={!edits.canUndo} title="undo ({PRIMARY.undo})" aria-label="undo">
             <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M5.5 4 2.5 7l3 3M3 7h6.5a4 4 0 0 1 0 8H8" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" /></svg>
           </button>
-          <button class="bbtn icon" onclick={redoEdit} disabled={!edits.canRedo} title="redo (⇧⌘Z)" aria-label="redo">
+          <button class="bbtn icon" onclick={redoEdit} disabled={!edits.canRedo} title="redo ({PRIMARY.redo})" aria-label="redo">
             <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M10.5 4l3 3-3 3M13 7H6.5a4 4 0 0 0 0 8H8" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" /></svg>
           </button>
-          <button class="bbtn save" class:primed={edits.dirty} onclick={() => void saveEdits()} disabled={!edits.dirty || edits.saving} title="save (⌘S)">save</button>
+          <button class="bbtn save" class:primed={edits.dirty} onclick={() => void saveEdits()} disabled={!edits.dirty || edits.saving} title="save ({PRIMARY.save})">save</button>
         {/if}
       </span>
     {/if}

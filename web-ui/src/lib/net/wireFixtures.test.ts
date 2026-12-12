@@ -30,6 +30,7 @@ import ptySocket from "./fixtures/wire/pty-socket.json";
 import ptyTypes from "./fixtures/wire/pty-types.json";
 import sessionRows from "./fixtures/wire/session-rows.json";
 import { groupAgents, originOf } from "../workspace/threads";
+import { shellFlavorOf } from "../shared/shell";
 
 /**
  * The daemon↔UI wire, consumer side. Every fixture under `fixtures/wire/` is
@@ -647,13 +648,18 @@ describe("session-rows: every row shape through the workspace helpers", () => {
       expect(dotTitle(s)).toBe("at the prompt");
       expect(s.git).toEqual(expect.objectContaining({ branch: "main", detached: false }));
       expect(s.ui).toBe("term");
+      expect(shellFlavorOf(s)).toBe("zsh");
     },
     shell_exec_queued: (s) => {
+      expect(shellFlavorOf(s)).toBe("bash");
       expect(s.exec_stage).toBe("queued");
       expect(isBusy(s)).toBe(false);
       expect(s.git).toBeNull();
     },
     shell_exited: (s) => {
+      // A shell the daemon can't name is null: quoted for nobody.
+      expect(s.shell_flavor).toBeNull();
+      expect(shellFlavorOf(s)).toBeNull();
       expect(dotState(s)).toBe("");
       expect(dotTitle(s)).toBe("exited");
       expect(displayName(s)).toBe("builds");

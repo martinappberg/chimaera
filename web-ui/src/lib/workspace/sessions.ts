@@ -3,6 +3,7 @@ import { writable } from "svelte/store";
 
 import { api, ApiError } from "../net/api";
 import { sessionsPollDelayMs, startVisibilityPoll } from "../net/poll";
+import { basename, isUnder, relativeTo } from "../shared/paths";
 import { getSetting, resolvedTheme } from "../settings/store.svelte";
 
 export interface Workspace {
@@ -232,6 +233,13 @@ export interface Session {
    * ~/.chimaera/worktrees), else null; absent on old daemons.
    */
   managed_worktree?: string | null;
+  /**
+   * The shell a terminal runs, as the daemon started it (`ShellFlavor`); null
+   * when it runs no shell the daemon knows (agents, a program, WSL, tcsh),
+   * absent on chat rows and old daemons. Read it through `shared/shell.ts`
+   * `shellFlavorOf`.
+   */
+  shell_flavor?: string | null;
 }
 
 /** Where a session stands in git (the daemon's session tracker). */
@@ -259,9 +267,9 @@ export function branchLabel(git: {
   return git.detached ? (git.head ? `Commit ${git.head}` : "Detached checkout") : "No commits yet";
 }
 
-/** The last path component. */
+/** The last path component; a root names itself (`/`, `C:/`). */
 export function baseName(path: string): string {
-  return path.split("/").filter(Boolean).pop() ?? path;
+  return basename(path) || path;
 }
 
 /** The one display name for a session, used identically everywhere. */
@@ -685,13 +693,14 @@ export function worktreeInUse(
   path: string,
   exceptId: string | null = null,
 ): boolean {
-  const inside = (p: string | null | undefined): boolean =>
-    typeof p === "string" && (p === path || p.startsWith(`${path}/`));
+  // `isUnder` matches a Windows path regardless of case, as the host does:
+  // a shell's reported cwd keeps the case the user typed.
+  const inside = (p: string | null | undefined): boolean => typeof p === "string" && isUnder(p, path);
   return sessions.some(
     (s) =>
       s.id !== exceptId &&
       s.alive &&
-      (s.managed_worktree === path ||
+      ((typeof s.managed_worktree === "string" && relativeTo(s.managed_worktree, path) === ".") ||
         inside(s.cwd) ||
         inside(s.cwd_current) ||
         inside(s.git?.worktree)),

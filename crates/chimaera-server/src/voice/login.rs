@@ -179,10 +179,10 @@ fn config_dir() -> Option<PathBuf> {
     }
 }
 
+/// claude's home: `$HOME` on Unix, the profile folder on Windows, where an
+/// app started from Explorer has no `HOME` at all.
 fn dirs_home() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from)
+    chimaera_core::paths::home_dir()
 }
 
 /// `.credentials.json` in claude's config dir; `None` when there is none.
@@ -254,7 +254,8 @@ async fn read_keychain() -> Result<Option<String>, LoginError> {
                     .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
         })
         .unwrap_or_else(|| "claude-code-user".to_string());
-    let mut command = tokio::process::Command::new("/usr/bin/security");
+    let mut command =
+        tokio::process::Command::from(chimaera_core::proc::command("/usr/bin/security"));
     command
         .args([
             "find-generic-password",

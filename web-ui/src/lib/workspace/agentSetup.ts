@@ -8,7 +8,11 @@ import { agentOperationPath, operationRunning, postJson, request, type Operation
 const SETUP_AGENTS: ReadonlySet<string> = new Set(Object.keys(AGENT_PRODUCT_NAMES));
 
 export type SetupAction = "install" | "update" | "reinstall";
-export interface SetupRequest { agent: AgentInfo; workspaceId: string; action: SetupAction; showResult: boolean }
+/** `workspaceId` null: Settings over Home, no workspace open. Agents are
+ *  installed per host, and the host is the daemon serving this page (a
+ *  remote host's Home is served by that host's daemon), so the daemon
+ *  installs on its own host either way. */
+export interface SetupRequest { agent: AgentInfo; workspaceId: string | null; action: SetupAction; showResult: boolean }
 /** What the daemon found when it looked for the executable after a clean
  *  installer exit; null while running, or when the installer failed. Only
  *  `found` is a success: `unchecked` means the login shell couldn't answer. */
@@ -18,6 +22,8 @@ export type SetupVerified =
   | { state: "missing" };
 export interface SetupProgress extends OperationProgress {
   action: SetupAction;
+  /** Always null: the installer runs inside the daemon, not as a process.
+   *  Kept because the wire still carries the field. */
   exit_status: number | null;
   output: string;
   truncated: boolean;
@@ -25,7 +31,7 @@ export interface SetupProgress extends OperationProgress {
 }
 export interface SetupDetails { host: string; root: string; operation: SetupProgress | null }
 export const agentSetup = writable<SetupRequest | null>(null);
-export function openAgentSetup(agent: AgentInfo, workspaceId: string, action: SetupAction, showResult = false): void {
+export function openAgentSetup(agent: AgentInfo, workspaceId: string | null, action: SetupAction, showResult = false): void {
   agentSetup.set({ agent, workspaceId, action, showResult });
 }
 
@@ -67,7 +73,7 @@ export async function getAgentSetup(agent: string): Promise<SetupDetails> {
 export async function startAgentSetup(r: SetupRequest, id: string): Promise<SetupProgress> {
   rememberSetupId(r.agent.id, id);
   try {
-    const operation = await request<SetupProgress>(path(r.agent.id), postJson({ workspace_id: r.workspaceId, action: r.action, request_id: id }));
+    const operation = await request<SetupProgress>(path(r.agent.id), postJson({ ...(r.workspaceId !== null ? { workspace_id: r.workspaceId } : {}), action: r.action, request_id: id }));
     rememberSetupId(r.agent.id, operation.id);
     return operation;
   } catch (error) {

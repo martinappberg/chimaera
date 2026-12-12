@@ -141,6 +141,7 @@ fn the_mastermind_read_tools_are_annotated_read_only() {
     }
 }
 
+#[cfg(unix)] // its linked shell is an integrated bash
 /// The full agent-side story over MCP: unlinked -> helpful error;
 /// linked -> list, exec (by display name), and journal read all work
 /// and stay scoped.
