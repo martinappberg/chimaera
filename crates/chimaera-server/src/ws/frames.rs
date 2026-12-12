@@ -26,6 +26,14 @@ pub(crate) fn error(message: &str) -> Value {
     json!({"type": "error", "message": message})
 }
 
+pub(crate) fn voice_answer(sdp: &str) -> Value {
+    json!({"type": "answer", "sdp": sdp})
+}
+
+pub(crate) fn voice_view(request: u32, include_view: bool) -> Value {
+    json!({"type": "view", "request": request, "include_view": include_view})
+}
+
 /// A coded error. `unknown_session` is retryable (mid view-switch the id
 /// exists but its process is being respawned); `invalid_command` and
 /// `command_failed` refuse one chat command and leave the socket healthy.

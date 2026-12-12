@@ -246,6 +246,7 @@ providers' native boundaries are verified. See [integration design](../agent-gui
   the line, and the line stays until the agent's next request says the limit is over. Not
   recorded, so not relied on: what each CLI's refused turn itself says (see the usage sections of
   the [protocol notes](../../crates/chimaera-agent/PROTOCOL.md)).
+- [Talk to kai](assistant.md#talk-to-kai) uses the existing Codex thread for a live voice conversation. Only the choice of microphone is shared with dictation. During voice, the side pane interleaves local spoken captions with agent work. Those captions never become journal blocks.
 - **Voice dictation — the mic button.** Every chat composer has a mic beside
   send (on by default; shown only where the daemon's host can dictate — `GET /api/v1/voice`,
   asked once per window and again after a login failure). Click it and speak: the words fill the
@@ -389,8 +390,10 @@ providers' native boundaries are verified. See [integration design](../agent-gui
   gets the model on `thread/start`; with an explicit model, its saved effort is applied only
   after the catalog confirms support. The mode — Auto review, Read only, Auto, Full access,
   Plan — is applied as a settings update before the first turn. ACP launch picks are applied through advertised session configuration
-  after initialization. An explicit launch-time model still wins, and a workspace Mastermind keeps its own
-  ask/auto mode. **A reopened chat is not a new chat:** resuming, rewinding, forking, or a
+  after initialization. An explicit launch-time model still wins. New [kai](assistant.md) chats
+  follow the same model and effort preferences. The usual automatic workspace binding starts the
+  provider in Auto regardless of other chats' permission modes. Reopening restores kai's own mode
+  and excludes full access. An ask binding retains the provider's native launch policy. **A reopened chat is not a new chat:** resuming, rewinding, forking, or a
   resurrection after a daemon restart brings the conversation back with *its own* last model,
   effort and mode (the journal index carries them per native conversation); the prefs only fill in what that chat never carried. This
   mirrors the official TUIs, which persist the same choices in their config.

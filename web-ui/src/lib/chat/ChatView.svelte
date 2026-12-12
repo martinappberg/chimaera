@@ -200,7 +200,11 @@
   import { basename } from "../shared/paths";
   import { SvelteSet } from "svelte/reactivity";
 
+  import type { Caption, VoiceCaptions } from "../assistant/voiceCall.svelte";
   interface Props {
+    /** Optional workspace assistant voice action, separate from dictation. */
+    onTalk?: () => void;
+    voiceExchange?: VoiceCaptions | null;
     session: Session;
     focused: boolean;
     /** Whether this retained view is the pane's visible tab. Distinct from
@@ -254,6 +258,8 @@
   let {
     session,
     focused,
+    onTalk,
+    voiceExchange = null,
     bare = false,
     visible = true,
     terminals = [],
@@ -1841,6 +1847,7 @@
     // when the socket isn't open so the composer keeps the draft.
     const accepted = sendMessage(text, images, afterTurn);
     if (accepted) {
+      voiceExchange?.clearCaptions();
       // Submission is stronger intent than merely clearing a draft: the user
       // expects to see the delivered/queued bubble and the reply it starts.
       atBottom = true;
@@ -3356,6 +3363,24 @@
     return folded;
   });
 
+  // Keep local captions beside the work they prompted. Folds may absorb a
+  // block, so place each line before the next visible row or at the live tail.
+  const voiceRows = $derived.by(() => {
+    if (!voiceExchange?.lines.length) return null;
+    const rows = new Map<number, Caption[]>();
+    let i = 0;
+    for (const line of voiceExchange.lines) {
+      const at = line.before - store.trimmedCount;
+      if (at < renderStart || at > renderEnd) continue;
+      while (i < renderItems.length && renderItems[i].index < at) i++;
+      if (i === renderItems.length && renderEnd < store.blocks.length) continue;
+      const key = renderItems[i]?.index ?? -1;
+      const list = rows.get(key) ?? [];
+      list.push(line);
+      rows.set(key, list);
+    }
+    return rows;
+  });
   /** The newest rows are on screen: the window holds the live tail and the
    *  reader is at the bottom. */
   const tailInView = $derived(atBottom && renderEnd >= store.blocks.length);
@@ -3722,7 +3747,7 @@
           <AgentSignInCard agent={catalogAgent} workspaceId={session.workspace_id ?? null} sessionId={session.id} framed autostart={signInRequested} onSignedIn={() => { signInRequested = false; void getSignIn(agentKind, true).catch(() => {}); }} />
         {/key}
       </div>
-    {:else if store.exited === null && !store.fatalError && (!store.initialized || store.blocks.length === 0)}
+    {:else if !voiceExchange && store.exited === null && !store.fatalError && (!store.initialized || store.blocks.length === 0)}
       <div class="empty" role="status">
         <SessionGlyph kind="agent" {agentKind} size={18} />
         <span>{!store.connected ? `connecting to ${agentName}…` : store.initialized ? (liveSignIn ? `${agentName} is waiting for a sign-in` : `${agentName} is ready`) : `starting ${agentName}…`}</span>
@@ -3805,7 +3830,17 @@
         sourceUid={block.uid}
       />
     {/snippet}
+    {#snippet spoken(lines: Caption[] | undefined)}
+      {#each lines ?? [] as line}
+        {#if line.speaker === "user"}
+          <div class="msg user spoken"><div class="bubble">{line.text.trim()}</div></div>
+        {:else}
+          <div class="msg agent spoken">{line.text.trim()}</div>
+        {/if}
+      {/each}
+    {/snippet}
     {#each renderItems as item (item.key)}
+      {@render spoken(voiceRows?.get(item.index))}
       {#if item.t === "compact"}
         {@const liveTail = item.trailing && store.running && atLiveEdge && visible}
         <CompactActivity
@@ -4030,6 +4065,8 @@
         {/if}
       {:else if item.block.kind === "finished"}
         {@render finishedRow(item.block, item.index)}
+      {:else if item.block.kind === "wake" && item.block.cause === "self" && voiceRows?.has(item.index)}
+        <!-- The spoken prompt already explains this turn. -->
       {:else if item.block.kind === "wake"}
         <!-- One line, the agent's own words; a long one opens on click. -->
         <button
@@ -4347,6 +4384,8 @@
       </div>
     {/if}
 
+    {@render spoken(voiceRows?.get(-1))}
+
     <!-- Pending sends are part of the scrollable reading surface, but remain
          OUT of `blocks` until the agent reads them: a waiting send must not
          splice the agent's current response. Keeping the stack at the
@@ -4485,7 +4524,7 @@
 
   {#if visible && !composerDisabled}
     <!-- Floats on the chat root, never in .column (the reading anchor). -->
-    <SelectionReply column={columnEl} scroller={transcriptEl} host={chatEl} onSelection={publishQuote} onReply={replyToPassage} onSide={assistantUi.available && !mastermindNeedsMcp ? askAside : undefined} />
+    <SelectionReply column={columnEl} scroller={transcriptEl} host={chatEl} onSelection={publishQuote} onReply={replyToPassage} onSide={assistantUi.offerSelection && !mastermindNeedsMcp ? askAside : undefined} />
   {/if}
 
   <!-- The draft's quoted passages, marked; a sent quote's brief mark. -->
@@ -4712,6 +4751,8 @@
     <SameFileNotice sessionId={session.id} {visible} />
   {/snippet}
   <Composer
+    {onTalk}
+    voiceActive={voiceExchange !== null}
     bind:this={composerApi}
     onNativeEdit={agentKind === "claude" && mods.attached ? (request) => socket.nativeUi.request(request) : undefined}
     sessionId={session.id}

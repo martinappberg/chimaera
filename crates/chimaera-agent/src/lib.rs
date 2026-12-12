@@ -1946,6 +1946,16 @@ impl ChatManager {
             .map_err(|_| anyhow::anyhow!("Native UI is busy or disconnected"))
     }
 
+    /// Only the originating window receives the SDP answer. Dropping its
+    /// receiver ends the call even when the driver's query queue is full.
+    pub fn start_voice(&self, id: &str, offer: codex::VoiceOffer) -> Result<()> {
+        self.get_session(id)?
+            .link(|link| link.query_tx.clone())
+            .context("kai is disconnected")?
+            .try_send(subagent::DriverQuery::Voice(offer))
+            .map_err(|_| anyhow::anyhow!("kai is busy or disconnected"))
+    }
+
     /// Ask the session's LIVE driver for one subagent's conversation (codex:
     /// the child thread, readable only on its app-server connection). Never
     /// journaled. Errors when the session is gone, the driver is busy with

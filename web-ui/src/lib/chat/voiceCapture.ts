@@ -137,7 +137,7 @@ function captureError(e: unknown): CaptureError {
   const name = e instanceof DOMException ? e.name : "";
   if (name === "NotAllowedError" || name === "SecurityError") {
     return new CaptureError(
-      "Microphone access is off — allow it in System Settings → Privacy & Security → Microphone.",
+      "Allow microphone access in your privacy settings.",
       "denied",
     );
   }
@@ -170,14 +170,8 @@ export async function checkMicrophone(): Promise<void> {
   for (const track of stream.getTracks()) track.stop();
 }
 
-/**
- * Record from `microphone` (a name from `listMicrophones`; empty or no longer
- * present = the system default input).
- */
-export async function startCapture(
-  onChunk: (pcm: ArrayBuffer, level: number) => void,
-  microphone = "",
-): Promise<Capture> {
+/** The selected raw input, shared by dictation and WebRTC. The caller owns its tracks. */
+export async function openMicrophone(microphone: string): Promise<MediaStream> {
   if (!microphoneSupported()) throw insecure();
   let deviceId: string | undefined;
   if (microphone !== "") {
@@ -197,6 +191,18 @@ export async function startCapture(
   } catch (e) {
     throw captureError(e);
   }
+  return stream;
+}
+
+/**
+ * Record from `microphone` (a name from `listMicrophones`; empty or no longer
+ * present = the system default input).
+ */
+export async function startCapture(
+  onChunk: (pcm: ArrayBuffer, level: number) => void,
+  microphone = "",
+): Promise<Capture> {
+  const stream = await openMicrophone(microphone);
   const device = stream.getAudioTracks()[0]?.label || "the default microphone";
   let context: AudioContext | null = null;
   try {

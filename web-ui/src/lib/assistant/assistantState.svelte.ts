@@ -12,6 +12,7 @@
  * provider the app registers.
  */
 
+import type { VoiceCall } from "./voiceCall.svelte";
 import type { AssistantContext } from "./context";
 import { takeHandedRange } from "../shared/reference";
 
@@ -32,6 +33,8 @@ export interface AssistantSnapshot {
   ctx: AssistantContext;
   /** The selected region's pixels (an image or PDF region), if any. */
   image: Blob | null;
+  /** A live region is valid only while the originating preview is focused. */
+  region?: boolean;
   /** A few words for the card's faint line ("paper.pdf · selection"). */
   label: string;
   /** The focused view's kind, for the mark beside that line. */
@@ -100,6 +103,12 @@ class AssistantUi {
   /** A floating card never reopens by itself on reload; an attached pane is
    *  part of the window's layout and does. */
   open = $state(readFlag(() => localStorage, ATTACHED_KEY) && readFlag(() => sessionStorage, OPEN_KEY));
+  /** Never persisted. Both presentations share this window's audio connection. */
+  voice = $state.raw<VoiceCall | null>(null);
+  voiceError = $state<string | null>(null);
+  /** The floating card can hold a quote or explicitly remove a selection. */
+  cardContext?: () => AssistantSnapshot;
+  get offerSelection(): boolean { return this.available && !(this.open && this.voice); }
   attached = $state(readFlag(() => localStorage, ATTACHED_KEY));
   /** Null: the card hangs under its corner glyph. */
   place = $state<AssistantPlace | null>(readPlace());
@@ -235,10 +244,16 @@ export function assistantForm(): AssistantForm {
   return !assistantUi.open ? "closed" : assistantUi.attached ? "pane" : "card";
 }
 
-export function setAssistantOpen(open: boolean): void {
+export function setAssistantOpen(open: boolean, hideVoice = false): void {
+  const voice = assistantUi.voice;
+  if (!open && !hideVoice) voice?.end();
+  else voice?.setHidden(!open);
   if (assistantUi.open === open) return;
   assistantUi.open = open;
-  if (!open) assistantNear.at = null;
+  if (!open) {
+    assistantNear.at = null;
+    assistantUi.voiceError = null;
+  }
   writeFlag(() => sessionStorage, OPEN_KEY, open);
 }
 
@@ -266,7 +281,8 @@ export function setAssistantPlace(place: AssistantPlace | null): void {
 export function summonAssistant(): void {
   if (assistantUi.open) {
     // The card closes itself (its own way out); the pane just goes.
-    if (leaver !== null && !assistantUi.attached) leaver();
+    if (assistantUi.voice) setAssistantOpen(false, true);
+    else if (leaver !== null && !assistantUi.attached) leaver();
     else setAssistantOpen(false);
     return;
   }

@@ -12,6 +12,7 @@
 </script>
 
 <script lang="ts">
+  import { visualView } from "../shared/visualView";
   import { untrack } from "svelte";
   import { innerExtension } from "./files";
   import { retain, release, type FileEntry } from "./fileStore.svelte";
@@ -171,7 +172,9 @@
     const cx = e.clientX - rect.left;
     const cy = e.clientY - rect.top;
     // Smooth exponential zoom; trackpads deliver many small deltas.
-    const factor = Math.exp(-e.deltaY * 0.0015);
+    const unit = e.deltaMode === WheelEvent.DOM_DELTA_LINE ? 16 : e.deltaMode === WheelEvent.DOM_DELTA_PAGE ? rect.height : 1;
+    const speed = e.ctrlKey ? 0.01 : 0.0025;
+    const factor = Math.exp(Math.max(-0.7, Math.min(0.7, -e.deltaY * unit * speed)));
     scaleAround(scale * factor, cx, cy);
   }
 
@@ -295,6 +298,7 @@
       fragment: xywhFragment(p),
       label: `region ${p.w}×${p.h}`,
     };
+    sel.preview = viewport;
     if (crop !== null) sel.crop = crop;
     published = sel;
     setSelection(selOwner, sel);
@@ -534,6 +538,7 @@
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <div
     class="viewport"
+    use:visualView={{ label: "image", pixels: "image" }}
     class:grabbing={dragging}
     class:area={areaMode}
     role="application"
@@ -595,6 +600,7 @@
         <div
           class="pick-mark"
           class:drawing={!pickReady}
+          data-visual-mark={pickReady ? "" : undefined}
           aria-hidden="true"
           style:transform={`translate(${tx + pick.x * scale}px, ${ty + pick.y * scale}px)`}
           style:width={`${pick.w * scale}px`}

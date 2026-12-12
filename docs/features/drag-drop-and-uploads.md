@@ -272,6 +272,10 @@ selection references (see [terminals.md](terminals.md)): a path dropped on a ter
 
 ## Screenshot / clipboard-image paste into a terminal
 
+When a [preview reference](files-and-previews.md) includes a rendered PNG, a terminal
+uses the same size-limited session upload as a clipboard image. A structured chat
+gets the image as an attachment alongside the locator in its draft.
+
 - **What & when.** Paste a clipboard image (a screenshot) into a **terminal** pane. A PTY can't take
   pixels, so the image uploads to the session's host and its shell-quoted path types at the cursor.
 - **How it's used.** `Cmd/Ctrl+V` an image into a focused terminal. Chat-composer image paste

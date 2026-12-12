@@ -42,6 +42,11 @@ export interface FileSelection {
   /** The pointed-at pixels (an image or PDF region) as a PNG: attached in
    *  chat, uploaded to the session's landing pad for a terminal agent. */
   crop?: Blob;
+  /** A visual selection lives in its originating preview, which may remain
+   * mounted while a different tab or pane is in focus. */
+  preview?: HTMLElement | null;
+  /** A rendered visual can provide its own pixels on explicit reference. */
+  capture?: () => Promise<Blob | null>;
   /** Words for what is pointed at ("p. 3 region", "rows 5–9", "0:12"):
    *  affordance tooltips and the attachment's label, never typed. */
   label?: string;

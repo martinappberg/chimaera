@@ -4,6 +4,7 @@
 </script>
 
 <script lang="ts">
+  import { visualView } from "../shared/visualView";
   /**
    * Diagram boards — JSON Canvas, Excalidraw, draw.io — on one pannable,
    * zoomable surface: drag or scroll to pan, pinch or Cmd/Ctrl+scroll to zoom
@@ -500,6 +501,7 @@
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <div
     class="surface"
+    use:visualView={{ label: "board" }}
     class:dragging
     bind:this={viewport}
     tabindex="0"

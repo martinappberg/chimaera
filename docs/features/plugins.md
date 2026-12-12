@@ -50,7 +50,7 @@ The additive `{"type":"agent_plugins","epoch":…}` frame invalidates agent repo
 installation or hook trust and on reconnect; it carries no plugin payload.
 
 **How the agents' lists load** (Agent plugins, Connections, Skills). What the daemon already
-knows shows at once, whatever its age, and a list older than a minute is asked again in the
+knows shows at once for up to six hours. Lists older than a minute refresh in the
 background — one probe per agent and workspace however many windows ask — so the page fills
 instantly and updates quietly; the refresh icon turns while a newer answer is coming. On a
 cold start each agent shows the moment its own answer lands, with a quiet "asking claude…"
@@ -794,6 +794,11 @@ login node up to three agents are asked side by side
 
 ## Plugin screens, files and settings (the 0.2 platform)
 
+When you ask [kai](assistant.md) about a focused extension view, it can request a still
+of the visible content. An embedded viewer can supply its own marked image. This uses
+Chimaera's existing view and leaves document-specific inspection to the extension's tools.
+Compact controls, form fields in rendered panels and sandboxed frames are excluded.
+
 - **What & when.** A plugin built for plugin API 0.2 can add to the app itself, not only to
   agents: screens drawn in Chimaera's own format (a tab, a dashboard panel, a file's view, a
   status chip, a section of its Extensions card), the kinds of files it opens (a `.tex` file
@@ -1236,13 +1241,14 @@ tree kept by a completed job. See [remote connect](remote-connect.md).
 - **Where it lives.** `agent_probe.rs` (`claude_state`, `codex_raw` / `codex_state`,
   `CodexRpc`, `agent_plugins`, `skills`, `scan_skills`); UI `SkillsView.svelte`,
   `skillsModel.ts`. Wire facts: [PROTOCOL.md Pass 35](../../crates/chimaera-agent/protocol/passes.md#pass-35-2026-09-25--live-probes-codex-01530--claude-21259-agent-side-plugin-skill-and-hook-state-for-the-plugins-tab-adopted-daemon-agent_probers-not-a-driver).
-- **Key behaviors.** Every child is login-shell wrapped, time-boxed (20 s CLI, 15 s per RPC),
-  output-capped, `kill_on_drop`; **one probe runs daemon-wide at a time** (a semaphore — three
-  windows on the tab never spawn three app-servers); both agents are asked in the workspace
-  (claude's plugin list depends on its cwd), and the view answers within 50 s with the agents
-  that answered; answers are cached 60 s per workspace; `?refresh=true`,
-  an install ending and a trust write invalidate. Only writes broadcast a changed epoch;
-  explicit refreshes do not. Probes started before invalidation cannot refill the cache with
+- **Probe limits.** CLI commands have a 20 s timeout and RPCs have 15 s each. Both have
+  output limits. The daemon runs one probe at a time on a cluster login node or while
+  placement is unknown, and up to three elsewhere. [Kai voice discovery](assistant.md#talk-to-kai)
+  shares this limit and caches its capability separately from extension lists.
+  The agents run in the workspace because Claude’s plugin list depends on its cwd.
+  A full request waits up to 50 s. Explicit refresh keeps the previous results visible
+  while an install or a hook trust change clears them. Only writes broadcast a changed
+  epoch. Probes started before invalidation cannot refill the cache with
   stale results. Claude has no skills-list API, so its side is
   a bounded directory scan (200 skills per dir, 8 KiB of each `SKILL.md`) joined with the live
   catalog.

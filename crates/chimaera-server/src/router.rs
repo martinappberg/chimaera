@@ -245,6 +245,7 @@ pub(crate) fn app(state: Arc<AppState>) -> Router {
             get(agent_probe::agent_plugins_cached),
         )
         .route("/workspaces/{id}/skills", get(agent_probe::skills))
+        .route("/workspaces/{id}/kai-voice", get(agent_probe::kai_voice))
         .route(
             "/workspaces/{id}/agent-extensions/action",
             post(agent_probe::actions::run),
@@ -529,6 +530,7 @@ pub(crate) fn app(state: Arc<AppState>) -> Router {
     let ws = Router::new()
         .route("/ws/sessions/{id}", get(ws::session_ws))
         .route("/ws/chat/{id}", get(ws::chat_ws))
+        .route("/ws/kai-voice/{workspace}/{id}", get(ws::kai_voice_ws))
         .route("/ws/events", get(ws::events_ws))
         .route("/ws/voice", get(voice::voice_ws))
         .route("/raw/{ticket}", get(fs::raw))

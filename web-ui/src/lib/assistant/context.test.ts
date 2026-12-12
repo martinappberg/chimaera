@@ -39,6 +39,20 @@ describe("composeAssistantMessage", () => {
     expect(composeContext(long)).toContain(`${"x".repeat(SELECTION_MAX)}…`);
   });
 
+  it("distinguishes recently closed conversations from live chats with a finished turn", () => {
+    const block = composeContext({
+      ...empty, workspace: "Lab · 2 agents", recent: ["Prior\nrun"],
+      agents: [
+        { id: "a", name: "Analysis", state: "turn finished just now, unread" },
+        { id: "b", name: "Figures", state: "waiting for your input" },
+      ],
+    });
+    expect(block).toContain("workspace: Lab · 2 agents");
+    expect(block).toContain("Analysis (a, turn finished just now, unread)");
+    expect(block).toContain("Figures (b, waiting for your input)");
+    expect(block).toContain("recently closed: Prior run");
+  });
+
   it("names how many open views it left out", () => {
     const ctx: AssistantContext = { ...empty, open: Array.from({ length: 15 }, (_, i) => `file ${i}`) };
     expect(composeContext(ctx)).toContain("· and 3 more");

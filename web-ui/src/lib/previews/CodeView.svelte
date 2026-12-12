@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { visualView } from "../shared/visualView";
   /**
    * CodeMirror 6 view onto a file's buffer (`buffers.svelte.ts`). The buffer —
    * text, undo history, cursor, dirty/conflict/save state — lives in the store
@@ -522,7 +523,7 @@
   <button class="bar-btn danger" onclick={takeDisk} title="discard your edits for the disk version (undo brings them back)">take disk</button>
 {/snippet}
 
-<div class="code-view" bind:this={wrapEl}>
+<div class="code-view" use:visualView={{ label: "code" }} bind:this={wrapEl}>
   {#if chipPos !== null}
     <ReferenceChip x={chipPos.x} y={chipPos.y} />
   {/if}

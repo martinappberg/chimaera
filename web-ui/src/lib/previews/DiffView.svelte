@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { visualView } from "../shared/visualView";
   /**
    * Side-by-side git diff for one file. The daemon returns the two full blob
    * versions (before/after) and @codemirror/merge computes and renders the
@@ -266,7 +267,7 @@
   });
 </script>
 
-<div class="diff-view" bind:this={wrapEl}>
+<div class="diff-view" use:visualView={{ label: "diff" }} bind:this={wrapEl}>
   {#if chipPos !== null}
     <ReferenceChip x={chipPos.x} y={chipPos.y} />
   {/if}

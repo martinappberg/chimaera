@@ -25,6 +25,8 @@ use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use crate::AppState;
 
 pub(crate) mod frames;
+pub(crate) mod kai_voice;
+pub(crate) use kai_voice::kai_voice_ws;
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 /// One interactive terminal message may contain a sizeable paste, but must

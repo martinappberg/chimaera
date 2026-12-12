@@ -35,6 +35,8 @@ Tests: `*.test.ts` beside the modules, plus the fixtures listed in the [referenc
 
 ## Invariants / gotchas
 
+- Register only preview content with `shared/visualView.ts`. Finished boxes carry `data-visual-mark`. Reuse existing PNG crops where possible. A rendered selection can supply `FileSelection.capture` for an explicit reference before the target chat opens. Capture failure leaves the quote and locator usable.
+
 - **Never lose an edit:** a buffer outlives its view while it holds unsaved edits ([detail](REFERENCE.md#never-lose-an-edit)).
 - **`EditorState`, `EditorView`, and `MergeView` are plain fields, never `$state`** (xterm too) ([detail](REFERENCE.md#editor-objects-are-plain-fields)).
 - **The file is the truth:** an unchanged file is never rewritten differently; mixed line endings open read-only ([detail](REFERENCE.md#the-file-is-the-truth)).

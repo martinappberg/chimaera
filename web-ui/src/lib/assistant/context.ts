@@ -69,6 +69,10 @@ export interface AssistantAgent {
 }
 
 export interface AssistantContext {
+  /** A short roster summary even when the named rows below are capped. */
+  workspace?: string;
+  /** Closed conversations, distinct from finished turns in live chats. */
+  recent?: string[];
   /** The focused view, in words ("file src/align.py", "agent QC figures (s-1a2b3c4d)"). */
   focused: string | null;
   /** The other open views, in words. */
@@ -92,11 +96,13 @@ const line = (s: string): string => s.replace(/\s+/g, " ").trim();
 /** The block's lines for `ctx` ("" when the window knows nothing worth saying). */
 export function composeContext(ctx: AssistantContext): string {
   const out: string[] = [];
+  if (ctx.workspace) out.push(`workspace: ${line(ctx.workspace)}`);
   if (ctx.focused !== null) out.push(`focused: ${line(ctx.focused)}`);
   if (ctx.open.length > 0) out.push(`also open: ${listed(ctx.open.map(line))}`);
   if (ctx.agents.length > 0) {
     out.push(`agents: ${listed(ctx.agents.map((a) => `${line(a.name)} (${a.id}, ${a.state})`))}`);
   }
+  if (ctx.recent?.length) out.push(`recently closed: ${listed(ctx.recent.map(line))}`);
   if (ctx.selection !== null) {
     const sel = ctx.selection;
     out.push(`selected in ${line(sel.where)}${sel.image ? " (the selected region is attached as an image)" : ""}:`);

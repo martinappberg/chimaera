@@ -14,6 +14,7 @@
 </script>
 
 <script lang="ts">
+  import { visualView } from "../shared/visualView";
   /**
    * PDF preview via pdf.js (worker, fonts, CMaps and wasm bundled locally —
    * no CDN, air-gapped rule). Pages render lazily as they scroll into view;
@@ -1364,6 +1365,7 @@
       fragment: `page=${p.page}&${xywhFragment(p)}`,
       label,
     };
+    sel.preview = scroller;
     if (crop !== null) sel.crop = crop;
     publish(sel, "area");
     chipLabel = label;
@@ -1686,6 +1688,7 @@
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
     <div
       class="pdf-scroll"
+      use:visualView={{ label: `PDF page ${currentPage}`, pixels: "pdf" }}
       bind:this={scroller}
       onwheel={onWheel}
       onscroll={onScroll}
@@ -1726,6 +1729,7 @@
               <div
                 class="pdf-pick"
                 class:drawing={dragging}
+                data-visual-mark={!dragging ? "" : undefined}
                 aria-hidden="true"
                 style:left={`${pick.x * scale}px`}
                 style:top={`${pick.y * scale}px`}

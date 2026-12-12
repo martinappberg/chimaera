@@ -26,12 +26,16 @@
   import SessionGlyph from "../shared/SessionGlyph.svelte";
   import Markdown from "../chat/Markdown.svelte";
   import { acquireChat, releaseChat, type ChatTransport } from "../chat/chatPool";
+  import { insertIntoComposer } from "../chat/composerBus";
   import type { OpenPathFn } from "../chat/paths";
   import type { ChatStore } from "../chat/store.svelte";
   import { Dictation, hostCanDictate } from "../chat/voice.svelte";
   import { ApiError } from "../net/api";
   import { resolvedTheme } from "../settings/store.svelte";
   import { openSettingsAt } from "../settings/jump";
+  import VoiceWave from "./VoiceWave.svelte";
+  import VoiceTools from "./VoiceTools.svelte";
+  import { VoiceCall, voiceAvailable } from "./voiceCall.svelte";
   import KaiEmpty from "./KaiEmpty.svelte";
   import { keyHint, keyHintSuffix } from "../shared/keybindings";
   import { TITLE_BAR_HEIGHT, windowsShell } from "../layout/windowChrome";
@@ -54,7 +58,7 @@
 
   interface Props {
     wsId: string;
-    /** The workspace's binding; null until the first question creates it. */
+    /** The workspace's binding; null until the first explicit action creates it. */
     cfg: { session_id: string; mode: "ask" | "auto"; agent?: string } | null;
     session: Session | null;
     /** Re-read the workspaces (the binding) after a create. */
@@ -78,20 +82,22 @@
    *  over the page: a card under them would lose its own buttons to them. */
   const TOP_EDGE = windowsShell ? TITLE_BAR_HEIGHT : 0;
 
-  /** The remembered pick, else the launcher's default, each only if this
-   *  host has it; else whichever of the two it does have. */
-  function readAgent(): Agent {
-    const have = (a: string | null): a is Agent => (a === "claude" || a === "codex") && agents.includes(a);
+  function readAgent(): string | null {
     try {
-      const v = localStorage.getItem(AGENT_KEY);
-      if (have(v)) return v;
+      return localStorage.getItem(AGENT_KEY);
     } catch {
-      // storage blocked: the launcher's default below
+      return null;
     }
-    const usual = getAgentDefault().agent;
-    return have(usual) ? usual : (agents[0] ?? "claude");
   }
-  let agent = $state<Agent>(untrack(readAgent));
+  let preferred = $state(readAgent());
+  // The card can open before the host has answered the catalog request.
+  const agent = $derived.by((): Agent => {
+    const available = (a: string | null): a is Agent =>
+      (a === "claude" || a === "codex") && (!agents.length || agents.includes(a));
+    if (available(preferred)) return preferred;
+    const usual = getAgentDefault().agent;
+    return available(usual) ? usual : (agents[0] ?? "claude");
+  });
 
   let creating = $state(false);
   let error = $state<string | null>(null);
@@ -124,7 +130,7 @@
   });
 
   type Block = Record<string, unknown>;
-  let draft = $state("");
+  let draft = $state(untrack(() => assistantUi.voice?.draft ?? ""));
   /** Blocks waiting for the chat to exist and connect. */
   let queued = $state<Block[] | null>(null);
   /** The words just asked, shown until the transcript carries them. */
@@ -142,7 +148,8 @@
       const inCard = root !== null && root.contains(document.activeElement);
       // Its own answer is never its subject.
       const own = root !== null && root.contains(document.getSelection()?.anchorNode ?? null);
-      if (own) return;
+      // Drawing a region need not move the DOM caret out of the card.
+      if (own && (sel === null || sel.kind === "chat")) return;
       if (sel !== null) {
         handed = false;
         unreferenced = false;
@@ -159,19 +166,23 @@
    *  selection ending does not drop it. */
   let handed = false;
   /** What the window shows now (the app's layout is reactive state). */
-  const now = $derived(assistantSnapshot());
+  const now = $derived.by(() => {
+    // The provider reads this store imperatively for socket requests.
+    void $activeSelection;
+    return assistantSnapshot();
+  });
   /** A question's context: the window as it is, with the held selection. */
   function context(): AssistantSnapshot {
     const fresh = assistantSnapshot();
     if (unreferenced) return { ctx: { ...fresh.ctx, selection: null }, image: null, label: fresh.label };
-    if (fresh.ctx.selection !== null || snap.ctx.selection === null) return fresh;
+    if (fresh.ctx.selection !== null || snap.ctx.selection === null || snap.region) return fresh;
     return { ctx: { ...fresh.ctx, selection: snap.ctx.selection }, image: snap.image, label: snap.label };
   }
   /** The user took the reference out of the field: it stays out until
    *  something else is selected. */
   let unreferenced = $state(false);
   /** What the next question is about, shown as a tag in the field. */
-  const referenced = $derived(unreferenced ? null : (snap.ctx.selection ?? now.ctx.selection));
+  const referenced = $derived(unreferenced ? null : (snap.region ? now.ctx.selection : snap.ctx.selection ?? now.ctx.selection));
   const refLabel = $derived.by(() => {
     if (referenced === null) return "";
     const text = referenced.text.replace(/\s+/g, " ").trim();
@@ -179,7 +190,7 @@
     return text.length > 44 ? `${text.slice(0, 43)}…` : text;
   });
   /** With no selection, the view the question will be read against. */
-  const seeing = $derived(now.label.replace(/ · selection$/, ""));
+  const seeing = $derived(unreferenced && now.ctx.selection ? "" : now.label.replace(/ · selection$/, ""));
   function unreference(): void {
     unreferenced = true;
     handed = false;
@@ -327,8 +338,6 @@
         agent,
         mode: "auto",
         theme: resolvedTheme(),
-        // A side chat answers in a breath: the quick model, where one is named.
-        ...(agent === "claude" ? { model: "sonnet" } : {}),
       });
       await refresh();
     } catch (e) {
@@ -365,6 +374,7 @@
         // the words still go; the context line says a region was selected
       }
     }
+    call?.clearCaptions();
     speakNext = spoken;
     asked = text;
     handed = false;
@@ -404,6 +414,7 @@
       const a = takeAssistantAsk();
       if (a !== null) {
         stay();
+        if (call) call.compact = false;
         snap = a.snapshot;
         grabMark();
         unreferenced = false;
@@ -482,6 +493,40 @@
     });
   });
 
+  // Keep an existing Claude conversation intact. Only the waveform starts audio.
+  const canTalk = voiceAvailable(() => wsId, () => agents.includes("codex") && (cfg === null || shownAgent === "codex"));
+  const call = $derived(assistantUi.voice);
+  $effect(() => {
+    assistantUi.cardContext = context;
+    return () => { assistantUi.cardContext = undefined; };
+  });
+  $effect(() => {
+    const active = call;
+    if (active) return () => { active.draft = draft; };
+  });
+  $effect(() => {
+    if (assistantUi.voiceError) {
+      error = assistantUi.voiceError;
+      assistantUi.voiceError = null;
+    }
+  });
+  async function voiceSession(): Promise<string> {
+    if (chatId === null) {
+      preferred = "codex";
+      await create();
+    }
+    if (!chatId || shownAgent !== "codex") throw new Error(error ?? "Couldn’t start kai with Codex.");
+    return chatId;
+  }
+  function startCall(): void {
+    if (call || !canTalk() || waiting || running || needsYou || dictation.active) return;
+    hush();
+    speakNext = false;
+    error = null;
+    VoiceCall.begin(wsId, voiceSession());
+    if (!pinned && opener?.isConnected) opener.focus({ preventScroll: true });
+  }
+
   // --- voice in ---------------------------------------------------------------
 
   const dictation = new Dictation();
@@ -533,8 +578,11 @@
   /** Pinned, it floats until closed; unpinned (how it starts), it goes back
    *  into the χ as soon as the user presses anywhere else. */
   let pinned = $state(readPinned());
+  const orb = $derived(!pinned && !!call?.compact);
   function togglePin(): void {
     pinned = !pinned;
+    // Unpinning keeps the card open until the next press or focus outside.
+    if (call) call.compact = false;
     try {
       localStorage.setItem(PIN_KEY, pinned ? "1" : "0");
     } catch {
@@ -578,7 +626,7 @@
     return () => setAssistantLeaver(null);
   });
   $effect(() => {
-    if (pinned) return;
+    if (pinned || call) return;
     const onPress = (e: PointerEvent) => {
       const t = e.target;
       if (root === null || !(t instanceof Element) || root.contains(t)) return;
@@ -628,7 +676,7 @@
 
   function useAgent(next: Agent): void {
     if (next === shownAgent) return;
-    agent = next;
+    preferred = next;
     try {
       localStorage.setItem(AGENT_KEY, next);
     } catch {
@@ -636,6 +684,20 @@
     }
     // A bound assistant is another agent's chat: the next one starts anew.
     if (cfg !== null) void create();
+  }
+
+  async function openModelSettings(): Promise<void> {
+    if (waiting) return;
+    // Model choices come from the live agent. Never replace a bound session
+    // just because its roster row hasn't arrived yet.
+    if (cfg === null) {
+      setAssistantAttached(false);
+      await create();
+    }
+    if (!root?.isConnected || leaving || !chatId) return;
+    if (draft.trim()) insertIntoComposer(chatId, draft, "block");
+    assistantControls.shown = true;
+    setAssistantAttached(true);
   }
 
   /** The few choices, out of sight until asked for. */
@@ -652,11 +714,8 @@
         : []),
       {
         label: "Model and settings",
-        disabled: chatId === null,
-        onSelect: () => {
-          assistantControls.shown = true;
-          setAssistantAttached(true);
-        },
+        disabled: waiting || (cfg !== null && chatId === null),
+        onSelect: openModelSettings,
       },
       // Where kai is switched off, so nobody has to hunt for it.
       { label: "Turn off in Settings…", onSelect: () => openSettingsAt("mastermind.enabled") },
@@ -690,10 +749,12 @@
   /** Held against the window's right edge: letting go attaches it there. */
   const DOCK_EDGE = 28;
   let docking = $state(false);
+  let movedOrb = false;
 
   function onDragDown(e: PointerEvent): void {
     if (e.button !== 0 || root === null) return;
     const box = root.getBoundingClientRect();
+    movedOrb = false;
     drag = { dx: e.clientX - box.left, dy: e.clientY - box.top, x0: e.clientX, y0: e.clientY, moved: false };
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
   }
@@ -701,12 +762,13 @@
     if (drag === null || root === null) return;
     if (!drag.moved && Math.hypot(e.clientX - drag.x0, e.clientY - drag.y0) < DRAG_SLOP) return;
     drag.moved = true;
+    movedOrb = true;
     const box = root.getBoundingClientRect();
     dragAt = {
       left: Math.min(Math.max(4, e.clientX - drag.dx), window.innerWidth - box.width - 4),
       top: Math.min(Math.max(TOP_EDGE + 4, e.clientY - drag.dy), window.innerHeight - box.height - 4),
     };
-    docking = chatId !== null && e.clientX >= window.innerWidth - DOCK_EDGE;
+    docking = !orb && chatId !== null && e.clientX >= window.innerWidth - DOCK_EDGE;
   }
   function onDragUp(): void {
     const d = drag;
@@ -865,8 +927,15 @@
     }
   }
 
-  /** Left alone (the keyboard is elsewhere and nothing is arriving), the
-   *  exchange settles back to a few lines; coming back opens it again. */
+  function disengage(): void {
+    engaged = false;
+    if (call && !pinned) call.compact = true;
+  }
+  function expandVoice(): void {
+    if (!call) return;
+    call.compact = false;
+    void tick().then(() => field?.focus({ preventScroll: true }));
+  }
   /** The user is with the card: their last press was on it, or the keyboard
    *  is in it. (Not focus alone: a press on one of its buttons does not
    *  take focus in every engine, and must not read as leaving.) */
@@ -875,7 +944,7 @@
     const onPress = (e: PointerEvent) => {
       const t = e.target;
       if (root === null || !(t instanceof Element) || !root.contains(t)) {
-        engaged = false;
+        disengage();
         return;
       }
       // Picking it up by its header moves it; it is not coming back to it.
@@ -885,20 +954,38 @@
     document.addEventListener("pointerdown", onPress, true);
     return () => document.removeEventListener("pointerdown", onPress, true);
   });
-  const settled = $derived(pinned && !engaged && !handing && !running && !waiting && !resizing);
+  $effect(() => {
+    if (!call || pinned || orb) return;
+    window.addEventListener("blur", disengage);
+    return () => window.removeEventListener("blur", disengage);
+  });
+  const settled = $derived(!call && pinned && !engaged && !handing && !running && !waiting && !resizing);
   /** Nothing asked yet (and, where a conversation exists, it has loaded to
    *  say so): the card says what kai is, with two things to ask. */
   const empty = $derived(
-    question === null && error === null && !failed && !needsYou && !creating && !settled &&
+    !call && question === null && error === null && !failed && !needsYou && !creating && !settled &&
       (cfg === null || (chat?.store.liveEpoch ?? 0) > 0),
   );
-  const hasBody = $derived(empty || question !== null || error !== null || failed || needsYou);
+  let body = $state<HTMLDivElement | null>(null);
+  const captions = $derived(call !== null && (!!call.question || !!call.answer || question === null));
+  // Follow streaming words unless the reader has scrolled back.
+  $effect.pre(() => {
+    const el = body;
+    if (!captions || !el) return;
+    void call?.question;
+    void call?.answer;
+    if (el.scrollHeight - el.clientHeight - el.scrollTop < 24) {
+      void tick().then(() => { el.scrollTop = el.scrollHeight; });
+    }
+  });
+  const hasBody = $derived(call !== null || empty || question !== null || error !== null || failed || needsYou);
 </script>
 
 {#if docking}<div class="dock" aria-hidden="true"></div>{/if}
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
   class="chi"
+  class:orb
   class:docking
   class:leaving
   class:dragging={dragAt !== null}
@@ -911,7 +998,7 @@
   onfocusout={(e) => {
     const to = e.relatedTarget;
     // The keyboard went to something else on the page (not just away).
-    if (to instanceof Node && root !== null && !root.contains(to)) engaged = false;
+    if (to instanceof Node && root !== null && !root.contains(to)) disengage();
   }}
   bind:this={root}
   style="{where};transform-origin:{origin};--chi-w:{dims.w}px;--chi-h:{dims.h}px;translate:{dragAt !== null ? '0 0' : `${shift.x}px ${shift.y}px`}"
@@ -920,6 +1007,26 @@
   tabindex="-1"
   onpointerdowncapture={onCardPress}
 >
+  {#if orb && call}
+    <div class="voice" class:reverse={pin.h === "right"} class:muted={call.muted} class:talking={call.speaking}
+      class:hearing={call.hearing} class:thinking={call.ready && !call.paused && !call.speaking && !call.hearing && (call.thinking || running)}>
+      <button type="button" class="bubble" title={call.status + " · Expand kai"}
+        aria-label={`Expand kai · ${call.status}`} aria-expanded="false"
+        onpointerdown={onDragDown} onpointermove={onDragMove}
+        onpointerup={onDragUp}
+        onpointercancel={onDragUp}
+        onclick={(e) => { if (e.detail === 0 || !movedOrb) expandVoice(); }}>
+        <span class="glyph" aria-hidden="true">χ</span>
+        {#if call.muted}
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m3 3 10 10M6 4a2 2 0 0 1 4 0v3M3 7a5 5 0 0 0 7 4M8 12v2" /></svg>
+        {:else}
+          <span class="pulse" aria-hidden="true"><VoiceWave active={call} /></span>
+        {/if}
+      </button>
+      <!-- These controls reach beyond the dialog's box over native panes. -->
+      <div class="tools" data-overlay><VoiceTools active={call} compact /></div>
+    </div>
+  {:else}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
     class="head"
@@ -935,36 +1042,41 @@
   >
     <span class="glyph" class:busy={running || waiting} aria-hidden="true">χ</span>
     <span class="title"
-      ><span class="name">kai</span>{#if keyHint("mastermind") !== ""}<span class="chord" aria-hidden="true">{keyHint("mastermind")}</span
+      ><span class="name">kai</span>{#if !call && keyHint("mastermind") !== ""}<span class="chord" aria-hidden="true">{keyHint("mastermind")}</span
         >{/if}</span
     >
     <span class="grow"></span>
+    {#if call}
+      <VoiceTools active={call} />
+    {/if}
     <button
       type="button"
       class="act"
       class:on={pinned}
-      title={pinned ? "Unpin: it goes back to the χ when you click elsewhere" : "Pin: keep it floating"}
+      title={pinned ? "Unpin" : "Pin"}
       aria-label="Keep kai floating"
       aria-pressed={pinned}
       onclick={togglePin}
     >
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4h6l-1 6 3 3H7l3-3zM12 13v7" /></svg>
     </button>
-    <button type="button" class="act" title="More" aria-label="More" aria-haspopup="menu" onclick={openMenu}>
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 12h.01M12 12h.01M18 12h.01" /></svg>
-    </button>
+    {#if !call}
+      <button type="button" class="act" title="More" aria-label="More" aria-haspopup="menu" onclick={openMenu}>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 12h.01M12 12h.01M18 12h.01" /></svg>
+      </button>
+    {/if}
     {#if chatId !== null}
       <button
         type="button"
         class="act"
-        title="Dock: the whole conversation, beside your panes"
+        title="Expand"
         aria-label="Dock kai as a side pane"
         onclick={() => setAssistantAttached(true)}
       >
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6M10 20H4v-6M20 4l-7 7M4 20l7-7" /></svg>
       </button>
     {/if}
-    <button type="button" class="act" title={`Close${keyHintSuffix("mastermind")}`} aria-label="Close kai" onclick={() => leave(true)}>
+    <button type="button" class="act" title={call ? "Close kai and stop voice" : `Close${keyHintSuffix("mastermind")}`} aria-label="Close kai" onclick={() => leave(true)}>
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" /></svg>
     </button>
   </div>
@@ -972,8 +1084,12 @@
     <!-- Always there, opened by what it holds: one eased height, the same
          timing as every other change of the card's size. -->
     <div class="reveal" class:open={hasBody}><div class="clip">
-    <div class="body quiet-scrollbar" aria-live="polite">
-      {#if empty}
+    <div class="body quiet-scrollbar" bind:this={body} class:captions aria-live="polite">
+      {#if call && captions}
+        {#if call.question}<div class="q">{call.question.trim()}</div>{/if}
+        {#if call.answer.trim()}<div class="a">{call.answer.trim()}</div>
+        {:else if !call.question || call.thinking}<div class="quiet">{call.status}</div>{/if}
+      {:else if empty}
         <KaiEmpty starters={referenced === null} onAsk={(words) => void ask(words, context(), false)} />
       {:else if briefing}
         <div class="quiet">Writing a brief for a new session…</div>
@@ -992,7 +1108,7 @@
       {/if}
       {#if error !== null}<div class="err">{error}</div>{/if}
     </div>
-    {#if answer !== "" && !briefing && !running && !waiting}
+    {#if !call && answer !== "" && !briefing && !running && !waiting}
       <!-- The way out sits on the answer it continues from: over its
            corner, never a row of its own. -->
       <button
@@ -1062,7 +1178,7 @@
         ></textarea>
       </div>
     {/if}
-    {#if hostCanDictate()}
+    {#if !call && hostCanDictate()}
       <button
         type="button"
         class="act mic"
@@ -1075,6 +1191,15 @@
         <svg viewBox="0 0 24 24" aria-hidden="true"
           ><path d="M9 5a3 3 0 0 1 6 0v6a3 3 0 0 1-6 0zM5 11a7 7 0 0 0 14 0M12 18v3" /></svg
         >
+      </button>
+    {/if}
+    {#if !call && !dictation.active && canTalk()}
+      <button type="button" class="act converse" disabled={waiting || running || needsYou}
+        title="Talk to kai" aria-label="Talk to kai"
+        onclick={() => startCall()}>
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M3 10v4M7.5 6v12M12 3v18M16.5 8v8M21 10v4" />
+        </svg>
       </button>
     {/if}
   </div>
@@ -1094,7 +1219,7 @@
       onpointercancel={onSizeUp}
     ></div>
   {/each}
-
+  {/if}
 </div>
 <!-- Outside the card: the card clips, and its translate would re-anchor a fixed child. -->
 {#if handing && onward !== null}
@@ -1131,6 +1256,69 @@
     overflow: hidden;
     outline: none;
     animation: chi-open 0.2s cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+  .chi.orb {
+    /* Never interpolate the card's width through a pill on collapse. */
+    width: 50px;
+    height: 50px;
+    transition: none;
+    border-radius: 50%;
+    overflow: visible;
+    background: var(--bg);
+    border-color: color-mix(in srgb, var(--accent) 36%, var(--edge));
+  }
+  .voice {
+    position: relative;
+    display: flex;
+    align-items: center;
+    height: 100%;
+    border-radius: 50%;
+  }
+  .voice.reverse { flex-direction: row-reverse; }
+  /* Keep both layers circular even while the speaking shadow fades. */
+  .voice.talking { box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 17%, transparent); }
+  .voice.thinking::before {
+    content: "";
+    position: absolute;
+    inset: -3px;
+    border-radius: inherit;
+    pointer-events: none;
+    border: 1px solid color-mix(in srgb, var(--accent) 24%, transparent);
+  }
+  .bubble {
+    display: grid; place-items: center; border: none; cursor: pointer;
+    appearance: none;
+    width: 100%; height: 100%; flex: none; border-radius: 50%; position: relative;
+    padding: 0 0 11px; touch-action: none; user-select: none;
+    -webkit-tap-highlight-color: transparent;
+    background: radial-gradient(ellipse at top, color-mix(in srgb, var(--accent) 18%, transparent), transparent);
+  }
+  .bubble:active { cursor: grabbing; }
+  .bubble .glyph { margin: 0; font-size: 26px; }
+  .bubble svg, .pulse { position: absolute; bottom: 7px; color: var(--accent-text); }
+  .bubble svg { width: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linejoin: round; stroke-linecap: round; }
+  .muted .glyph, .muted .bubble svg { color: var(--muted); }
+  .muted .bubble svg { width: 14px; bottom: 2px; }
+  .tools {
+    display: flex; align-items: center; gap: 2px; padding: 4px;
+    margin-inline: 5px;
+    position: relative;
+    border-radius: 22px; background: var(--bg); border: 1px solid var(--edge);
+    box-shadow: var(--overlay-shadow); opacity: 0; pointer-events: none;
+    transition: opacity .15s ease;
+  }
+  .tools::before { content: ""; position: absolute; inset: 0 -7px; z-index: -1; }
+  .voice:hover .tools, .voice:has(:focus-visible) .tools { opacity: 1; pointer-events: auto; }
+  .dragging .voice .tools { opacity: 0; pointer-events: none; }
+  .bubble:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--focus-ring); }
+  @keyframes kai-wait {
+    0%, 100% { transform: scale(1); opacity: 0; }
+    50% { transform: scale(1.07); opacity: 1; }
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .voice { transition: box-shadow .2s ease; }
+    .voice.thinking::before { animation: kai-wait 2.4s ease-in-out infinite; }
+    :global(html.app-hidden) .voice.thinking::before { animation-play-state: paused; }
   }
   /* Where it will attach when let go at the window's right edge. */
   .dock {
@@ -1223,7 +1411,7 @@
     margin-right: 5px;
   }
   .glyph.busy {
-    animation: chi-think 1.3s ease-in-out infinite;
+    animation: chi-think 2.4s ease-in-out infinite;
   }
   .name {
     font-family: var(--name-font);
@@ -1282,6 +1470,13 @@
     stroke-linecap: round;
     stroke-linejoin: round;
   }
+  .act.converse {
+    border-radius: 50%;
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+    color: var(--accent-text);
+  }
+  .act.converse:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 22%, transparent); }
+  .converse svg { stroke-width: 2.35; }
   .mic.on,
   .act.on {
     color: var(--accent-text);
@@ -1342,6 +1537,8 @@
     -webkit-box-orient: vertical;
     overflow: hidden;
   }
+  .captions .q { display: block; }
+  .captions .a { white-space: pre-wrap; }
   .a {
     font-size: var(--text-md);
     overflow-wrap: anywhere;
@@ -1524,7 +1721,7 @@
   }
   @keyframes chi-think {
     50% {
-      opacity: 0.35;
+      opacity: 0.68;
     }
   }
   :global(html.app-hidden) .glyph.busy {

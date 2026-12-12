@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { visualView } from "../shared/visualView";
   /**
    * HTML file view with a preview | split | edit toggle. Preview is the
    * sandboxed iframe the daemon serves under CSP
@@ -492,6 +493,7 @@
     // Without the scroll offsets the box can't be placed in the document:
     // the text and pixels still go.
     if (under !== null) sel.fragment = pageFragment(p, under.scrollX, under.scrollY);
+    sel.preview = stageEl;
     if (crop !== null) sel.crop = crop;
     publish(sel, "area");
     pickReady = true;
@@ -633,6 +635,7 @@
              positioned status element elsewhere over it as an overlay. -->
         <div
           class="native-slot"
+          use:visualView={shown.pane && mode === "preview" && !viewLoading && !viewCrashed ? { label: "HTML preview", snapshot: () => control.snapshot() } : null}
           use:paneView={{
             url: nativeUrl,
             // A move (the tab dragged to another pane) takes the live page

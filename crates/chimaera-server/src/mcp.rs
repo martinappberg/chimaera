@@ -671,8 +671,10 @@ fn mastermind_tool_defs() -> Vec<Value> {
                             background work, usage; terminals add their last commands and \
                             exit codes), terminal↔agent links, Slurm jobs (cached), what the \
                             environment prelude loads, what each open window shows, and the \
-                            active plugins. Start here.",
-            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+                            active plugins. Includes the active Kai window’s focus and selection \
+                            when available. For visual questions use include_view=true to see the \
+                            focused preview and marked region. Check here before Computer Use.",
+            "inputSchema": {"type": "object", "properties": {"include_view": {"type":"boolean"}}, "additionalProperties": false},
         }),
         json!({
             "name": "list_changed_files",
@@ -2456,7 +2458,12 @@ async fn tools_call(
                 return Err((-32602, "this session has no workspace".to_string()));
             };
             match name {
-                "workspace_status" => Ok(workspace_status(state, agent_id, &workspace).await),
+                "workspace_status" => {
+                    Ok(
+                        workspace_status(state, agent_id, &workspace, args["include_view"] == true)
+                            .await,
+                    )
+                }
                 "list_changed_files" => Ok(list_changed_files(state, &workspace).await),
                 "read_timeline" => Ok(read_timeline(state, &workspace, &args).await),
                 "show" => Ok(show(state, agent_id, &workspace, &args).await),
@@ -2620,7 +2627,9 @@ async fn workspace_status(
     state: &Arc<AppState>,
     agent_id: &str,
     workspace: &crate::workspaces::Workspace,
+    include_view: bool,
 ) -> Value {
+    let view = crate::ws::kai_voice::current_view(state, agent_id, include_view).await;
     let git = crate::git::git_facts(state, &workspace.id, &workspace.root)
         .await
         .map(|f| {
@@ -2743,20 +2752,44 @@ async fn workspace_status(
         .iter()
         .map(|m| m.id.clone())
         .collect();
-    tool_text(
-        json!({
-            "workspace": {"name": workspace.name, "root": chimaera_core::paths::wire_path(&workspace.root)},
-            "git": git,
-            "sessions": sessions,
-            "links": links,
-            "compute": compute,
-            "environment": environment,
-            "open_in_windows": surfaces,
-            "active_plugins": plugins,
-            "timeline_hint": "read_timeline has what happened; this is what is true now",
-        })
-        .to_string(),
-    )
+    let mut digest = json!({
+        "workspace": {"name": workspace.name, "root": chimaera_core::paths::wire_path(&workspace.root)},
+        "git": git,
+        "sessions": sessions,
+        "links": links,
+        "compute": compute,
+        "environment": environment,
+        "open_in_windows": surfaces,
+        "active_plugins": plugins,
+        "timeline_hint": "read_timeline has what happened; this is what is true now",
+    });
+    if let Some(ref v) = view {
+        digest["active_window"] = json!(v.context);
+    }
+    workspace_result(digest, view.and_then(|v| v.jpeg))
+}
+
+fn workspace_result(digest: Value, jpeg: Option<String>) -> Value {
+    let mut content = vec![json!({"type":"text","text":digest.to_string()})];
+    if let Some(data) = jpeg {
+        content.push(json!({"type":"image","mimeType":"image/jpeg","data":data}));
+    }
+    json!({"content": content})
+}
+
+#[test]
+fn kai_voice_workspace_result_includes_the_marked_region() {
+    let data = json!({"active_window": "selected in figure.svg"});
+    assert_eq!(
+        workspace_result(data.clone(), None),
+        tool_text(data.to_string())
+    );
+    let reply = workspace_result(data.clone(), Some("pixels".into()));
+    assert_eq!(reply["content"][0]["text"], data.to_string());
+    assert_eq!(
+        reply["content"][1],
+        json!({"type":"image", "mimeType":"image/jpeg", "data":"pixels"})
+    );
 }
 
 /// The lines of a prelude that say what gets LOADED (module / conda /

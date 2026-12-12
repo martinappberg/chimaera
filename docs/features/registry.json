@@ -219,15 +219,24 @@
       "page": "docs/features/assistant.md",
       "paths": [
         "web-ui/src/lib/assistant/**",
-        "web-ui/src/lib/chat/SelectionReply.svelte"
+        "web-ui/src/lib/chat/SelectionReply.svelte",
+        "crates/chimaera-agent/src/codex/voice.rs",
+        "crates/chimaera-server/src/ws/kai_voice.rs"
       ],
       "maps": [
-        "web-ui/src/lib/assistant/AGENTS.md"
+        "web-ui/src/lib/assistant/AGENTS.md",
+        "crates/chimaera-agent/AGENTS.md",
+        "crates/chimaera-server/AGENTS.md"
       ],
       "rules": [
+        ".claude/rules/agent-protocol.md",
+        ".claude/rules/daemon.md",
+        ".claude/rules/windows.md",
         ".claude/rules/web-ui.md"
       ],
       "checks": [
+        "cargo test -p chimaera-agent -p chimaera-server --lib kai_voice",
+        "just chat-smoke",
         "npm --prefix web-ui run check",
         "npm --prefix web-ui run test"
       ]

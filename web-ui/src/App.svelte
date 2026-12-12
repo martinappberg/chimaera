@@ -146,6 +146,7 @@
     setChiHandler,
     setReferenceHandler,
     type CommitSelection,
+    type SelectionSource,
     setSelection,
     workspaceRelative,
   } from "./lib/shared/reference";
@@ -1216,7 +1217,6 @@
       agent,
       mode: "auto",
       theme: resolvedTheme(),
-      ...(agent === "claude" ? { model: "sonnet" } : {}),
     });
     try {
       localStorage.setItem(ASSISTANT_AGENT_KEY, agent);
@@ -1412,24 +1412,30 @@
         if (tab.surface === "changes") return `changes of ${name} (${s.id})`;
         return `${s.kind === "agent" ? "agent" : "terminal"} ${name} (${s.id})`;
       }
+      case "plugin":
+        return `extension ${tab.plugin} · ${tab.view}`;
+      case "plugins":
+        return "Extensions";
       case "browser":
         return "a browser pane";
       default:
         return tab.surface;
     }
   }
+  // Only real roster transitions are recent completions. A new window
+  // cannot infer when an already-idle chat last finished.
+  const finishedAt = new Map<string, number>();
   function agentStateWords(s: Session): string {
     if (!s.alive) return "ended";
-    switch (s.agent_state) {
-      case "running":
-        return "working";
-      case "needs_permission":
-        return "waiting on the user's approval";
-      case "errored":
-        return "errored";
-      default:
-        return "idle";
-    }
+    if (needsAttention(s)) return dotTitle(s);
+    if (s.subagents?.length || backgrounded(s)) return "background work running";
+    if (scheduledWake(s)) return "scheduled";
+    if (s.agent_state === "running" && !s.stalled && s.plan) return `working, ${s.plan.done}/${s.plan.total} steps`;
+    if (s.agent_state !== "finished") return dotTitle(s);
+    const at = finishedAt.get(s.id);
+    const age = at === undefined ? null : Math.floor((Date.now() - at) / 60000);
+    const ago = age === null ? "" : age < 1 ? " just now" : ` ${age}m ago`;
+    return `turn finished${ago}${isUnread(s.id) ? ", unread" : ""}`;
   }
   /** What this window shows right now, for one question to the assistant. */
   function assistantSnapshot(): AssistantSnapshot {
@@ -1437,12 +1443,15 @@
     const focusedTab = pane !== null ? pane.tabs[pane.active] : undefined;
     const focused = focusedTab !== undefined ? describeTab(focusedTab) : null;
     const open: string[] = [];
-    for (const tab of allTabs(layout)) {
+    const tabs = allTabs(layout);
+    for (const tab of tabs) {
       const words = tab === focusedTab ? null : describeTab(tab);
       if (words !== null && words !== focused && !open.includes(words)) open.push(words);
     }
     const root = workspace?.root;
-    const sel = get(activeSelection);
+    const active = get(activeSelection);
+    const sel = active?.kind === "file" && active.preview !== undefined &&
+      !active.preview?.closest(".pane.focused .layer.active") ? null : active;
     let selection: AssistantSnapshot["ctx"]["selection"] = null;
     let image: Blob | null = null;
     if (sel !== null) {
@@ -1456,7 +1465,8 @@
               : `line ${sel.startLine}`
             : null);
         image = sel.crop ?? null;
-        selection = { where: at !== null ? `${path}, ${at}` : path, text: sel.text, image: image !== null };
+        const source = sel.fragment ? `${path}#${sel.fragment}` : path;
+        selection = { where: at !== null ? `${source}, ${at}` : source, text: sel.text, image: image !== null };
       } else {
         const s = sessionsById.get(sel.sessionId);
         // A selection in the assistant's own answer is not news to it.
@@ -1466,7 +1476,9 @@
         }
       }
     }
-    const agents = agentSessions.map((s) => ({
+    const priority = (s: Session) => needsAttention(s) ? 3 : isUnread(s.id) ? 2 : isBusy(s) ? 1 : 0;
+    const agents = [...agentSessions].sort((a, b) => priority(b) - priority(a) ||
+      (finishedAt.get(b.id) ?? 0) - (finishedAt.get(a.id) ?? 0)).map((s) => ({
       id: s.id,
       name: displayNames.get(s.id) ?? s.name,
       state: agentStateWords(s),
@@ -1490,7 +1502,15 @@
         focus = s !== undefined ? { kind: "session", session: s.kind, agentKind: s.agent_kind ?? null } : { kind: "other" };
       } else focus = { kind: "other" };
     }
-    return { ctx: { focused, open, selection, agents }, image, label, focus };
+    const recent = recentsRail.visible.slice(0, 3)
+      .filter(r => r.title && r.lastActive * 1000 > Date.now() - 86400000)
+      .map(r => r.title.slice(0, 80));
+    const overview = [
+      workspace?.name, `${tabs.length} tabs`, `${agents.length} agents`,
+      `${agentSessions.filter(isBusy).length} busy`, `${agentSessions.filter(needsAttention).length} need attention`,
+      `${shellSessions.filter(isBusy).length}/${shellSessions.length} terminals busy`,
+    ].join(" · ");
+    return { ctx: { workspace: overview, recent, focused, open, selection, agents }, image, label, focus, region: sel?.kind === "file" && !!sel.preview };
   }
   $effect(() => {
     setAssistantContextProvider(assistantSnapshot);
@@ -1499,7 +1519,30 @@
   $effect(() => {
     const on = mastermindOn && activeWsId !== null && layoutReady && !detachedWindow;
     setAssistantAvailable(on);
-    chiAvailable.set(on);
+    chiAvailable.set(assistantUi.offerSelection);
+  });
+  $effect(() => {
+    const voice = assistantUi.voice;
+    if (!voice) return;
+    if (!assistantUi.available || activeWsId !== voice.workspace ||
+        (voice.sessionId && voice.sessionId !== mmCfg?.session_id) ||
+        (mmSession && (!mmSession.alive || mmSession.agent_state === "errored"))) voice.end();
+  });
+  $effect(() => () => assistantUi.voice?.end());
+  const viewSession = $derived(mmSession?.alive && mmSession.ui === "chat" ? mmSession.id : null);
+  $effect(() => {
+    if (!assistantUi.available || !assistantUi.open || assistantUi.voice || !$pageVisible ||
+        !activeWsId || !viewSession) return;
+    const workspace = activeWsId, id = viewSession;
+    let closed = false;
+    let stop: (() => void) | undefined;
+    void import("./lib/assistant/voiceCall.svelte").then(({ textViews }) => {
+      if (!closed) stop = textViews(workspace, id);
+    });
+    return () => {
+      closed = true;
+      stop?.();
+    };
   });
 
   /** The assistant's `show` tool: open a file (at a line) or bring a session
@@ -2234,6 +2277,16 @@
     const sel = get(activeSelection);
     const target = to ?? refTargetSession;
     if (sel === null || target === null) return;
+    if (sel.kind === "file" && !sel.crop && sel.capture) {
+      void sel.capture().catch(() => null).then(crop => {
+        if (sessionsById.has(target.id)) insertReference(crop ? { ...sel, crop } : sel, target, to !== undefined);
+      });
+      return;
+    }
+    insertReference(sel, target, to !== undefined);
+  }
+
+  function insertReference(sel: SelectionSource, target: Session, kai: boolean): void {
     const targetId = target.id;
     if (sel.kind === "chat") {
       // Quoted into the reply of the chat it was selected in, as a quote tag
@@ -2244,7 +2297,7 @@
       // there while the tag is in a draft, kai's included.
       const quoted = quoteTag(sel.text);
       const tag = quoted !== null ? { ...quoted, from: sel.sessionId } : null;
-      if (to !== undefined && tag !== null) insertReplyTags(targetId, [tag]);
+      if (kai && tag !== null) insertReplyTags(targetId, [tag]);
       else if (targetId === sel.sessionId && tag !== null) insertReplyTags(targetId, [tag], { view: sel.view });
       return;
     }
@@ -2252,7 +2305,7 @@
     // A reference never lands out of sight: surface the target agent first,
     // splitting beside the selection's own pane when it is not open anywhere.
     // (chi is never a pane tab: it is shown where it lives.)
-    if (to === undefined && sessionPaneId(layout, targetId) === null) {
+    if (!kai && sessionPaneId(layout, targetId) === null) {
       const beside =
         (sel.kind === "terminal" ? sessionPaneId(layout, sel.sessionId) : null) ??
         layout.focusedPaneId;
@@ -3856,7 +3909,18 @@
     // Unread marks fold BEFORE the swap: the transitions ("was running, now
     // finished") need the previous rows. The focused session is exempt —
     // output that ended under the user's eyes was seen.
-    foldUnread(new Map(sessions.map((s) => [s.id, s])), list, focusedSessionId);
+    const previous = new Map(sessions.map((s) => [s.id, s]));
+    foldUnread(previous, list, focusedSessionId);
+    const retained = new Set<string>();
+    for (const s of list) {
+      if (s.agent_state !== "finished" || !s.alive || s.subagents?.length || isBusy(s)) continue;
+      retained.add(s.id);
+      const prev = previous.get(s.id);
+      if (prev && (prev.agent_state === "running" || prev.subagents?.length || backgrounded(prev))) {
+        finishedAt.set(s.id, Date.now());
+      }
+    }
+    for (const id of finishedAt.keys()) if (!retained.has(id)) finishedAt.delete(id);
     sessions = list;
     gotSessions = true;
     // A session now running as chat has no PTY: dispose any warm terminal

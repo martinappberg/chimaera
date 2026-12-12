@@ -41,9 +41,9 @@ pub struct SubagentTranscript {
     pub timestamps: Vec<u64>,
 }
 
-/// A read the daemon asks of a LIVE driver. Ephemeral: the answer goes back
-/// on `reply` and nothing enters the journal.
+/// A request to a live driver. Ephemeral replies never enter the journal.
 pub enum DriverQuery {
+    Voice(crate::codex::VoiceOffer),
     /// The conversation of the subagent the driver knows as `agent_id`.
     SubagentTranscript {
         agent_id: String,
@@ -57,6 +57,7 @@ impl DriverQuery {
     /// Answer with a refusal (an agent with no such read, a full queue).
     pub fn refuse(self, reason: &str) {
         match self {
+            Self::Voice(offer) => offer.reject(reason),
             Self::SubagentTranscript { reply, .. } => {
                 let _ = reply.send(Err(reason.to_string()));
             }
