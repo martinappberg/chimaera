@@ -126,6 +126,31 @@ fn action_command(
     bin: &Path,
     args: Vec<String>,
 ) -> Result<ActionCommand, &'static str> {
+    let powershell = chimaera_core::win::windows_powershell();
+    let refused = chimaera_core::win::powershell_policy_refuses(&powershell.to_string_lossy());
+    action_command_under(completion, trust, bin, args, refused)
+}
+
+/// What the action is told when a Group Policy allows only signed scripts.
+#[cfg(windows)]
+const POLICY_REFUSES: &str = "This computer's PowerShell policy allows only signed scripts,     so this can't run in a terminal here. Run the agent's own command in a terminal instead.";
+
+/// [`action_command`] with the policy's answer given. `policy_refuses`: a
+/// Group Policy allows Windows PowerShell only signed scripts. [`SCRIPT_PS`]
+/// is unsigned script text, and an encoded command is not what the policy
+/// checks, so running it would step around the administrator's rule: the
+/// action is refused with the reason instead.
+#[cfg(windows)]
+fn action_command_under(
+    completion: &Path,
+    trust: &str,
+    bin: &Path,
+    args: Vec<String>,
+    policy_refuses: bool,
+) -> Result<ActionCommand, &'static str> {
+    if policy_refuses {
+        return Err(POLICY_REFUSES);
+    }
     let subject = args.last().cloned().unwrap_or_default();
     let mut command = vec![bin.display().to_string()];
     command.extend(args);

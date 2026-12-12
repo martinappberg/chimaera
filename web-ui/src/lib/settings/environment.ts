@@ -53,6 +53,12 @@ export type PreludeShell = "posix" | "powershell";
 export interface EnvironmentSnapshot {
   map: EnvironmentMap;
   shell: PreludeShell;
+  /**
+   * Present only when no prelude runs on this host at all: the daemon's
+   * sentence saying why (a Windows Group Policy that allows only signed
+   * PowerShell scripts).
+   */
+  notRun?: string;
 }
 
 /** The `shell` GET names; a daemon from before Windows preludes is POSIX. */
@@ -78,7 +84,9 @@ export async function getEnvironment(): Promise<EnvironmentSnapshot> {
     }
     if (Object.keys(ws).length > 0) out.workspaces = ws;
   }
-  return { map: out, shell: preludeShell(b.shell) };
+  const snapshot: EnvironmentSnapshot = { map: out, shell: preludeShell(b.shell) };
+  if (typeof b.not_run === "string" && b.not_run !== "") snapshot.notRun = b.not_run;
+  return snapshot;
 }
 
 /**

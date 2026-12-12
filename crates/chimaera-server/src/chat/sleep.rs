@@ -83,11 +83,27 @@ pub(crate) fn start(state: &Arc<AppState>) {
 
 /// Put every chat to sleep that has been idle for the configured time.
 async fn sweep(state: &Arc<AppState>) {
+    let chats = state.chat.list();
+    // Every tick while a command row is open, idle or not, and with sleeping
+    // off too (the rail's Sleep asks the same question): a descendant whose
+    // age can't be read is aged from when it was first seen (`FirstSeen`), so
+    // one that outlived the command it came with is old by the time a sleep
+    // asks.
+    #[cfg(windows)]
+    {
+        forget_first_seen_except(|id| chats.iter().any(|c| c.id == id && c.has_process()));
+        for info in chats.iter().filter(|c| c.has_process()) {
+            let kind = crate::lock(&state.agents).get(&info.id).map(|r| r.kind);
+            if kind.is_some_and(|k| k != AgentKind::Claude) {
+                leaves_processes(state, &info.id).await;
+            }
+        }
+    }
     let Some(after) = crate::lock(&state.settings).sleep_after() else {
         return;
     };
     let after_ms = u64::try_from(after.as_millis()).unwrap_or(u64::MAX);
-    for info in state.chat.list() {
+    for info in chats {
         if !info.has_process() || state.chat.idle_ms(&info.id).is_none_or(|ms| ms < after_ms) {
             continue;
         }
@@ -171,7 +187,9 @@ pub(crate) async fn sleep(state: &Arc<AppState>, id: &str) -> Result<(), String>
 /// descendant of the agent must be as young as that row. The agent's own
 /// helpers and MCP servers are older than any command still open, except
 /// one started with the very command that is, which is busy either way. An
-/// unreadable table counts as running.
+/// unreadable table counts as running. On Windows [`sweep`] also asks every
+/// tick while a row is open, so a descendant whose age can't be read has a
+/// first sighting to be aged from ([`descendants`]).
 async fn leaves_processes(state: &Arc<AppState>, id: &str) -> bool {
     let Some(since_ms) = state.chat.open_command_since(id) else {
         return false;
@@ -179,7 +197,11 @@ async fn leaves_processes(state: &Arc<AppState>, id: &str) -> bool {
     let Some(root) = state.chat.process_group(id) else {
         return false;
     };
-    let Some(table) = process_table(root).await else {
+    #[cfg(unix)]
+    let table = process_table(root).await;
+    #[cfg(windows)]
+    let table = process_table(id, root).await;
+    let Some(table) = table else {
         return true;
     };
     let now = crate::session_view::now_ms();
@@ -256,12 +278,13 @@ async fn process_table(_root: u32) -> Option<Vec<ProcessRow>> {
         .then(|| parse_process_table(&String::from_utf8_lossy(&out.stdout)))
 }
 
-/// The rows [`started_since`] walks from `root`: the agent's descendants
-/// from one process snapshot, each aged from its creation time. Asking a
-/// process its age opens it, so only the agent's own tree is asked. `None`
-/// when no snapshot could be taken.
+/// The rows [`started_since`] walks from `root`: chat `id`'s agent's
+/// descendants from one process snapshot, each aged from its creation time.
+/// Asking a process its age opens it, so only the agent's own tree is asked.
+/// `None` when no snapshot could be taken.
 #[cfg(windows)]
-async fn process_table(root: u32) -> Option<Vec<ProcessRow>> {
+async fn process_table(id: &str, root: u32) -> Option<Vec<ProcessRow>> {
+    let id = id.to_string();
     tokio::task::spawn_blocking(move || {
         let table: Vec<(u32, u32)> = chimaera_core::win::processes()
             .into_iter()
@@ -274,16 +297,79 @@ async fn process_table(root: u32) -> Option<Vec<ProcessRow>> {
             .duration_since(std::time::UNIX_EPOCH)
             .ok()?
             .as_secs();
+        let mut first_seen = FIRST_SEEN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         Some(descendants(
             &table,
             chimaera_core::proc::pid_started_at,
             root,
             now_s,
+            &id,
+            &mut first_seen,
         ))
     })
     .await
     .ok()
     .flatten()
+}
+
+/// Every chat's [`FirstSeen`]; [`sweep`] drops the chats with no process.
+#[cfg(windows)]
+static FIRST_SEEN: std::sync::LazyLock<std::sync::Mutex<FirstSeen>> =
+    std::sync::LazyLock::new(Default::default);
+
+#[cfg(windows)]
+fn forget_first_seen_except(live: impl Fn(&str) -> bool) {
+    FIRST_SEEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain_chats(live);
+}
+
+/// The most descendants [`FirstSeen`] remembers across every chat. Past it a
+/// new one is not remembered and counts as just started at each look, the
+/// careful side.
+#[cfg(any(windows, test))]
+const FIRST_SEEN_MAX: usize = 4096;
+
+/// When the daemon first saw each descendant whose start it cannot read (in
+/// seconds since the epoch), which [`descendants`] then ages it from. Keyed
+/// by chat, pid, and the parent's pid and start: the parent's start tells a
+/// reused pid under another parent apart, as the start does for a readable
+/// one. An entry goes when a walk of its chat no longer finds it.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct FirstSeen {
+    at: std::collections::HashMap<FirstSeenKey, u64>,
+}
+
+/// (chat id, pid, parent pid, parent's start).
+#[cfg(any(windows, test))]
+type FirstSeenKey = (String, u32, u32, u64);
+
+#[cfg(any(windows, test))]
+impl FirstSeen {
+    /// When `key` was first seen; `now_s` when this is the first time.
+    fn see(&mut self, key: FirstSeenKey, now_s: u64) -> u64 {
+        if let Some(&first) = self.at.get(&key) {
+            return first;
+        }
+        if self.at.len() < FIRST_SEEN_MAX {
+            self.at.insert(key, now_s);
+        }
+        now_s
+    }
+
+    /// Keep chat `id`'s entries that `found` holds, and every other chat's.
+    fn keep_found(&mut self, id: &str, found: &std::collections::HashSet<FirstSeenKey>) {
+        self.at.retain(|key, _| key.0 != id || found.contains(key));
+    }
+
+    #[cfg(windows)]
+    fn retain_chats(&mut self, live: impl Fn(&str) -> bool) {
+        self.at.retain(|key, _| live(&key.0));
+    }
 }
 
 /// `root`'s descendants in `table` (pid, recorded parent pid) as
@@ -292,36 +378,46 @@ async fn process_table(root: u32) -> Option<Vec<ProcessRow>> {
 /// parent that has exited, and that pid can name a newer process since, so
 /// a process created before the one now holding its parent's pid is not its
 /// child. One whose age can't be read (another account's, such as a sandbox
-/// user's) counts as just started, the careful side, and is not walked
-/// into. An agent that has exited leaves nothing.
+/// user's) is aged from when chat `id`'s walks first found it (`first_seen`):
+/// just started then, the careful side, and older at each later look, so it
+/// keeps the chat awake only as a readable one would. It is not walked into.
+/// An agent that has exited leaves nothing.
 #[cfg(any(windows, test))]
 fn descendants(
     table: &[(u32, u32)],
     started: impl Fn(u32) -> Option<u64>,
     root: u32,
     now_s: u64,
+    id: &str,
+    first_seen: &mut FirstSeen,
 ) -> Vec<ProcessRow> {
-    let Some(root_start) = started(root) else {
-        return Vec::new();
-    };
+    let mut found = std::collections::HashSet::new();
     let mut rows = Vec::new();
-    let mut queue = vec![(root, root_start)];
-    let mut seen = std::collections::HashSet::from([root]);
-    while let Some((parent, parent_start)) = queue.pop() {
-        for &(pid, ppid) in table {
-            if ppid != parent || !seen.insert(pid) {
-                continue;
-            }
-            let start = started(pid);
-            if start.is_some_and(|s| s < parent_start) {
-                continue;
-            }
-            rows.push((pid, parent, start.map_or(0, |s| now_s.saturating_sub(s))));
-            if let Some(s) = start {
-                queue.push((pid, s));
+    if let Some(root_start) = started(root) {
+        let mut queue = vec![(root, root_start)];
+        let mut seen = std::collections::HashSet::from([root]);
+        while let Some((parent, parent_start)) = queue.pop() {
+            for &(pid, ppid) in table {
+                if ppid != parent || !seen.insert(pid) {
+                    continue;
+                }
+                match started(pid) {
+                    Some(start) if start < parent_start => {}
+                    Some(start) => {
+                        rows.push((pid, parent, now_s.saturating_sub(start)));
+                        queue.push((pid, start));
+                    }
+                    None => {
+                        let key = (id.to_string(), pid, parent, parent_start);
+                        let first = first_seen.see(key.clone(), now_s);
+                        found.insert(key);
+                        rows.push((pid, parent, now_s.saturating_sub(first)));
+                    }
+                }
             }
         }
     }
+    first_seen.keep_found(id, &found);
     rows
 }
 
@@ -518,16 +614,67 @@ mod tests {
             _ => None,
         };
         let table = [(10, 1), (11, 10), (12, 11), (20, 11), (30, 10), (99, 1)];
-        let mut rows = descendants(&table, started, 10, now);
+        let mut first_seen = FirstSeen::default();
+        let mut rows = descendants(&table, started, 10, now, "c", &mut first_seen);
         rows.sort_unstable();
         assert_eq!(rows, vec![(11, 10, 8_000), (12, 11, 10), (30, 10, 0)]);
-        // An agent that has exited leaves nothing.
-        assert!(descendants(&table, |_| None, 10, now).is_empty());
+        // An agent that has exited leaves nothing, and forgets its chat's
+        // first sightings.
+        assert!(descendants(&table, |_| None, 10, now, "c", &mut first_seen).is_empty());
+        assert!(first_seen.at.is_empty());
         // The command (10 s old) is what makes the tree younger than a row
         // opened 60 s ago; the helper alone is not.
         let now_ms = now * 1000;
         assert!(started_since(&rows, 10, now_ms, now_ms - 60_000));
         assert!(!started_since(&rows[..1], 10, now_ms, now_ms - 60_000));
+    }
+
+    /// A descendant whose start can't be read (30, a sandbox user's) is
+    /// just started when first found and ages from then: it keeps the chat
+    /// awake for a command row opened before it was found, not for one opened
+    /// after. It is forgotten once a walk no longer finds it, so a pid reused
+    /// later starts over; another chat, or another parent, is its own entry.
+    #[test]
+    fn an_unreadable_descendant_ages_from_when_it_was_first_found() {
+        let started = |pid| match pid {
+            10 => Some(1_000),
+            40 => Some(1_200),
+            _ => None,
+        };
+        let table = [(10, 1), (30, 10)];
+        let mut first_seen = FirstSeen::default();
+        let rows = descendants(&table, started, 10, 2_000, "c", &mut first_seen);
+        assert_eq!(rows, vec![(30, 10, 0)]);
+        let rows = descendants(&table, started, 10, 2_600, "c", &mut first_seen);
+        assert_eq!(rows, vec![(30, 10, 600)]);
+        let now_ms = 2_600 * 1000;
+        // A row opened before 30 was found: 30 may be its command.
+        assert!(started_since(&rows, 10, now_ms, 1_900 * 1000));
+        // A row opened after it: 30 is older, the chat may sleep.
+        assert!(!started_since(&rows, 10, now_ms, 2_100 * 1000));
+        // Another chat's walk neither shares nor drops chat c's entry.
+        let rows = descendants(&table, started, 10, 2_700, "d", &mut first_seen);
+        assert_eq!(rows, vec![(30, 10, 0)]);
+        assert_eq!(first_seen.at.len(), 2);
+        // Gone from chat c's tree: forgotten; the pid back again is new.
+        descendants(&table[..1], started, 10, 2_800, "c", &mut first_seen);
+        assert_eq!(first_seen.at.len(), 1);
+        let rows = descendants(&table, started, 10, 2_900, "c", &mut first_seen);
+        assert_eq!(rows, vec![(30, 10, 0)]);
+        // The same pid under another parent is another process.
+        let moved = [(10, 1), (40, 10), (30, 40)];
+        let rows = descendants(&moved, started, 10, 3_000, "c", &mut first_seen);
+        assert!(rows.contains(&(30, 40, 0)), "{rows:?}");
+        // Past the cap nothing more is remembered: each look is a first.
+        let mut full = FirstSeen::default();
+        for pid in 0..FIRST_SEEN_MAX as u32 {
+            full.see(("x".into(), pid, 1, 1), 5);
+        }
+        let rows = descendants(&table, started, 10, 2_000, "c", &mut full);
+        assert_eq!(rows, vec![(30, 10, 0)]);
+        let rows = descendants(&table, started, 10, 2_500, "c", &mut full);
+        assert_eq!(rows, vec![(30, 10, 0)]);
+        assert_eq!(full.at.len(), FIRST_SEEN_MAX);
     }
 
     #[test]
@@ -554,7 +701,7 @@ mod tests {
         let me = std::process::id();
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let rows = loop {
-            let rows = process_table(me).await.expect("a snapshot");
+            let rows = process_table("sleep-test", me).await.expect("a snapshot");
             if rows.iter().any(|&(_, parent, _)| parent == shell) {
                 break rows;
             }

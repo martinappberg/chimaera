@@ -88,7 +88,8 @@ has no shell to source it in.
   registry; PATH entries added there join the end of the daemon's PATH, removed ones leave it,
   and what the launcher put in front stays in front. Every spawn after it sees the change
   (terminals too: their environment is the daemon's, never the registry read again at the spawn;
-  the saved values are read once more only to tell which `CLAUDE_CODE_*` names are the user's own,
+  the saved values are read once more only to tell which `CLAUDE*` and `ANTHROPIC_*` names are the
+  user's own, and to put back a saved one a surrounding Claude Code session changed,
   `registry::saved`: [agents](agents.md);
   a plugin job's cached environment is keyed on the daemon's, so it is captured again), and
   so do the daemon's own PATH lookups (which PowerShell a terminal gets, where an agent is
@@ -98,11 +99,26 @@ has no shell to source it in.
   terminal and agent within a second, and so does its removal.
 - **Which PowerShell.** The one a terminal starts (`chimaera_core::login_shell`): `pwsh.exe` on
   PATH, else Windows PowerShell 5.1, with `-NoProfile -NonInteractive -ExecutionPolicy Bypass`
-  (process scope only, and it covers the profiles; a policy pinned by Group Policy still wins
-  and the prelude then fails). `-NoProfile` because the capture dot-sources the profiles
+  (process scope only, and it covers the profiles). `-NoProfile` because the capture dot-sources the profiles
   itself, each in its own `try`, its output discarded.
   The prelude file is written with a UTF-8 byte-order mark, which Windows PowerShell needs to
   read non-ASCII text.
+- **When a Group Policy allows only signed PowerShell scripts.** The capture's script is
+  Chimaera's own unsigned text, run as an encoded command that no policy governs. Where the
+  managed policy for that PowerShell is `AllSigned` or `Restricted` (read from the registry,
+  never by starting PowerShell: `chimaera_core::win::powershell_policy_refuses`), the capture is
+  not run at all: terminals, agents, probes and plugin jobs start with the environment they
+  would have without a prelude (the profiles' variables included: no capture runs them), the
+  warning is logged once when the policy is first found, nothing is retried on a timer, and
+  Settings → Environment shows "This computer's PowerShell policy allows only signed scripts,
+  so the environment setup was not run." (`GET /environment`'s `not_run`). The rule, both
+  editions: the machine's key wins over the user's (`HKLM`, then `HKCU`); in each,
+  `EnableScripts` 0 is `Restricted`, 1 defers to `ExecutionPolicy`, and without `EnableScripts`
+  the key sets nothing; Windows PowerShell reads `SOFTWARE\Policies\Microsoft\Windows\PowerShell`,
+  PowerShell 7 `SOFTWARE\Policies\Microsoft\PowerShellCore` (or Windows PowerShell's key of
+  that root when it holds `UseWindowsPowerShellPolicySetting` = 1). A person's own
+  `Set-ExecutionPolicy` is not a managed policy and changes nothing here. A debug build reads
+  `CHIMAERA_TEST_POWERSHELL_POLICY` (`refuse` or `allow`) instead, for a live check.
 - **What carries over.** The difference the profiles and the prelude made: the shell dumps its
   environment right before the profiles and right after the prelude, so `PSModulePath`,
   `PSExecutionPolicyPreference` and anything else PowerShell sets for itself never reach a

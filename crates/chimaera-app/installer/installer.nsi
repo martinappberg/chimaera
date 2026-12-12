@@ -522,16 +522,61 @@ FunctionEnd
 ; hidden PowerShell that reads the manifest itself, so the token is never on a
 ; command line or in any output.
 ;
-; The script is a file, but PowerShell never runs it as one: an execution
-; policy set by Group Policy overrides -ExecutionPolicy Bypass and refuses an
-; unsigned script file, while it governs no -EncodedCommand text. The fixed
+; The script is a file, but PowerShell never runs it as one: a person's own
+; execution policy would refuse an unsigned script file, while it governs no
+; -EncodedCommand text. A Group Policy that allows only signed scripts (or
+; none) is respected instead: then no PowerShell runs at all
+; (ChimaeraPolicyRefuses), and Restart Manager's close below is what stops the
+; daemon, as upstream. The fixed
 ; command below reads the file into a script block and runs it with the
 ; install folder, both handed over in environment variables (paths need no
 ; quoting there). It is the base64 of this text as UTF-16LE (update.rs's test
 ; holds the same text and checks the encoding):
 ;   & ([scriptblock]::Create([IO.File]::ReadAllText($env:CHIMAERA_STOP_SCRIPT))) $env:CHIMAERA_STOP_DIR
 !define CHIMAERA_STOP_COMMAND "JgAgACgAWwBzAGMAcgBpAHAAdABiAGwAbwBjAGsAXQA6ADoAQwByAGUAYQB0AGUAKABbAEkATwAuAEYAaQBsAGUAXQA6ADoAUgBlAGEAZABBAGwAbABUAGUAeAB0ACgAJABlAG4AdgA6AEMASABJAE0AQQBFAFIAQQBfAFMAVABPAFAAXwBTAEMAUgBJAFAAVAApACkAKQAgACQAZQBuAHYAOgBDAEgASQBNAEEARQBSAEEAXwBTAFQATwBQAF8ARABJAFIA"
+; Sets $1 to the execution policy Windows PowerShell's Group Policy key under
+; ROOT sets, "" for none, read as PowerShell reads it (and as
+; chimaera_core::win::powershell_policy_refuses does): EnableScripts 0 is
+; Restricted, 1 is whatever ExecutionPolicy says, anything else sets nothing.
+; ReadRegStr gives a DWORD as its decimal text (with the error flag set,
+; which nothing here reads). Uses $0.
+!macro CHIMAERA_POLICY_OF ROOT
+  StrCpy $1 ""
+  ReadRegStr $0 ${ROOT} "SOFTWARE\Policies\Microsoft\Windows\PowerShell" "EnableScripts"
+  ${If} $0 == "0"
+    StrCpy $1 "Restricted"
+  ${ElseIf} $0 == "1"
+    ReadRegStr $1 ${ROOT} "SOFTWARE\Policies\Microsoft\Windows\PowerShell" "ExecutionPolicy"
+  ${EndIf}
+  ClearErrors
+!macroend
 !macro CHIMAERA_DAEMON_FUNCTIONS UN
+; Pushes 1 when a Group Policy allows Windows PowerShell only signed scripts
+; (AllSigned) or none (Restricted): the machine's policy first, then the
+; user's, in the 64-bit view where Windows keeps them. LogicLib's == ignores
+; case, as PowerShell does.
+Function ${UN}ChimaeraPolicyRefuses
+  Push $0
+  Push $1
+  ${If} ${RunningX64}
+    SetRegView 64
+  ${EndIf}
+  !insertmacro CHIMAERA_POLICY_OF HKLM
+  ${If} $1 == ""
+    !insertmacro CHIMAERA_POLICY_OF HKCU
+  ${EndIf}
+  ${If} ${RunningX64}
+    SetRegView lastused
+  ${EndIf}
+  StrCpy $0 0
+  ${If} $1 == "AllSigned"
+  ${OrIf} $1 == "Restricted"
+    StrCpy $0 1
+  ${EndIf}
+  Pop $1
+  Exch $0
+FunctionEnd
+
 Function ${UN}ChimaeraDaemonScript
   InitPluginsDir
   FileOpen $0 "$PLUGINSDIR\chimaera-daemon.ps1" w
@@ -662,11 +707,18 @@ Function ${UN}ChimaeraRunning
   Push $R4
 FunctionEnd
 
-; Asks a daemon ChimaeraRunning found to stop; no PowerShell when there is none.
+; Asks a daemon ChimaeraRunning found to stop; no PowerShell when there is none,
+; nor when a Group Policy refuses unsigned scripts (Restart Manager closes it).
 Function ${UN}ChimaeraStopDaemon
   ${If} $ChimaeraDaemon = 1
-    Call ${UN}ChimaeraDaemonScript
-    Call ${UN}ChimaeraDaemonRun
+    Push $0
+    Call ${UN}ChimaeraPolicyRefuses
+    Pop $0
+    ${If} $0 = 0
+      Call ${UN}ChimaeraDaemonScript
+      Call ${UN}ChimaeraDaemonRun
+    ${EndIf}
+    Pop $0
   ${EndIf}
 FunctionEnd
 !macroend

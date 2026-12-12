@@ -678,6 +678,7 @@
         "scripts/windows-release-signing.test.mjs",
         "crates/chimaera-app/src/**",
         "crates/chimaera-core/src/win.rs",
+        "crates/chimaera-core/src/proc/tray.rs",
         "crates/chimaera-app/scripts/gen-windows-assets.mjs",
         "crates/chimaera-app/tauri.windows.conf.json",
         "crates/chimaera-app/installer/**",

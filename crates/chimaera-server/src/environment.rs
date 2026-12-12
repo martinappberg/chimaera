@@ -602,6 +602,12 @@ pub(crate) fn probe_prelude_text(state: &AppState, workspace_id: Option<&str>) -
 }
 
 fn write_prelude(runtime: &Path, file_name: &str, text: &str) -> Option<PathBuf> {
+    // Windows: a Group Policy that allows only signed PowerShell scripts
+    // runs no prelude (`powershell::refused_here`), so none is written and
+    // every spawn, probe and plugin job goes on as with no prelude at all.
+    if cfg!(windows) && powershell::refused_here() {
+        return None;
+    }
     // Windows: a user's PowerShell profile reaches sessions through the
     // capture that runs it before the prelude (`powershell`), as on Unix
     // every agent gets what the rc files set, so an empty prelude is still
@@ -683,11 +689,25 @@ pub(crate) fn remove_prelude_path(path: &std::path::Path) {
 
 /// GET /api/v1/environment — the whole prelude map, and `shell`: what the
 /// text is run as on this host ([`PRELUDE_SHELL`]), so the editor can say
-/// so. A PUT that sends `shell` back has it ignored, like any unknown key.
+/// so; and `not_run`, present only when no prelude runs on this host at all,
+/// the sentence that says why (a Windows Group Policy that allows only
+/// signed PowerShell scripts, `powershell::not_run_reason`). A PUT that
+/// sends either back has it ignored, like any unknown key.
 pub(crate) async fn get_environment(State(state): State<Arc<AppState>>) -> Response {
     let mut body = serde_json::to_value(snapshot(&state).await).unwrap_or_else(|_| json!({}));
+    let not_run = if cfg!(windows) {
+        tokio::task::spawn_blocking(powershell::not_run_reason)
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
     if let Some(map) = body.as_object_mut() {
         map.insert("shell".into(), json!(PRELUDE_SHELL));
+        if let Some(reason) = not_run {
+            map.insert("not_run".into(), json!(reason));
+        }
     }
     Json(body).into_response()
 }

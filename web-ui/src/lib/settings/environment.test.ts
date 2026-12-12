@@ -72,5 +72,9 @@ describe("getEnvironment", () => {
     expect(await getEnvironment()).toEqual({ map: { host: { text: "ml git" } }, shell: "posix" });
     api.mockResolvedValue(Response.json({ shell: "fish" }));
     expect((await getEnvironment()).shell).toBe("posix");
+    expect((await getEnvironment()).notRun).toBeUndefined();
+    const reason = "This computer's PowerShell policy allows only signed scripts, so the environment setup was not run.";
+    api.mockResolvedValue(Response.json({ shell: "powershell", not_run: reason }));
+    expect(await getEnvironment()).toEqual({ map: {}, shell: "powershell", notRun: reason });
   });
 });
