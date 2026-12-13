@@ -1,17 +1,20 @@
 <script lang="ts">
-  import type { LayoutNode } from "./layout";
-  import { MIN_RATIO } from "./layout";
+  import { SvelteMap } from "svelte/reactivity";
+  import { MIN_RATIO, type LayoutNode, type SplitNode } from "./layout";
   import type { Session } from "../workspace/sessions";
   import type { DropSpot, LayoutCtrl } from "./dnd";
   import type { LinkCtrl } from "../workspace/agentLinks";
   import type { DashCtx } from "../dashboard/dash";
   import Pane from "./Pane.svelte";
-  import Self from "./SplitNode.svelte";
+  import { createPaneList, DIVIDER_PX, paneGeometry } from "./paneGeometry";
+  import PaneViews from "./PaneViews.svelte";
+  import type { PaneHost } from "./viewLayers";
   import { startResizeDrag } from "../shared/resizeDrag";
 
   interface Props {
     node: LayoutNode;
     focusedPaneId: string;
+    zoomedPaneId: string | null;
     dropSpot: DropSpot | null;
     sessions: Map<string, Session>;
     names: Map<string, string>;
@@ -24,7 +27,6 @@
     wsId: string | null;
     /** Panes whose bottom band is armed for the current drag. */
     bandPanes: ReadonlySet<string>;
-    /** True when the window has exactly one pane (hides the move-pane grip). */
     /** App-level context for the dashboard surface. */
     dash: DashCtx;
     ctrl: LayoutCtrl;
@@ -33,6 +35,7 @@
   let {
     node,
     focusedPaneId,
+    zoomedPaneId,
     dropSpot,
     sessions,
     names,
@@ -47,10 +50,11 @@
   }: Props = $props();
 
   const MIN_PANE_PX = 120;
-  const DIVIDER_PX = 8;
-
-  let el = $state<HTMLDivElement | null>(null);
-  let dividerActive = $state(false);
+  const hosts = new SvelteMap<string, PaneHost>();
+  const geometry = $derived(paneGeometry(node));
+  const paneList = createPaneList();
+  const panes = $derived(paneList(geometry.cells));
+  let dragging = $state<string | null>(null);
 
   /**
    * Divider resize (`shared/resizeDrag`: pointer capture, rAF-throttled ratio
@@ -58,17 +62,16 @@
    * minimum pane size. Terminal refits are suppressed for the whole drag
    * via ctrl.dividerDrag and flushed once at pointer-up.
    */
-  function onDividerDown(e: PointerEvent) {
-    if (node.type !== "split" || el === null || e.button !== 0) return;
+  function onDividerDown(e: PointerEvent, split: SplitNode) {
+    if (!(e.currentTarget instanceof HTMLElement) || e.button !== 0) return;
     e.preventDefault();
-    const split = node;
-    const rect = el.getBoundingClientRect();
+    const rect = e.currentTarget.parentElement!.getBoundingClientRect();
     const horizontal = split.dir === "row";
     const total = (horizontal ? rect.width : rect.height) - DIVIDER_PX;
     if (total <= 0) return;
     const min = Math.max(Math.min(MIN_PANE_PX / total, 0.5), MIN_RATIO);
 
-    dividerActive = true;
+    dragging = split.id;
     ctrl.dividerDrag(true);
     startResizeDrag(e, {
       axis: horizontal ? "x" : "y",
@@ -79,72 +82,87 @@
       },
       apply: (ratio) => ctrl.setRatio(split.id, ratio),
       onEnd: () => {
-        dividerActive = false;
+        dragging = null;
         ctrl.dividerDrag(false);
       },
     });
   }
 </script>
 
-{#if node.type === "pane"}
-  <Pane {node} {focusedPaneId} {dropSpot} {sessions} {names} {fileNames} {links} {linkCtrl} {wsRoot} {wsId} {bandPanes} {dash} {ctrl} />
-{:else}
-  <div class="split" class:col={node.dir === "col"} bind:this={el}>
-    <div class="cell" style:flex-grow={node.ratio}>
-      <!-- Inside a split there are ≥2 panes, so children are never solo. -->
-      <Self node={node.a} {focusedPaneId} {dropSpot} {sessions} {names} {fileNames} {links} {linkCtrl} {wsRoot} {wsId} {bandPanes} {dash} {ctrl} />
+<div class="stage-layout" class:split={node.type === "split" && zoomedPaneId === null}>
+  <!-- Transfer layers before removing a collapsed pane from the DOM. -->
+  <PaneViews {panes} {hosts} {zoomedPaneId} {focusedPaneId}
+    {sessions} {names} {links} {linkCtrl} {wsRoot} {wsId} {dash} {ctrl} />
+  {#each geometry.cells as { pane, inset } (pane.id)}
+    {@const zoomed = pane.id === zoomedPaneId}
+    {@const hidden = zoomedPaneId !== null && !zoomed}
+    <div class="cell" style:inset={zoomed ? "0" : inset} inert={hidden}>
+      <Pane node={pane} {hosts} {focusedPaneId} {zoomed} {hidden} {dropSpot} {sessions} {names}
+        {fileNames} {links} {linkCtrl} {wsId} {bandPanes} {ctrl} />
     </div>
-    <div
-      class="divider"
-      class:active={dividerActive}
-      role="separator"
-      aria-orientation={node.dir === "row" ? "vertical" : "horizontal"}
-      title="drag to resize · double-click for 50/50"
-      onpointerdowncapture={onDividerDown}
-      ondblclick={() => {
-        if (node.type === "split") ctrl.setRatio(node.id, 0.5);
-      }}
-    ></div>
-    <div class="cell" style:flex-grow={1 - node.ratio}>
-      <Self node={node.b} {focusedPaneId} {dropSpot} {sessions} {names} {fileNames} {links} {linkCtrl} {wsRoot} {wsId} {bandPanes} {dash} {ctrl} />
-    </div>
-  </div>
-{/if}
+  {/each}
+  {#if zoomedPaneId === null}
+    {#each geometry.dividers as { split, bounds } (split.id)}
+      <div class="bounds" style:inset={bounds}>
+        <div
+          class="divider"
+          class:col={split.dir === "col"}
+          class:active={dragging === split.id}
+          style:--size="{DIVIDER_PX}px"
+          style:--ratio={split.ratio}
+          role="separator"
+          aria-orientation={split.dir === "row" ? "vertical" : "horizontal"}
+          title="drag to resize · double-click for 50/50"
+          onpointerdowncapture={(e) => onDividerDown(e, split)}
+          ondblclick={() => ctrl.setRatio(split.id, 0.5)}
+        ></div>
+      </div>
+    {/each}
+  {/if}
+</div>
 
 <style>
-  .split {
+  .stage-layout {
     flex: 1;
-    display: flex;
-    flex-direction: row;
+    position: relative;
     min-width: 0;
     min-height: 0;
-  }
-
-  .split.col {
-    flex-direction: column;
   }
 
   .cell {
+    position: absolute;
     display: flex;
-    flex-basis: 0;
-    min-width: 0;
-    min-height: 0;
-    /* clip, not hidden, for the reason on Pane's .pane: the exec ring reaches
-       1px past the pane, which is enough to make a hidden cell scrollable. */
     overflow: hidden;
     overflow: clip;
+  }
+
+  .cell[inert] {
+    opacity: 0;
+  }
+
+  .bounds {
+    position: absolute;
+    pointer-events: none;
   }
 
   /* The divider doubles as the visual gap between pane cards; a slim line
      appears on hover/drag so the affordance stays quiet. */
   .divider {
-    flex: 0 0 8px;
-    position: relative;
+    position: absolute;
+    pointer-events: auto;
+    top: 0;
+    left: calc((100% - var(--size)) * var(--ratio));
+    width: var(--size);
+    height: 100%;
     cursor: col-resize;
     touch-action: none;
   }
 
-  .split.col > .divider {
+  .divider.col {
+    top: calc((100% - var(--size)) * var(--ratio));
+    left: 0;
+    width: 100%;
+    height: var(--size);
     cursor: row-resize;
   }
 
@@ -157,7 +175,7 @@
     transition: background-color 0.12s ease;
   }
 
-  .split.col > .divider::after {
+  .divider.col::after {
     inset: 3px 12px;
   }
 

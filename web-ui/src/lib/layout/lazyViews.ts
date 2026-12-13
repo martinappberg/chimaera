@@ -28,7 +28,7 @@ type PaneViewModule = { default: Component<any> };
 
 // Keep imports explicit so Vite produces one feature chunk per workbench
 // surface. The promise cache is shared by every pane: simultaneous split panes
-// request a chunk once, while each Pane keeps its own mounted component state.
+// request a chunk once, while each live tab keeps its own component state.
 const loaders: Record<LazyViewKind, () => Promise<PaneViewModule>> = {
   terminal: async () => {
     const [view] = await Promise.all([

@@ -1,3 +1,5 @@
+import { readingPlace } from "./readingPlace";
+
 /**
  * Large reading documents retain their nodes in memory, but only blocks near
  * the viewport stay in the live DOM. Inherited pane flags otherwise restyle
@@ -31,6 +33,10 @@ export function createReadingWindow(root: HTMLElement): ReadingWindow {
   let targets = new WeakMap<Element, Block>();
   let frame = 0;
   let width = 0;
+  let place: ReturnType<typeof readingPlace> = null;
+  let settle = 0;
+  let measuredWidth = 0;
+  let pendingReflow = false;
   let selecting = false;
   let finding = false;
   let printing = false;
@@ -73,6 +79,8 @@ export function createReadingWindow(root: HTMLElement): ReadingWindow {
   }
 
   function restore(): void {
+    window.clearTimeout(settle);
+    measuredWidth = 0;
     cancelAnimationFrame(frame);
     frame = 0;
     observer.disconnect();
@@ -89,7 +97,8 @@ export function createReadingWindow(root: HTMLElement): ReadingWindow {
       // Small documents need no window. An individual giant paragraph stays
       // readable as ordinary HTML: window boundaries are complete blocks.
       if ((root.textContent?.length ?? 0) < 100_000) return;
-      if (root.getBoundingClientRect().width === 0) return;
+      measuredWidth = root.clientWidth;
+      if (!measuredWidth) return;
       for (const node of Array.from(root.children)) {
         if (!(node instanceof HTMLElement)) continue;
         // Keep offscreen links and fence copy/scroll controls in the native
@@ -140,21 +149,63 @@ export function createReadingWindow(root: HTMLElement): ReadingWindow {
       for (const block of blocks) observer.observe(block.shown ? block.node : block.placeholder);
     }
   }
+  // A split or side panel changes line wrapping without changing
+  // scrollTop. Remember the first visible block in the last settled layout.
+  function remember(): void {
+    if (!scroll || layer?.inert || !width || root.clientWidth !== width) return;
+    place = scroll.scrollTop <= 0 ? null : readingPlace(
+      root.children.length,
+      (i) => root.children[i].getBoundingClientRect(),
+      scroll.getBoundingClientRect().top,
+    );
+  }
+  function hold(): void {
+    if (!scroll || !place) return;
+    const box = root.children[place.index]?.getBoundingClientRect();
+    if (!box?.height) return;
+    const shift = box.top - scroll.getBoundingClientRect().top - place.offsetAt(box.height);
+    if (Math.abs(shift) >= 1) scroll.scrollTop += shift;
+  }
+
+  // Restoring every paragraph on each divider frame would defeat the
+  // window. Keep the visible paragraphs anchored during the drag and
+  // measure off-screen paragraphs once, after the width settles.
+  function reflow(): void {
+    window.clearTimeout(settle);
+    pendingReflow = layer?.inert === true;
+    if (pendingReflow) return;
+    hold();
+    if (!blocks.length || width === measuredWidth) return;
+    settle = window.setTimeout(() => {
+      if (layer?.inert || !root.clientWidth) return;
+      schedule();
+      hold();
+    }, 140);
+  }
+
+  scroll?.addEventListener("scroll", remember, { passive: true });
   const activation = new MutationObserver(() => {
     if (layer?.inert) {
       finding = false;
       selecting = false;
       resume();
+    } else if (pendingReflow || (blocks.length && width !== measuredWidth)) {
+      reflow();
     }
   });
   if (layer) activation.observe(layer, { attributes: true, attributeFilter: ["inert"] });
-  const resize = new ResizeObserver(([entry]) => {
-    if (entry.contentRect.width === width) return;
-    width = entry.contentRect.width;
-    // Reading/source mode hides the scroller with display:none. Keep its
-    // measured placeholders until it has real geometry again.
-    if (width === 0) return;
-    schedule();
+  const resize = new ResizeObserver(() => {
+    const next = root.clientWidth;
+    if (next === width) return;
+    const initial = !width;
+    width = next;
+    // Reading/source mode hides the scroller with display:none.
+    if (!width) return;
+    if (initial) {
+      remember();
+      if (!frame && !blocks.length) schedule();
+    }
+    reflow();
   });
   resize.observe(root);
   function beforePrint(): void {
@@ -186,6 +237,8 @@ export function createReadingWindow(root: HTMLElement): ReadingWindow {
     schedule,
     destroy() {
       cancelAnimationFrame(frame);
+      window.clearTimeout(settle);
+      scroll?.removeEventListener("scroll", remember);
       resize.disconnect();
       activation.disconnect();
       observer.disconnect();

@@ -132,7 +132,7 @@ a slide outside the viewer (a chat's prose, a hover preview, the Finder's previe
 
 ### A parked view stops its recurring work
 
-**A parked view stops its recurring work.** Gate polls and follow ticks on `paneVisibility(...).shown` (`viewLifecycle.svelte.ts`: the `visible` prop Pane passes through FileView, FinderView and DiffView, else `watchPaneVisible`, and `$pageVisible`; rule bullet on recurring work).
+**A parked view stops its recurring work.** Gate polls and follow ticks on `paneVisibility(...).shown` (`viewLifecycle.svelte.ts`: the `visible` prop PaneViews passes to FileView and FinderView, else `watchPaneVisible`, and `$pageVisible`; rule bullet on recurring work).
 
 ### Loads end with the view; parked changes apply on reveal
 
@@ -147,6 +147,8 @@ a slide outside the viewer (a chat's prose, a hover preview, the Finder's previe
 **The presence heartbeat is a deliberate visibility exemption.** It runs only while this window holds unsaved edits (`Presence` doc comment).
 
 ### Large reading documents window their DOM
+
+**Hold the reading position across width changes.** `readingPlace.ts` locates the first visible Markdown block by binary search and retains the offset within it. The block index survives swaps with equal-height placeholders. `readingWindow.ts` remeasures a large article once the drag settles or the tab becomes visible. `PdfView.svelte` rescales the point under the page counter's reading line using the old and new page tops, keeping inter-page spacing fixed.
 
 **Large reading documents window their DOM** (`readingWindow.ts`) because WebKit restyles every inline node on a tab switch. A `chimaera-find-visibility` event restores every block (`true`) or re-windows the whole document (`false`): the window ignores a value it already has, and `shared/DocumentFind.svelte` dispatches `false` only for a find that was open — a spurious "closed" on departure cost ~500 ms per document→terminal switch (`scripts/perf/tab-switch/README.md`, 2026-10-20).
 

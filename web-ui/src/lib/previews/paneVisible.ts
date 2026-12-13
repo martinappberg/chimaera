@@ -1,6 +1,6 @@
 /**
- * Whether a view's pane layer is the one on screen. Pane keeps parked tabs
- * mounted and marks their layer `inert` (layout/Pane.svelte), so a view's
+ * Whether a view's pane layer is the one on screen. Parked tabs remain
+ * mounted with an `inert` layer (layout/TabLayer.svelte), so a view's
  * recurring work — a poll, a follow tick — watches that flag and stops while
  * parked. Pair with `$pageVisible` for the window itself.
  *

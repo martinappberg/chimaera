@@ -24,7 +24,6 @@
   import { flip } from "svelte/animate";
   import { fade } from "svelte/transition";
   import { fold } from "./lib/chat/motion";
-  import { runStallDrive, stallDriveSpec } from "./lib/perf/tabSwitchDrive";
   import {
     ApiError,
     getActiveWorkspaceId,
@@ -468,7 +467,6 @@
   import type NewThreadPopover from "./lib/chat/NewThreadPopover.svelte";
   import FileTree from "./lib/workspace/FileTree.svelte";
   import SplitTree from "./lib/layout/SplitNode.svelte";
-  import Pane from "./lib/layout/Pane.svelte";
   import type WindowTitleBar from "./lib/layout/WindowTitleBar.svelte";
   import { titleBarPanes, titleBarRole, windowsShell } from "./lib/layout/windowChrome";
 
@@ -944,18 +942,13 @@
       pruneAndAutoOpen();
       pruneDeadFiles();
       if (__CHIMAERA_PERF__) {
-        const spec = stallDriveSpec();
-        if (spec !== null) {
-          void runStallDrive(
-            {
-              get: () => layout,
-              set: (next) => {
-                layout = next;
-              },
-            },
-            spec,
-          );
-        }
+        // Measure the normal entry bundle without including the driver in it.
+        void import("./lib/perf/tabSwitchDrive").then(({ stallDriveSpec, runStallDrive }) => {
+          const spec = stallDriveSpec();
+          if (spec !== null) {
+            void runStallDrive({ get: () => layout, set: (next) => { layout = next; } }, spec);
+          }
+        });
       }
     },
   });
@@ -5006,8 +4999,7 @@
     zoomPane(paneId) {
       layout = toggleZoom(focusPane(layout, paneId));
       const sid = focusedSessionOf(layout);
-      // Zoom swaps the pane between tree and fullscreen rendering, which
-      // re-parents the terminal; restore its focus after the flush.
+      // A click on the zoom button took keyboard focus from the terminal.
       if (sid !== null) void tick().then(() => pool.focusTerminal(sid));
     },
     closeView(paneId) {
@@ -6636,40 +6628,22 @@
 
     <main class="stage" bind:this={stageEl}>
       {#if layoutReady}
-        {#if zoomedPane !== null}
-          <Pane
-            node={zoomedPane}
-            focusedPaneId={layout.focusedPaneId}
-            zoomed
-            {dropSpot}
-            sessions={sessionsById}
-            names={displayNames}
-            fileNames={fileTitles}
-            links={linksByTerminal}
-            {linkCtrl}
-            wsRoot={workspace?.root ?? null}
-            wsId={activeWsId}
-            {bandPanes}
-            dash={dashCtx}
-            {ctrl}
-          />
-        {:else}
-          <SplitTree
-            node={layout.root}
-            focusedPaneId={layout.focusedPaneId}
-            {dropSpot}
-            sessions={sessionsById}
-            names={displayNames}
-            fileNames={fileTitles}
-            links={linksByTerminal}
-            {linkCtrl}
-            wsRoot={workspace?.root ?? null}
-            wsId={activeWsId}
-            {bandPanes}
-            dash={dashCtx}
-            {ctrl}
-          />
-        {/if}
+        <SplitTree
+          node={layout.root}
+          zoomedPaneId={zoomedPane?.id ?? null}
+          focusedPaneId={layout.focusedPaneId}
+          {dropSpot}
+          sessions={sessionsById}
+          names={displayNames}
+          fileNames={fileTitles}
+          links={linksByTerminal}
+          {linkCtrl}
+          wsRoot={workspace?.root ?? null}
+          wsId={activeWsId}
+          {bandPanes}
+          dash={dashCtx}
+          {ctrl}
+        />
         {#if dropSpot?.kind === "edge"}
           <!-- Window-edge preview: the root split's new pane, full height/width,
                named like the pane zones so it never reads as a bare rectangle. -->

@@ -79,7 +79,7 @@ KaTeX math policy). The
   root class, enumerated per component (see app.css). A deliberate exemption
   (e.g. a keep-alive that must outlive hiding) says so in a comment.
 - **A view that throws fails alone.** Every pane surface renders inside a
-  `<svelte:boundary>` (`layout/Pane.svelte`; the App-level attach sheet has
+  `<svelte:boundary>` (`layout/PaneViews.svelte`; the App-level attach sheet has
   its own): an uncaught render error — a duplicate `{#each}` key from data,
   say — otherwise escapes Svelte's update and freezes the whole window. Key
   lists by something unique you control; ids from a daemon, plugin or agent

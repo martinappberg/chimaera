@@ -1121,10 +1121,11 @@ export function dropTab(l: Layout, tab: Tab, targetPaneId: string, zone: Zone): 
     return normalize({ ...next, root, focusedPaneId: targetPaneId });
   }
 
-  // Tearing the only tab of a pane onto that same pane's edge is a no-op.
-  if (src !== null && src.paneId === targetPaneId) {
-    const srcPane = findPane(l.root, src.paneId);
-    if (srcPane !== null && srcPane.tabs.length === 1) return l;
+  // A sole tab already has a pane. Carry its host, number and font size
+  // through the move instead of destroying one pane to create another.
+  if (src !== null && findPane(l.root, src.paneId)?.tabs.length === 1) {
+    if (src.paneId === targetPaneId) return l;
+    return movePane(pinTab(l, src.paneId, src.index), src.paneId, targetPaneId, zone);
   }
   const next = src !== null ? detachTab(l, src.paneId, src.index) : l;
   if (findPane(next.root, targetPaneId) === null) return l;
@@ -1151,12 +1152,8 @@ export function dropTabAtRootEdge(l: Layout, tab: Tab, side: Side): Layout {
   if (src !== null) {
     const sp = findPane(l.root, src.paneId);
     if (sp !== null && sp.tabs.length === 1) {
-      // Its pane would collapse and re-materialize in the same place.
-      if (panes(l.root).length === 1) return l;
-      if (l.root.type === "split" && l.root.dir === dir) {
-        const edgeChild = before ? l.root.a : l.root.b;
-        if (edgeChild.id === src.paneId) return l;
-      }
+      const moved = movePaneToRootEdge(l, src.paneId, side);
+      return moved === l ? l : pinTab(moved, src.paneId, src.index);
     }
   }
   const next = src !== null ? detachTab(l, src.paneId, src.index) : l;
