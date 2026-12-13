@@ -1,6 +1,6 @@
 <script module lang="ts">
   /** Per-tab scroll + zoom + sidebar memory, keyed by path. Module-scoped so
-   * it survives the component unmount/remount that a tab switch triggers. */
+   * it survives eviction from the live set. */
   interface PdfMem {
     zoom: Zoom;
     scrollTop: number;
@@ -26,7 +26,8 @@
    * ranges, fetched only as pages need them (a remote tunnel never streams
    * the whole file up front); the bearer token never lands in a URL.
    */
-  import { onMount, untrack } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
+  import { pdfReadingTop } from "./readingPlace";
   import { findTarget, type FindCommand } from "../shared/find";
   // The legacy build: pdf.js 6's modern build calls `Map.prototype.
   // getOrInsertComputed` on every render and range read, which WebKit (the
@@ -424,8 +425,22 @@
     if (el === null) return;
     const ro = new ResizeObserver((entries) => {
       for (const e of entries) {
+        if (!e.contentRect.width || !e.contentRect.height) continue;
+        const before = scale;
+        const height = containerHeight;
+        const index = currentPage - 1;
+        const top = pageTops[index];
         containerWidth = e.contentRect.width;
         containerHeight = e.contentRect.height;
+        if (top === undefined || before === scale || !restored || restoreFrame !== null) continue;
+        const next = pdfReadingTop(el.scrollTop, top, pageTops[index], scale / before, height, containerHeight);
+        // Growing the paper can put the destination beyond the old scroll
+        // range. Wait for the slots to resize before setting the offset.
+        void tick().then(() => {
+          if (disposed || scroller !== el) return;
+          el.scrollTop = next;
+          scrollY = el.scrollTop;
+        });
       }
     });
     ro.observe(el);
@@ -466,7 +481,7 @@
             continue;
           }
           nearbyPages.add(n);
-          void renderPage(n, entry.target as HTMLElement);
+          if (onScreen.pane) void renderPage(n, entry.target as HTMLElement);
         }
       },
       { root: el, rootMargin: "600px 0px" },
@@ -488,6 +503,7 @@
   $effect(() => {
     const s = scale;
     const list = pages;
+    if (!onScreen.pane) return;
     // Cheap immediate stretch of what's already drawn.
     for (const [n, canvas] of rendered) {
       const info = list[n - 1];
@@ -498,7 +514,7 @@
     if (reRenderTimer !== null) clearTimeout(reRenderTimer);
     reRenderTimer = setTimeout(() => {
       reRenderTimer = null;
-      if (disposed) return;
+      if (disposed || !onScreen.pane) return;
       // A failed first draw has no published canvas yet, but must still
       // retry when the user changes zoom or the pane's fit width.
       for (const n of new Set([...rendered.keys(), ...nearbyPages])) {
@@ -510,7 +526,7 @@
 
   async function renderPage(n: number, slot: HTMLElement): Promise<void> {
     const d = doc;
-    if (d === null || disposed || !slot.isConnected) return;
+    if (d === null || disposed || !slot.isConnected || !onScreen.pane) return;
     const s = scaleOf(zoom);
     if (renderingPages.has(n) || renderedScale.get(n) === s) return;
     renderingPages.add(n);

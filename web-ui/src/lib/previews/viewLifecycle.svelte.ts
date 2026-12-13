@@ -3,7 +3,7 @@
  * must end with the view, the disk-change reload loop, pane visibility, and
  * the object URLs the view owns.
  *
- * Pane keeps up to eight views per pane mounted (layout/Pane.svelte), so a
+ * The live set (layout/viewLayers.ts) retains recent views per pane, so a
  * view spends most of its life parked: `opacity: 0` + `inert`, its `visible`
  * prop false. Two rules follow, and these helpers carry them:
  *   - a preview's loads end with the view: every fetch carries the signal of

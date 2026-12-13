@@ -13,7 +13,7 @@ One line per family; the full ownership per file is in the [reference](REFERENCE
 | Data and cache | `files.ts` (the `/fs/*` client; extension → view kind; no path helpers: those are `shared/paths.ts`), `fileStore.svelte.ts` (one `FileEntry` per open path, LRU), `rawBytes.ts` (whole and ranged `/raw` reads), `rangeZip.ts` (a zip read by range), `paneVisible.ts` (is this pane layer on screen) |
 | View lifecycle | `viewLifecycle.svelte.ts`: the store claim, one abort signal per load, the on-disk version loop, pane visibility, reveal queues, owned object URLs |
 | Editor | `CodeView.svelte`, `buffers.svelte.ts` (one `Buffer` per path), `drafts.ts`, `merge.ts`, `textCodec.ts`, `CompareView.svelte`, `SplitEditPreview.svelte`, `cm.ts`, `wrap.ts`, `languages.ts`, `pathMemory.ts`, `highlight.ts` |
-| Markdown | `MarkdownView.svelte` (reading / live / source), `mdLive.ts` + `mdBlocks.ts`, the `md*.ts` helpers, `docLinks.ts`, `readingWindow.ts`, and `doc/` (the shared parser, model, renderers, hover and publish) |
+| Markdown | `MarkdownView.svelte` (reading / live / source), `mdLive.ts` + `mdBlocks.ts`, the `md*.ts` helpers, `docLinks.ts`, `readingWindow.ts`, `readingPlace.ts`, and `doc/` (the shared parser, model, renderers, hover and publish) |
 | Slides | `SlidesView.svelte` + `marp.ts` (Marp) and `PptxView.svelte` with its `pptx*.ts` modules: ranged loading, layout and drawing, in-place editing, builds and animation, transitions, Morph, the timeline rail, `show/` (the show and the presenter), and slide embeds ([in full](REFERENCE.md#slides)) |
 | Tables | `TableView.svelte` + `tableGrid.ts` (paged, virtualized grid), `XlsxView.svelte`, `ParquetView.svelte` + `parquet.ts` + `parquetGrid.ts` + `codecs.d.ts` |
 | Documents | `PdfView.svelte` + `pdfFind.ts`, `DocxView.svelte` + `blobUrls.ts`, `officeSafety.ts`, `HtmlView.svelte` (a native pane view in the macOS and Windows apps, else a sandboxed iframe; both carry the page API) + `htmlRegion.ts`, `NotebookView.svelte` + `NotebookHtml.svelte` + `notebook.ts` |
@@ -69,4 +69,4 @@ A preview change needs a live check in the isolated preview with a real file of 
 
 ## Neighbours
 
-[layout](../layout/AGENTS.md) (`Pane.svelte` keeps views alive) · [workspace](../workspace/AGENTS.md) (`fsEvents.ts`, `diskWatch.ts`, `git.ts`) · [shared](../shared/AGENTS.md) (`editing.ts`, `math.ts`, `embed/`, `locator.ts`) · [chat](../chat/AGENTS.md) · [plugins](../plugins/AGENTS.md).
+[layout](../layout/AGENTS.md) (`PaneViews.svelte` and `TabLayer.svelte` keep views alive) · [workspace](../workspace/AGENTS.md) (`fsEvents.ts`, `diskWatch.ts`, `git.ts`) · [shared](../shared/AGENTS.md) (`editing.ts`, `math.ts`, `embed/`, `locator.ts`) · [chat](../chat/AGENTS.md) · [plugins](../plugins/AGENTS.md).

@@ -795,6 +795,8 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   background walk corrects odd-sized pages in batches. The toolbar shows **p / N** for the page
   being read (the one under a line a third of the way down the viewport, computed from the slot
   sizes, no DOM reads) and takes a page number: type it and press Enter to jump (Escape reverts).
+  When a width change rescales the paper, the same point on the page stays under that
+  reading line, including when you dock kai or zoom and restore the pane.
   A PDF opens at the pane's width capped at 125%, so a page in a wide pane stays at reading size;
   **fit** is the uncapped width (pressed again, back to the default), **100%** one CSS pixel per
   PDF point.
@@ -1576,15 +1578,18 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   preserving its socket and scrollback. A shared, LRU-capped content store
   (`previews/fileStore.svelte.ts`, keyed by path) additionally caches the *bytes* so re-opening a
   view the live-set evicted re-renders warm rather than re-fetching.
-- **Where it lives.** `layout/Pane.svelte` (one persistent layer per tab; the live-set decides which
-  hold a mounted view; parked layers are `opacity:0` + `inert`, dormant — `visibility:hidden` — after
-  30 s, and each layer starts and ends with a selectable 1px image, the "selection stop");
+- **Where it lives.** `layout/PaneViews.svelte` owns one persistent layer per tab across
+  the window. `layout/viewLayers.ts` chooses which views stay mounted. A split, merge or
+  zoom keeps the live view and its state, including the current slide in a deck.
+  `layout/TabLayer.svelte` parks layers with `opacity:0` and `inert` and applies
+  `visibility:hidden` after 30 s of parking at idle. Each layer starts and ends with a
+  selectable 1px image, the "selection stop". Also see
   `previews/fileStore.svelte.ts` (`FileEntry`,
   `retain`/`release`/`noteWrite`); every `*View.svelte`. The store subscribes to
   `workspace/fsEvents.ts` (`fsEpoch`/`lastFsMutation`) + `workspace/git.ts` (`gitStatus`) +
   `workspace/diskWatch.ts`; the daemon half is `chimaera-server/src/fs_watch.rs` on `/ws/events`.
 - **A parked view does no rendering, and its loads end with it.** `previews/viewLifecycle.svelte.ts`
-  gives every rendered view its lifetime: `Pane` passes `visible` down (through `FileView`), each
+  gives every rendered view its lifetime. `PaneViews` passes `visible` down (through `FileView`), each
   load carries the signal of its generation and is aborted when a newer one starts or the view
   unmounts, and a disk change that lands while the view is parked is read and parsed off screen,
   then applied in the reveal's own update, before it paints (Word, notebooks, boards, tables).
@@ -1599,7 +1604,9 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   in memory behind measured, same-tag placeholders once rendered text exceeds
   100,000 characters. Only blocks within 1,000 px of the reading viewport stay connected, so a
   tab's inherited `inert`/dormant flags no longer restyle every inline word in a long document.
-  Heights are measured from the real layout; resizing, font changes, and disk refreshes rebuild
+  Reading mode tracks the first visible block and how far you are into it as lines
+  rewrap (`previews/readingPlace.ts`). Large articles remeasure offscreen paragraphs
+  once a resize settles or the tab returns. Font changes and disk refreshes also rebuild
   the window. Selection, Cmd/Ctrl+F/G, and printing restore the full text. Links, code fences,
   other keyboard targets, tables, lists, images, math, and Svelte's HTML range boundaries
   remain connected; editors keep their own viewport handling.

@@ -185,7 +185,7 @@ use:modalFocus
 
 - `SlowLoad.svelte`: a `role="status"` line that shows only after 800 ms. Put
   it in an `{#await}` pending branch.
-- `lib/layout/Pane.svelte`: every pane surface renders inside a
+- `lib/layout/PaneViews.svelte`: every pane surface renders inside a
   `<svelte:boundary>` (in each `.layer`). A render error shows the `viewCrash`
   snippet with "try again" (the boundary `reset`) and "reload window". A failed
   lazy chunk shows the `loadFailure` snippet with "retry" and "reload window".
@@ -211,11 +211,11 @@ replace the user's text without asking.
 has five uses: two in `App.svelte`, two in `lib/plugins/ui/WebNode.svelte` and
 one in `lib/shared/embed/HtmlBody.svelte`.
 
-**Example** (`lib/layout/Pane.svelte`, inside each `.layer`):
+**Example** (`lib/layout/PaneViews.svelte`, inside each `.layer`):
 
 ```svelte
 <svelte:boundary onerror={(e) => console.error("pane view failed", e)}>
-  {@render surface(tab, active)}
+  {@render surface(tab, active, pane, host)}
   {#snippet failed(error, reset)}
     {@render viewCrash(error, reset)}
   {/snippet}
@@ -279,11 +279,12 @@ one in `lib/shared/embed/HtmlBody.svelte`.
 - `lib/terminal/termPool.ts` and `termPoolRuntime.ts`: one warm xterm per
   session, at most `POOL_CAP` (12). A parked terminal buffers raw bytes and
   does not parse them.
-- Pane keep-alive (`lib/layout/Pane.svelte`): one `.layer` per tab, hidden
-  with `opacity: 0` and `inert={!active}`, at most `LIVE_CAP` (8) views
-  mounted per pane (`trimLive` in `lib/layout/layout.ts`). Pane passes
-  `visible={active}` to every surface, FileView, FinderView and DiffView
-  included; FileView hands it to its renderers.
+- `lib/layout/PaneViews.svelte` keys each `.layer` by tab across the window.
+  `lib/layout/TabLayer.svelte` parks inactive layers with `opacity: 0` and
+  `inert={!active}`, including panes behind zoom. `lib/layout/viewLayers.ts`
+  budgets eight kept-alive views per pane with an exception for dirty files
+  (`trimLive` in `lib/layout/layout.ts`). PaneViews passes `visible={active}`
+  to surfaces such as FileView and FinderView. FileView passes it on to its renderers.
 - `lib/previews/viewLifecycle.svelte.ts`: `paneVisibility` (the `visible`
   prop, else the layer's `inert`, with `$pageVisible`), `viewSignal` and
   `onDiskVersion` (a preview's loads end with the view; a disk change that
@@ -300,7 +301,7 @@ one in `lib/shared/embed/HtmlBody.svelte`.
    `display: none`, `visibility: hidden` or a `z-index` on the shown layer.
    The one exception is dormancy: a layer parked for `DORMANT_AFTER_MS`
    (30 s) gets `visibility: hidden` (`.layer.dormant` in
-   `lib/layout/Pane.svelte`). That drops the backing stores WebKit keeps for
+   `lib/layout/TabLayer.svelte`). That drops the backing stores WebKit keeps for
    a merely transparent scroller. The inherited toggle is applied from idle
    time, off the switch path, so a quick switch back stays a two-element
    restyle and only the reveal of a long-parked tab pays it, once.

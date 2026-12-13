@@ -7,7 +7,7 @@ it. Inside a window the stage is a recursive tree of **panes**, each holding a s
 chat). This page covers the layout engine and the surfaces that get you into a workspace.
 
 **Where it all lives (shared):** the layout engine is `web-ui/src/lib/layout/`
-(`layout.ts` pure tree ops, `SplitNode.svelte`, `Pane.svelte`, `PaneTabs.svelte`,
+(`layout.ts` pure tree ops, `SplitNode.svelte`, `Pane.svelte`, `PaneTabs.svelte`, `PaneViews.svelte`,
 `dnd.ts`, `viewState.ts`, `railState.ts`); it's driven from `web-ui/src/App.svelte` (the
 `ctrl` object + `onKeydown`). Default chords are in `web-ui/src/lib/shared/keys.ts`.
 Daemon side: `crates/chimaera-server/src/{workspaces.rs,view_state.rs,quickopen.rs,fs.rs}`.
@@ -164,6 +164,10 @@ Daemon side: `crates/chimaera-server/src/{workspaces.rs,view_state.rs,quickopen.
   and close-view actions share **Pane actions**. Window moves use the same unsaved-edit
   and chat-draft guards as the tab context menu, and are absent on empty panes.
   In narrow panes, changed-file summaries are also available in that menu.
+- **Keeping your place.** A live tab keeps its view when you split, collapse, reorder
+  or merge panes within a window. Moving a pane's only tab to an edge also carries
+  its pane number and font size. A merge uses the destination's existing
+  [view limit](files-and-previews.md#preview-keep-alive--live-update).
 - **Preview (italic) tabs.** File opens are **preview** tabs, VS Code-style: the name renders
   italic, opening another file **replaces** the one preview slot per pane (so single-clicking
   through files doesn't pile up tabs), and it **pins** (non-italic, permanent) on a
@@ -196,7 +200,9 @@ Daemon side: `crates/chimaera-server/src/{workspaces.rs,view_state.rs,quickopen.
 - **Where it lives.** `web-ui/src/lib/layout/layout.ts` (`splitPane`, `openFile`/`pinTab`/
   `pinPaths`, `detachTab`, `tabKey`, `moveTabToIndex`/`dropTab`/`dropTabAtRootEdge`,
   `movePane`/`movePaneToRootEdge`/`movePaneToIndex`), `dnd.ts` (custom pointer DnD),
-  `SplitNode.svelte`/`Pane.svelte`/`PaneTabs.svelte`, `tabScroll.ts` (reveal and fade geometry).
+  `SplitNode.svelte` and `paneGeometry.ts` (stable pane positions), `Pane.svelte` and
+  `PaneTabs.svelte` (chrome), `PaneViews.svelte`, `viewLayers.ts` and `TabLayer.svelte`
+  (tab lifetime), `tabScroll.ts` (reveal and fade geometry).
 - **Key behaviors.** Ratio clamps to `[0.05, 0.95]` and a 120px minimum during drag; divider
   drags are rAF-throttled and **gate terminal refits** (`pool.setDragging`) to avoid reflow
   jank. The layout tree is pure/immutable with structural sharing. DnD is custom pointer-based
@@ -342,7 +348,9 @@ Daemon side: `crates/chimaera-server/src/{workspaces.rs,view_state.rs,quickopen.
   `App.svelte` chords, `keys.ts`, `workspace/sessionCycle.ts` (the cycle order),
   `shared/chordHints.svelte.ts`.
 - **Key behaviors.** Zoom always tracks the focused pane (focusing elsewhere clears it, so you
-  can't get "stuck" zoomed). Focus mode is part of the persisted layout. Arrow chords defer to a
+  can't get "stuck" zoomed). The zoomed pane expands in place. Other panes park their
+  views as on a tab switch. Only the zoomed pane accepts drops. Focus mode is part
+  of the persisted layout. Arrow chords defer to a
   text caret in editable surfaces but **not** in xterm's helper textarea (app chords must work
   over a focused terminal). The chat composer is the one editable that opts in (`data-pane-arrows`
   on its textarea) — for `Mod+Arrow` only, and only when a pane lies that way, so a pane you
@@ -351,6 +359,9 @@ Daemon side: `crates/chimaera-server/src/{workspaces.rs,view_state.rs,quickopen.
   pane move, DOM focus follows to the pane's terminal/composer or, for a document or workbench
   view, to the pane root, so typing never lands in the pane you just left. Per-pane font override
   is persisted per pane.
+- **Acceptance check.** Advance a PowerPoint deck, split beside it and scroll a document
+  partway down. Zoom each pane and restore it, resize the split, toggle kai, then move
+  the deck into the other pane. Check the slide and the reading position on return.
 
 ## Focus strip
 

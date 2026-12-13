@@ -2,7 +2,7 @@
  * The file-content store: one reactive `FileEntry` per open path, keyed in a
  * module-level LRU. Durable state that lives OUTSIDE the Svelte component tree.
  *
- * With `layout/Pane.svelte` now keeping preview VIEWS alive across a tab switch
+ * With `layout/PaneViews.svelte` keeping previews alive across tab switches
  * (hidden, not destroyed — the terminal/chat keep-alive model, bounded by its
  * own live-set LRU), this store is no longer what makes switching back instant;
  * the mounted view already holds its rendered DOM. What it still earns:
