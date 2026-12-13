@@ -1008,10 +1008,13 @@ with an ordinary agent, use [Reference in agent](files-and-previews.md).
   daemon's path: a running agent keeps the line it was started with, and a remote host's or
   cluster's shared `~/.chimaera/bin/chimaera` is replaced by any connect from another version, an
   older one included (one from before `agent-hook` would fail every repaint and SessionStart; one
-  from before `--passthrough-file` would drop your own status line). At start the daemon hard-links
-  its executable there (a copy where the filesystem refuses a link: another volume, an NFS export,
-  a file someone else owns), checks that the copy runs and says this build (`agent-hook build-id`),
-  and only then names it; otherwise the command names the daemon's own path, as before. Each live
+  from before `--passthrough-file` would drop your own status line). On macOS the daemon gives the hook a separate
+  file identity. A hard link can make macOS attribute a running app's folder access to the
+  hook path, losing its Files & Folders permissions. The native app keeps the complete signed
+  bundle in the build folder and points the hook at its executable. The standalone macOS CLI
+  clones or copies its executable. Other hosts use a hard link where possible and copy otherwise.
+  The daemon checks the hook with `agent-hook build-id` before using it. On failure the command
+  names the daemon's own path. Each live
   daemon touches its build's `used` stamp hourly and puts the copy back if it went; a build no
   daemon touched for 2 days is swept (at start and daily), never one Windows won't let go of
   because it runs. A debug build, or one run from a cargo `target/` folder, is not pinned: its

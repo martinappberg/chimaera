@@ -50,6 +50,57 @@ fn names(dir: &Path) -> Vec<String> {
     names
 }
 
+/// A hard-linked hook can change the path macOS attributes to the running
+/// app, even before any agent starts. Never probe an old linked pin.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_hooks_keep_the_app_identity_and_the_signed_bundle() {
+    use std::os::unix::fs::MetadataExt;
+    let home = chimaera_core::test_support::temp_path("chimaera-pin-macos");
+    let app = home.join("Chimaera Test.app");
+    let live = exe(&app.join("Contents/MacOS/chimaera"), b"this build");
+    exe(&app.join("Contents/Info.plist"), b"original metadata");
+    exe(&app.join("Contents/_CodeSignature/CodeResources"), b"seal");
+    let own = own(&live);
+    let root = home.join("builds");
+    let check = |path: &Path| {
+        let meta = std::fs::metadata(path).unwrap();
+        let source = own.file.metadata().unwrap();
+        assert_ne!((meta.dev(), meta.ino()), (source.dev(), source.ino()));
+        let path = chimaera_core::paths::canonicalize(path).unwrap();
+        let contents = path.parent().unwrap().parent().unwrap();
+        assert_eq!(bytes(&contents.join("Info.plist")), b"original metadata");
+        assert_eq!(
+            bytes(&contents.join("_CodeSignature/CodeResources")),
+            b"seal"
+        );
+        bytes(&path) == b"this build"
+    };
+    let legacy = root.join("old/chimaera");
+    std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    std::fs::hard_link(&live, &legacy).unwrap();
+    assert_eq!(pin(&root, "old", &own, &check).unwrap(), legacy);
+    assert_eq!(std::fs::metadata(&live).unwrap().nlink(), 1);
+    let fresh = pin(&root, "new", &own, &check).unwrap();
+    assert_eq!(std::fs::metadata(&live).unwrap().nlink(), 1);
+    let inode = std::fs::metadata(&fresh).unwrap().ino();
+    pin(&root, "new", &own, &check).unwrap();
+    assert_eq!(std::fs::metadata(&fresh).unwrap().ino(), inode);
+    // A damaged snapshot must be replaceable even though its bundle is a
+    // nonempty directory, and its temporary directory must be cleaned up.
+    replace(
+        &chimaera_core::paths::canonicalize(&fresh).unwrap(),
+        b"damaged",
+    );
+    pin(&root, "new", &own, &check).unwrap();
+    assert_eq!(names(&root.join("new")), [".hook.app", "chimaera", STAMP]);
+    replace(&live, b"next build");
+    replace(&app.join("Contents/Info.plist"), b"next metadata");
+    std::fs::remove_file(&fresh).unwrap();
+    keep(&root, "new", &own, &check, SystemTime::now()).unwrap();
+    assert!(check(&legacy) && check(&fresh));
+}
+
 /// A connect from another version replaces the shared binary; the copy the
 /// sessions' commands name stays this build, and comes back from the
 /// handle held since start if something removes it.
@@ -64,6 +115,11 @@ fn the_pinned_copy_survives_replacing_the_shared_binary() {
     assert_eq!(pinned, root.join("abc1234.1").join("chimaera"));
     assert_eq!(bytes(&pinned), b"this build");
     assert!(root.join("abc1234.1").join(STAMP).is_file());
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(std::fs::metadata(&shared).unwrap().nlink(), 1);
+    }
 
     replace(&shared, b"an older build, longer");
     assert_eq!(bytes(&pinned), b"this build");

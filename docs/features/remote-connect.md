@@ -463,7 +463,7 @@ registry `Start` value and the `\\.\pipe\` listing: no administrator, and nothin
   home may be another build than the binary a connect installs, an older one included (two apps on
   different versions connecting to one cluster, a release pulled back). Their sessions' status line
   and SessionStart commands name each daemon's own build-named copy
-  (`~/.chimaera/builds/<build id>/`, a hard link, or a copy where the filesystem refuses one), so
+  (`~/.chimaera/builds/<build id>/`, a separate copy on macOS and a hard link where possible elsewhere), so
   a replacement under them changes nothing; see
   [agents](agents.md#attention-hooks-claude-tui). A downgrade of `bin/chimaera` is therefore not
   refused while daemons or jobs on the home are live: refusing would leave the older app with no

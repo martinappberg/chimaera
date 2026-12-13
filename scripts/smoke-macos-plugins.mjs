@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Exercise WASM inside the signed app's actual --daemon executable. Debug
+// Exercise hook pinning and WASM in the signed app's --daemon role. Debug
 // binaries and cargo test don't reproduce hardened-runtime code-signing kills.
 // Requires scripts/build-plugins.sh first, or an explicit Mycelium directory
 // holding the release plugins/plugins.lock pins (the expected answer is that
@@ -7,7 +7,8 @@
 // Usage: node scripts/smoke-macos-plugins.mjs [chimaera.app] [mycelium-directory]
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { cp, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { cp, mkdtemp, readFile, realpath, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -54,8 +55,13 @@ async function api(method, path, body) {
 }
 
 try {
+  // A bundle under Cargo's target directory skips hook pinning. Exercise
+  // the installed layout without touching the artifact that will ship.
+  const installed = join(scratch, 'chimaera.app');
+  await cp(app, installed, { recursive: true, verbatimSymlinks: true });
+  const executable = join(installed, 'Contents/MacOS/chimaera');
   await cp(join(root, 'crates/chimaera-server/src/tests/fixtures/living'), workspaceRoot, { recursive: true });
-  daemon = spawn(binary, ['--daemon'], {
+  daemon = spawn(executable, ['--daemon'], {
     env: { ...process.env, CHIMAERA_HOME: join(scratch, 'home'), RUST_LOG: 'info' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -66,6 +72,7 @@ try {
   const capture = (chunk) => { log = (log + chunk.toString()).slice(-16_384); };
   daemon.stdout.on('data', capture);
   daemon.stderr.on('data', capture);
+  let build;
   for (let attempt = 0; attempt < 100; attempt++) {
     const stopped = await Promise.race([exit, delay(100).then(() => null)]);
     assert.equal(stopped, null, `daemon exited before ready: ${JSON.stringify(stopped)}`);
@@ -79,10 +86,25 @@ try {
     assert.equal(manifest.pid, daemon.pid, 'must be our isolated daemon');
     base = `http://127.0.0.1:${manifest.port}`;
     token = manifest.token;
+    build = manifest.build;
     break;
   }
   assert.ok(base, 'daemon did not write a manifest within 10s');
   await api('GET', '/health');
+  // A hard link can make macOS attribute the running app to the hook
+  // instead of the bundle that holds its Files & Folders permissions.
+  const hook = join(scratch, 'home/data/builds', build, 'chimaera');
+  for (let attempt = 0; attempt < 200 && !existsSync(hook); attempt++) await delay(100);
+  assert.ok(existsSync(hook), 'daemon did not pin its hook within 20s');
+  const live = await stat(executable, { bigint: true });
+  const copy = await stat(hook, { bigint: true });
+  assert.notDeepEqual([copy.dev, copy.ino], [live.dev, live.ino], 'hook must have a separate file identity');
+  const signed = spawnSync('/usr/bin/codesign', ['--verify', '--strict', await realpath(hook)], { encoding: 'utf8' });
+  assert.equal(signed.status, 0, `hook signature must remain valid: ${signed.stderr}`);
+  const probe = spawnSync(hook, ['agent-hook', 'build-id'], { encoding: 'utf8', timeout: 20_000 });
+  assert.equal(probe.status, 0, `signed hook must run: ${probe.error ?? probe.signal ?? probe.stderr}`);
+  assert.equal(probe.stdout.trim(), build);
+  console.log('PASS: signed hook runs the expected build independently of the app executable.');
   await api('POST', '/plugins/install', { path: plugin });
   const workspace = await api('POST', '/workspaces', { root: workspaceRoot });
   await api('PUT', `/workspaces/${workspace.id}/plugins/mycelium`, { on: true });
