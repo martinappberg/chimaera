@@ -25,7 +25,9 @@ app-build` (never the root `cargo`).
   all three, in this order: a plugin job's askpass helper (this binary under the name
   `chimaera-plugin-askpass`, matched by file name), then `agent-hook …`, which is the status line and SessionStart hook command the daemon names in
   its sessions' settings (`chimaera_server::run_agent_hook`): the daemon's command is its own
-  executable, which here is the app's.
+  executable, which here is the app's. On macOS the daemon keeps a separate
+  [signed copy for hooks](agents.md#attention-hooks-claude-tui) so the installed
+  app keeps its Files & Folders permissions.
 - **Where it lives.** `main.rs` (dispatch order is load-bearing), `daemon.rs::run_headless`,
   `askpass.rs`.
 - **Key behaviors.** `--askpass` must stay lightweight — it must never spawn a daemon or window. The

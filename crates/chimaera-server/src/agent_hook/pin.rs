@@ -9,7 +9,9 @@
 //! A build from before `agent-hook` existed fails every repaint and every
 //! SessionStart. The copy here is this build for as long as anything uses it.
 //!
-//! - **Placing it.** A hard link where the filesystem allows one (no bytes
+//! - **Placing it.** macOS needs a separate file identity for the hook
+//!   and the whole signed bundle for the native app (see `stage_hook`).
+//!   Elsewhere a hard link where the filesystem allows one (no bytes
 //!   copied, nothing held but the old inode once the shared path moves on),
 //!   else a copy read from the handle this process opened on its own
 //!   executable at start (another volume, an NFS export that refuses links,
@@ -133,8 +135,7 @@ pub(super) struct OwnExe {
     /// The executable's file name, kept for the copy (`chimaera`,
     /// `chimaera.exe`, the app's own name).
     name: OsString,
-    /// The path it was started from: the source of a hard link while the
-    /// file there is still this one.
+    /// Source of the app bundle on macOS or a hard link elsewhere.
     path: PathBuf,
 }
 
@@ -178,7 +179,21 @@ impl OwnExe {
     }
 
     fn is_at(&self, path: &Path) -> bool {
-        std::fs::metadata(path).is_ok_and(|meta| self.is(&meta))
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        // Reject a legacy hard link *before* running the probe through it.
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let Ok(live) = self.file.metadata() else {
+                return false;
+            };
+            if (live.dev(), live.ino()) == (meta.dev(), meta.ino()) {
+                return false;
+            }
+        }
+        self.is(&meta)
     }
 }
 
@@ -206,19 +221,10 @@ pub(super) fn pin(
     if own.is_at(&target) && runs(&target) {
         return Ok(target);
     }
-    let temp = dir.join(format!(
-        "{TEMP_PREFIX}{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    let placed = link_from_path(own, &temp).or_else(|_| {
-        std::fs::remove_file(&temp).ok();
-        copy_from_handle(own, &temp)
-    });
-    if let Err(error) = placed {
+    // Concurrent attempts can share a clock tick and, on a shared home, a pid.
+    let nonce = &chimaera_core::generate_token()[..24];
+    let temp = dir.join(format!("{TEMP_PREFIX}{nonce}"));
+    if let Err(error) = stage_hook(own, &temp, runs) {
         std::fs::remove_file(&temp).ok();
         return Err(error);
     }
@@ -241,9 +247,18 @@ pub(super) fn pin(
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+fn stage_hook(own: &OwnExe, temp: &Path, _runs: &dyn Fn(&Path) -> bool) -> io::Result<()> {
+    link_from_path(own, temp).or_else(|_| {
+        std::fs::remove_file(temp).ok();
+        copy_from_handle(own, temp)
+    })
+}
+
 /// A hard link to the path this process started from, while the file
 /// there is still this one (checked again on the link itself, since the
 /// path may have been replaced in between).
+#[cfg(not(target_os = "macos"))]
 fn link_from_path(own: &OwnExe, temp: &Path) -> io::Result<()> {
     if !own.is_at(&own.path) {
         return Err(io::Error::other("the executable's path holds another file"));
@@ -256,6 +271,74 @@ fn link_from_path(own: &OwnExe, temp: &Path) -> io::Result<()> {
             "the executable's path changed while linking",
         ))
     }
+}
+
+/// Renaming a hard link can make macOS report the hook path for the
+/// *running* app. TCC then loses the bundle's Files & Folders grants.
+/// A standalone CLI can be cloned from its handle, but the signed native
+/// executable needs its Info.plist and sealed resources to run.
+#[cfg(target_os = "macos")]
+fn stage_hook(own: &OwnExe, temp: &Path, runs: &dyn Fn(&Path) -> bool) -> io::Result<()> {
+    use rustix::fs::{fclonefileat, CloneFlags, CWD};
+    let bundle = own
+        .path
+        .parent()
+        .filter(|p| p.ends_with("Contents/MacOS"))
+        .and_then(|p| p.ancestors().nth(2))
+        .filter(|p| p.extension().is_some_and(|ext| ext == "app"));
+    let Some(bundle) = bundle else {
+        return fclonefileat(&own.file, CWD, temp, CloneFlags::empty())
+            .or_else(|_| copy_from_handle(own, temp));
+    };
+
+    let dir = temp
+        .parent()
+        .expect("temporary file in the build directory");
+    let relative = Path::new(".hook.app/Contents/MacOS").join(&own.name);
+    let snapshot = dir.join(".hook.app");
+    // The binary can still match when its signed resources are missing.
+    // Other sessions may already use the command pointing at this bundle.
+    let usable = |base: &Path| {
+        let exe = base.join(&relative);
+        own.is_at(&exe) && runs(&exe)
+    };
+    // A missing command can be restored even if the installed app has
+    // since updated. A failed probe of an existing command needs a new copy.
+    if !dir.join(&own.name).exists() && usable(dir) {
+        return std::os::unix::fs::symlink(relative, temp);
+    }
+    let staging = temp.with_extension("stage");
+    std::fs::create_dir(&staging)?;
+    let result = (|| -> io::Result<()> {
+        use rustix::fs::{renameat_with, RenameFlags};
+        use std::process::Stdio;
+        let staged = staging.join(".hook.app");
+        // cp -c uses copy-on-write where available. Keep the bundle intact
+        // and publish it before switching the command existing sessions use.
+        let mut child = chimaera_core::proc::command("/bin/cp")
+            .arg("-cpR")
+            .arg(bundle)
+            .arg(&staged)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        if !wait_success(&mut child) || !usable(&staging) {
+            return Err(io::Error::other("could not snapshot this app bundle"));
+        }
+        std::os::unix::fs::symlink(&relative, temp)?;
+        if let Err(e) = std::fs::rename(&staged, &snapshot) {
+            if !snapshot.is_dir() {
+                return Err(e);
+            }
+            // A concurrent pin or a previous, damaged bundle. The old
+            // directory moves into staging without a gap at the hook path.
+            renameat_with(CWD, &staged, CWD, &snapshot, RenameFlags::EXCHANGE)?;
+        }
+        Ok(())
+    })();
+    std::fs::remove_dir_all(staging).ok();
+    result
 }
 
 /// A copy of this build's bytes, read through the handle opened at start,
@@ -419,7 +502,12 @@ fn sweep_temps(dir: &Path, now: SystemTime) {
                 .metadata()
                 .and_then(|m| m.modified())
                 .is_ok_and(|at| apart(now, at) >= TEMP_STALE);
-        if stale {
+        if stale
+            && entry.file_type().is_ok_and(|t| t.is_dir())
+            && entry.path().extension().is_some_and(|ext| ext == "stage")
+        {
+            std::fs::remove_dir_all(entry.path()).ok();
+        } else if stale {
             std::fs::remove_file(entry.path()).ok();
         }
     }
@@ -440,6 +528,17 @@ pub(crate) fn runs_as_this_build(exe: &Path) -> bool {
     let Ok(mut child) = command.spawn() else {
         return false;
     };
+    if !wait_success(&mut child) {
+        return false;
+    }
+    let mut said = String::new();
+    if let Some(stdout) = child.stdout.take() {
+        stdout.take(256).read_to_string(&mut said).ok();
+    }
+    said.trim() == chimaera_core::BUILD_ID
+}
+
+fn wait_success(child: &mut std::process::Child) -> bool {
     let deadline = Instant::now() + PROBE_LIMIT;
     let status = loop {
         match child.try_wait() {
@@ -453,11 +552,7 @@ pub(crate) fn runs_as_this_build(exe: &Path) -> bool {
         child.wait().ok();
         return false;
     }
-    let mut said = String::new();
-    if let Some(stdout) = child.stdout.take() {
-        stdout.take(256).read_to_string(&mut said).ok();
-    }
-    said.trim() == chimaera_core::BUILD_ID
+    true
 }
 
 /// Whether an executable at `exe` of a build with `debug_assertions` as

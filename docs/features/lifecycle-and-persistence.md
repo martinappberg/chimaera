@@ -34,8 +34,9 @@ PTY snapshot-on-attach ([terminals.md](terminals.md)) and the chat seq-journal g
   left under `preludes\` once untouched for an hour (`environment::sweep_stale_preludes`); a
   resurrected session writes any file it lacks.
 - **This build's own executable.** Right after that, in the background, a release `serve` places
-  its executable under `~/.chimaera/builds/<build id>/` (a hard link, or a copy), shared by every
-  daemon on the home, and once the copy has proved it runs, the sessions it starts or resurrects
+  its executable under `~/.chimaera/builds/<build id>/`. Daemons on the same home share the
+  copy. On macOS the native app keeps an independent signed bundle so folder permissions stay
+  with the installed app. Once the copy has proved it runs, the sessions it starts or resurrects
   name it in their hook commands, so replacing the daemon's binary under them can't break them
   (until then, and always for a development build, they name the daemon's own path). The restore
   of the last daemon's sessions runs in the same moment, so it waits for the first attempt, 5 s at

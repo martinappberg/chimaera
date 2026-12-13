@@ -271,6 +271,10 @@ pages. Missing `allow-unsigned-executable-memory` kills the daemon with
 succeeds. Verify plugin execution in the signed bundle with
 `node scripts/smoke-macos-plugins.mjs` after `bash scripts/build-plugins.sh`.
 Both app PR CI and the macOS release job run it before publishing artifacts.
+The smoke launches a copy outside Cargo's target directory, where a release
+daemon pins its agent hook. It checks that the hook runs the expected build
+with a separate file identity from the app. A hard link can change the path
+macOS uses to check the running app's folder permissions.
 `app.yml` is not a required check, so a red smoke there does not block a
 merge; the release job then fails at it and publishes nothing. Its expected
 answer is the daemon's pinned Knowledge response
