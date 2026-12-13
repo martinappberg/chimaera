@@ -221,15 +221,10 @@ pub(super) fn pin(
     if own.is_at(&target) && runs(&target) {
         return Ok(target);
     }
-    let temp = dir.join(format!(
-        "{TEMP_PREFIX}{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    if let Err(error) = stage_hook(own, &temp) {
+    // Concurrent attempts can share a clock tick and, on a shared home, a pid.
+    let nonce = &chimaera_core::generate_token()[..24];
+    let temp = dir.join(format!("{TEMP_PREFIX}{nonce}"));
+    if let Err(error) = stage_hook(own, &temp, runs) {
         std::fs::remove_file(&temp).ok();
         return Err(error);
     }
@@ -253,7 +248,7 @@ pub(super) fn pin(
 }
 
 #[cfg(not(target_os = "macos"))]
-fn stage_hook(own: &OwnExe, temp: &Path) -> io::Result<()> {
+fn stage_hook(own: &OwnExe, temp: &Path, _runs: &dyn Fn(&Path) -> bool) -> io::Result<()> {
     link_from_path(own, temp).or_else(|_| {
         std::fs::remove_file(temp).ok();
         copy_from_handle(own, temp)
@@ -283,7 +278,7 @@ fn link_from_path(own: &OwnExe, temp: &Path) -> io::Result<()> {
 /// A standalone CLI can be cloned from its handle, but the signed native
 /// executable needs its Info.plist and sealed resources to run.
 #[cfg(target_os = "macos")]
-fn stage_hook(own: &OwnExe, temp: &Path) -> io::Result<()> {
+fn stage_hook(own: &OwnExe, temp: &Path, runs: &dyn Fn(&Path) -> bool) -> io::Result<()> {
     use rustix::fs::{fclonefileat, CloneFlags, CWD};
     let bundle = own
         .path
@@ -301,9 +296,15 @@ fn stage_hook(own: &OwnExe, temp: &Path) -> io::Result<()> {
         .expect("temporary file in the build directory");
     let relative = Path::new(".hook.app/Contents/MacOS").join(&own.name);
     let snapshot = dir.join(".hook.app");
+    // The binary can still match when its signed resources are missing.
+    // Other sessions may already use the command pointing at this bundle.
+    let usable = |base: &Path| {
+        let exe = base.join(&relative);
+        own.is_at(&exe) && runs(&exe)
+    };
     // A missing command can be restored even if the installed app has
     // since updated. A failed probe of an existing command needs a new copy.
-    if !dir.join(&own.name).exists() && own.is_at(&dir.join(&relative)) {
+    if !dir.join(&own.name).exists() && usable(dir) {
         return std::os::unix::fs::symlink(relative, temp);
     }
     let staging = temp.with_extension("stage");
@@ -322,9 +323,10 @@ fn stage_hook(own: &OwnExe, temp: &Path) -> io::Result<()> {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;
-        if !wait_success(&mut child) || !own.is_at(&staging.join(&relative)) {
+        if !wait_success(&mut child) || !usable(&staging) {
             return Err(io::Error::other("could not snapshot this app bundle"));
         }
+        std::os::unix::fs::symlink(&relative, temp)?;
         if let Err(e) = std::fs::rename(&staged, &snapshot) {
             if !snapshot.is_dir() {
                 return Err(e);
@@ -333,7 +335,7 @@ fn stage_hook(own: &OwnExe, temp: &Path) -> io::Result<()> {
             // directory moves into staging without a gap at the hook path.
             renameat_with(CWD, &staged, CWD, &snapshot, RenameFlags::EXCHANGE)?;
         }
-        std::os::unix::fs::symlink(relative, temp)
+        Ok(())
     })();
     std::fs::remove_dir_all(staging).ok();
     result

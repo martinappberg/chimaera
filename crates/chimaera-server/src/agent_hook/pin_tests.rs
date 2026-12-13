@@ -81,7 +81,14 @@ fn macos_hooks_keep_the_app_identity_and_the_signed_bundle() {
     std::fs::hard_link(&live, &legacy).unwrap();
     assert_eq!(pin(&root, "old", &own, &check).unwrap(), legacy);
     assert_eq!(std::fs::metadata(&live).unwrap().nlink(), 1);
-    let fresh = pin(&root, "new", &own, &check).unwrap();
+    // Multiple app daemons can stage a snapshot before the first publishes it.
+    let fresh = root.join("new/chimaera");
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| assert_eq!(pin(&root, "new", &own, &check).unwrap(), fresh));
+        }
+    });
+    assert_eq!(names(&root.join("new")), [".hook.app", "chimaera", STAMP]);
     assert_eq!(std::fs::metadata(&live).unwrap().nlink(), 1);
     let inode = std::fs::metadata(&fresh).unwrap().ino();
     pin(&root, "new", &own, &check).unwrap();
@@ -99,6 +106,35 @@ fn macos_hooks_keep_the_app_identity_and_the_signed_bundle() {
     std::fs::remove_file(&fresh).unwrap();
     keep(&root, "new", &own, &check, SystemTime::now()).unwrap();
     assert!(check(&legacy) && check(&fresh));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_recovery_checks_the_bundle_before_publishing_it() {
+    let home = chimaera_core::test_support::temp_path("chimaera-pin-recovery");
+    let contents = home.join("Test.app/Contents");
+    let live = exe(&contents.join("MacOS/chimaera"), b"this build");
+    let plist = exe(&contents.join("Info.plist"), b"original");
+    let own = own(&live);
+    let root = home.join("builds");
+    let check = |path: &Path| {
+        let path = chimaera_core::paths::canonicalize(path).unwrap();
+        let info = path.parent().unwrap().parent().unwrap().join("Info.plist");
+        std::fs::read(info).is_ok_and(|data| data == b"original")
+    };
+    let hook = pin(&root, "b", &own, &check).unwrap();
+    // The executable still matches by size and mtime, but no longer runs.
+    std::fs::remove_file(&hook).unwrap();
+    std::fs::remove_file(root.join("b/.hook.app/Contents/Info.plist")).unwrap();
+    keep(&root, "b", &own, &check, SystemTime::now()).unwrap();
+    assert!(check(&hook));
+
+    // A failed probe at startup must not let a bad replacement break a
+    // working hook already used by sessions in another daemon.
+    std::fs::remove_file(plist).unwrap();
+    assert!(pin(&root, "b", &own, &|p| p != hook && check(p)).is_err());
+    assert!(check(&hook));
+    assert_eq!(names(&root.join("b")), [".hook.app", "chimaera", STAMP]);
 }
 
 /// A connect from another version replaces the shared binary; the copy the
