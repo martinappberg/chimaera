@@ -99,8 +99,9 @@ End the PR body with an accurate agent trailer. For Codex:
 Claude Code uses its corresponding Claude Code trailer instead.
 
 **Landing it.** `main` doesn't require branches to be up to date, so a PR with
-squash auto-merge on lands as soon as its required checks (`ui`, `rust`, `cla`)
-pass, however far behind it is. Merge `origin/main` in yourself only to resolve a
+squash auto-merge on lands as soon as its required checks pass, however far
+behind it is. Check the current list with `gh pr checks <n> --required`
+(including `windows`). Merge `origin/main` in yourself only to resolve a
 conflict (the PR says it has conflicts). The merged tree is tested by `main`'s own
 CI run, and a release only ships a commit that run passed on, so a merge that
 breaks `main` holds releases back until a fix lands; fix forward. That run needs

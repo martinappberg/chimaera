@@ -126,12 +126,18 @@ providers' native boundaries are verified. See [integration design](../agent-gui
   removed locally; a Codex steer can't be withdrawn and says so). On Claude Code 2.1.318 a
   message sent while a model switch is still being checked waits unqueued; Chimaera repeats its ✕
   once it queues, so the message is withdrawn instead of running (PROTOCOL.md Pass 59).
-  Stop never drops the queue. On Claude Code 2.1.310+ that holds across the race too: a waiting
+  A confirmed stop keeps the queue. On Claude Code 2.1.310+ that holds across the race too: a waiting
   message the agent took in just as you pressed Stop stays in the stack and runs as a turn of its
   own (the CLI puts it back); it shows as read only once Claude's reply to it begins. A Stop also
   names the turn it was meant for, so one that lands after that turn ended leaves the next one
   running (PROTOCOL.md Pass 53).
-  On Codex, a Stop the app-server is slow to honor still ends the turn on screen (a watchdog),
+  Codex can finish writing before it closes a turn. After 1.5 seconds the activity line says
+  **Waiting for Codex to finish**. You can still send a follow-up. **Send now** keeps it
+  pending while Codex stops, for up to two minutes. Clicking again won't send it twice.
+  If Codex never confirms the stop, the message stays visible as **not delivered**.
+  Explicit **Stop** keeps the shorter 1.5-second timeout, even after Send now. If that
+  timeout expires, waiting messages are also marked **not delivered** (Pass 90).
+  A Stop the app-server is slow to honor still ends the turn on screen (a watchdog),
   and if that turn was in fact still running, the next send joins it: the chat shows it running
   again and later sends steer into it instead of waiting as "next step" (PROTOCOL.md Pass 56).
   A message still waiting when the daemon died hard (a crash, a kill, a job's time limit) lived

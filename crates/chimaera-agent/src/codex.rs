@@ -34,10 +34,9 @@ use sha2::{Digest, Sha256};
 
 use crate::ndjson::JsonlChild;
 
-/// CLI version these frame shapes were verified against (2026-12-11, the
-/// codex chat-smoke cases through the driver + generated-schema diff from
-/// 0.176.0; PROTOCOL.md Pass 88).
-pub const TESTED_CODEX_VERSION: &str = "0.177.3";
+/// Verified 2026-12-16 with chat-smoke and the generated schema diff
+/// against 0.177.3 (PROTOCOL.md Pass 90).
+pub const TESTED_CODEX_VERSION: &str = "0.178.0";
 
 /// The collab `wait` row's title. The main-thread fold (`lib.rs`) reads it
 /// as "waiting on a subagent": a steer ends that wait at once (0.162.1, live,
@@ -64,6 +63,12 @@ fn chimaera_mcp_startup_status(frame: &Value) -> Option<&str> {
 /// start lands within milliseconds of the answer (hermetic 0.158.0); the
 /// grace only bounds a start that never comes.
 const START_ACK_GRACE_TICKS: u32 = (3000 / crate::model::COALESCE_INTERVAL_MS) as u32;
+
+// On a busy shared host Codex can accept an interrupt promptly but take
+// over a minute to publish the terminal event. Only Send now waits this
+// long. An explicit Stop still gives the user the short escape hatch.
+const SEND_NOW_GRACE_TICKS: u32 = (120_000 / crate::model::COALESCE_INTERVAL_MS) as u32;
+const FINISHING_TICKS: u32 = (1500 / crate::model::COALESCE_INTERVAL_MS) as u32;
 
 /// The `initialize` request both the probe client and the driver handshake
 /// send. Declares `experimentalApi` so `thread/settings/update` is available
@@ -1900,6 +1905,11 @@ struct CodexMapper {
     /// disarmed when a turn ends (`reset_turn_state`) or a fresh turn opens.
     /// See `INTERRUPT_GRACE_TICKS`.
     interrupt_grace: Option<u32>,
+    /// Final prose is a progress hint only. Zero means the hint is visible.
+    finishing_ticks: Option<u32>,
+    /// Ignore a duplicate end even after the next turn starts. A steer
+    /// mismatch can change the live id, so rejecting every other id is unsafe.
+    last_closed_turn: String,
     /// Idle-flush watchdog: ticks remaining before we rescue a stranded
     /// buffer. Managed in `tick`, armed when the driver is idle (no active or
     /// pending turn) with queued or deferred-steer input a turn end left
@@ -2103,6 +2113,8 @@ impl CodexMapper {
             send_now_interrupt: false,
             resend_on_redrive: Vec::new(),
             interrupt_grace: None,
+            finishing_ticks: None,
+            last_closed_turn: String::new(),
             idle_flush_grace: None,
             start_ack: None,
             coalescer: Coalescer::new(),
@@ -2561,6 +2573,24 @@ impl CodexMapper {
             self.unread_opening_message = None;
         }
         self.note_steer_answered(method, frame);
+        if self.turn_active && frame["params"]["turnId"].as_str() == Some(&self.turn_id) {
+            let item = &frame["params"]["item"];
+            if method == "item/completed"
+                && item["type"] == "agentMessage"
+                && item["phase"] == "final_answer"
+                && self.interrupt_grace.is_none()
+            {
+                self.finishing_ticks.get_or_insert(FINISHING_TICKS);
+            } else if ((method == "item/started" && is_model_response_item(item))
+                || matches!(
+                    method,
+                    "item/agentMessage/delta" | "item/reasoning/textDelta" | "item/plan/delta"
+                ))
+                && self.finishing_ticks.take() == Some(0)
+            {
+                step.events.push(AgentEvent::ActivityLine { detail: None });
+            }
+        }
 
         match method {
             "hook/started" | "hook/completed" => {
@@ -2640,6 +2670,8 @@ impl CodexMapper {
                 // interrupt armed against a previous (or idle) state must not
                 // abort this new turn.
                 self.interrupt_grace = None;
+                self.send_now_interrupt = false;
+                self.finishing_ticks = None;
                 step.events.push(AgentEvent::TurnStarted {
                     turn_id: self.turn_id.clone(),
                 });
@@ -3095,6 +3127,16 @@ impl CodexMapper {
                 }
             }
             "turn/completed" => {
+                // A delayed end must not reset the next start window, clear
+                // its delivery proof or terminate a different running turn.
+                let ended = frame["params"]["turn"]["id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty());
+                if ended.is_some_and(|id| {
+                    id == self.last_closed_turn && !(self.turn_active && id == self.turn_id)
+                }) {
+                    return step;
+                }
                 if let Some(flushed) = self.coalescer.flush() {
                     step.events.push(flushed);
                 }
@@ -3355,6 +3397,8 @@ impl CodexMapper {
         self.read_unanswered = false;
         self.steers_awaiting_reply.clear();
         self.send_now_interrupt = false;
+        self.finishing_ticks = None;
+        self.last_closed_turn.clone_from(&self.turn_id);
         self.startup_hooks.clear();
         self.streamed.clear();
         self.out_streamed.clear();
@@ -6259,13 +6303,27 @@ impl CodexMapper {
         }
     }
 
+    fn interrupt_for_send(&mut self, step: &mut DriverStep) {
+        // A second click can promote more queued input, but must neither
+        // interrupt twice nor postpone the deadline.
+        if !self.send_now_interrupt {
+            self.send_now_interrupt = true;
+            self.interrupt(step);
+        }
+    }
+
     fn interrupt(&mut self, step: &mut DriverStep) {
         // Arm the watchdog: "no active turn to interrupt" is a benign
         // no-op on the app-server, and a wedged turn may never emit
         // turn/completed, so `tick` synthesizes the abort if no real
         // turn end lands within the grace — the user's escape from a
         // stuck-running state. A real turn end disarms it first.
-        self.interrupt_grace = Some(INTERRUPT_GRACE_TICKS);
+        self.finishing_ticks = None;
+        self.interrupt_grace = Some(if self.send_now_interrupt {
+            SEND_NOW_GRACE_TICKS
+        } else {
+            INTERRUPT_GRACE_TICKS
+        });
         let id = self.rpc_id();
         self.pending_rpcs.insert(id, PendingRpc::Interrupt);
         step.outbound.push(json!({
@@ -7054,8 +7112,7 @@ impl CodexMapper {
                         let send = self.queued_sends.remove(pos).expect("position exists");
                         let order = self.rpc_id();
                         self.deferred_steer_redrives.insert(order, send);
-                        self.send_now_interrupt = true;
-                        self.interrupt(&mut step);
+                        self.interrupt_for_send(&mut step);
                     } else if self.turn_pending || self.pending_model_update.is_some() {
                         self.queued_sends[pos].steer_when_active = true;
                     } else {
@@ -7070,8 +7127,7 @@ impl CodexMapper {
                             .values()
                             .any(|send| send.client_msg_id == id))
                 {
-                    self.send_now_interrupt = true;
-                    self.interrupt(&mut step);
+                    self.interrupt_for_send(&mut step);
                 }
             }
             // No codex equivalents on this surface. Rewind is not a driver
@@ -7241,9 +7297,23 @@ impl CodexMapper {
     /// so interrupting nothing stays a no-op.
     fn interrupt_watchdog(&mut self) -> DriverStep {
         let mut step = DriverStep::default();
+        if let Some(ticks) = &mut self.finishing_ticks {
+            if *ticks == 1 {
+                step.events.push(AgentEvent::ActivityLine {
+                    detail: Some("Waiting for Codex to finish".into()),
+                });
+            }
+            *ticks = ticks.saturating_sub(1);
+        }
         let Some(remaining) = self.interrupt_grace else {
             return step;
         };
+        if self.send_now_interrupt && remaining == SEND_NOW_GRACE_TICKS - INTERRUPT_GRACE_TICKS + 1
+        {
+            step.events.push(AgentEvent::ActivityLine {
+                detail: Some("Waiting for Codex to stop".into()),
+            });
+        }
         if remaining > 1 {
             self.interrupt_grace = Some(remaining - 1);
             return step;
@@ -9319,6 +9389,131 @@ mod tests {
                 }
             )));
         }
+    }
+
+    #[test]
+    fn slow_send_now_waits_for_the_real_end_and_the_last_steer_ack() {
+        let mut m = mapper();
+        active_turn(&mut m);
+        let first = steer_acked(&mut m, "first");
+        let (_, rpc) = steer_text(&mut m, "second");
+        let click = || AgentCommand::SendNow { id: first.clone() };
+        assert_eq!(methods(&m.on_command(click())), ["turn/interrupt"]);
+        let mut waiting = 0;
+        for _ in 0..650 {
+            let step = m.tick();
+            assert!(step.outbound.is_empty());
+            for event in step.events {
+                assert!(
+                    matches!(event, AgentEvent::ActivityLine { detail: Some(_) }),
+                    "{event:?}"
+                );
+                waiting += 1;
+            }
+        }
+        assert_eq!(waiting, 1);
+        let remaining = m.interrupt_grace;
+        assert!(m.on_command(click()).outbound.is_empty());
+        assert_eq!(m.interrupt_grace, remaining);
+        assert!(interrupted_turn_a(&mut m).outbound.is_empty());
+        let step = m.on_frame(&json!({"id":rpc,"error":{"message":"no active turn to steer"}}));
+        assert_eq!(methods(&step), ["turn/start"]);
+        assert_eq!(
+            step.outbound[0]["params"]["input"],
+            json!([
+                {"type":"text","text":"first"}, {"type":"text","text":"second"}
+            ])
+        );
+        assert!(interrupted_turn_a(&mut m).events.is_empty());
+        assert!(
+            m.turn_pending,
+            "a duplicate end must not erase the new start"
+        );
+        m.on_frame(&json!({"method":"turn/started","params":{"turn":{"id":"turn-B"}}}));
+        assert!(interrupted_turn_a(&mut m).events.is_empty());
+        assert!(m.turn_active);
+    }
+
+    #[test]
+    fn slow_send_now_honors_a_late_read_without_resending_the_message() {
+        let mut m = mapper();
+        active_turn(&mut m);
+        let id = steer_acked(&mut m, "once");
+        m.on_command(AgentCommand::SendNow { id: id.clone() });
+        for _ in 0..INTERRUPT_GRACE_TICKS {
+            m.tick();
+        }
+        let read = m.on_frame(&read_item(&id));
+        assert!(matches!(
+            &read.events[..],
+            [AgentEvent::UserMessageUpdate {
+                state: UserMessageState::Sent,
+                ..
+            }]
+        ));
+        let step = interrupted_turn_a(&mut m);
+        assert_eq!(methods(&step), ["turn/start"]);
+        assert_eq!(step.outbound[0]["params"]["input"], json!([]));
+    }
+
+    #[test]
+    fn slow_send_now_is_bounded_and_stop_remains_an_escape() {
+        for stop in [false, true] {
+            let mut m = mapper();
+            active_turn(&mut m);
+            let id = steer_acked(&mut m, "pending");
+            m.on_command(AgentCommand::SendNow { id: id.clone() });
+            let ticks = if stop {
+                m.on_command(AgentCommand::Interrupt);
+                INTERRUPT_GRACE_TICKS
+            } else {
+                SEND_NOW_GRACE_TICKS
+            };
+            for _ in 1..ticks {
+                m.tick();
+            }
+            assert!(m.turn_active);
+            let timeout = m.tick();
+            assert!(!m.turn_active);
+            assert!(timeout.events.iter().any(|e| matches!(e,
+                AgentEvent::UserMessageUpdate { id: dropped, state: UserMessageState::Dropped } if dropped == &id)));
+            assert!(interrupted_turn_a(&mut m).outbound.is_empty());
+        }
+    }
+
+    #[test]
+    fn final_answer_is_only_a_progress_hint_until_turn_end() {
+        let mut m = mapper();
+        active_turn(&mut m);
+        for (turn, phase) in [
+            ("turn-A", "commentary"),
+            ("old", "final_answer"),
+            ("turn-A", "final_answer"),
+        ] {
+            m.on_frame(&json!({"method":"item/completed","params":{
+                "turnId":turn,"item":{"type":"agentMessage","id":"msg","phase":phase}
+            }}));
+            for _ in 1..FINISHING_TICKS {
+                assert!(m.tick().events.is_empty());
+            }
+            let step = m.tick();
+            if turn == "turn-A" && phase == "final_answer" {
+                assert!(matches!(
+                    step.events.as_slice(),
+                    [AgentEvent::ActivityLine { detail: Some(_) }]
+                ));
+            } else {
+                assert!(step.events.is_empty());
+            }
+        }
+        assert!(m.turn_active && m.tick().events.is_empty());
+        let resumed = m.on_frame(&json!({"method":"item/started","params":{
+            "turnId":"turn-A","item":{"type":"reasoning","id":"r"}
+        }}));
+        assert!(resumed
+            .events
+            .contains(&AgentEvent::ActivityLine { detail: None }));
+        assert!(m.turn_active);
     }
 
     /// Send now on a steered message interrupts the turn; on a message held
