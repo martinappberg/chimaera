@@ -78,7 +78,7 @@ Recorded 2026-07-11 (Pass 11, claude 2.1.206 / codex 0.142.5; the `was_active` g
 
 - Interrupt-when-idle is a no-op on both native wires: claude's `interrupt` acks nothing about the turn, and codex answers "no active turn to interrupt". A turn wedged with no end had no escape.
 - `AgentCommand::Interrupt` arms a grace deadline counted down on the harness `tick` (`INTERRUPT_GRACE_TICKS`, 1.5 s of `COALESCE_INTERVAL_MS` = 100 ms ticks, `driver.rs`). If it expires with a turn still open, the mapper synthesizes `TurnAborted {reason:"interrupted", interrupted:true}` and clears turn state. It is idle-guarded.
-- A genuine end (claude's `is_error` result, codex's `turn/completed {interrupted}`) lands within the grace and disarms the watchdog through the per-turn reset. A fresh turn opening also disarms it. Both turn-end paths no-op when the turn is already closed, so a late real end never emits a second turn end.
+- A genuine end (claude's `is_error` result, codex's `turn/completed {interrupted}`) disarms the watchdog if it lands within the grace. Codex [Send now](codex.md#mid-turn-messages-steer-and-queue) gives a slow interrupt longer to complete (Pass 90). A fresh turn opening also disarms it. Both turn-end paths no-op when the turn is already closed, so a late real end never emits a second turn end.
 - On firing, claude flushes its held queue (best-effort write; a failed write tears the driver down and the `flushing` stage drops the batch). Codex resolves held entries `dropped`, because a re-driven `turn/start` would strand against a wedged process (Pass 14).
 
 ## Stop and teardown
