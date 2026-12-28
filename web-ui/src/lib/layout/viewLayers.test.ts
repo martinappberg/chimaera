@@ -1,4 +1,6 @@
+import { compile } from "svelte/compiler";
 import { describe, expect, it } from "vitest";
+import paneViews from "./PaneViews.svelte?raw";
 import {
   activateTab, defaultLayout, detachTab, dropTab, dropTabAtRootEdge, findPane,
   movePane, moveTabDirection, openFile, openSession, panes, setPaneFont, splitPane,
@@ -103,4 +105,17 @@ describe("window view lifetime", () => {
     }
     expect(dropTabAtRootEdge(l, tab, "right")).toBe(l);
   });
+});
+
+// Every session push plans new layer objects. A view's props must read its
+// fields through deriveds: read straight off the layer, they re-ran every
+// effect in every view, and a terminal lost focus under the user's typing.
+it("feeds each view values, not the layer object a push replaces", () => {
+  const { code } = compile(paneViews, { filename: "PaneViews.svelte", generate: "client" }).js;
+  const body = code.slice(code.lastIndexOf("$.each("));
+  for (const field of ["key", "pane", "tab", "active", "mounted"]) {
+    expect(body).toMatch(new RegExp(`const ${field} = \\$\\.derived\\(`));
+  }
+  // Nothing past those reads the layer itself.
+  expect(body.replace(/const \w+ = \$\.derived\(.*\);/g, "")).not.toContain("$.get(layer)");
 });

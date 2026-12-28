@@ -3,6 +3,7 @@
  * every route, but the xterm/WebGL runtime belongs only to mounted terminal
  * panes. Synchronous reads/fallbacks stay synchronous; mutations queue behind
  * the one cached dynamic import without making the home screen download it.
+ * Attach, park and focus keep the order they were called in.
  */
 
 import type { LinkContext, PathKind } from "./links";
@@ -50,13 +51,21 @@ let pendingFocusId: string | null = null;
 let dragging = false;
 const assignments = new Map<HTMLElement, string>();
 
+/** From here the runtime owns focus: it holds a request until that terminal
+ *  attaches, so one made before the load needs no second path. */
+function init(loaded: Runtime, poolHandlers: PoolHandlers): void {
+  loaded.initPool(poolHandlers);
+  initialized = true;
+  if (pendingFocusId !== null) loaded.focusTerminal(pendingFocusId);
+  pendingFocusId = null;
+}
+
 function loadRuntime(): Promise<Runtime> {
   if (request === null) {
     request = import("./termPoolRuntime").then((loaded) => {
       runtime = loaded;
       if (handlers !== null) {
-        loaded.initPool(handlers);
-        initialized = true;
+        init(loaded, handlers);
         loaded.setDragging(dragging);
       }
       return loaded;
@@ -72,10 +81,7 @@ export async function preloadTerminalRuntime(): Promise<void> {
 
 export function initPool(nextHandlers: PoolHandlers): void {
   handlers = nextHandlers;
-  if (runtime !== null && !initialized) {
-    runtime.initPool(nextHandlers);
-    initialized = true;
-  }
+  if (runtime !== null && !initialized) init(runtime, nextHandlers);
 }
 
 export function disposePool(): void {
@@ -88,19 +94,29 @@ export function disposePool(): void {
 
 export function show(id: string, host: HTMLElement, fontSize?: number): void {
   assignments.set(host, id);
+  // Once loaded, call straight through: `focusTerminal` does, and a queued
+  // park or attach landing after it would drop the focus it just gave.
+  if (runtime !== null && initialized) {
+    runtime.show(id, host, fontSize);
+    return;
+  }
   void loadRuntime().then((loaded) => {
     if (!initialized || handlers === null || assignments.get(host) !== id) return;
     loaded.show(id, host, fontSize);
-    if (pendingFocusId === id) {
-      pendingFocusId = null;
-      loaded.focusTerminal(id);
-    }
   });
 }
 
 export function release(id: string, host: HTMLElement): void {
   if (assignments.get(host) === id) assignments.delete(host);
-  if (request !== null) void request.then((loaded) => loaded.release(id, host));
+  if (runtime !== null) {
+    runtime.release(id, host);
+    return;
+  }
+  if (request === null) return;
+  void request.then((loaded) => {
+    // Shown here again while the runtime loaded: that view keeps it.
+    if (assignments.get(host) !== id) loaded.release(id, host);
+  });
 }
 
 export function focusTerminal(id: string): void {

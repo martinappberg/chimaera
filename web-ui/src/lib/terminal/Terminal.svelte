@@ -18,6 +18,10 @@
 
   let { sessionId, focused, fontSize = undefined }: Props = $props();
 
+  // A prop is a getter into the caller's state. The effects below move the
+  // terminal and its focus, so they follow the id itself, not that state.
+  const id = $derived(sessionId);
+
   let host = $state<HTMLDivElement | null>(null);
   let findOpen = $state(false);
   let query = $state("");
@@ -32,12 +36,12 @@
     findOpen = false;
     search?.dispose();
     search = null;
-    if (restore) focusTerminal(sessionId);
+    if (restore) focusTerminal(id);
   }
   function find(command: FindCommand): boolean {
     if (command === "open") {
       if (search === null) {
-        search = beginFind(sessionId, (index, count) => { resultIndex = index; resultCount = count; });
+        search = beginFind(id, (index, count) => { resultIndex = index; resultCount = count; });
         if (search === null) return false;
         if (search.selection && !search.selection.includes("\n") && search.selection.length <= 512) query = search.selection;
       }
@@ -58,7 +62,7 @@
       search?.dispose();
       search = null;
     } else if (search === null) {
-      search = beginFind(sessionId, (index, count) => { resultIndex = index; resultCount = count; });
+      search = beginFind(id, (index, count) => { resultIndex = index; resultCount = count; });
       untrack(() => run());
     }
   });
@@ -69,21 +73,21 @@
   // live size changes without a park/re-attach round trip.
   $effect(() => {
     const el = host;
-    const id = sessionId;
+    const shown = id;
     if (el === null) return;
-    show(id, el, untrack(() => fontSize));
-    return () => release(id, el);
+    show(shown, el, untrack(() => fontSize));
+    return () => release(shown, el);
   });
 
   // Live per-pane font-size changes: show() on an attached terminal just
   // re-measures and refits in place.
   $effect(() => {
     const size = fontSize;
-    if (host !== null) show(sessionId, host, size);
+    if (host !== null) show(id, host, size);
   });
 
   $effect(() => {
-    if (focused && !findOpen && !paneTabHasKeyboardFocus()) focusTerminal(sessionId);
+    if (focused && !findOpen && !paneTabHasKeyboardFocus()) focusTerminal(id);
   });
 
   /**
@@ -102,7 +106,7 @@
     e.stopPropagation();
     for (const item of items) {
       const file = item.getAsFile();
-      if (file !== null) void uploadAndInsert(sessionId, file, pastedImageName(file.type));
+      if (file !== null) void uploadAndInsert(id, file, pastedImageName(file.type));
     }
   }
 </script>
