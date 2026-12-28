@@ -450,7 +450,16 @@
   {/if}
 {/snippet}
 
-{#each plan.layers as { key, pane, tab, active, mounted } (key)}
+<!-- Every session push plans new layer objects. Take each field through a
+     `const` (a derived), so a view's props change only when the value does:
+     destructured in the #each they would re-run every effect in every view,
+     and a terminal would park and re-attach under the user's typing. -->
+{#each plan.layers as layer (layer.key)}
+  {@const key = layer.key}
+  {@const pane = layer.pane}
+  {@const tab = layer.tab}
+  {@const active = layer.active}
+  {@const mounted = layer.mounted}
   {@const host = hosts.get(pane.id)}
   <TabLayer {active} register={(el) => register(key, el)}>
     {#if mounted}

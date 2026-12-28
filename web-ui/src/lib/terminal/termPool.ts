@@ -3,6 +3,7 @@
  * every route, but the xterm/WebGL runtime belongs only to mounted terminal
  * panes. Synchronous reads/fallbacks stay synchronous; mutations queue behind
  * the one cached dynamic import without making the home screen download it.
+ * Attach, park and focus keep the order they were called in.
  */
 
 import type { LinkContext, PathKind } from "./links";
@@ -88,6 +89,12 @@ export function disposePool(): void {
 
 export function show(id: string, host: HTMLElement, fontSize?: number): void {
   assignments.set(host, id);
+  // Once loaded, call straight through: `focusTerminal` does, and a queued
+  // park or attach landing after it would drop the focus it just gave.
+  if (runtime !== null && initialized) {
+    runtime.show(id, host, fontSize);
+    return;
+  }
   void loadRuntime().then((loaded) => {
     if (!initialized || handlers === null || assignments.get(host) !== id) return;
     loaded.show(id, host, fontSize);
@@ -100,7 +107,15 @@ export function show(id: string, host: HTMLElement, fontSize?: number): void {
 
 export function release(id: string, host: HTMLElement): void {
   if (assignments.get(host) === id) assignments.delete(host);
-  if (request !== null) void request.then((loaded) => loaded.release(id, host));
+  if (runtime !== null) {
+    runtime.release(id, host);
+    return;
+  }
+  if (request === null) return;
+  void request.then((loaded) => {
+    // Shown here again while the runtime loaded: that view keeps it.
+    if (assignments.get(host) !== id) loaded.release(id, host);
+  });
 }
 
 export function focusTerminal(id: string): void {

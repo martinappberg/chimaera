@@ -33,6 +33,7 @@ Tests: `*.test.ts` beside the modules. `net/fixtures/wire/pty-socket.json` + `pt
 - **Terminal state is server-side.** Never serialize the xterm grid (root AGENTS.md). A reconnect or adopt gets a fresh snapshot from the daemon.
 - **xterm instances are plain objects, never `$state`.** `previews/DiffView.svelte` and `previews/buffers.svelte.ts` cite this rule.
 - **Parked terminals buffer and do not parse.** Parking is an explicit lifecycle flag (`release()` parks, adopt unparks). Do not derive it from DOM position: a drag-out can move DOM without a release (`termPoolRuntime.ts` header).
+- **Attach, park and focus keep their call order.** Moving the xterm element drops its focus, so a park that lands after a focus loses the keyboard with no sign of it. Once the runtime is loaded, `termPool.ts` calls `show`, `release` and `focusTerminal` straight through; only calls made before that queue.
 - **A desynced parked buffer forces a resync on adopt.** The latch clears only after a resync was issued (`parkedBuffer.ts` header).
 - **A parked attach omits grid dims.** A hidden window's stale dims must never reflow the server grid (`ws.ts`, `SessionSocketHandlers.parked`).
 - **Resize before reset.** When the server tags a resync with its grid, resize to that grid before the snapshot is written (`onReset` doc).
