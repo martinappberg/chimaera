@@ -116,4 +116,6 @@ it("feeds each view values, not the layer object a push replaces", () => {
   for (const field of ["key", "pane", "tab", "active", "mounted"]) {
     expect(body).toMatch(new RegExp(`const ${field} = \\$\\.derived\\(`));
   }
+  // Nothing past those reads the layer itself.
+  expect(body.replace(/const \w+ = \$\.derived\(.*\);/g, "")).not.toContain("$.get(layer)");
 });

@@ -51,13 +51,21 @@ let pendingFocusId: string | null = null;
 let dragging = false;
 const assignments = new Map<HTMLElement, string>();
 
+/** From here the runtime owns focus: it holds a request until that terminal
+ *  attaches, so one made before the load needs no second path. */
+function init(loaded: Runtime, poolHandlers: PoolHandlers): void {
+  loaded.initPool(poolHandlers);
+  initialized = true;
+  if (pendingFocusId !== null) loaded.focusTerminal(pendingFocusId);
+  pendingFocusId = null;
+}
+
 function loadRuntime(): Promise<Runtime> {
   if (request === null) {
     request = import("./termPoolRuntime").then((loaded) => {
       runtime = loaded;
       if (handlers !== null) {
-        loaded.initPool(handlers);
-        initialized = true;
+        init(loaded, handlers);
         loaded.setDragging(dragging);
       }
       return loaded;
@@ -73,10 +81,7 @@ export async function preloadTerminalRuntime(): Promise<void> {
 
 export function initPool(nextHandlers: PoolHandlers): void {
   handlers = nextHandlers;
-  if (runtime !== null && !initialized) {
-    runtime.initPool(nextHandlers);
-    initialized = true;
-  }
+  if (runtime !== null && !initialized) init(runtime, nextHandlers);
 }
 
 export function disposePool(): void {
@@ -98,10 +103,6 @@ export function show(id: string, host: HTMLElement, fontSize?: number): void {
   void loadRuntime().then((loaded) => {
     if (!initialized || handlers === null || assignments.get(host) !== id) return;
     loaded.show(id, host, fontSize);
-    if (pendingFocusId === id) {
-      pendingFocusId = null;
-      loaded.focusTerminal(id);
-    }
   });
 }
 

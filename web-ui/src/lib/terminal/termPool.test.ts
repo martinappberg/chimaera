@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import terminalView from "./Terminal.svelte?raw";
 
 const calls: string[] = [];
 vi.mock("./termPoolRuntime", () => ({
@@ -39,7 +40,25 @@ describe("terminal pool facade", () => {
     pool.show("s1", host("pane"));
     pool.focusTerminal("s1");
     expect(calls).toEqual([]);
-    await vi.waitFor(() => expect(calls).toEqual(["show s1 pane", "focus s1"]));
+    // The runtime holds a focus request until the terminal attaches.
+    await vi.waitFor(() => expect(calls).toEqual(["focus s1", "show s1 pane"]));
+  });
+
+  it("keeps a focus request made before the runtime was preloaded", async () => {
+    pool.focusTerminal("s1");
+    await pool.preloadTerminalRuntime();
+    pool.show("s1", host("pane"));
+    expect(calls).toEqual(["focus s1", "show s1 pane"]);
+  });
+
+  it("hands the request over once when the pool initializes after the load", async () => {
+    pool.disposePool();
+    await pool.preloadTerminalRuntime();
+    pool.focusTerminal("s1");
+    expect(calls).toEqual([]);
+    pool.initPool({} as import("./termPool").PoolHandlers);
+    pool.show("s1", host("pane"));
+    expect(calls).toEqual(["focus s1", "show s1 pane"]);
   });
 
   it("keeps a view that was released and shown again while the runtime loads", async () => {
@@ -50,4 +69,9 @@ describe("terminal pool facade", () => {
     await vi.waitFor(() => expect(calls).toContain("show s1 pane"));
     expect(calls).not.toContain("release s1 pane");
   });
+});
+
+it("the terminal view follows the session id, not the prop's source", () => {
+  const code = terminalView.slice(terminalView.indexOf("const id = $derived(sessionId);"));
+  expect(code.match(/\bsessionId\b/g)).toHaveLength(1);
 });

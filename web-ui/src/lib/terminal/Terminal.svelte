@@ -36,12 +36,12 @@
     findOpen = false;
     search?.dispose();
     search = null;
-    if (restore) focusTerminal(sessionId);
+    if (restore) focusTerminal(id);
   }
   function find(command: FindCommand): boolean {
     if (command === "open") {
       if (search === null) {
-        search = beginFind(sessionId, (index, count) => { resultIndex = index; resultCount = count; });
+        search = beginFind(id, (index, count) => { resultIndex = index; resultCount = count; });
         if (search === null) return false;
         if (search.selection && !search.selection.includes("\n") && search.selection.length <= 512) query = search.selection;
       }
@@ -62,7 +62,7 @@
       search?.dispose();
       search = null;
     } else if (search === null) {
-      search = beginFind(sessionId, (index, count) => { resultIndex = index; resultCount = count; });
+      search = beginFind(id, (index, count) => { resultIndex = index; resultCount = count; });
       untrack(() => run());
     }
   });
@@ -106,7 +106,7 @@
     e.stopPropagation();
     for (const item of items) {
       const file = item.getAsFile();
-      if (file !== null) void uploadAndInsert(sessionId, file, pastedImageName(file.type));
+      if (file !== null) void uploadAndInsert(id, file, pastedImageName(file.type));
     }
   }
 </script>
