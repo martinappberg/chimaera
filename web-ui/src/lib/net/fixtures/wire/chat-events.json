@@ -1252,12 +1252,25 @@
     {
       "frame": {
         "ev": {
+          "turn_id": "t2",
+          "type": "turn_waiting",
+          "waiting": true
+        },
+        "seq": 71,
+        "ts": 1700000000070
+      },
+      "name": "turn_waiting",
+      "note": "the turn answered and waits for a scheduled run"
+    },
+    {
+      "frame": {
+        "ev": {
           "sign_in": true,
           "to": "chat",
           "type": "mode_switch"
         },
-        "seq": 71,
-        "ts": 1700000000070
+        "seq": 72,
+        "ts": 1700000000071
       },
       "name": "mode_switch_sign_in",
       "note": "the chat's process started again for a new sign-in"
@@ -1273,8 +1286,8 @@
           "type": "thread_suggestion",
           "why": "It is a side question; the main run can keep going."
         },
-        "seq": 72,
-        "ts": 1700000000071
+        "seq": 73,
+        "ts": 1700000000072
       },
       "name": "thread_suggestion",
       "note": "the agent proposes a thread (daemon-journaled from its suggest_thread tool), with the agent and model it would use"
@@ -1288,8 +1301,8 @@
           "title": "Benchmark the new aligner",
           "type": "thread_suggestion"
         },
-        "seq": 73,
-        "ts": 1700000000072
+        "seq": 74,
+        "ts": 1700000000073
       },
       "name": "thread_suggestion_standalone",
       "note": "an agent proposes work as a session of its own, not a thread under it"
@@ -1301,8 +1314,8 @@
           "started": "s-thread0",
           "type": "thread_suggestion"
         },
-        "seq": 74,
-        "ts": 1700000000073
+        "seq": 75,
+        "ts": 1700000000074
       },
       "name": "thread_suggestion_started",
       "note": "the user started that thread: the same id again, carrying only the new thread's origin"
@@ -1314,8 +1327,8 @@
           "id": "ts-2",
           "type": "thread_suggestion"
         },
-        "seq": 75,
-        "ts": 1700000000074
+        "seq": 76,
+        "ts": 1700000000075
       },
       "name": "thread_suggestion_closed",
       "note": "a suggestion settled without a thread: the user dismissed its card (or `here`: asked for the work in this conversation)"
@@ -1356,8 +1369,8 @@
           ],
           "type": "open_items"
         },
-        "seq": 76,
-        "ts": 1700000000075
+        "seq": 77,
+        "ts": 1700000000076
       },
       "name": "open_items",
       "note": "the agent's open items (daemon-journaled from its open_items tool): one with why, because and options, one only a question and its pick"
@@ -1406,8 +1419,8 @@
           ],
           "type": "open_items"
         },
-        "seq": 77,
-        "ts": 1700000000076
+        "seq": 78,
+        "ts": 1700000000077
       },
       "name": "open_items_closed",
       "note": "a call that settled items: one the agent decided itself, one it dropped"

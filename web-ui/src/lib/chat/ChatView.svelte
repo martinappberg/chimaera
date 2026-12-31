@@ -3055,8 +3055,25 @@
     if (!sendMessage(text, [], false)) store.notice("message not sent — reconnecting", "error");
   }
   const stopLoop = $derived(canAskClaude ? () => askAgent("Stop the loop.") : undefined);
+  /** Antigravity stops everything it scheduled when it is stopped, free of a
+   *  turn: right for the only job of an idle chat. Otherwise it is asked, by
+   *  the job's prompt (its own task id never reaches the chat). */
+  const canCancelAgy = $derived(!readOnly && agentKind === "agy" && store.exited === null);
+  const agyStopsJob = $derived(canCancelAgy && !agentBusy && store.jobs.length === 1);
+  function cancelAgyJob(id: string) {
+    if (agyStopsJob) {
+      sendCommand({ type: "interrupt" }, "stop not sent");
+      return;
+    }
+    const job = store.jobs.find((j) => j.id === id);
+    if (job) askAgent(`Cancel the scheduled task "${job.prompt}" (${job.schedule}).`);
+  }
   const cancelJob = $derived(
-    canAskClaude ? (id: string) => askAgent(`Cancel scheduled job ${id}.`) : undefined,
+    canAskClaude
+      ? (id: string) => askAgent(`Cancel scheduled job ${id}.`)
+      : canCancelAgy
+        ? cancelAgyJob
+        : undefined,
   );
   const goalPause = $derived(
     !readOnly && supports("pause_goal") ? () => sendCommand({ type: "pause_goal" }, "goal change not sent") : undefined,
@@ -3968,7 +3985,7 @@
             {/if}
           </div>
           {/if}
-          {#if unsavedImages(block) !== "" || block.origin === "remote" || block.origin === "restart" || block.origin === "worker" || pageSent !== null}
+          {#if unsavedImages(block) !== "" || block.origin === "remote" || block.origin === "restart" || block.origin === "relaunch" || block.origin === "worker" || pageSent !== null}
             <span class="bubble-meta">
               {#if pageSent !== null}
                 <span class="origin auto" title={pageSent.title !== "" ? `sent with your click in the page “${pageSent.title}”` : "sent with your click in a page"}>{pageSent.title !== "" ? `from ${pageSent.title}` : "from a page"}</span>
@@ -3976,6 +3993,8 @@
                 <span class="origin" title="sent from a Remote Control client (the Claude app or claude.ai/code)">via Remote Control</span>
               {:else if block.origin === "restart"}
                 <span class="origin auto" title="chimaera sent this itself: the daemon restarted while this chat had work running, so it asked the resumed agent to pick that work back up (setting: Pick Up Interrupted Work After a Restart)">sent by chimaera after a restart</span>
+              {:else if block.origin === "relaunch"}
+                <span class="origin auto" title="chimaera sent this itself: a setting needed the agent to start again, which ended the tasks it had scheduled (setting: Pick Up Interrupted Work After a Restart)">sent by chimaera after a relaunch</span>
               {:else if block.origin === "worker"}
                 <span class="origin auto" title="a worker in this workspace sent this to kai (before agent communication); chimaera delivered it because kai acts on its own (auto)">from a worker</span>
               {/if}
@@ -4570,6 +4589,8 @@
       {embedded}
       onStopLoop={stopLoop}
       onCancelJob={cancelJob}
+      cancelHint={agyStopsJob ? "Stops this scheduled task" : undefined}
+      claudeJobs={agentKind === "claude"}
       onGoalPause={goalPause}
       onGoalResume={goalResume}
       onGoalClear={goalClear}

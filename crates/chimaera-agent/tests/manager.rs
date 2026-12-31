@@ -13,8 +13,8 @@ use chimaera_agent::claude::ClaudeAdapter;
 use chimaera_agent::driver::SpawnSpec;
 use chimaera_agent::journal::SeqEvent;
 use chimaera_agent::model::{
-    AgentCommand, AgentEvent, BackgroundTask, ContentBlock, RemoteControlState, ToolContent,
-    ToolStatus, UserMessageState,
+    AgentCommand, AgentEvent, BackgroundTask, ContentBlock, RemoteControlState, ScheduledJob,
+    ToolContent, ToolStatus, UserMessageState,
 };
 use chimaera_agent::{ChatManager, CommandQueueFull, EventHook, ExitHook, RETAINED_SENDS_MAX};
 
@@ -3744,6 +3744,74 @@ async fn a_session_with_scheduled_work_does_not_sleep() {
         .get("s-job")
         .is_some_and(|i| i.alive && !i.asleep));
     assert!(fx.manager.kill("s-job"));
+}
+
+/// Journals `ev` on "s-w" and waits until the session has folded it.
+async fn journal(
+    fx: &Fixture,
+    rx: &mut tokio::sync::broadcast::Receiver<Arc<SeqEvent>>,
+    seen: &mut Vec<Arc<SeqEvent>>,
+    ev: AgentEvent,
+) {
+    fx.manager.annotate("s-w", ev.clone()).expect("annotate");
+    wait_for(rx, seen, "the journaled event", |got| *got == ev).await;
+}
+
+/// A turn that answered and waits for a scheduled run (`agy acp`, Pass 92)
+/// is not work in progress, and its schedule is what keeps the process.
+#[tokio::test]
+async fn a_waiting_turn_stays_awake_for_its_schedule_only() {
+    let fx = fixture();
+    fx.manager
+        .spawn(&ClaudeAdapter, spec("s-w", &fx.cwd, "normal"))
+        .expect("spawn");
+    let att = fx.manager.attach("s-w", 0).expect("attach");
+    let (mut seen, mut rx) = (att.replay.clone(), att.live);
+    if !seen.iter().any(|e| matches!(e.ev, AgentEvent::Init { .. })) {
+        wait_for(&mut rx, &mut seen, "Init", |ev| {
+            matches!(ev, AgentEvent::Init { .. })
+        })
+        .await;
+    }
+    let waiting = |waiting| AgentEvent::TurnWaiting {
+        turn_id: "t".into(),
+        waiting,
+    };
+    let schedule = |jobs| AgentEvent::Schedule { wakeup: None, jobs };
+    let job = ScheduledJob {
+        id: "call".into(),
+        cron: "15 */2 * * *".into(),
+        schedule: "Every 2 hours at :15".into(),
+        prompt: "check".into(),
+        recurring: true,
+        next_at_ms: Some(1),
+        created_at_ms: 1,
+        expires_at_ms: None,
+    };
+    let busy = || fx.manager.busy("s-w").map(|b| b.0);
+    journal(
+        &fx,
+        &mut rx,
+        &mut seen,
+        AgentEvent::TurnStarted {
+            turn_id: "t".into(),
+        },
+    )
+    .await;
+    journal(&fx, &mut rx, &mut seen, schedule(vec![job])).await;
+    assert_eq!(busy(), Some("it is working"));
+    journal(&fx, &mut rx, &mut seen, waiting(true)).await;
+    assert_eq!(
+        fx.manager.sleep("s-w").await.map_err(|b| b.0),
+        Err("it has scheduled work")
+    );
+    assert!(fx.manager.get("s-w").expect("info").next_wake.is_some());
+    journal(&fx, &mut rx, &mut seen, waiting(false)).await;
+    assert_eq!(busy(), Some("it is working"));
+    journal(&fx, &mut rx, &mut seen, waiting(true)).await;
+    journal(&fx, &mut rx, &mut seen, schedule(Vec::new())).await;
+    assert_eq!(busy(), None);
+    assert!(fx.manager.kill("s-w"));
 }
 
 /// A wake that cannot start a process ends the session visibly: the reason

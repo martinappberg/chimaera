@@ -142,6 +142,7 @@ const TRANSCRIPT_EVENTS = new Set([
   "turn_completed",
   "turn_aborted",
   "turn_cause",
+  "turn_waiting",
   "thread_suggestion",
   // "goal" is deliberately absent: a Codex goal reports its token count
   // every few seconds; only the lines it adds touch the transcript.
@@ -1107,6 +1108,12 @@ export class ChatStore {
   /** Journal time of the running turn's `turn_started` — the lower bound of
    *  the "made this turn" window. */
   private turnStartedAt: number | null = null;
+  /** The footer of a turn that answered and waits (`turn_waiting`), by uid. */
+  private waitingEnd: number | null = null;
+  /** The open-items record written under it, by uid. */
+  private waitingRecord: number | null = null;
+  /** What that record was made from, taken up again if it works on. */
+  private waitingOpenTurn: { start: OpenItem[]; closed: ClosedOpenItem[]; startedMs: number; known: boolean } | null = null;
   /** Journal time a `thinking_tokens` signal opened a reasoning pass whose
    *  first `thought_chunk` has not landed yet (Codex reasoning summaries
    *  arrive at the end of a reasoning item). Consumed by the next thought. */
@@ -1197,6 +1204,7 @@ export class ChatStore {
     this.questionIndex.clear();
     this.nativeMessage = null;
     this.outputClip.clear();
+    this.waitingEnd = null;
     this.turnStartedAt = null;
     this.pendingThinkingStartMs = null;
     this.activeAgents = [];
@@ -1654,8 +1662,52 @@ export class ChatStore {
         this.activity = { kind: "waiting", detail: "starting" };
         this.turnTokens = 0;
         this.activityLine = null;
+        this.waitingEnd = null;
         this.markWake();
         break;
+      case "turn_waiting": {
+        // The turn answered and only waits for something it scheduled: it
+        // reads as ended (footer and gallery too), until it works again or
+        // its real end comes, which fills the same footer in.
+        if (ev.waiting === true) {
+          this.settleTrailingThought(entry.ts);
+          this.pendingThinkingStartMs = null;
+          this.running = false;
+          this.activity = null;
+          this.activityLine = null;
+          this.reconcileOpenTools(true);
+          this.blocks.push(
+            this.stamp({
+              kind: "turn_end",
+              costUsd: null,
+              outputTokens: 0,
+              durationMs: 0,
+              ...this.collectTurnArtifacts(),
+              startedAtMs: this.turnStartedAt,
+              endedAtMs: entry.ts,
+              aborted: false,
+            }),
+          );
+          this.waitingEnd = this.blocks.at(-1)?.uid ?? null;
+          this.waitingOpenTurn = this.openTurn;
+          this.closeOpenTurn(entry.seq);
+          const record = this.blocks.at(-1);
+          this.waitingRecord = record?.kind === "open_turn" ? record.uid : null;
+        } else {
+          // Its footer, and the open-items record under it, come at its end.
+          // By uid: a notice may have landed under them meanwhile.
+          for (const uid of [this.waitingRecord, this.waitingEnd]) {
+            const at = uid === null ? -1 : this.blocks.findLastIndex((b) => b.uid === uid);
+            if (at !== -1) this.blocks.splice(at, 1);
+          }
+          this.rebuildIndexes();
+          this.openTurn = this.waitingOpenTurn;
+          this.waitingEnd = null;
+          this.running = true;
+          this.activity = { kind: "waiting", detail: "" };
+        }
+        break;
+      }
       case "turn_tokens":
         this.turnTokens = (ev.output as number) ?? 0;
         break;
@@ -2171,6 +2223,17 @@ export class ChatStore {
           output_tokens?: number;
           duration_ms?: number;
         };
+        // A turn that waited has its footer: only its numbers were missing.
+        const waited = this.waitingEnd === null ? undefined : this.blocks.findLast((b) => b.uid === this.waitingEnd);
+        this.waitingEnd = null;
+        if (waited?.kind === "turn_end") {
+          waited.costUsd = usage.cost_usd ?? null;
+          waited.outputTokens = usage.output_tokens ?? 0;
+          waited.durationMs = usage.duration_ms ?? 0;
+          this.turnStartedAt = null;
+          this.closeOpenTurn(entry.seq);
+          break;
+        }
         this.blocks.push(
           this.stamp({
             kind: "turn_end",
@@ -2198,7 +2261,9 @@ export class ChatStore {
         // A stopped turn keeps what it made: its gallery lands before the
         // notice, closing the turn like a completed one would. Only when it
         // has something to show, so a plain stop reads as before.
-        const made = this.collectTurnArtifacts();
+        // One that waited showed it already.
+        const made = this.waitingEnd === null ? this.collectTurnArtifacts() : { artifacts: [], mentioned: [], covered: [] };
+        this.waitingEnd = null;
         if (made.artifacts.length > 0 || made.mentioned.length > 0) {
           this.blocks.push(
             this.stamp({

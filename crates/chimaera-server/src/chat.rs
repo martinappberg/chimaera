@@ -310,7 +310,9 @@ pub(crate) fn spawn_signal_task(state: Arc<AppState>) {
                     // AFTER the fold, which reads the record idle.
                     if matches!(
                         entry.ev,
-                        AgentEvent::TurnCompleted { .. } | AgentEvent::TurnAborted { .. }
+                        AgentEvent::TurnCompleted { .. }
+                            | AgentEvent::TurnAborted { .. }
+                            | AgentEvent::TurnWaiting { waiting: true, .. }
                     ) {
                         relaunch_after_turn(&state, &id);
                     }
@@ -520,7 +522,7 @@ fn note_for_notices(record: &mut crate::agent_state::AgentRecord, ev: &AgentEven
         AgentEvent::ToolCall {
             cross_turn: false, ..
         } => record.reply_draft.clear(),
-        AgentEvent::TurnCompleted { .. } => {
+        AgentEvent::TurnCompleted { .. } | AgentEvent::TurnWaiting { waiting: true, .. } => {
             let reply = std::mem::take(&mut record.reply_draft);
             record.set_notice_note(&reply, false);
             // A completed turn is an authenticated process: it no longer
@@ -655,7 +657,7 @@ fn apply_chat_event(state: &Arc<AppState>, id: &str, ev: &AgentEvent) {
             },
         ),
         AgentEvent::Error { fatal: true, .. } => Some(AgentState::Errored),
-        AgentEvent::TurnStarted { .. } => Some(
+        AgentEvent::TurnStarted { .. } | AgentEvent::TurnWaiting { waiting: false, .. } => Some(
             if state
                 .chat
                 .get(id)
@@ -666,7 +668,7 @@ fn apply_chat_event(state: &Arc<AppState>, id: &str, ev: &AgentEvent) {
                 AgentState::Running
             },
         ),
-        AgentEvent::TurnCompleted { .. } => Some(
+        AgentEvent::TurnCompleted { .. } | AgentEvent::TurnWaiting { waiting: true, .. } => Some(
             if state
                 .chat
                 .get(id)
@@ -753,8 +755,13 @@ fn apply_chat_event(state: &Arc<AppState>, id: &str, ev: &AgentEvent) {
         // the work by its body (`comms::naming_text`).
         if let AgentEvent::UserMessage { text, origin, .. } = ev {
             let text = text.trim();
-            if !text.is_empty() && origin.as_deref() != Some(chimaera_agent::model::ORIGIN_RESTART)
-            {
+            let note = matches!(
+                origin.as_deref(),
+                Some(
+                    chimaera_agent::model::ORIGIN_RESTART | chimaera_agent::model::ORIGIN_RELAUNCH
+                )
+            );
+            if !text.is_empty() && !note {
                 if let Some(name) = crate::comms::naming_text(text, origin.as_deref()) {
                     record.first_prompt = Some(name);
                 }
@@ -2219,6 +2226,7 @@ pub(crate) async fn handle_mode_command(
 /// Start a chat again in place — the view route's `relaunch`, for callers
 /// inside the daemon.
 pub(crate) async fn relaunch_chat(state: &Arc<AppState>, id: &str) -> Result<(), String> {
+    let lost = lost_jobs_note(state, id);
     let response = switch_view(
         State(state.clone()),
         Path(id.to_string()),
@@ -2229,11 +2237,48 @@ pub(crate) async fn relaunch_chat(state: &Arc<AppState>, id: &str) -> Result<(),
         }),
     )
     .await;
-    if response.status().is_success() {
-        Ok(())
-    } else {
-        Err(response.status().to_string())
+    if !response.status().is_success() {
+        return Err(response.status().to_string());
     }
+    if let Some(text) = lost {
+        let send = chimaera_agent::model::AgentCommand::Send {
+            blocks: vec![chimaera_agent::model::ContentBlock::Text { text }],
+        };
+        if let Err(err) = state
+            .chat
+            .command_as(id, send, Some(chimaera_agent::model::ORIGIN_RELAUNCH))
+            .await
+        {
+            tracing::warn!(session = %id, %err, "could not name the tasks a relaunch ended");
+        }
+    }
+    Ok(())
+}
+
+/// What a relaunch tells an agent whose scheduled tasks end with its process
+/// (every agent but Claude, whose `--resume` brings its jobs back). Under the
+/// same setting as the restart pick-up, and never for a Mastermind.
+fn lost_jobs_note(state: &AppState, id: &str) -> Option<String> {
+    let claude = crate::lock(&state.agents)
+        .get(id)
+        .is_none_or(|r| r.kind == AgentKind::Claude);
+    let workspace = crate::lock(&state.session_workspaces).get(id).cloned();
+    if claude
+        || !crate::lock(&state.settings).resume_after_restart()
+        || workspace.is_some_and(|ws| {
+            crate::workspaces::workspace_mastermind_mode(state, &ws, id).is_some()
+        })
+    {
+        return None;
+    }
+    let jobs = state.chat.carryover(id)?.jobs;
+    (!jobs.is_empty()).then(|| {
+        format!(
+            "Chimaera started your process again to apply a setting, so this conversation was \
+             resumed in a new one.{}",
+            lost_jobs_text(&jobs, crate::session_view::now_ms())
+        )
+    })
 }
 
 /// Resume identity for a TUI→chat switch. A live hook-derived transcript is
@@ -4832,9 +4877,13 @@ pub(crate) async fn resurrect_chat(
             let enabled = crate::lock(&state.settings).resume_after_restart()
                 && !state.compute.is_cluster_job()
                 && !state.stopping.load(std::sync::atomic::Ordering::Relaxed);
+            // Claude's `--resume` brings its jobs back; the others' died
+            // with the process.
+            let jobs_lost = agent.kind != crate::agents::AgentKind::Claude;
             let pick_up = pickup_message(
                 &entry.id,
                 carry.as_ref(),
+                jobs_lost,
                 resumed,
                 bound_mastermind,
                 enabled,
@@ -4960,22 +5009,24 @@ const PICKUP_MIN_INTERVAL_MS: u64 = 10 * 60 * 1000;
 fn pickup_message(
     session: &str,
     carry: Option<&chimaera_agent::Carryover>,
+    jobs_lost: bool,
     resumed: bool,
     mastermind: bool,
     enabled: bool,
     now_ms: u64,
 ) -> Option<String> {
-    let carry = carry.filter(|c| c.interrupted_work())?;
+    let carry = carry?;
     if !(enabled && resumed) || mastermind {
         return None;
     }
+    let text = restart_message(carry, jobs_lost, now_ms)?;
     if carry.pickup_at_ms > 0 && now_ms.saturating_sub(carry.pickup_at_ms) < PICKUP_MIN_INTERVAL_MS
     {
         tracing::warn!(%session,
             "restarted again within minutes of the last pick-up message; not sending another");
         return None;
     }
-    restart_message(carry, now_ms)
+    Some(text)
 }
 
 /// When a lost wakeup was due, relative to the restart: the agent's next
@@ -4994,18 +5045,50 @@ fn due_phrase(at_ms: u64, now_ms: u64) -> String {
     }
 }
 
+/// The scheduled tasks that ended with an agent's process, and what to do.
+fn lost_jobs_text(jobs: &[chimaera_agent::model::ScheduledJob], now_ms: u64) -> String {
+    let mut text = String::from(" The tasks you had scheduled ended with the old process:\n");
+    for job in jobs {
+        let prompt = job.prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+        let when = match (job.schedule.as_str(), job.next_at_ms) {
+            (schedule, _) if job.recurring => schedule.to_owned(),
+            (_, Some(at_ms)) => format!("once, {}", due_phrase(at_ms, now_ms)),
+            _ => "once".to_owned(),
+        };
+        text.push_str(&format!("\n- \"{prompt}\" ({when})"));
+    }
+    text.push_str(
+        "\n\nSchedule each of these again, less the runs already done, unless it is clearly \
+         no longer needed (say which you skipped).",
+    );
+    text
+}
+
 /// The one message a resurrected chat gets when the restart cut its work
 /// off: what stopped, named the way the agent's own tool results named it
 /// (its labels, its task ids), and what to do about it. `None` when nothing
-/// was cut off — an idle chat just comes back idle.
-fn restart_message(carry: &chimaera_agent::Carryover, now_ms: u64) -> Option<String> {
-    if !carry.interrupted_work() {
+/// was cut off — an idle chat just comes back idle. `jobs_lost`: this agent's
+/// scheduled jobs do not come back with its conversation.
+fn restart_message(
+    carry: &chimaera_agent::Carryover,
+    jobs_lost: bool,
+    now_ms: u64,
+) -> Option<String> {
+    let jobs = if jobs_lost { &carry.jobs[..] } else { &[] };
+    if !carry.interrupted_work() && jobs.is_empty() {
         return None;
     }
     let mut text = String::from(
         "The Chimaera daemon hosting this session restarted, so this conversation \
          was resumed in a new agent process.",
     );
+    if !jobs.is_empty() {
+        text.push_str(&lost_jobs_text(jobs, now_ms));
+        if !carry.interrupted_work() {
+            return Some(text);
+        }
+        text.push_str("\n\n");
+    }
     // A pending loop wakeup never survives `--resume` (live 2.1.300); the
     // session's jobs do, so only the wakeup is the agent's to re-arm.
     if let Some(wakeup) = &carry.wakeup {
@@ -6800,7 +6883,7 @@ mod tests {
             wakeup: Some(wakeup(10 * 60_000)),
             ..Default::default()
         };
-        let text = restart_message(&idle, 4 * 60_000).expect("a lost wakeup");
+        let text = restart_message(&idle, false, 4 * 60_000).expect("a lost wakeup");
         assert!(
             text.contains("\"Check the deploy\", due in 6 minutes."),
             "{text}"
@@ -6816,7 +6899,7 @@ mod tests {
             turn_in_flight: true,
             ..Default::default()
         };
-        let text = restart_message(&overdue_mid_turn, 3 * 60_000).expect("both");
+        let text = restart_message(&overdue_mid_turn, false, 3 * 60_000).expect("both");
         assert!(text.contains("which came due 2 minutes ago."), "{text}");
         assert!(text.contains("Your last turn was also cut off"), "{text}");
         assert!(
@@ -6829,7 +6912,7 @@ mod tests {
             jobs: vec![chimaera_agent::model::ScheduledJob {
                 id: "j".into(),
                 cron: "*/10 * * * *".into(),
-                schedule: String::new(),
+                schedule: "Every 10 minutes".into(),
                 prompt: "p".into(),
                 recurring: true,
                 next_at_ms: None,
@@ -6838,7 +6921,25 @@ mod tests {
             }],
             ..Default::default()
         };
-        assert_eq!(restart_message(&jobs_only, 0), None);
+        assert_eq!(restart_message(&jobs_only, false, 0), None);
+
+        // Antigravity's do not.
+        let text = restart_message(&jobs_only, true, 0).expect("lost jobs");
+        assert!(text.contains("- \"p\" (Every 10 minutes)"), "{text}");
+        assert!(text.contains("Schedule each of these again"), "{text}");
+        assert!(!text.contains("cut off"), "{text}");
+        let once = chimaera_agent::Carryover {
+            jobs: vec![chimaera_agent::model::ScheduledJob {
+                recurring: false,
+                next_at_ms: Some(5 * 60_000),
+                ..jobs_only.jobs[0].clone()
+            }],
+            turn_in_flight: true,
+            ..Default::default()
+        };
+        let text = restart_message(&once, true, 0).expect("both");
+        assert!(text.contains("(once, due in 5 minutes)"), "{text}");
+        assert!(text.contains("Your last turn was cut off"), "{text}");
     }
 
     #[test]
@@ -6850,13 +6951,13 @@ mod tests {
             ultracode: true,
             ..Carryover::default()
         };
-        assert_eq!(restart_message(&idle, 0), None);
+        assert_eq!(restart_message(&idle, false, 0), None);
 
         let turn_only = Carryover {
             turn_in_flight: true,
             ..Carryover::default()
         };
-        let text = restart_message(&turn_only, 0).expect("a cut-off turn");
+        let text = restart_message(&turn_only, false, 0).expect("a cut-off turn");
         assert!(text.contains("Your last turn was cut off"), "{text}");
         assert!(text.contains("Continue where you left off"), "{text}");
         assert!(!text.contains("Restart whichever"), "{text}");
@@ -6881,7 +6982,7 @@ mod tests {
             ],
             ..Carryover::default()
         };
-        let text = restart_message(&background, 0).expect("background work");
+        let text = restart_message(&background, false, 0).expect("background work");
         for line in [
             "- Background command \"npm run dev\" (id b-1)",
             "- Monitor \"Watch CI for PR 158\" (id bm-1)",
@@ -6898,7 +6999,7 @@ mod tests {
             turn_in_flight: true,
             ..background
         };
-        let text = restart_message(&both, 0).expect("both");
+        let text = restart_message(&both, false, 0).expect("both");
         assert!(text.contains("Your last turn was also cut off"), "{text}");
         assert!(text.contains("then continue where you left off"), "{text}");
     }
@@ -6917,7 +7018,7 @@ mod tests {
             ..Carryover::default()
         };
         let send = |carry: Option<&Carryover>, resumed, mastermind, enabled| {
-            pickup_message("s-1", carry, resumed, mastermind, enabled, now).is_some()
+            pickup_message("s-1", carry, false, resumed, mastermind, enabled, now).is_some()
         };
         assert!(send(Some(&cut_off), true, false, true));
         assert!(!send(None, true, false, true), "an older ledger");

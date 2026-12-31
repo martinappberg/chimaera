@@ -605,6 +605,11 @@ impl MainThread {
                 self.turn_since_ms = Some(now_ms());
                 self.calls.clear();
             }
+            // An answered turn that only waits is not at a step.
+            AgentEvent::TurnWaiting { waiting, .. } => {
+                self.turn_since_ms = (!waiting).then(now_ms);
+                self.calls.clear();
+            }
             AgentEvent::ToolCall {
                 id,
                 kind,
@@ -760,6 +765,8 @@ impl Carryover {
                 ..
             } if origin == model::ORIGIN_RESTART => self.pickup_at_ms = now_ms(),
             AgentEvent::TurnStarted { .. } => self.turn_in_flight = true,
+            // Answered and waiting: a stop now cuts no work off.
+            AgentEvent::TurnWaiting { waiting, .. } => self.turn_in_flight = !waiting,
             AgentEvent::TurnCompleted { .. } | AgentEvent::TurnAborted { .. } => {
                 self.turn_in_flight = false;
             }

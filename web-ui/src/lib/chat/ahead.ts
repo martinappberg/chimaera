@@ -307,9 +307,11 @@ export function scheduleWords(schedule: string, cron: string): string {
 }
 
 /** When a recurring job ends: the agent's own lifetime for it, else Claude's
- *  older 7 days from creation. Null for a one-shot job or an unknown start. */
-export function jobEndsAtMs(job: ScheduledJob): number | null {
+ *  older 7 days from creation (`claude`; another agent's job with no end named
+ *  has none). Null for a one-shot job or an unknown start. */
+export function jobEndsAtMs(job: ScheduledJob, claude = true): number | null {
   if (!job.recurring) return null;
   if (job.expiresAtMs !== null) return job.expiresAtMs;
+  if (!claude) return null;
   return job.createdAtMs > 0 ? job.createdAtMs + 7 * 86_400_000 : null;
 }

@@ -240,6 +240,20 @@ impl ChatEpisodes {
                 }
                 None
             }
+            // The turn answered and only waits for its next scheduled run,
+            // hours away: this is when its work ended. Working after all, it
+            // goes on as an entry of its own.
+            AgentEvent::TurnWaiting { waiting: true, .. } if acc.turn.open => {
+                close_chat(&mut acc.turn, ts, "finished", None)
+            }
+            AgentEvent::TurnWaiting { waiting: false, .. } if !acc.turn.open => {
+                acc.turn = TurnAcc {
+                    open: true,
+                    start_ts: ts,
+                    ..TurnAcc::default()
+                };
+                None
+            }
             AgentEvent::TurnCompleted { usage, .. } if acc.turn.open => close_chat(
                 &mut acc.turn,
                 ts,
@@ -2811,6 +2825,30 @@ mod tests {
         eps.observe("r", 5, &started());
         eps.observe("r", 6, &chunk("kept"));
         assert!(eps.flush("r", 7).is_some_and(|d| d.end == "exited"));
+    }
+
+    #[test]
+    fn a_turn_that_waits_on_its_schedule_is_recorded_when_it_answered() {
+        let mut eps = ChatEpisodes::default();
+        let waiting = |waiting| AgentEvent::TurnWaiting {
+            turn_id: "t".into(),
+            waiting,
+        };
+        eps.observe("w", 1, &user("watch it", Some("w"), false));
+        eps.observe("w", 2, &started());
+        let d = eps.observe("w", 10, &waiting(true)).expect("recorded");
+        assert_eq!((d.start_ts, d.end_ts, d.end), (2, 10, "finished"));
+        // Its real end, two hours on, adds nothing.
+        let done = AgentEvent::TurnCompleted {
+            turn_id: "t".into(),
+            usage: Default::default(),
+        };
+        assert!(eps.observe("w", 7_200_000, &done).is_none());
+        // Nor does a wait taken back with nothing after it.
+        eps.observe("w", 7_200_001, &started());
+        eps.observe("w", 7_200_002, &waiting(true));
+        eps.observe("w", 7_200_003, &waiting(false));
+        assert!(eps.observe("w", 7_200_004, &done).is_none());
     }
 
     #[test]

@@ -652,6 +652,7 @@
       "name": "Loops and goals",
       "page": "docs/features/loops-and-goals.md",
       "paths": [
+        "crates/chimaera-agent/src/acp/schedule.rs",
         "crates/chimaera-agent/src/autonomy.rs",
         "crates/chimaera-agent/src/cron.rs",
         "crates/chimaera-server/src/goal_outcome.rs",

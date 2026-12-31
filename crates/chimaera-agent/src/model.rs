@@ -47,6 +47,10 @@ pub const UNHANDLED_REQUEST_NAME_MAX: usize = 80;
 /// `UserMessage.origin` for the message the daemon sends a resurrected
 /// session when a restart cut its work off (see `ChatManager::command_as`).
 pub const ORIGIN_RESTART: &str = "restart";
+/// `UserMessage.origin` for the message the daemon sends an agent it
+/// started again to apply a setting, which ended its scheduled tasks. Not a
+/// pick-up: it does not count toward the restart-loop guard.
+pub const ORIGIN_RELAUNCH: &str = "relaunch";
 /// `UserMessage.origin` for a worker's `tell_mastermind` message the daemon
 /// delivered to an auto-mode Mastermind — journals written before agent
 /// communication replaced it; nothing sends it any more.
@@ -330,7 +334,8 @@ pub enum AgentEvent {
         /// `"remote"` = a Remote Control client (phone / claude.ai) injected
         /// it through the agent's own bridge, so it never crossed chimaera's
         /// composer; [`ORIGIN_RESTART`] = the daemon sent it itself after a
-        /// restart cut work off; [`ORIGIN_WORKER`] = a worker's message the
+        /// restart cut work off ([`ORIGIN_RELAUNCH`]: after a relaunch for a
+        /// setting); [`ORIGIN_WORKER`] = a worker's message the
         /// daemon delivered to the Mastermind; [`ORIGIN_PAGE`] = a click in a
         /// page the agent embedded. Absent = this workbench's composer.
         /// Additive.
@@ -924,6 +929,17 @@ pub enum AgentEvent {
         /// user may start it either way. Omitted when false.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         standalone: bool,
+    },
+    /// The open turn has answered and only waits for something that will
+    /// resume it (`waiting: true`), or is working again (`false`). `agy acp`
+    /// holds its prompt open while a task it scheduled is alive, and says
+    /// nothing when a run it started on its own is over, so this is not an
+    /// end: consumers read the session as idle, keep the turn open, and
+    /// expect either `waiting: false` or the turn's own end. APPENDED last:
+    /// additive.
+    TurnWaiting {
+        turn_id: String,
+        waiting: bool,
     },
 }
 

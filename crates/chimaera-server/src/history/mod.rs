@@ -1548,6 +1548,8 @@ pub(crate) fn observe_chat(state: &AppState, sid: &str, ev: &AgentEvent) {
         }
         AgentEvent::ModelSwitched { to, .. } => l.see_model(to),
         AgentEvent::TurnStarted { .. } => l.turn_at = Some(now_ms()),
+        // Between runs it writes nothing.
+        AgentEvent::TurnWaiting { waiting, .. } => l.turn_at = (!waiting).then(now_ms),
         AgentEvent::ToolCall {
             kind: ToolKind::Edit,
             locations,

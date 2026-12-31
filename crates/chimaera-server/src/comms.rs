@@ -2289,7 +2289,9 @@ pub(crate) fn on_chat_event(state: &Arc<AppState>, sid: &str, ev: &AgentEvent) {
             }
             state.changes.notify_waiters();
         }
-        AgentEvent::TurnCompleted { .. } => spawn_idle_check(state, sid.to_string()),
+        AgentEvent::TurnCompleted { .. } | AgentEvent::TurnWaiting { waiting: true, .. } => {
+            spawn_idle_check(state, sid.to_string())
+        }
         _ => {}
     }
 }
