@@ -207,17 +207,26 @@ impl Schedules {
         moved
     }
     /// A model call began while other work was still out: whether a task was
-    /// due, so the call may be its run. Moves such a task on.
+    /// due, so the call may be its run. Moves such a task on. In doubt it was:
+    /// taking a run for a subagent's report could cut the subagent off.
     pub fn folded(&mut self, now_ms: u64) -> bool {
         let mut due = self.last_run.take().is_some();
         for live in &mut self.live {
-            if live.job.next_at_ms.is_none_or(|next| next > now_ms) {
+            let slack = live
+                .offset_ms
+                .map_or(0, |offset| offset.min(LEARNED_SLACK_MS));
+            let Some(next) = live.job.next_at_ms.filter(|n| *n <= now_ms + slack) else {
+                // The first run can come ahead of the first exact slot.
+                due |= live.offset_ms.is_none()
+                    && live
+                        .cron
+                        .is_some_and(|c| c.last_within(now_ms, EARLY_RUN_MAX_MS).is_some());
                 continue;
-            }
+            };
             due = true;
             if let Some(cron) = live.cron {
                 live.job.next_at_ms = match live.offset_ms {
-                    Some(offset) => cron.next_run_ms(now_ms, offset),
+                    Some(offset) => cron.next_run_ms(now_ms.max(next), offset),
                     None => cron.next_after(now_ms),
                 };
             }
@@ -441,6 +450,26 @@ mod tests {
         assert!(!s.catch_up(slot + 5_000), "it may still be starting");
         assert!(s.catch_up(slot + 90_000));
         assert_eq!(s.jobs()[0].next_at_ms, Some(slot + 600_000));
+    }
+
+    #[test]
+    fn a_run_a_little_early_still_counts_as_one() {
+        let hourly =
+            |exact: bool| json!({"CronExpression":"0 * * * *","ExactTiming":exact,"Prompt":"p"});
+        // Its offset unknown, the first run may precede the first slot.
+        let mut s = Schedules::default();
+        s.add("c", &hourly(false), NOW);
+        let slot = s.jobs()[0].next_at_ms.unwrap();
+        assert!(s.folded(slot - 3_600_000 + 41_000));
+        assert!(!s.folded(slot - 60_000), "far from any slot");
+        // Learned: a run some seconds quicker than the last.
+        s.ran(slot + 41_000);
+        assert!(s.folded(slot + 3_600_000 + 35_000));
+        assert_eq!(s.jobs()[0].next_at_ms, Some(slot + 7_200_000 + 41_000));
+        // An exact task runs on its slot and not before.
+        let mut s = Schedules::default();
+        s.add("c", &hourly(true), NOW);
+        assert!(!s.folded(slot - 1_000));
     }
 
     #[test]

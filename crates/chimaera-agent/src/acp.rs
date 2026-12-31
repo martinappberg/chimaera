@@ -1509,8 +1509,8 @@ impl AcpMapper {
             // no reason to call the agent busy. A subagent's rows
             // (`<conversation>:<call>`) are its own work, still going on.
             "usage_update" if self.turn.is_some() => {
-                for row in self.open_rows.values_mut() {
-                    row.background = true;
+                for (id, row) in &mut self.open_rows {
+                    row.background |= !id.contains(':');
                 }
                 let counted = turn_usage(&update["_meta"]["antigravity"]["turnUsage"]);
                 let prompt = self.prompt_open();
@@ -7570,6 +7570,21 @@ mod tests {
         says(&mut m, "FINISHED");
         reports(&mut m, Some(300));
         assert_eq!(life(&quiet(&mut m)), ["waiting true"]);
+    }
+    /// The subagent's command can start before the agent has answered, and is
+    /// not a background command of the agent's.
+    #[test]
+    fn agy_a_subagents_command_is_not_a_background_one() {
+        let mut m = agy_cli();
+        delegates(&mut m);
+        let child = |m: &mut AcpMapper, kind: &str, status: &str| {
+            m.on_frame(&update(json!({"sessionUpdate":kind,"toolCallId":"child:call_1","name":"run_command",
+                "kind":"execute","title":"sleep 5","status":status,"rawInput":{"CommandLine":"sleep 5"}})));
+        };
+        child(&mut m, "tool_call", "in_progress");
+        reports(&mut m, Some(210));
+        child(&mut m, "tool_call_update", "completed");
+        assert!(m.reported.is_none());
     }
     /// A turn that set a schedule, started a subagent and answered.
     fn delegates(m: &mut AcpMapper) {
