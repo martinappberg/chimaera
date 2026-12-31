@@ -1110,7 +1110,9 @@ export class ChatStore {
   private turnStartedAt: number | null = null;
   /** The footer of a turn that answered and waits (`turn_waiting`), by uid. */
   private waitingEnd: number | null = null;
-  /** Its open-items record, taken up again if it works on. */
+  /** The open-items record written under it, by uid. */
+  private waitingRecord: number | null = null;
+  /** What that record was made from, taken up again if it works on. */
   private waitingOpenTurn: { start: OpenItem[]; closed: ClosedOpenItem[]; startedMs: number; known: boolean } | null = null;
   /** Journal time a `thinking_tokens` signal opened a reasoning pass whose
    *  first `thought_chunk` has not landed yet (Codex reasoning summaries
@@ -1689,10 +1691,15 @@ export class ChatStore {
           this.waitingEnd = this.blocks.at(-1)?.uid ?? null;
           this.waitingOpenTurn = this.openTurn;
           this.closeOpenTurn(entry.seq);
+          const record = this.blocks.at(-1);
+          this.waitingRecord = record?.kind === "open_turn" ? record.uid : null;
         } else {
           // Its footer, and the open-items record under it, come at its end.
-          if (this.blocks.at(-1)?.kind === "open_turn") this.blocks.pop();
-          if (this.blocks.at(-1)?.uid === this.waitingEnd) this.blocks.pop();
+          // By uid: a notice may have landed under them meanwhile.
+          for (const uid of [this.waitingRecord, this.waitingEnd]) {
+            const at = uid === null ? -1 : this.blocks.findLastIndex((b) => b.uid === uid);
+            if (at !== -1) this.blocks.splice(at, 1);
+          }
           this.openTurn = this.waitingOpenTurn;
           this.waitingEnd = null;
           this.running = true;

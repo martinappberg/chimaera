@@ -2158,6 +2158,14 @@ describe("ChatStore loops and goals", () => {
     expect(kinds(resumed)).toEqual(["user", "message"]);
     expect(kinds([...resumed, { type: "turn_completed", turn_id: "t1", usage: {} }])).toEqual(["user", "message", "turn_end"]);
 
+    // A notice in between does not leave the first footer behind.
+    expect(kinds([
+      ...answered,
+      { type: "notice", text: "n" },
+      { type: "turn_waiting", turn_id: "t1", waiting: false },
+      { type: "turn_completed", turn_id: "t1", usage: {} },
+    ])).toEqual(["user", "message", "notice", "turn_end"]);
+
     // Stopped while it waited.
     expect(kinds([...answered, { type: "turn_aborted", turn_id: "t1", reason: "stopped", interrupted: true }])).toEqual([
       "user", "message", "turn_end", "notice",

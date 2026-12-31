@@ -3985,7 +3985,7 @@
             {/if}
           </div>
           {/if}
-          {#if unsavedImages(block) !== "" || block.origin === "remote" || block.origin === "restart" || block.origin === "worker" || pageSent !== null}
+          {#if unsavedImages(block) !== "" || block.origin === "remote" || block.origin === "restart" || block.origin === "relaunch" || block.origin === "worker" || pageSent !== null}
             <span class="bubble-meta">
               {#if pageSent !== null}
                 <span class="origin auto" title={pageSent.title !== "" ? `sent with your click in the page “${pageSent.title}”` : "sent with your click in a page"}>{pageSent.title !== "" ? `from ${pageSent.title}` : "from a page"}</span>
@@ -3993,6 +3993,8 @@
                 <span class="origin" title="sent from a Remote Control client (the Claude app or claude.ai/code)">via Remote Control</span>
               {:else if block.origin === "restart"}
                 <span class="origin auto" title="chimaera sent this itself: the daemon restarted while this chat had work running, so it asked the resumed agent to pick that work back up (setting: Pick Up Interrupted Work After a Restart)">sent by chimaera after a restart</span>
+              {:else if block.origin === "relaunch"}
+                <span class="origin auto" title="chimaera sent this itself: a setting needed the agent to start again, which ended the tasks it had scheduled (setting: Pick Up Interrupted Work After a Restart)">sent by chimaera after a relaunch</span>
               {:else if block.origin === "worker"}
                 <span class="origin auto" title="a worker in this workspace sent this to kai (before agent communication); chimaera delivered it because kai acts on its own (auto)">from a worker</span>
               {/if}

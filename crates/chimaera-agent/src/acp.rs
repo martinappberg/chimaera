@@ -523,6 +523,9 @@ struct Steer {
     /// (its echo, or a `queued` answer) it moves to `AcpMapper::grok_held`.
     interject: bool,
 }
+/// How soon the agent speaks about a background command that ended (11 s
+/// seen live). Only decides whether a run's cause is named.
+const REPORT_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
 /// A model call of the open turn ended and has asked for no tool so far
 /// (`AcpMapper::rest`).
 struct Rest {
@@ -617,9 +620,18 @@ pub struct AcpMapper {
     /// The `messageId` of the last chunk. The tail of an answer can come
     /// after that call's `usage_update`; a new call's text has a new id.
     last_message: Option<String>,
-    /// A command left running in the background ended: it may be what the
-    /// agent speaks about next.
-    reported: bool,
+    /// When a command left running in the background last ended: it may be
+    /// what the agent speaks about next (`REPORT_WITHIN`).
+    reported: Option<std::time::Instant>,
+    /// Subagents this turn started that have not reported back. One that
+    /// only thinks shows nothing on the wire, so the turn cannot be called
+    /// waiting until the agent has spoken again for each.
+    delegated: usize,
+    /// The last model call asked for no tool while subagents were out: the
+    /// next one began by itself.
+    answered: bool,
+    /// Such a call came when a scheduled run was due, and was taken for it.
+    run_folded: bool,
     /// The open prompt's running token total, and how much of it earlier
     /// turns already counted: one `agy acp` prompt spans every run of a
     /// scheduled task, and each run is a turn of its own.
@@ -1071,7 +1083,10 @@ impl AcpMapper {
             rest: None,
             prompted: false,
             last_message: None,
-            reported: false,
+            reported: None,
+            delegated: 0,
+            answered: false,
+            run_folded: false,
             prompt_usage: Usage::default(),
             counted_usage: Usage::default(),
             coalescer: Coalescer::new(),
@@ -1354,8 +1369,10 @@ impl AcpMapper {
             return;
         }
         let live = !self.schedules.is_empty();
-        let cause = if std::mem::take(&mut self.reported) {
+        let reported = self.reported.take();
+        let cause = if reported.is_some_and(|at| at.elapsed() < REPORT_WITHIN) {
             // The command that just ended, or a run: not ours to say.
+            self.schedules.superseded();
             self.schedules.catch_up(crate::now_ms());
             None
         } else {
@@ -1372,6 +1389,28 @@ impl AcpMapper {
         if live {
             step.events.push(self.schedule_event());
         }
+    }
+    /// A model call began by itself while subagents were out: one of them
+    /// reported back, unless a scheduled run was due. That is held against
+    /// each subagent once at most, or a schedule could keep the turn open
+    /// for good.
+    fn spoke_again(&mut self, step: &mut DriverStep) {
+        self.answered = false;
+        let due = self.schedules.folded(crate::now_ms());
+        if due && !self.run_folded {
+            self.run_folded = true;
+        } else {
+            self.run_folded = false;
+            self.delegated -= 1;
+        }
+        if due {
+            step.events.push(self.schedule_event());
+        }
+    }
+    fn forget_delegated(&mut self) {
+        self.delegated = 0;
+        self.answered = false;
+        self.run_folded = false;
     }
     /// Reads one `agy acp` frame for where its model calls begin and end
     /// (Pass 92): a call is text, then a `usage_update`, then the tools it
@@ -1413,6 +1452,11 @@ impl AcpMapper {
         match kind {
             "agent_message_chunk" | "agent_thought_chunk" | "tool_call" => {
                 let tool = kind == "tool_call";
+                if self.answered && tool {
+                    self.answered = false;
+                } else if self.answered {
+                    self.spoke_again(step);
+                }
                 match &self.rest {
                     None if self.turn.is_none() => self.wake(step),
                     // The answered call's own tool: the turn goes on.
@@ -1429,6 +1473,15 @@ impl AcpMapper {
                     Some(_) => self.wake(step),
                     None => {}
                 }
+                if tool && update["name"] == "invoke_subagent" {
+                    self.delegated = (self.delegated + 1).min(MAX_PENDING);
+                }
+            }
+            "tool_call_update"
+                if update["name"] == "invoke_subagent" && update["status"] == "failed" =>
+            {
+                self.delegated = self.delegated.saturating_sub(1);
+                self.answered &= self.delegated > 0;
             }
             // A call that ends here was given the result of every tool row
             // still open: such a row is a command left in the background, and
@@ -1448,8 +1501,14 @@ impl AcpMapper {
                 if let Some(usage) = counted {
                     self.prompt_usage = usage;
                 }
+                if self.answered {
+                    // A second call reported before it said anything.
+                    self.spoke_again(step);
+                }
                 if let Some(rest) = &mut self.rest {
                     rest.next_call = true;
+                } else if self.delegated > 0 {
+                    self.answered = true;
                 } else if !self.open_rows.keys().any(|id| id.contains(':'))
                     && self.steer.is_none()
                     && (!prompt || !self.schedules.is_empty())
@@ -1949,7 +2008,8 @@ impl AcpMapper {
         }
         self.turn = Some(turn.clone());
         self.interrupted = false;
-        self.reported = false;
+        self.reported = None;
+        self.forget_delegated();
         self.rest = None;
         self.schedules.superseded();
         self.fresh_prompt();
@@ -2486,7 +2546,10 @@ impl AcpMapper {
         }
         self.mcp_calls.clear();
         self.hidden_calls.clear();
-        self.open_rows.clear();
+        // A background command can outlive the prompt it was started in.
+        let stopped = self.interrupted;
+        self.open_rows.retain(|_, row| row.background && !stopped);
+        self.forget_delegated();
         for (request_id, _) in self.asks.drain() {
             step.events.push(AgentEvent::PermissionResolved {
                 request_id,
@@ -2879,10 +2942,13 @@ impl Mapper for AcpMapper {
                     step.events
                         .push(Self::echo(&blocks, id.clone(), true, false));
                     self.send_steer(Queued::new(id, blocks), false, &mut step);
-                } else if self.busy() {
+                } else if self.busy() || !self.queue.is_empty() {
                     step.events
                         .push(Self::echo(&blocks, id.clone(), true, true));
                     self.queue.push_back(Queued::new(id, blocks));
+                    // Behind what was queued before it, when the run ahead of
+                    // both has just answered.
+                    self.resume(&mut step);
                 } else {
                     self.start(Queued::new(id, blocks), false, &mut step);
                 }
@@ -3074,6 +3140,8 @@ impl Mapper for AcpMapper {
                         }
                         Self::settle_sent(&steer.item, &mut step);
                         self.fresh_prompt();
+                        // What comes next answers the message.
+                        self.answered = false;
                     }
                 }
                 Pending::Steer(_turn_id) => {
@@ -3730,7 +3798,9 @@ impl Mapper for AcpMapper {
                 });
                 if ended {
                     let row = self.open_rows.remove(&id);
-                    self.reported |= row.is_some_and(|row| row.background);
+                    if row.is_some_and(|row| row.background) {
+                        self.reported = Some(std::time::Instant::now());
+                    }
                 } else if let Some(row) = self.open_rows.get_mut(&id) {
                     row.has_content |= content.is_some();
                     row.status = status;
@@ -7398,19 +7468,71 @@ mod tests {
             life(&says(&mut m, "It exited.")),
             ["completed 220", "started", "jobs 1"]
         );
-        assert!(!m.reported);
+        assert!(m.reported.is_none());
 
         // The same when it ends just before the answer settles.
         m.on_frame(&command("in_progress", "tool_call"));
         reports(&mut m, Some(230));
         m.on_frame(&command("completed", "tool_call_update"));
-        assert!(m.reported);
+        assert!(m.reported.is_some());
         // One the agent waited for is no news.
         let mut m = agy_cli();
         send(&mut m, "build");
         m.on_frame(&command("in_progress", "tool_call"));
         m.on_frame(&command("completed", "tool_call_update"));
-        assert!(!m.reported);
+        assert!(m.reported.is_none());
+    }
+    /// Seen live: "DELEGATED", then 40 s of a subagent thinking with no
+    /// frame at all, then "FINISHED".
+    #[test]
+    fn agy_a_turn_with_a_subagent_out_is_not_waiting() {
+        let mut m = agy_cli();
+        send(&mut m, "every hour, and count");
+        reports(&mut m, Some(100));
+        schedules(
+            &mut m,
+            "cron",
+            json!({"CronExpression":"0 3 1 1 *","Prompt":"p"}),
+        );
+        reports(&mut m, Some(150));
+        for (kind, status) in [
+            ("tool_call", "in_progress"),
+            ("tool_call_update", "completed"),
+        ] {
+            m.on_frame(&update(json!({"sessionUpdate":kind,"toolCallId":"sub","name":"invoke_subagent",
+                "kind":"other","title":"Run invoke_subagent","status":status,"rawInput":{"Role":"Counter"}})));
+        }
+        says(&mut m, "DELEGATED");
+        reports(&mut m, Some(200));
+        assert!(life(&quiet(&mut m)).is_empty(), "the subagent works on");
+        assert!(life(&says(&mut m, "FINISHED")).is_empty(), "the same turn");
+        reports(&mut m, Some(250));
+        assert_eq!(life(&quiet(&mut m)), ["waiting true"]);
+    }
+    /// A message sent just as a run ends goes behind the one already queued.
+    #[test]
+    fn agy_a_queued_message_keeps_its_place_at_a_run_s_end() {
+        let mut m = agy_cli();
+        let prompt = send(&mut m, "every minute");
+        schedules(&mut m, "cron", cron("tick"));
+        answers(&mut m, &prompt, "end_turn", 220);
+        says(&mut m, "working");
+        m.queue.push_back(Queued::new(
+            "a".into(),
+            vec![ContentBlock::Text {
+                text: "first".into(),
+            }],
+        ));
+        reports(&mut m, None);
+        let step = send(&mut m, "second");
+        let sent: Vec<_> = step
+            .outbound
+            .iter()
+            .filter(|f| f["method"] == "session/prompt")
+            .map(|f| f["params"]["prompt"][0]["text"].clone())
+            .collect();
+        assert_eq!(sent, [json!("first")]);
+        assert_eq!(m.queue.len(), 1);
     }
     /// The last words of a prompt that failed open no turn.
     #[test]

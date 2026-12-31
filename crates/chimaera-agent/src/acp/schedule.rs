@@ -206,6 +206,24 @@ impl Schedules {
         }
         moved
     }
+    /// A model call began while other work was still out: whether a task was
+    /// due, so the call may be its run. Moves such a task on.
+    pub fn folded(&mut self, now_ms: u64) -> bool {
+        let mut due = self.last_run.take().is_some();
+        for live in &mut self.live {
+            if live.job.next_at_ms.is_none_or(|next| next > now_ms) {
+                continue;
+            }
+            due = true;
+            if let Some(cron) = live.cron {
+                live.job.next_at_ms = match live.offset_ms {
+                    Some(offset) => cron.next_run_ms(now_ms, offset),
+                    None => cron.next_after(now_ms),
+                };
+            }
+        }
+        due
+    }
     /// A run began on its own: what it is, when only one task can be the
     /// reason, and every passed run time moved on.
     pub fn ran(&mut self, now_ms: u64) -> Option<Cause> {
@@ -249,6 +267,24 @@ impl Schedules {
                 live.job.expires_at_ms = live.job.expires_at_ms.map(|end| end + offset);
             }
             live.job.next_at_ms = cron.next_run_ms(now_ms.max(next), live.offset_ms.unwrap_or(0));
+        }
+        // Well ahead of the learned time: that offset was taken from a slow
+        // run, or from something else. This one is no surer, so it is not
+        // named, but the next is timed by it.
+        if let ([live], true, []) = (&mut self.live[..], sole, &due[..]) {
+            if let (Some(cron), Some(old)) =
+                (live.cron, live.offset_ms.filter(|o| *o > LEARNED_SLACK_MS))
+            {
+                let slot = cron.last_within(now_ms, EARLY_RUN_MAX_MS);
+                if let Some(offset) = slot.map(|slot| now_ms - slot).filter(|o| *o < old) {
+                    live.offset_ms = Some(offset);
+                    live.job.next_at_ms = cron.next_run_ms(now_ms, offset);
+                    live.job.expires_at_ms = live
+                        .job
+                        .expires_at_ms
+                        .map(|end| end.saturating_sub(old - offset));
+                }
+            }
         }
         let cause = |live: &Live| Cause {
             prompt: live.job.prompt.clone(),
@@ -375,6 +411,22 @@ mod tests {
         let first = s.jobs()[0].next_at_ms.unwrap();
         s.ran(first + 1_800_000 + 41_000);
         assert_eq!(s.jobs()[0].next_at_ms, Some(first + 3_600_000 + 41_000));
+    }
+
+    #[test]
+    fn a_wrong_offset_is_corrected_by_an_earlier_run() {
+        let mut s = Schedules::default();
+        s.add(
+            "c",
+            &json!({"CronExpression":"*/10 * * * *","Prompt":"p"}),
+            NOW,
+        );
+        let slot = s.jobs()[0].next_at_ms.unwrap();
+        // Something else spoke five minutes in and was taken for the run.
+        s.ran(slot + 300_000);
+        assert_eq!(s.ran(slot + 641_000), None);
+        assert_eq!(s.jobs()[0].next_at_ms, Some(slot + 1_241_000));
+        assert_eq!(s.ran(slot + 1_242_000).unwrap().prompt, "p");
     }
 
     #[test]

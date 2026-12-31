@@ -755,8 +755,13 @@ fn apply_chat_event(state: &Arc<AppState>, id: &str, ev: &AgentEvent) {
         // the work by its body (`comms::naming_text`).
         if let AgentEvent::UserMessage { text, origin, .. } = ev {
             let text = text.trim();
-            if !text.is_empty() && origin.as_deref() != Some(chimaera_agent::model::ORIGIN_RESTART)
-            {
+            let note = matches!(
+                origin.as_deref(),
+                Some(
+                    chimaera_agent::model::ORIGIN_RESTART | chimaera_agent::model::ORIGIN_RELAUNCH
+                )
+            );
+            if !text.is_empty() && !note {
                 if let Some(name) = crate::comms::naming_text(text, origin.as_deref()) {
                     record.first_prompt = Some(name);
                 }
@@ -2241,7 +2246,7 @@ pub(crate) async fn relaunch_chat(state: &Arc<AppState>, id: &str) -> Result<(),
         };
         if let Err(err) = state
             .chat
-            .command_as(id, send, Some(chimaera_agent::model::ORIGIN_RESTART))
+            .command_as(id, send, Some(chimaera_agent::model::ORIGIN_RELAUNCH))
             .await
         {
             tracing::warn!(session = %id, %err, "could not name the tasks a relaunch ended");
