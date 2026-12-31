@@ -2,7 +2,8 @@
 //! sign-in flows can be tested and driven live without an account, a
 //! network or a bill. Point an agent's custom executable at it.
 //!
-//! Like the real CLIs, every login refuses to run unless its stdin is a
+//! Like the real CLIs (`agy login` alone also reads a pipe; this one is
+//! stricter), every login refuses to run unless its stdin is a
 //! terminal (a pipe gets an error and exit 2): that is what the daemon's
 //! pty and ConPTY transports exist for. A login prints its page, waits for
 //! the pasted code (or callback URL) on one line, and exits 0 when it is
@@ -15,8 +16,9 @@
 //! (stdin AND stdout must be terminals, like Claude's callback prompt; a
 //! page, then the callback URL carrying `code=`).
 //! Antigravity (`agy …`): `models` (a tab-separated model once signed in,
-//! else "Please sign in", exit 1); `-p /skills …` (print mode's login: an
-//! accounts.google.com page, then the code).
+//! else "Please sign in", exit 1); `login --no-browser` (an
+//! accounts.google.com page, then the code); `-p …` (signed out, it refuses
+//! and names `agy login`, like 1.6.6).
 //!
 //! The expected code is `FAKE_LOGIN_CODE` (default `fake-code`). What a
 //! login lands is a file in `FAKE_LOGIN_STATE` (a folder; default the
@@ -139,11 +141,17 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        ["-p", ..] => code_login(
+        ["login", "--no-browser"] => code_login(
             &page("accounts.google.com/o/oauth2/v2/auth"),
-            "Enter the authorization code: ",
+            "Paste the authorization code (or full callback URL) and press Enter: ",
             "agy-auth",
         ),
+        ["-p", ..] if !landed("agy-auth") => {
+            eprintln!(
+                "Error: authentication required. Run 'agy login' or 'agy' to log in, then retry."
+            );
+            std::process::exit(1);
+        }
         other => {
             eprintln!("fake-login: unknown command {other:?}");
             std::process::exit(64);

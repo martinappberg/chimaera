@@ -24,7 +24,7 @@ fn a_login_refuses_a_piped_stdin_and_status_reads_the_landed_state() {
     let state = chimaera_core::test_support::temp_path("chimaera-fake-login-state");
     for login in [
         &["auth", "login"][..],
-        &["-p", "/skills"],
+        &["login", "--no-browser"],
         &["mcp", "login", "--no-browser", "--", "fakesrv"],
     ] {
         let out = fake(&state, login);
@@ -40,6 +40,9 @@ fn a_login_refuses_a_piped_stdin_and_status_reads_the_landed_state() {
     assert!(String::from_utf8_lossy(&list.stdout)
         .contains("fakesrv: https://mcp.fake.test/mcp (HTTP) - ! Needs authentication"));
     assert_eq!(fake(&state, &["models"]).status.code(), Some(1));
+    let print = fake(&state, &["-p", "/skills"]);
+    assert_eq!(print.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&print.stderr).contains("Run 'agy login'"));
     assert!(
         String::from_utf8_lossy(&fake(&state, &["mcp", "login", "--help"]).stdout)
             .contains("--no-browser")

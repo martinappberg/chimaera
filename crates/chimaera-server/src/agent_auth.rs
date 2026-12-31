@@ -70,8 +70,9 @@ pub(crate) struct Recipe {
     /// Only these flows have one read out of their output.
     pub(crate) device_code: bool,
     /// Signing in while signed in means something (a switch of account):
-    /// true for a CLI whose login replaces the stored one; Antigravity's
-    /// print mode just finds the existing login and reports it.
+    /// true for a CLI whose login replaces the stored one. False for
+    /// Antigravity: an older agy's print mode just finds the existing login,
+    /// and what `agy login` does over one has not been checked.
     pub(crate) relogin: bool,
 }
 
@@ -105,14 +106,12 @@ pub(crate) fn recipe(kind: AgentKind) -> Option<Recipe> {
             device_code: false,
             relogin: true,
         },
-        // No login command, but print mode signs in headlessly: a native
-        // zero-turn command (`/skills`) triggers the OAuth URL and a 60 s wait
-        // for Google's hosted callback, or a pasted authorization code (probed
-        // 1.5.12). A piped stdin makes print mode abandon the login at once,
-        // so the code goes in through a terminal (`Headless::terminal`).
+        // Prints the OAuth URL and reads the authorization code its page
+        // shows. An agy without the command signs in through print mode
+        // (`login_launch`).
         AgentKind::Antigravity => Recipe {
             how: How::Browser,
-            command: "agy -p /skills",
+            command: "agy login",
             accepts_code: true,
             device_code: false,
             relogin: false,
@@ -128,15 +127,37 @@ pub(crate) fn recipe(kind: AgentKind) -> Option<Recipe> {
 struct Headless {
     args: &'static [&'static str],
     env: &'static [(&'static str, &'static str)],
-    /// The CLI opens a browser itself and has no switch not to (Antigravity
-    /// ignores `BROWSER` and `NO_BROWSER`): a no-op `open` / `xdg-open` goes
-    /// first on its PATH, so only the app opens the page.
+    /// The CLI opens a browser itself and has no switch not to (Antigravity's
+    /// print mode ignores `BROWSER` and `NO_BROWSER`): a no-op `open` /
+    /// `xdg-open` goes first on its PATH, so only the app opens the page.
     no_browser: bool,
     /// A pasted code goes in through a pseudo-terminal, not a pipe.
     terminal: bool,
 }
 
-fn login_launch(kind: AgentKind) -> Option<Headless> {
+/// The first agy with `agy login` (its changelog; probed on 1.5.30, 1.6.1 and
+/// 1.6.6).
+const AGY_LOGIN_MIN: &str = "1.5.28";
+
+/// Whether this agy is known to have no `agy login`; an unknown version is
+/// taken to have it.
+fn agy_lacks_login(version: Option<&str>) -> bool {
+    crate::agent_updates::update_available(version, AGY_LOGIN_MIN)
+}
+
+/// What the login of the copy last detected runs, in the user's words.
+fn login_command(state: &AppState, kind: AgentKind, recipe: &Recipe) -> &'static str {
+    let version = lock(&state.agent_bins)
+        .get(&kind)
+        .and_then(|found| found.version.clone());
+    if kind == AgentKind::Antigravity && agy_lacks_login(version.as_deref()) {
+        return "agy -p /skills";
+    }
+    recipe.command
+}
+
+/// `version`: the CLI's `--version` line, when detection read one.
+fn login_launch(kind: AgentKind, version: Option<&str>) -> Option<Headless> {
     Some(match kind {
         AgentKind::Claude => Headless {
             args: &["auth", "login"],
@@ -156,7 +177,13 @@ fn login_launch(kind: AgentKind) -> Option<Headless> {
             no_browser: false,
             terminal: false,
         },
-        AgentKind::Antigravity => Headless {
+        // An older agy has no login command, but its print mode signs in: a
+        // native zero-turn command (`/skills`) prints the OAuth URL and waits
+        // 60 s for a pasted code (probed 1.5.12), through a terminal only: a
+        // piped stdin makes it abandon the login at once. A newer agy's print
+        // mode refuses instead ("Run 'agy login'", 1.6.6), so only a version
+        // known to be older takes this path.
+        AgentKind::Antigravity if agy_lacks_login(version) => Headless {
             args: &[
                 "-p",
                 "/skills",
@@ -167,6 +194,14 @@ fn login_launch(kind: AgentKind) -> Option<Headless> {
             ],
             env: &[],
             no_browser: true,
+            terminal: true,
+        },
+        // It reads the code from a pipe as well; the terminal keeps the
+        // transport the older login needs, so agy has one.
+        AgentKind::Antigravity => Headless {
+            args: &["login", "--no-browser"],
+            env: &[],
+            no_browser: false,
             terminal: true,
         },
         AgentKind::Gemini => return None,
@@ -448,7 +483,7 @@ pub(crate) fn descriptor(state: &AppState, kind: AgentKind) -> Option<serde_json
     let recipe = recipe(kind)?;
     Some(json!({
         "how": recipe.how,
-        "command": recipe.command,
+        "command": login_command(state, kind, &recipe),
         "accepts_code": recipe.accepts_code,
         "relogin": recipe.relogin,
         "operation": summary(state, kind),
@@ -680,7 +715,7 @@ pub(crate) async fn get(
             "installed": detection.path.is_ok(),
             "signed_in": signed_in,
             "how": recipe.how,
-            "command": recipe.command,
+            "command": login_command(&state, kind, &recipe),
             "accepts_code": recipe.accepts_code,
             "relogin": recipe.relogin,
             "operation": snapshot(&state, kind),
@@ -753,7 +788,8 @@ pub(crate) async fn start(
         }
     };
     let launch = {
-        let headless = login_launch(kind).expect("a browser recipe has a launch");
+        let headless = login_launch(kind, detection.version.as_deref())
+            .expect("a browser recipe has a launch");
         let mut argv = vec![bin.to_string_lossy().into_owned()];
         argv.extend(headless.args.iter().map(|a| a.to_string()));
         Launch::Browser {
@@ -1429,6 +1465,21 @@ mod tests {
         assert_eq!(device_code(out), None);
     }
 
+    /// `agy login --no-browser` on 1.6.6, its identifiers shortened.
+    #[test]
+    fn antigravity_s_login_command_shows_its_page() {
+        let page = "https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=x.apps.googleusercontent.com&code_challenge=y&code_challenge_method=S256&prompt=consent&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fflexible-api&state=z";
+        let prompt = "Paste the authorization code (or full callback URL) and press Enter:";
+        for eol in ["\n", "\r\n"] {
+            let out = format!("Open this URL in a browser to sign in with Google:{eol}{eol}  {page}{eol}{eol}{prompt}{eol}");
+            assert_eq!(
+                login_url(&out, AgentKind::Antigravity).as_deref(),
+                Some(page)
+            );
+            assert_eq!(device_code(&out), None);
+        }
+    }
+
     #[test]
     fn urls_and_codes_come_out_of_each_login_s_output() {
         let cursor = "Starting login process...\nOpen a browser and navigate to this link: https://cursor.com/loginDeepControl?challenge=abc&uuid=1&mode=login&redirectTarget=cli\n";
@@ -1572,7 +1623,10 @@ mod tests {
         for kind in AgentKind::ALL {
             let recipe = recipe(kind).expect("a sign-in recipe");
             assert_eq!(recipe.how, How::Browser);
-            assert!(login_launch(kind).is_some(), "{kind:?} launches headless");
+            assert!(
+                login_launch(kind, None).is_some(),
+                "{kind:?} launches headless"
+            );
         }
         assert_eq!(recipe(AgentKind::Antigravity).unwrap().how, How::Browser);
         assert!(recipe(AgentKind::Claude).unwrap().accepts_code);
@@ -1587,14 +1641,30 @@ mod tests {
         ] {
             assert_eq!(recipe(kind).unwrap().device_code, device, "{kind:?}");
         }
-        assert!(login_launch(AgentKind::Antigravity).unwrap().no_browser);
-        assert!(!login_launch(AgentKind::Cursor).unwrap().no_browser);
+        assert!(!login_launch(AgentKind::Cursor, None).unwrap().no_browser);
         let env = with_path_prefix(
             vec![("PATH".into(), "/usr/bin".into())],
             Path::new("/x/no-browser"),
         );
         assert_eq!(env[0].1, format!("/x/no-browser{PATH_SEPARATOR}/usr/bin"));
         assert_eq!(with_path_prefix(vec![], Path::new("/x"))[0].0, "PATH");
+    }
+
+    /// 1.6.6's print mode refuses a signed-out run instead of offering the
+    /// login, so only an agy known to lack `agy login` may still be asked.
+    #[test]
+    fn antigravity_signs_in_with_its_login_command_when_it_has_one() {
+        for version in [None, Some("1.5.28"), Some("1.6.6"), Some("2.0.0-rc.1")] {
+            let launch = login_launch(AgentKind::Antigravity, version).unwrap();
+            assert_eq!(launch.args, ["login", "--no-browser"], "{version:?}");
+            assert!(launch.terminal && !launch.no_browser, "{version:?}");
+            assert!(!agy_lacks_login(version), "{version:?}");
+        }
+        for version in ["1.5.27", "1.5.12"] {
+            let launch = login_launch(AgentKind::Antigravity, Some(version)).unwrap();
+            assert_eq!(launch.args[..2], ["-p", "/skills"], "{version}");
+            assert!(launch.terminal && launch.no_browser, "{version}");
+        }
     }
 
     #[test]
@@ -1783,7 +1853,8 @@ mod tests {
                 unchecked: None,
             },
         );
-        // Like agy's print mode: a stdin that isn't a terminal ends the login.
+        // Like an older agy's print mode: a stdin that isn't a terminal ends
+        // the login.
         let mut launch = script(
             "[ -t 0 ] || { echo 'stdin is not a terminal'; exit 4; }; echo 'visit https://accounts.google.com/o/oauth2/auth?x=1'; read code; echo \"got $code\"; exit 0",
             true,

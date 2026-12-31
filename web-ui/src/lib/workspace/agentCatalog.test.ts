@@ -33,7 +33,7 @@ describe("extensible agent catalog", () => {
     const [agent] = normalizeAgentCatalog([{id:"cursor", installed:true, signed_in:false, sign_in:{how:"browser", command:"cursor-agent login", accepts_code:false, operation:{id:"op-1", running:true, phase:"running"}}}]);
     expect(agent.signedIn).toBe(false);
     expect(agent.signIn).toEqual({how:"browser", command:"cursor-agent login", acceptsCode:false, relogin:true, operation:{id:"op-1", running:true, phase:"running"}});
-    const [noRelogin] = normalizeAgentCatalog([{id:"agy", installed:true, sign_in:{how:"browser", command:"agy -p /skills", accepts_code:false, relogin:false}}]);
+    const [noRelogin] = normalizeAgentCatalog([{id:"agy", installed:true, sign_in:{how:"browser", command:"agy login", accepts_code:false, relogin:false}}]);
     expect(noRelogin.signIn?.relogin).toBe(false);
     const [older] = normalizeAgentCatalog([{id:"claude", installed:true}]);
     expect(older.signedIn).toBeNull();

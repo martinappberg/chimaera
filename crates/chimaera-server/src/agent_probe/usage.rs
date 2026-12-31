@@ -77,8 +77,8 @@ async fn read(state: &Arc<AppState>, kind: AgentKind, agent: &str, refresh: bool
             "checked_at_ms": crate::timeline::now_ms(), "error": error,
         })
     };
-    // A signed-out CLI can only fail, and Antigravity's would start its
-    // browser sign-in (it ignores BROWSER): never spawn one the sign-in
+    // A signed-out CLI can only fail, and Antigravity's before
+    // 1.6.6 would start its browser sign-in (it ignores BROWSER): never spawn one the sign-in
     // check already says is signed out.
     if crate::agent_auth::cached_verdict(state, kind) == Some(false) {
         return failed("not signed in".to_string());
