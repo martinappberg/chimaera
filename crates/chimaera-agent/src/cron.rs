@@ -147,6 +147,86 @@ fn number(s: &str) -> Option<u32> {
     s.parse().ok()
 }
 
+/// Bits of `mask` as a list, lowest first.
+fn listed(mask: u64) -> Vec<u32> {
+    (0..64).filter(|i| mask >> i & 1 == 1).collect()
+}
+
+fn join_and(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [head @ .., last] => format!("{} and {last}", head.join(", ")),
+    }
+}
+
+/// A schedule in words ("Every 2 hours at :15"), for the shapes agents
+/// actually write; `None` for the rest, which read best as the expression.
+/// The web UI says the same for a job without words (`ahead.ts`, `cronWords`).
+pub fn words(expr: &str) -> Option<String> {
+    let cron = parse(expr)?;
+    let fields: Vec<&str> = expr.split_whitespace().collect();
+    let [minute, hour, dom, month, dow] = fields[..] else {
+        return None;
+    };
+    if dom != "*" || month != "*" {
+        return None;
+    }
+    let days = match dow {
+        "*" => String::new(),
+        _ if dow.contains('/') => return None,
+        _ => match cron.weekdays {
+            0b011_1110 => " on weekdays".to_owned(),
+            set => {
+                const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+                let named: Vec<String> = listed(set.into())
+                    .into_iter()
+                    .map(|d| DAYS[d as usize].to_owned())
+                    .collect();
+                format!(" on {}", join_and(&named))
+            }
+        },
+    };
+    let step = |f: &str| f.strip_prefix("*/").and_then(number);
+    let every = |n: u32, unit: &str| match n {
+        1 => format!("Every {unit}"),
+        n => format!("Every {n} {unit}s"),
+    };
+    if hour == "*" {
+        if let Some(n) = if minute == "*" { Some(1) } else { step(minute) } {
+            return Some(format!("{}{days}", every(n, "minute")));
+        }
+    }
+    if minute.contains(['*', '/']) {
+        return None;
+    }
+    let minutes = listed(cron.minutes);
+    if hour == "*" {
+        let at: Vec<String> = minutes.iter().map(|m| format!(":{m:02}")).collect();
+        return Some(format!("Every hour at {}{days}", join_and(&at)));
+    }
+    if let (Some(n), [m]) = (step(hour), &minutes[..]) {
+        return Some(format!("{} at :{m:02}{days}", every(n, "hour")));
+    }
+    if hour.contains(['*', '/']) {
+        return None;
+    }
+    let times: Vec<String> = listed(cron.hours.into())
+        .into_iter()
+        .flat_map(|h| minutes.iter().map(move |m| (h, m)))
+        .map(|(h, m)| {
+            let half = if h < 12 { "AM" } else { "PM" };
+            format!("{}:{m:02} {half}", if h % 12 == 0 { 12 } else { h % 12 })
+        })
+        .collect();
+    let lead = if days.is_empty() {
+        "Every day at"
+    } else {
+        "At"
+    };
+    Some(format!("{lead} {}{days}", join_and(&times)))
+}
+
 fn bit(mask: u64, i: u8) -> bool {
     i < 64 && mask >> i & 1 == 1
 }
@@ -235,6 +315,19 @@ impl Cron {
     /// [`Self::next_after_with`] on the host's local clock.
     pub fn next_after(&self, after_ms: u64) -> Option<u64> {
         self.next_after_with(after_ms, local_tm)
+    }
+
+    /// The last exact slot at or before `at_ms`, no further back than
+    /// `within_ms`.
+    pub fn last_within(&self, at_ms: u64, within_ms: u64) -> Option<u64> {
+        let mut last = None;
+        let mut from = at_ms.saturating_sub(within_ms).saturating_sub(1);
+        // One slot a minute at most, so the walk is bounded by the window.
+        while let Some(slot) = self.next_after(from).filter(|slot| *slot <= at_ms) {
+            last = Some(slot);
+            from = slot;
+        }
+        last
     }
 
     /// How late the agent runs this job behind its exact slots, from the
@@ -411,6 +504,27 @@ mod tests {
     /// Epoch ms of a UTC wall time.
     fn at(y: i64, mo: i64, d: i64, h: i64, mi: i64) -> u64 {
         ((days_from_civil(y, mo, d) * 1440 + h * 60 + mi) * 60_000) as u64
+    }
+
+    #[test]
+    fn common_schedules_read_as_words() {
+        for (expr, said) in [
+            ("* * * * *", Some("Every minute")),
+            ("*/10 * * * *", Some("Every 10 minutes")),
+            ("15 */2 * * *", Some("Every 2 hours at :15")),
+            ("7,37 * * * *", Some("Every hour at :07 and :37")),
+            ("30 9 * * *", Some("Every day at 9:30 AM")),
+            (
+                "0 0,13 * * 1-5",
+                Some("At 12:00 AM and 1:00 PM on weekdays"),
+            ),
+            ("0 9 * * 7", Some("At 9:00 AM on Sun")),
+            ("0 9 1 * *", None),
+            ("*/5 9-17 * * *", None),
+            ("@hourly", None),
+        ] {
+            assert_eq!(words(expr).as_deref(), said, "{expr}");
+        }
     }
 
     fn next(expr: &str, after: u64) -> Option<u64> {

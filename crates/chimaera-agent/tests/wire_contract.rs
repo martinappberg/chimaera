@@ -1761,6 +1761,14 @@ fn chat_events_fixture() {
             },
         ),
         (
+            "turn_waiting",
+            "the turn answered and waits for a scheduled run",
+            AgentEvent::TurnWaiting {
+                turn_id: "t2".into(),
+                waiting: true,
+            },
+        ),
+        (
             "mode_switch_sign_in",
             "the chat's process started again for a new sign-in",
             AgentEvent::ModeSwitch {
@@ -1959,6 +1967,7 @@ fn chat_events_fixture() {
             AgentEvent::Schedule { .. } => "schedule",
             AgentEvent::Goal { .. } => "goal",
             AgentEvent::TurnCause { .. } => "turn_cause",
+            AgentEvent::TurnWaiting { .. } => "turn_waiting",
             AgentEvent::OpenItems { .. } => "open_items",
             AgentEvent::ThreadSuggestion { .. } => "thread_suggestion",
         }
@@ -1993,7 +2002,7 @@ fn chat_events_fixture() {
         .collect();
     assert_eq!(
         covered.len(),
-        61,
+        62,
         "every AgentEvent variant has at least one case"
     );
     pin(

@@ -11,7 +11,7 @@ Sources: **live** = probed against the real CLI at the version named; **official
 | Claude Code stream-json | `src/claude.rs` | `TESTED_CLAUDE_VERSION` = 2.1.346 | `just chat-smoke` | [claude-code.md](protocol/claude-code.md) | Pass 88, Pass 89 (voice discovery only), on Windows Pass 82 (2.1.332) |
 | Codex app-server | `src/codex.rs` | `TESTED_CODEX_VERSION` = 0.178.0 | `just chat-smoke` | [codex.md](protocol/codex.md) | Pass 90 (slow completion), Pass 89 (voice), on Windows Pass 82 (0.172.0) |
 | ACP: Grok Build | `src/acp.rs` | `TESTED_GROK_VERSION` = 1.0.106 | `just chat-smoke-acp` | [acp.md](protocol/acp.md) | Pass 88 |
-| ACP: Google Antigravity | `src/acp.rs` | `TESTED_AGY_VERSION` = 1.4.5 (standalone server); `TESTED_AGY_CLI_VERSION` = 1.5.29 (`agy acp`) | `just chat-smoke-acp` | [acp.md](protocol/acp.md) | Pass 88; on Windows Pass 82 (1.5.26); Pass 91 (sign-in only, 1.6.6) |
+| ACP: Google Antigravity | `src/acp.rs` | `TESTED_AGY_VERSION` = 1.4.5 (standalone server); `TESTED_AGY_CLI_VERSION` = 1.5.29 (`agy acp`) | `just chat-smoke-acp` | [acp.md](protocol/acp.md) | Pass 88; on Windows Pass 82 (1.5.26); Pass 91 (sign-in only, 1.6.6); Pass 92 (scheduled tasks, 1.6.1) |
 | ACP: Cursor CLI | `src/acp.rs` | `TESTED_CURSOR_VERSION` = 2026.12.04-3564be9 | `just chat-smoke-acp` | [acp.md](protocol/acp.md) | Pass 83; Pass 88 reached the plan limit on both 2026.12.10 builds |
 | Claude Mods native UI | `src/native_ui.rs` | `TESTED_CLAUDE_VERSION` | `just chat-mods-smoke` | [mods.md](protocol/mods.md) | Pass 88 |
 

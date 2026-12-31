@@ -3055,8 +3055,25 @@
     if (!sendMessage(text, [], false)) store.notice("message not sent — reconnecting", "error");
   }
   const stopLoop = $derived(canAskClaude ? () => askAgent("Stop the loop.") : undefined);
+  /** Antigravity stops everything it scheduled when it is stopped, free of a
+   *  turn: right for the only job of an idle chat. Otherwise it is asked, by
+   *  the job's prompt (its own task id never reaches the chat). */
+  const canCancelAgy = $derived(!readOnly && agentKind === "agy" && store.exited === null);
+  const agyStopsJob = $derived(canCancelAgy && !agentBusy && store.jobs.length === 1);
+  function cancelAgyJob(id: string) {
+    if (agyStopsJob) {
+      sendCommand({ type: "interrupt" }, "stop not sent");
+      return;
+    }
+    const job = store.jobs.find((j) => j.id === id);
+    if (job) askAgent(`Cancel the scheduled task "${job.prompt}" (${job.schedule}).`);
+  }
   const cancelJob = $derived(
-    canAskClaude ? (id: string) => askAgent(`Cancel scheduled job ${id}.`) : undefined,
+    canAskClaude
+      ? (id: string) => askAgent(`Cancel scheduled job ${id}.`)
+      : canCancelAgy
+        ? cancelAgyJob
+        : undefined,
   );
   const goalPause = $derived(
     !readOnly && supports("pause_goal") ? () => sendCommand({ type: "pause_goal" }, "goal change not sent") : undefined,
@@ -4570,6 +4587,8 @@
       {embedded}
       onStopLoop={stopLoop}
       onCancelJob={cancelJob}
+      cancelHint={agyStopsJob ? "Stops this scheduled task" : undefined}
+      claudeJobs={agentKind === "claude"}
       onGoalPause={goalPause}
       onGoalResume={goalResume}
       onGoalClear={goalClear}

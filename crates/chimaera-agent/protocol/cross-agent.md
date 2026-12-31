@@ -72,6 +72,11 @@ Recorded 2026-07-10. That blockage usually happened below chimaera's event layer
 - claude: the `is_error` result's `result` string never reliably says "interrupt", so the driver records its one deterministic fact: it sent the `interrupt` control. The flag arms on `AgentCommand::Interrupt`, is consumed at every result and cleared on a fresh turn; with the flag armed and no result string, the reason is "interrupted". The directive deny (`interrupt:true`) does not set the flag (Pass 8). With `interrupt_send_now_v1`, a Send now's `stopped` receipt arms it and `nothing_waiting` clears it (2026-10-05).
 - codex: `turn/completed {status:"interrupted"}` maps to `interrupted: true`; a failed turn stays `false` (Pass 8; Pass 31).
 
+## A turn that waits
+
+- `TurnWaiting {turn_id, waiting}` (Pass 92, sent by `agy acp` only) says an open turn has answered and now only waits for its next scheduled run; `waiting: false` takes that back. It is a display state. The turn still ends with `TurnCompleted` or `TurnAborted`, possibly hours later.
+- Everything that asks "is it working?" treats a waiting turn as idle: the session row, `Carryover.turn_in_flight`, held relaunches, agent messages, the same-file warning. The Timeline records the turn when it starts to wait. The `Schedule` level-set, not the turn, is what keeps the process awake.
+
 ## Interrupt watchdog
 
 Recorded 2026-07-11 (Pass 11, claude 2.1.206 / codex 0.142.5; the `was_active` guard re-verified at every later pin).

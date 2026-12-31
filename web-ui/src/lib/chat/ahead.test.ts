@@ -61,7 +61,9 @@ describe("ahead", () => {
         { id: "unknown", cron: "*/5 * * * *", recurring: true },
       ],
     }).jobs;
-    expect(jobs.map(jobEndsAtMs)).toEqual([1000 + 30 * day, 1000 + 7 * day, null, null]);
+    expect(jobs.map((j) => jobEndsAtMs(j))).toEqual([1000 + 30 * day, 1000 + 7 * day, null, null]);
+    // Only Claude's older jobs have the unspoken seven days.
+    expect(jobs.map((j) => jobEndsAtMs(j, false))).toEqual([1000 + 30 * day, null, null, null]);
   });
 
   it("counts tokens at a glance", () => {

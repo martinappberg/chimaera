@@ -925,6 +925,17 @@ pub enum AgentEvent {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         standalone: bool,
     },
+    /// The open turn has answered and only waits for something that will
+    /// resume it (`waiting: true`), or is working again (`false`). `agy acp`
+    /// holds its prompt open while a task it scheduled is alive, and says
+    /// nothing when a run it started on its own is over, so this is not an
+    /// end: consumers read the session as idle, keep the turn open, and
+    /// expect either `waiting: false` or the turn's own end. APPENDED last:
+    /// additive.
+    TurnWaiting {
+        turn_id: String,
+        waiting: bool,
+    },
 }
 
 /// Bounds on [`AgentEvent::ThreadSuggestion`]'s strings.

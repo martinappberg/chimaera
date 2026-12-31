@@ -2128,6 +2128,42 @@ describe("ChatStore loops and goals", () => {
     ]);
   });
 
+  it("reads a turn that waits on its schedule as answered, and each run as its own", () => {
+    const answered = [
+      { type: "user_message", text: "watch it", id: "u1", queued: false },
+      { type: "turn_started", turn_id: "t1" },
+      { type: "message_chunk", turn_id: "t1", text: "SET" },
+      { type: "turn_waiting", turn_id: "t1", waiting: true },
+    ];
+    const kinds = (events: Record<string, unknown>[]) => fold(events).blocks.map((b) => b.kind);
+    const store = fold(answered);
+    expect(store.running).toBe(false);
+    expect(kinds(answered)).toEqual(["user", "message", "turn_end"]);
+
+    // Its real end fills the same footer in; the run follows its wake line.
+    const run = fold([
+      ...answered,
+      { type: "turn_completed", turn_id: "t1", usage: { output_tokens: 220 } },
+      { type: "turn_started", turn_id: "t2" },
+      { type: "turn_cause", turn_id: "t2", kind: "job", detail: "tick" },
+      { type: "message_chunk", turn_id: "t2", text: "TICK" },
+    ]);
+    expect(run.running).toBe(true);
+    expect(run.blocks.map((b) => b.kind)).toEqual(["user", "message", "turn_end", "wake", "message"]);
+    expect(run.blocks[2]).toMatchObject({ kind: "turn_end", outputTokens: 220 });
+
+    // Working after all: no footer until it ends.
+    const resumed = [...answered, { type: "turn_waiting", turn_id: "t1", waiting: false }];
+    expect(fold(resumed).running).toBe(true);
+    expect(kinds(resumed)).toEqual(["user", "message"]);
+    expect(kinds([...resumed, { type: "turn_completed", turn_id: "t1", usage: {} }])).toEqual(["user", "message", "turn_end"]);
+
+    // Stopped while it waited.
+    expect(kinds([...answered, { type: "turn_aborted", turn_id: "t1", reason: "stopped", interrupted: true }])).toEqual([
+      "user", "message", "turn_end", "notice",
+    ]);
+  });
+
   it("writes one line per goal move in the agent's own words", () => {
     const goal = { objective: "all tests pass", status: "active", turns: 0 };
     const store = fold([

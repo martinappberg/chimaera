@@ -2739,3 +2739,12 @@ Compared the release feeds used by the daemon with the installed CLIs on macOS. 
 - Found from a real host: a fresh managed install of agy 1.6.6 succeeded, then its sign-in failed at once. The daemon ran `agy -p /skills`, whose signed-out print mode no longer offers a login.
 - Ran the login surfaces of 1.6.1 and 1.6.6 on macOS arm64, and 1.6.6 on Linux x64, with empty throwaway homes; read 1.5.30's `login --help` and `--status`. Fed a made-up code over a pipe and over a pty. Facts are in [acp.md](acp.md). 1.6.2–1.6.5 were not run; agy's public changelog names 1.6.6 as the release that made signed-out print mode fail at once. With stdout a terminal too, at 80 and 4000 columns, the page and prompt come out as the same plain text, the page unwrapped. **Windows was not run:** there the login goes through a ConPTY.
 - Adopted: `agy login --no-browser` from 1.5.28, print mode only for a version known to be older. The CLI pin stays at 1.5.29: no chat turn was run in this pass.
+
+## Pass 92 — 2026-12-31 — agy's scheduled tasks
+
+- Found from a real chat on agy 1.6.6: the agent called its `schedule` tool and answered, and the chat kept working for good, its row spinning. The adapter had no handling for the tool, and agy holds the prompt open while the task lives.
+- Probed `agy acp` 1.6.1 raw on macOS in throwaway workspaces: a recurring cron, a one-shot, `IsDaemon` true and false, a run with text and a command, a second prompt while waiting, one during a daemon run, `manage_task` list and kill, `session/cancel` with and without a prompt open, and close then `session/resume`. Facts are in [acp.md](acp.md#antigravity-schedules). **1.6.6 was not run here;** its reported frames up to the wait are the same.
+- Also found: the runs of a daemon task were dropped, since they arrive with no turn open, and an idle chat could be put to sleep under one, which ends it.
+- Adopted: the settled row, the schedule on the Ahead card, `turn_waiting` (an additive event), one turn per run, and a restart message that names the lost tasks. Not adopted: ending the turn at `usage_update`, since a tool call can follow it.
+- A later round on 1.6.1 found three more: a background command's row stays `in_progress` while the agent answers, the tail of an answer can follow its `usage_update` under the same `messageId`, and a prompt sent right behind `session/cancel` runs.
+- Gates: the three Antigravity live cases passed on 1.6.1 and the Grok case on the installed Grok Build. Cursor was not run (its plan limit, Pass 88). The CLI pins stay.

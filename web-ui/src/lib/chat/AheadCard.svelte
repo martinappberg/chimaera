@@ -43,8 +43,11 @@
     embedded?: boolean;
     /** Ask the agent to stop its loop (Claude has no control for it). */
     onStopLoop?: () => void;
-    /** Ask the agent to cancel one job. */
+    /** Cancel one job; `cancelHint` says how (the button's hover text). */
     onCancelJob?: (id: string) => void;
+    cancelHint?: string;
+    /** The jobs are Claude's, whose older CLI names no end for them. */
+    claudeJobs?: boolean;
     onGoalPause?: () => void;
     onGoalResume?: () => void;
     /** Clear the goal, pressed by keyboard or pointer (the host may ask
@@ -67,6 +70,8 @@
     embedded = false,
     onStopLoop,
     onCancelJob,
+    cancelHint = "Asks the agent to cancel this job",
+    claudeJobs = true,
     onGoalPause,
     onGoalResume,
     onGoalClear,
@@ -195,7 +200,7 @@
   const ago = (ms: number) => (ms > 0 ? `${shortDuration(Math.max(1, (Date.now() - ms) / 1000))} ago` : "");
   const clockTime = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
   const expires = (job: ScheduledJob) => {
-    const ends = jobEndsAtMs(job);
+    const ends = jobEndsAtMs(job, claudeJobs);
     return ends === null ? null : new Date(ends).toLocaleDateString([], { month: "short", day: "numeric" });
   };
 </script>
@@ -225,7 +230,7 @@
       <span class="meta">{when(row)}</span>
       {#if canStop(row) && !stoppingKeys.has(row.key)}
         <span class="acts">
-          <button type="button" class="act stop" onclick={() => stop(row)} title={row.kind === "wakeup" ? "Asks the agent to stop the loop" : "Asks the agent to cancel this job"}
+          <button type="button" class="act stop" onclick={() => stop(row)} title={row.kind === "wakeup" ? "Asks the agent to stop the loop" : cancelHint}
             >{row.kind === "wakeup" ? "Stop" : "Cancel"}</button
           >
         </span>
