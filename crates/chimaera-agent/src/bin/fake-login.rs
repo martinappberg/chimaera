@@ -2,7 +2,8 @@
 //! sign-in flows can be tested and driven live without an account, a
 //! network or a bill. Point an agent's custom executable at it.
 //!
-//! Like the real CLIs, every login refuses to run unless its stdin is a
+//! Like the real CLIs (`agy login` alone also reads a pipe; this one is
+//! stricter), every login refuses to run unless its stdin is a
 //! terminal (a pipe gets an error and exit 2): that is what the daemon's
 //! pty and ConPTY transports exist for. A login prints its page, waits for
 //! the pasted code (or callback URL) on one line, and exits 0 when it is

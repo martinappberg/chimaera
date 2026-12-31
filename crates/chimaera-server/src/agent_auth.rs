@@ -139,6 +139,23 @@ struct Headless {
 /// 1.6.6).
 const AGY_LOGIN_MIN: &str = "1.5.28";
 
+/// Whether this agy is known to have no `agy login`; an unknown version is
+/// taken to have it.
+fn agy_lacks_login(version: Option<&str>) -> bool {
+    crate::agent_updates::update_available(version, AGY_LOGIN_MIN)
+}
+
+/// What the login of the copy last detected runs, in the user's words.
+fn login_command(state: &AppState, kind: AgentKind, recipe: &Recipe) -> &'static str {
+    let version = lock(&state.agent_bins)
+        .get(&kind)
+        .and_then(|found| found.version.clone());
+    if kind == AgentKind::Antigravity && agy_lacks_login(version.as_deref()) {
+        return "agy -p /skills";
+    }
+    recipe.command
+}
+
 /// `version`: the CLI's `--version` line, when detection read one.
 fn login_launch(kind: AgentKind, version: Option<&str>) -> Option<Headless> {
     Some(match kind {
@@ -166,23 +183,21 @@ fn login_launch(kind: AgentKind, version: Option<&str>) -> Option<Headless> {
         // piped stdin makes it abandon the login at once. A newer agy's print
         // mode refuses instead ("Run 'agy login'", 1.6.6), so only a version
         // known to be older takes this path.
-        AgentKind::Antigravity
-            if crate::agent_updates::update_available(version, AGY_LOGIN_MIN) =>
-        {
-            Headless {
-                args: &[
-                    "-p",
-                    "/skills",
-                    "--output-format",
-                    "json",
-                    "--print-timeout",
-                    "15s",
-                ],
-                env: &[],
-                no_browser: true,
-                terminal: true,
-            }
-        }
+        AgentKind::Antigravity if agy_lacks_login(version) => Headless {
+            args: &[
+                "-p",
+                "/skills",
+                "--output-format",
+                "json",
+                "--print-timeout",
+                "15s",
+            ],
+            env: &[],
+            no_browser: true,
+            terminal: true,
+        },
+        // It reads the code from a pipe as well; the terminal keeps the
+        // transport the older login needs, so agy has one.
         AgentKind::Antigravity => Headless {
             args: &["login", "--no-browser"],
             env: &[],
@@ -468,7 +483,7 @@ pub(crate) fn descriptor(state: &AppState, kind: AgentKind) -> Option<serde_json
     let recipe = recipe(kind)?;
     Some(json!({
         "how": recipe.how,
-        "command": recipe.command,
+        "command": login_command(state, kind, &recipe),
         "accepts_code": recipe.accepts_code,
         "relogin": recipe.relogin,
         "operation": summary(state, kind),
@@ -700,7 +715,7 @@ pub(crate) async fn get(
             "installed": detection.path.is_ok(),
             "signed_in": signed_in,
             "how": recipe.how,
-            "command": recipe.command,
+            "command": login_command(&state, kind, &recipe),
             "accepts_code": recipe.accepts_code,
             "relogin": recipe.relogin,
             "operation": snapshot(&state, kind),
@@ -1450,6 +1465,21 @@ mod tests {
         assert_eq!(device_code(out), None);
     }
 
+    /// `agy login --no-browser` on 1.6.6, its identifiers shortened.
+    #[test]
+    fn antigravity_s_login_command_shows_its_page() {
+        let page = "https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=x.apps.googleusercontent.com&code_challenge=y&code_challenge_method=S256&prompt=consent&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fflexible-api&state=z";
+        let prompt = "Paste the authorization code (or full callback URL) and press Enter:";
+        for eol in ["\n", "\r\n"] {
+            let out = format!("Open this URL in a browser to sign in with Google:{eol}{eol}  {page}{eol}{eol}{prompt}{eol}");
+            assert_eq!(
+                login_url(&out, AgentKind::Antigravity).as_deref(),
+                Some(page)
+            );
+            assert_eq!(device_code(&out), None);
+        }
+    }
+
     #[test]
     fn urls_and_codes_come_out_of_each_login_s_output() {
         let cursor = "Starting login process...\nOpen a browser and navigate to this link: https://cursor.com/loginDeepControl?challenge=abc&uuid=1&mode=login&redirectTarget=cli\n";
@@ -1628,6 +1658,7 @@ mod tests {
             let launch = login_launch(AgentKind::Antigravity, version).unwrap();
             assert_eq!(launch.args, ["login", "--no-browser"], "{version:?}");
             assert!(launch.terminal && !launch.no_browser, "{version:?}");
+            assert!(!agy_lacks_login(version), "{version:?}");
         }
         for version in ["1.5.27", "1.5.12"] {
             let launch = login_launch(AgentKind::Antigravity, Some(version)).unwrap();

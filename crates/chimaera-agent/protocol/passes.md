@@ -2737,5 +2737,5 @@ Compared the release feeds used by the daemon with the installed CLIs on macOS. 
 ## Pass 91 — 2026-12-31 — agy sign-in moved to `agy login`
 
 - Found from a real host: a fresh managed install of agy 1.6.6 succeeded, then its sign-in failed at once. The daemon ran `agy -p /skills`, whose signed-out print mode no longer offers a login.
-- Ran the login surfaces of 1.6.1 and 1.6.6 on macOS arm64, and 1.6.6 on Linux x64, with empty throwaway homes; read 1.5.30's `login --help` and `--status`. Fed a made-up code over a pipe and over a pty. Facts are in [acp.md](acp.md). 1.6.2–1.6.5 were not run, so the release that changed print mode is not known.
+- Ran the login surfaces of 1.6.1 and 1.6.6 on macOS arm64, and 1.6.6 on Linux x64, with empty throwaway homes; read 1.5.30's `login --help` and `--status`. Fed a made-up code over a pipe and over a pty. Facts are in [acp.md](acp.md). 1.6.2–1.6.5 were not run; agy's public changelog names 1.6.6 as the release that made signed-out print mode fail at once. With stdout a terminal too, at 80 and 4000 columns, the page and prompt come out as the same plain text, the page unwrapped. **Windows was not run:** there the login goes through a ConPTY.
 - Adopted: `agy login --no-browser` from 1.5.28, print mode only for a version known to be older. The CLI pin stays at 1.5.29: no chat turn was run in this pass.
