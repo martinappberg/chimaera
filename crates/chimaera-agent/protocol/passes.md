@@ -2733,3 +2733,9 @@ Compared the release feeds used by the daemon with the installed CLIs on macOS. 
 - In the isolated daemon, held back the terminal notification for four seconds. Enter and after-turn follow-ups both survived repeated Send now and a socket reconnect. The browser showed both waiting labels and one follow-up answer. With a real interruption and its notification held for 65 seconds, the journal had one abort, one sent update and one completed follow-up.
 - Mapper tests cover delayed reads, an outstanding steer at turn end, duplicate notifications, the two-minute bound and the shorter explicit Stop.
 - `just chat-smoke` passed 45/45 with Claude Code 2.1.346 and Codex 0.178.0. Send now answered both waiting messages together, then the after-turn message separately. Advanced `TESTED_CODEX_VERSION` from 0.177.3 to 0.178.0.
+
+## Pass 91 — 2026-12-31 — agy sign-in moved to `agy login`
+
+- Found from a real host: a fresh managed install of agy 1.6.6 succeeded, then its sign-in failed at once. The daemon ran `agy -p /skills`, whose signed-out print mode no longer offers a login.
+- Ran the login surfaces of 1.6.1 and 1.6.6 on macOS arm64, and 1.6.6 on Linux x64, with empty throwaway homes; read 1.5.30's `login --help` and `--status`. Fed a made-up code over a pipe and over a pty. Facts are in [acp.md](acp.md). 1.6.2–1.6.5 were not run, so the release that changed print mode is not known.
+- Adopted: `agy login --no-browser` from 1.5.28, print mode only for a version known to be older. The CLI pin stays at 1.5.29: no chat turn was run in this pass.

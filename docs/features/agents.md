@@ -421,8 +421,8 @@ with an ordinary agent, use [Reference in agent](files-and-previews.md).
   in** / **Sign in again**, and every chat offers it in **Chat options → Sign in to {agent}…** and
   as `/login` — signed in or not, mid-turn, idle, or ended (a chat that died on a usage limit or
   a plan without this agent can't take `/login` any more; the menu still opens the card there).
-  That is the way to switch accounts or refresh a stale login; Antigravity's headless login only
-  finds the existing one, so its card offers no second sign-in. The card shows the page to open (**Open ↗** goes
+  That is the way to switch accounts or refresh a stale login; Antigravity's card offers no
+  second sign-in while it is signed in. The card shows the page to open (**Open ↗** goes
   through the native shell's browser opener, so it works for a daemon on another host;
   **Copy link** for a browser elsewhere), a device code to enter on that page when the CLI's
   flow uses one, and a field to paste a code back when the page shows one. What the CLI itself
@@ -430,8 +430,8 @@ with an ordinary agent, use [Reference in agent](files-and-previews.md).
   daemon recognizes as this agent's sign-in page. Finish in the
   browser; the card says *Signed in* when the CLI itself reports the login, and a waiting chat
   starts again in place. **Cancel** stops the CLI's login; a failure says what the CLI said and
-  offers **Try again**. Antigravity's page waits 60 s for the callback (its CLI's limit), so a
-  slow sign-in simply means **Try again**.
+  offers **Try again**. An agy older than 1.5.28 waits only 60 s for the code (its
+  own limit), so a slow sign-in there simply means **Try again**.
 - **Per runtime.** Detection is each CLI's own status command, never a credential file;
   chimaera never reads, copies or refreshes a credential.
 
@@ -441,7 +441,7 @@ with an ordinary agent, use [Reference in agent](files-and-previews.md).
   | Codex | `codex login status` (exit 0 "Logged in" / exit 1 "Not logged in") | `codex login --device-auth` | page + a device code to enter |
   | Grok Build | `grok models` ("You are logged in" / "You are not authenticated") | `grok login --device-auth` | page + a device code to enter |
   | Cursor CLI | `cursor-agent status --format json` → `isAuthenticated` | `NO_OPEN_BROWSER=1 cursor-agent login` | page |
-  | Antigravity | `agy models` (lists the account's models; signed out it says "Please sign in", exit 1; any other failure is unknown) | `agy -p /skills` (no login command, but print mode signs in headlessly: the native zero-turn `/skills` triggers its OAuth URL and waits 60 s for Google's hosted callback or a pasted authorization code; the code goes in through a pseudo-terminal stdin, because a piped stdin makes print mode abandon the login at once (on Windows the whole login runs on a ConPTY, [native app](native-app.md#windows)); a no-op `open`/`xdg-open` first on its PATH keeps it from opening a browser itself, it ignores `BROWSER` and `NO_BROWSER`) | page, or paste the code it shows (within 60 s, else Try again) |
+  | Antigravity | `agy models` (lists the account's models; signed out it says "Please sign in", exit 1; any other failure is unknown) | `agy login --no-browser` (from 1.5.28; it prints the page and reads the authorization code through a pseudo-terminal stdin, on Windows a ConPTY, [native app](native-app.md#windows)). An older agy has no login command and signs in through print mode, `agy -p /skills`, which waits 60 s for the code; a no-op `open`/`xdg-open` first on its PATH keeps it from opening a browser itself. A newer agy's print mode refuses a signed-out run (seen on 1.6.6), so it is used only for a version known to be older | page + paste back the code the page shows |
 
   A status command that does not answer in 10 s is *unknown* (nothing is offered), never a
   verdict. A device code is single-use and leaves the wire with the operation's end.
