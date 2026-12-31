@@ -523,6 +523,9 @@ struct Steer {
     /// (its echo, or a `queued` answer) it moves to `AcpMapper::grok_held`.
     interject: bool,
 }
+/// Silence after which an answered turn is shown as waiting although a
+/// subagent has not been seen to report back (40 s of thinking seen live).
+const SUBAGENT_QUIET: std::time::Duration = std::time::Duration::from_secs(300);
 /// How soon the agent speaks about a background command that ended (11 s
 /// seen live). Only decides whether a run's cause is named.
 const REPORT_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
@@ -630,6 +633,8 @@ pub struct AcpMapper {
     /// The last model call asked for no tool while subagents were out: the
     /// next one began by itself.
     answered: bool,
+    /// When the last frame of the session came.
+    heard: Option<std::time::Instant>,
     /// Such a call came when a scheduled run was due, and was taken for it.
     run_folded: bool,
     /// The open prompt's running token total, and how much of it earlier
@@ -1087,6 +1092,7 @@ impl AcpMapper {
             delegated: 0,
             answered: false,
             run_folded: false,
+            heard: None,
             prompt_usage: Usage::default(),
             counted_usage: Usage::default(),
             coalescer: Coalescer::new(),
@@ -1314,6 +1320,8 @@ impl AcpMapper {
         );
         Self::settle_sent(&item, step);
         self.fresh_prompt();
+        // What comes next answers the message.
+        self.answered = false;
     }
     /// A prompt's token count starts at zero.
     fn fresh_prompt(&mut self) {
@@ -1391,13 +1399,17 @@ impl AcpMapper {
         }
     }
     /// A model call began by itself while subagents were out: one of them
-    /// reported back, unless a scheduled run was due. That is held against
-    /// each subagent once at most, or a schedule could keep the turn open
-    /// for good.
+    /// reported back, unless a scheduled run was due or a background command
+    /// just ended. That is held against each subagent once at most, or a
+    /// schedule could keep the turn open for good.
     fn spoke_again(&mut self, step: &mut DriverStep) {
         self.answered = false;
         let due = self.schedules.folded(crate::now_ms());
-        if due && !self.run_folded {
+        let command = self
+            .reported
+            .take()
+            .is_some_and(|at| at.elapsed() < REPORT_WITHIN);
+        if (due || command) && !self.run_folded {
             self.run_folded = true;
         } else {
             self.run_folded = false;
@@ -1406,6 +1418,10 @@ impl AcpMapper {
         if due {
             step.events.push(self.schedule_event());
         }
+    }
+    /// A subagent's own tool call is open (`<conversation>:<call>`).
+    fn child_running(&self) -> bool {
+        self.open_rows.keys().any(|id| id.contains(':'))
     }
     fn forget_delegated(&mut self) {
         self.delegated = 0;
@@ -1420,6 +1436,7 @@ impl AcpMapper {
         if !self.steers || self.interrupted {
             return;
         }
+        self.heard = Some(std::time::Instant::now());
         let expected = self.prompted
             || self.steer.as_ref().is_some_and(|s| !s.interject)
             || !self.schedules.is_empty()
@@ -1452,8 +1469,12 @@ impl AcpMapper {
         match kind {
             "agent_message_chunk" | "agent_thought_chunk" | "tool_call" => {
                 let tool = kind == "tool_call";
+                // A subagent's own call says nothing about the agent's.
+                let child = update["toolCallId"]
+                    .as_str()
+                    .is_some_and(|id| id.contains(':'));
                 if self.answered && tool {
-                    self.answered = false;
+                    self.answered = child;
                 } else if self.answered {
                     self.spoke_again(step);
                 }
@@ -1509,7 +1530,7 @@ impl AcpMapper {
                     rest.next_call = true;
                 } else if self.delegated > 0 {
                     self.answered = true;
-                } else if !self.open_rows.keys().any(|id| id.contains(':'))
+                } else if !self.child_running()
                     && self.steer.is_none()
                     && (!prompt || !self.schedules.is_empty())
                 {
@@ -1528,6 +1549,25 @@ impl AcpMapper {
     /// what was held for the turn's end go.
     fn show_rest(&mut self, now: std::time::Instant) -> DriverStep {
         let mut step = DriverStep::default();
+        // The count of subagents out cannot be exact: two can report in one
+        // reply, and one's report can be read in the middle of other work.
+        // So a long silence with none of their commands running is a wait.
+        if self.answered
+            && self.steer.is_none()
+            && (!self.prompt_open() || !self.schedules.is_empty())
+            && !self.child_running()
+            && self
+                .heard
+                .is_some_and(|at| now.duration_since(at) >= SUBAGENT_QUIET)
+        {
+            self.forget_delegated();
+            self.rest = Some(Rest {
+                since: self.heard.unwrap_or(now),
+                shown: false,
+                next_call: false,
+                usage: self.prompt_usage.clone(),
+            });
+        }
         let quiet = self
             .rest
             .as_ref()
@@ -1589,7 +1629,7 @@ impl AcpMapper {
             return false;
         }
         let failed = update["status"] == "failed";
-        let starting = !failed && (self.turn.is_none() || self.rest.is_some());
+        let starting = !failed && (self.turn.is_none() || self.rest.is_some() || self.answered);
         let stopped = self.schedules.stopping(id);
         if ended && self.schedules.end(id, starting) {
             // A Stop ends every task the same way; that is not a failure.
@@ -7487,14 +7527,60 @@ mod tests {
     #[test]
     fn agy_a_turn_with_a_subagent_out_is_not_waiting() {
         let mut m = agy_cli();
-        send(&mut m, "every hour, and count");
-        reports(&mut m, Some(100));
+        delegates(&mut m);
+        assert!(life(&says(&mut m, "FINISHED")).is_empty(), "the same turn");
+        reports(&mut m, Some(250));
+        assert_eq!(life(&quiet(&mut m)), ["waiting true"]);
+
+        // A subagent that runs a command in between changes nothing.
+        let mut m = agy_cli();
+        delegates(&mut m);
+        for (kind, status) in [
+            ("tool_call", "in_progress"),
+            ("tool_call_update", "completed"),
+        ] {
+            m.on_frame(&update(json!({"sessionUpdate":kind,"toolCallId":"child:call_1","name":"run_command",
+                "kind":"execute","title":"sleep 5","status":status,"rawInput":{"CommandLine":"sleep 5"}})));
+        }
+        assert!(life(&quiet(&mut m)).is_empty());
+        says(&mut m, "FINISHED");
+        reports(&mut m, Some(250));
+        assert_eq!(life(&quiet(&mut m)), ["waiting true"]);
+    }
+    /// A report that never comes as a reply of its own holds the turn only
+    /// until the session has been silent for long.
+    #[test]
+    fn agy_a_missed_subagent_report_does_not_hold_the_turn_for_good() {
+        let mut m = agy_cli();
+        delegates(&mut m);
+        let later = |secs| std::time::Instant::now() + std::time::Duration::from_secs(secs);
+        assert!(life(&m.show_rest(later(200))).is_empty());
+        assert_eq!(life(&m.show_rest(later(301))), ["waiting true"]);
+    }
+    /// A background command's report is not the subagent's, nor is the
+    /// answer to a message that joined the turn.
+    #[test]
+    fn agy_only_a_subagents_own_report_settles_it() {
+        let mut m = agy_cli();
+        delegates(&mut m);
+        m.reported = Some(std::time::Instant::now());
+        says(&mut m, "It exited.");
+        reports(&mut m, Some(250));
+        assert!(life(&quiet(&mut m)).is_empty(), "the subagent works on");
+        says(&mut m, "FINISHED");
+        reports(&mut m, Some(300));
+        assert_eq!(life(&quiet(&mut m)), ["waiting true"]);
+    }
+    /// A turn that set a schedule, started a subagent and answered.
+    fn delegates(m: &mut AcpMapper) {
+        send(m, "every hour, and count");
+        reports(m, Some(100));
         schedules(
-            &mut m,
+            m,
             "cron",
             json!({"CronExpression":"0 3 1 1 *","Prompt":"p"}),
         );
-        reports(&mut m, Some(150));
+        reports(m, Some(150));
         for (kind, status) in [
             ("tool_call", "in_progress"),
             ("tool_call_update", "completed"),
@@ -7502,12 +7588,9 @@ mod tests {
             m.on_frame(&update(json!({"sessionUpdate":kind,"toolCallId":"sub","name":"invoke_subagent",
                 "kind":"other","title":"Run invoke_subagent","status":status,"rawInput":{"Role":"Counter"}})));
         }
-        says(&mut m, "DELEGATED");
-        reports(&mut m, Some(200));
-        assert!(life(&quiet(&mut m)).is_empty(), "the subagent works on");
-        assert!(life(&says(&mut m, "FINISHED")).is_empty(), "the same turn");
-        reports(&mut m, Some(250));
-        assert_eq!(life(&quiet(&mut m)), ["waiting true"]);
+        says(m, "DELEGATED");
+        reports(m, Some(200));
+        assert!(life(&quiet(m)).is_empty(), "the subagent works on");
     }
     /// A message sent just as a run ends goes behind the one already queued.
     #[test]

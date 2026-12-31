@@ -1700,6 +1700,7 @@ export class ChatStore {
             const at = uid === null ? -1 : this.blocks.findLastIndex((b) => b.uid === uid);
             if (at !== -1) this.blocks.splice(at, 1);
           }
+          this.rebuildIndexes();
           this.openTurn = this.waitingOpenTurn;
           this.waitingEnd = null;
           this.running = true;
